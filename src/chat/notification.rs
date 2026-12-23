@@ -13,6 +13,12 @@ pub struct Preview {
     id: String,
     text: String,
     final_response: bool,
+    /// The last message that arrived whole, in a line. One still arriving is
+    /// only in `text`.
+    said: String,
+    /// The message `said` is, and how much of it had arrived.
+    #[cfg(feature = "host")]
+    settled: (String, usize),
     fallback: String,
     keep_at_start: bool,
     /// The prompt that began the turn, while only a seal this preview cannot
@@ -74,7 +80,7 @@ impl Preview {
                     self.pending_receipt = None;
                     self.unopened = crate::agent_execution::mailbox::may_be_frame(item)
                         .then(|| std::sync::Arc::new(item.clone()));
-                    self.topic = presentation::title(&presentation::preview(text));
+                    self.topic = presentation::preview(text);
                 } else if matches!(content, ItemContent::Delivery { .. }) {
                     if matches!(
                         content,
@@ -100,11 +106,21 @@ impl Preview {
                     if self.final_response && *phase != Phase::Final {
                         return;
                     }
+                    // An item for a message that was arriving is all of it. A
+                    // new one may only be how it opens.
+                    let whole = self.id == item.id;
+                    if !whole {
+                        self.settle();
+                    }
                     self.id = bounded(&item.id, 1024);
                     self.text = bounded(text, RETAINED_BYTES);
                     self.final_response = *phase == Phase::Final;
+                    if whole {
+                        self.settle();
+                    }
                 }
                 ItemContent::Command { label, status, .. } => {
+                    self.settle();
                     let label = presentation::preview(label);
                     self.fallback = format!(
                         "{}{}",
@@ -117,13 +133,14 @@ impl Preview {
                     );
                 }
                 ItemContent::Tool { name, status, .. } => {
+                    self.settle();
                     self.fallback = format!(
                         "{}: {}",
                         tool_verb(*status, "Tool"),
                         presentation::title(name)
                     );
                 }
-                _ => {}
+                _ => self.settle(),
             },
             Event::TextDelta {
                 id,
@@ -135,6 +152,7 @@ impl Preview {
                     if self.final_response {
                         return;
                     }
+                    self.settle();
                     self.id = bounded(id, 1024);
                     self.text.clear();
                 }
@@ -143,6 +161,17 @@ impl Preview {
             }
             _ => {}
         }
+    }
+
+    /// The message in `text` is whole, or the agent went on from it, so it is
+    /// worded: once, unless more of it came since.
+    fn settle(&mut self) {
+        if self.text.is_empty() || (self.settled.1 == self.text.len() && self.settled.0 == self.id)
+        {
+            return;
+        }
+        self.said = self.words();
+        self.settled = (self.id.clone(), self.text.len());
     }
 
     fn observe_delivery(&mut self, content: &ItemContent) {
@@ -155,9 +184,8 @@ impl Preview {
         } = content
             && (*kind != DeliveryKind::Notice || self.topic.is_empty())
         {
-            self.topic = presentation::title(&presentation::preview(&super::delivery_heading(
-                *kind, from, sender, summary,
-            )));
+            self.topic =
+                presentation::preview(&super::delivery_heading(*kind, from, sender, summary));
         }
     }
 
@@ -169,7 +197,7 @@ impl Preview {
                 text,
                 thinking: false,
                 ..
-            } => presentation::title(&presentation::preview(text)),
+            } => presentation::preview(text),
             _ => String::new(),
         };
         self.unopened = None;
@@ -215,8 +243,42 @@ impl Preview {
         } else if self.pending_receipt.is_some() {
             "Message awaiting verification".into()
         } else {
-            self.topic.clone()
+            presentation::title(&self.topic)
         }
+    }
+
+    /// What the latest prompt asks, in the words of the person or named by who
+    /// else sent it. Empty until one is known.
+    pub fn asked(&self) -> &str {
+        if self.pending_receipt.is_some() {
+            ""
+        } else {
+            &self.topic
+        }
+    }
+
+    /// The last whole message of the turn, in a line. Empty until there is
+    /// one.
+    pub fn said(&self) -> &str {
+        &self.said
+    }
+
+    /// How the turn's last message opens, whole or not, in a line.
+    pub fn words(&self) -> String {
+        presentation::plain_preview(&presentation::preview(&self.text))
+    }
+
+    /// The last exchange of history read back, each side by its own item.
+    pub(super) fn read_back(asked: &super::Item, answered: Option<&super::Item>) -> Self {
+        let mut preview = Self::default();
+        for item in std::iter::once(asked).chain(answered) {
+            preview.observe(&Event::Item(item.clone()));
+        }
+        // It may be another agent's, which nothing here can check.
+        if preview.unopened.take().is_some() {
+            preview.topic.clear();
+        }
+        preview
     }
 
     /// Bounded response text for a live outcome.

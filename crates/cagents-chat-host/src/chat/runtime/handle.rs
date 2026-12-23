@@ -1425,6 +1425,13 @@ impl Handle {
             Owner::Local(_) => panic!("only a retained actor has a helper"),
         }
     }
+    /// See [`chat::Snapshot::latest`]. A helper that predates it knows none.
+    pub fn latest(&self) -> Arc<chat::latest::Latest> {
+        match &self.0 {
+            Owner::Local(local) => local.latest(),
+            Owner::Remote(remote) => remote.state().latest.clone(),
+        }
+    }
     /// Until when what the provider scheduled may still start a turn, if it
     /// scheduled anything; see [`chat::Schedule::pending_until`].
     pub fn schedule_pending_until(&self) -> Option<u64> {
@@ -1499,10 +1506,12 @@ impl Handle {
             Owner::Remote(remote) => remote.state().agent_addresses.clone(),
         }
     }
+    /// What the conversation is called: the title its provider wrote, else
+    /// one from what it opened with ([`super::ConversationNaming::title`]).
     pub fn title(&self) -> Option<String> {
         match &self.0 {
             Owner::Local(local) => local.title(),
-            Owner::Remote(remote) => remote.state().title.clone(),
+            Owner::Remote(remote) => remote.title(),
         }
     }
     #[cfg(any(test, feature = "test-support"))]

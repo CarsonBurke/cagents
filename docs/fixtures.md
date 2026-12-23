@@ -31,6 +31,7 @@ person.
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
+| The Agents view with an agent in every group, one with helpers still at work, then with many finished chats | [`tests/fixtures/agents-view-scene.sh`](../tests/fixtures/agents-view-scene.sh); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
@@ -40,6 +41,7 @@ person.
 | A conversation whose restart the update stopped | [The stopped-restart marker](#a-conversation-the-update-stopped), `home/.cagents-fixture-update-stopped` |
 | An Oh My Pi chat whose subagents failed with oversized diagnostics, one retained in full and one only as a preview | [The offline OMP peer](#an-offline-oh-my-pi), installed by `native-evidence start SIDE --omp` |
 | An offline ACP agent shaped like Antigravity or Muse, with tools, approvals, stops, saved sessions and sign-in failures | [`tests/fixtures/fake-acp-agent.py`](#an-offline-acp-agent) |
+| What chats are called in their tabs, the sidebar and Resume: one asked something longer than a title, an empty one beside it, and Muse conversations, which Muse names with random words | [`tests/fixtures/chat-names-scene.sh`](../tests/fixtures/chat-names-scene.sh), on a side started with `--acp`; its header lists its shots |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
@@ -2077,7 +2079,8 @@ its older `models` and `modes` lists. Run as `muse...` or with
 `FAKE_ACP_SHAPE=muse`, it copies Muse 1.4.24 instead: its four modes, a
 `-contributor` model beside each ordinary one, a reasoning option only on
 `muse-spark-1.2` (offering only `xhigh`), a two-word session name sent as
-soon as a session opens, and usage with no context size. Either shape lists
+soon as a session opens, which its session log marks as automatic, and usage
+with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,

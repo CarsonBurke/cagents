@@ -101,6 +101,20 @@ impl ControlClient {
             .map(|reply| reply.0))
     }
 
+    /// Reads what each chat was last asked and last said, as far as it changed
+    /// since `since`; see [`crate::chat::latest`]. `Ok(None)` from a daemon
+    /// that keeps no such record.
+    pub fn chat_latest(
+        &mut self,
+        since: Option<crate::chat::latest::Mark>,
+    ) -> Result<Option<crate::chat::latest::Reply>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatLatest(
+                crate::chat::latest::Request { since },
+            ))?
+            .and_then(|reply| reply.0))
+    }
+
     /// Arranges a pane, channel or project in every window; see
     /// [`crate::workspace_model::arrange`]. `Ok(None)` from a daemon that
     /// predates it.

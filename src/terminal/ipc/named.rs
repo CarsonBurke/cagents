@@ -360,6 +360,22 @@ impl Operation for ChatUnfinished {
     type Reply = ChatUnfinishedReply;
 }
 
+/// Reads what each chat was last asked and last said, as far as it changed;
+/// see [`crate::chat::latest`]. As JSON, so an exchange can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLatest(#[serde(with = "automation_reply_json")] pub crate::chat::latest::Request);
+
+/// None from a daemon that could not open its record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLatestReply(
+    #[serde(with = "automation_reply_json")] pub Option<crate::chat::latest::Reply>,
+);
+
+impl Operation for ChatLatest {
+    const CAPABILITY: Capability = Capability::ChatLatest;
+    type Reply = ChatLatestReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1315,6 +1331,63 @@ mod tests {
             response.decode_payload::<ChatUnfinishedReply>().unwrap(),
             reply
         );
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_latest_frames_match_the_recording() {
+        use crate::chat::latest::{Chat, Latest, Mark, Reply, Request};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
+        // an exchange can gain fields without changing how these frames read.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.latest.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let mark = Mark {
+            daemon: uuid::Uuid::from_u128(1),
+            change: 7,
+        };
+        let all = ChatLatest(Request::default());
+        let framed =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatLatest::CAPABILITY, &all).unwrap();
+        assert_eq!(framed.decode_payload::<ChatLatest>().unwrap(), all);
+        let since = ChatLatest(Request { since: Some(mark) });
+        let reply = ChatLatestReply(Some(Reply {
+            mark,
+            all: false,
+            chats: vec![Chat {
+                session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                latest: Latest {
+                    asked: "Rank the results".into(),
+                    said: "Recency wins.".into(),
+                    started_at: Some(1),
+                    finished_at: Some(2),
+                },
+            }],
+        }));
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), ChatLatest::CAPABILITY.name().into());
+        let request =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatLatest::CAPABILITY, &since).unwrap();
+        assert_eq!(request.decode_payload::<ChatLatest>().unwrap(), since);
+        let response = NamedEnvelope::new(319, 46, proof, ChatLatest::CAPABILITY, &reply).unwrap();
+        assert_eq!(response.decode_payload::<ChatLatestReply>().unwrap(), reply);
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();

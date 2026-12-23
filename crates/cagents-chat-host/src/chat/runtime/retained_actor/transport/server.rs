@@ -386,6 +386,7 @@ impl Server {
         let exited = state.exited;
         let session_id = state.session_id.clone();
         let title = state.title.clone();
+        let provider_title_cleared = state.provider_title_cleared;
         let opening_title = state.opening_title.clone();
         let ready = state.ready;
         let busy = state.busy;
@@ -407,6 +408,7 @@ impl Server {
         let background_tasks = state.background_tasks;
         let background_commands = state.background_commands.clone();
         let worked_at_exit = state.worked_at_exit;
+        let latest = state.latest.clone();
         let schedule_pending_until = state.schedule.pending_until();
         let schedule = state.schedule.outline();
         let stops_schedule = state.capabilities.stops_schedule;
@@ -465,6 +467,7 @@ impl Server {
             generation,
             session_id,
             title,
+            provider_title_cleared,
             opening_title,
             ready,
             busy,
@@ -499,6 +502,7 @@ impl Server {
             background_tasks: Some(background_tasks),
             background_commands,
             worked_at_exit,
+            latest,
             schedule_pending_until,
             schedule,
             stops_schedule,

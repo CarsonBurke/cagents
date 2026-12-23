@@ -1771,6 +1771,39 @@ fn record_attention_committed_policy(
     result
 }
 
+/// Names the conversation an outcome is about as its tab does. The chat
+/// itself knows only what its provider and first request call it. Where
+/// notifications say nothing of a conversation, this adds nothing.
+fn name_conversation(host: &Weak<HostLock>, event: &mut Event) {
+    // One that did not come back is named with the ID that resumes it.
+    if event.evidence.kind == Kind::NotResumed {
+        return;
+    }
+    let (Target::Session(session), Some(content)) = (&event.target, &mut event.content) else {
+        return;
+    };
+    let Some(host) = host.upgrade() else {
+        return;
+    };
+    let title = host.chat_presentation().title(*session);
+    let saved = super::agent_execution::registry(&host).and_then(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .saved_names(*session)
+    });
+    match saved {
+        Ok(saved) => {
+            if let Some(name) = saved.name(title.as_deref()) {
+                content.conversation = crate::notifications::presentation::title(&name);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%session, %error, "cannot read the saved names of a notified session");
+        }
+    }
+}
+
 fn record_broker_event(
     journal: &mut Journal,
     event: Event,
@@ -2572,7 +2605,7 @@ async fn run(
             if settle_attention_at_shutdown(&shared, journal, &mut pending) {
                 return;
             }
-            let (event, receipt) = pending
+            let (mut event, receipt) = pending
                 .events
                 .pop_first()
                 .map(|(_, event)| (event, None))
@@ -2583,6 +2616,7 @@ async fn run(
                         .map(|(event, receipt)| (event, Some(receipt)))
                 })
                 .expect("checked that an event remains");
+            name_conversation(&host, &mut event);
             let focused = presence.values().any(|window| {
                 event
                     .source_session()

@@ -405,7 +405,7 @@ impl Cagents {
                 // channel names, including secondary conversations. Only
                 // the current primary may publish a channel suggestion.
                 let observed_name = self.observe_channel_name(target, &snapshot);
-                let title = observed_name.as_ref().map(|(title, _)| title.clone());
+                let title = observed_name.clone();
                 if needs_name && let Some((name, source)) = observed_name {
                     self.publish_observed_channel_name(target, name, source);
                 }
@@ -422,7 +422,7 @@ impl Cagents {
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
                 self.trim_warm_chats();
-                if title.is_some_and(|title| self.apply_reported_title(target.card, title))
+                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
                     || queue_changed
                     || restored_waiting
                     || draft_echo_settled
