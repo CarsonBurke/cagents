@@ -27,6 +27,14 @@ struct Desk {
     base: &'static str,
     /// Whether the next change's answer is lost.
     lost: bool,
+    /// Whether reading where a branch is pushed, or what is there, fails.
+    unreadable: Option<Unreadable>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Unreadable {
+    PushRemote,
+    PushPreview,
 }
 
 impl Desk {
@@ -55,6 +63,7 @@ impl Desk {
             meanwhile: None,
             base: "origin/main",
             lost: false,
+            unreadable: None,
         }
     }
 
@@ -146,6 +155,14 @@ impl Desk {
 
 impl Repository for Desk {
     fn ask(&mut self, request: RepositoryRequest) -> Result<RepositoryReply, api::Error> {
+        let read = match &request {
+            RepositoryRequest::PushRemote { .. } => Some(Unreadable::PushRemote),
+            RepositoryRequest::PushPreview { .. } => Some(Unreadable::PushPreview),
+            _ => None,
+        };
+        if read.is_some() && read == self.unreadable {
+            return Err(unavailable("git config failed."));
+        }
         match request {
             RepositoryRequest::GitHub { .. } => Ok(RepositoryReply::GitHub(GitHubRead {
                 availability: self.github.clone(),
@@ -965,6 +982,24 @@ fn what_a_phone_cannot_finish_is_said() {
         Some("The checkout is on another branch now.")
     );
     assert_eq!(next.commit, None);
+}
+
+#[test]
+fn a_commit_is_offered_where_the_push_after_it_cannot_be_read() {
+    for unreadable in [Unreadable::PushRemote, Unreadable::PushPreview] {
+        let mut desk = Desk::new();
+        desk.computer.write("count", "1\n2\n3\n");
+        desk.unreadable = Some(unreadable);
+
+        let next = desk.next();
+
+        assert_eq!(names(&next.commit.unwrap().files), ["count"]);
+        assert_eq!(next.push, None);
+        assert_eq!(
+            next.blocked.as_deref(),
+            Some("Couldn't see whether this branch can be pushed: git config failed.")
+        );
+    }
 }
 
 #[test]

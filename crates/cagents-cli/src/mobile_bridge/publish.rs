@@ -301,7 +301,15 @@ impl<R: Repository + Change> Steps<'_, R> {
             }
         };
         next.commit = commit_offer(&standing);
-        let pushed = match self.push_offer(&standing)? {
+        // What the later steps would meet not being known hides no earlier
+        // one.
+        let push = self.push_offer(&standing).unwrap_or_else(|error| {
+            Err(format!(
+                "Couldn't see whether this branch can be pushed: {}",
+                error.message
+            ))
+        });
+        let pushed = match push {
             Ok(Some(push)) => {
                 next.push = Some(push.offer);
                 false
@@ -313,7 +321,13 @@ impl<R: Repository + Change> Steps<'_, R> {
             }
         };
         if pushed {
-            match self.pull_request_offer(&standing)? {
+            let offer = self.pull_request_offer(&standing).unwrap_or_else(|error| {
+                Err(format!(
+                    "Couldn't see whether a pull request can be opened: {}",
+                    error.message
+                ))
+            });
+            match offer {
                 Ok(offer) => next.pull_request = offer.map(|(offer, _)| offer),
                 Err(blocked) => next.blocked = Some(blocked),
             }
