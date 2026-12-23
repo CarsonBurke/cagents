@@ -30,6 +30,13 @@ impl MergeMethod {
     }
 }
 
+/// What the commit a merge makes says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeMessage {
+    pub title: String,
+    pub body: String,
+}
+
 /// Where a pull request stands with its repository's rules, as GitHub sums it
 /// up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,26 +107,69 @@ impl Mergeability {
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
+    /// The message GitHub would give the commit of a merge by `method`, or
+    /// `None` when that makes no commit of its own.
+    pub(super) fn proposed_message(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        method: MergeMethod,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MergeMessage>, GitHubError> {
+        validate_node_id("pull_request_id", pull_request_id)?;
+        if method == MergeMethod::Rebase {
+            return Ok(None);
+        }
+        let data = self.graphql(
+            repository,
+            "query($pullRequest:ID!,$method:PullRequestMergeMethod!){node(id:$pullRequest){... on PullRequest{mergeHeadline:viewerMergeHeadlineText(mergeType:$method) mergeBody:viewerMergeBodyText(mergeType:$method)}}}",
+            vec![
+                ("pullRequest", pull_request_id.into()),
+                ("method", method.to_github().into()),
+            ],
+            cancellation,
+        )?;
+        let text = |pointer: &str| {
+            data.pointer(pointer)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        match (text("/node/mergeHeadline"), text("/node/mergeBody")) {
+            (Some(title), Some(body)) => Ok(Some(MergeMessage { title, body })),
+            _ => Err(GitHubError::Inspection(
+                "GitHub didn't say what the commit would say".into(),
+            )),
+        }
+    }
+
     /// Merges a pull request as long as its branch is still at `head`, once
-    /// and never later: GitHub refuses it while it isn't ready.
+    /// and never later: GitHub refuses it while it isn't ready. Its commit
+    /// says `message`, word for word, or what GitHub chooses without one.
     pub(super) fn merge_at(
         &self,
         repository: &GitHubRepoKey,
         pull_request_id: &str,
         head: &str,
         method: MergeMethod,
+        message: Option<&MergeMessage>,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
         validate_node_id("pull_request_id", pull_request_id)?;
         validate_review_oid(head)?;
+        let mut variables = vec![
+            ("pullRequest", pull_request_id.into()),
+            ("head", head.into()),
+            ("method", method.to_github().into()),
+        ];
+        // One that isn't sent leaves its field out of the input.
+        if let Some(message) = message {
+            variables.push(("headline", message.title.as_str().into()));
+            variables.push(("body", message.body.as_str().into()));
+        }
         let outcome = self.mutate(
             repository,
-            "mutation($pullRequest:ID!,$head:GitObjectID!,$method:PullRequestMergeMethod!){mergePullRequest(input:{pullRequestId:$pullRequest,expectedHeadOid:$head,mergeMethod:$method}){pullRequest{id state}}}",
-            vec![
-                ("pullRequest", pull_request_id.into()),
-                ("head", head.into()),
-                ("method", method.to_github().into()),
-            ],
+            "mutation($pullRequest:ID!,$head:GitObjectID!,$method:PullRequestMergeMethod!,$headline:String,$body:String){mergePullRequest(input:{pullRequestId:$pullRequest,expectedHeadOid:$head,mergeMethod:$method,commitHeadline:$headline,commitBody:$body}){pullRequest{id state}}}",
+            variables,
             "/mergePullRequest/pullRequest",
             cancellation,
         )?;

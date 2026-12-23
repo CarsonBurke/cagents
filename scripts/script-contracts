@@ -112,7 +112,8 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
 SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/lane_manifest.py",
             "scripts/script_loader.py")
 LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/check-older-clients",
-           "scripts/gh-pr-status", "scripts/cargo_artifacts.py", *SENTINEL)
+           "scripts/gh-pr-status", "scripts/cargo_artifacts.py",
+           "crates/cagents-ui-kit/src/pull_request_review/merging/ai_credit.txt", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
 CODEX_PEER = ("tests/fixtures/codex-tool-rows.py", "tests/fixtures/terminal-escape-codex.py", "scripts/fixture_home.py")
 # Every Cargo manifest, which `cargo metadata` and the lane manifest read:
