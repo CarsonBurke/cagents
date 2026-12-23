@@ -550,13 +550,19 @@ impl Adapter for Claude {
                 // A command may replace the conversation, so what a Stop left
                 // held waits for a message.
                 let resumes = !text.trim_start().starts_with('/');
+                let waiting = self.queued.len();
                 let mut step = self.send_prompt(text, attachments, mode)?;
                 if resumes {
                     let written = step.writes.len();
+                    let listed = self.queued.len() > waiting;
                     self.release_held(&mut step);
                     if mode == PromptMode::Queue {
                         // They have waited longer than what is queued now.
                         step.writes.rotate_left(written);
+                        if listed {
+                            self.queued[waiting..].rotate_left(1);
+                            step.events.push(self.queue_listing());
+                        }
                     }
                 }
                 Ok(step)
