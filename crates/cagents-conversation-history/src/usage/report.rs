@@ -6,8 +6,8 @@ use crate::account::WindowKind;
 use crate::account::history::{UsageHistory, WindowHistory};
 use crate::agent::Provider;
 use cagents::usage::{
-    self as wire, Breakdown, Coverage, Figures, Group, Missing, MissingReason, Part, PartKind, Query,
-    Report, Split, Tokens, Week,
+    self as wire, Breakdown, Coverage, Figures, Group, Missing, MissingReason, Part, PartKind,
+    Query, Report, Split, Tokens, Week,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,8 +26,8 @@ pub struct Known {
     pub projects: Vec<PathBuf>,
     /// The names of the conversations it ran, by session.
     pub titles: HashMap<(Provider, String), String>,
-    /// Those of them that began in the period.
-    pub began: HashSet<(Provider, String)>,
+    /// When those of them that began in the period did, in Unix milliseconds.
+    pub began: HashMap<(Provider, String), i64>,
 }
 
 /// Which group or part a row is counted in.
@@ -83,7 +83,9 @@ pub fn report(
         accounts.entry(row.row.account).or_default().add(row);
     }
     let account = query.account.as_deref();
-    let chosen = |id: i64| account.is_none_or(|account| recorded.accounts.get(&id).is_some_and(|key| key == account));
+    let chosen = |id: i64| {
+        account.is_none_or(|account| recorded.accounts.get(&id).is_some_and(|key| key == account))
+    };
 
     let mut total = Sum::default();
     let mut groups: HashMap<Key, (Sum, Vec<f64>, HashMap<Key, Sum>)> = HashMap::new();
@@ -134,7 +136,12 @@ pub fn report(
         week(
             history.accounts.get(key)?.windows.values(),
             &watched_rows,
-            |row| watched.accounts.get(&row.account).is_some_and(|own| own == key),
+            |row| {
+                watched
+                    .accounts
+                    .get(&row.account)
+                    .is_some_and(|own| own == key)
+            },
             |row| match query.by {
                 Breakdown::Project => names.project(&locator.found(row.directory).project),
                 Breakdown::Model => row.model.to_owned(),
@@ -162,7 +169,9 @@ pub fn report(
         .collect();
 
     let (groups, rest) = largest(
-        groups.into_iter().map(|(key, (sum, days, parts))| (key, sum, (days, parts))),
+        groups
+            .into_iter()
+            .map(|(key, (sum, days, parts))| (key, sum, (days, parts))),
         GROUPS,
     );
     let mut groups: Vec<Group> = groups
@@ -176,7 +185,10 @@ pub fn report(
                 name: names.of(&key),
                 provider,
                 figures: figures(&sum),
-                days: days.into_iter().map(|day| part_of(day, total.weight)).collect(),
+                days: days
+                    .into_iter()
+                    .map(|day| part_of(day, total.weight))
+                    .collect(),
                 parts: parts_of(parts, &names, &figures),
                 others: 0,
                 directory: match key {
@@ -198,7 +210,10 @@ pub fn report(
         }
         groups.push(Group {
             figures: figures(&sum),
-            days: days.into_iter().map(|day| part_of(day, total.weight)).collect(),
+            days: days
+                .into_iter()
+                .map(|day| part_of(day, total.weight))
+                .collect(),
             others,
             ..Group::default()
         });
@@ -210,14 +225,26 @@ pub fn report(
         .map(|conversation| (conversation.provider, conversation.session.as_str()))
         .collect();
     let mut missing: BTreeMap<(Provider, MissingReason), u64> = BTreeMap::new();
-    for (provider, session) in &known.began {
-        if !counted.contains(&(*provider, session.as_str())) {
-            let reason = match provider {
-                Provider::Antigravity | Provider::Muse => MissingReason::NotKept,
-                Provider::Claude | Provider::Codex | Provider::Omp => MissingReason::Deleted,
-            };
-            *missing.entry((*provider, reason)).or_default() += 1;
+    // Its record may still be waiting to be read, or its first answer to come.
+    let looked = |began: i64| {
+        recorded.progress.left == 0
+            && recorded
+                .progress
+                .at_ms
+                .is_some_and(|at| began < at - SLOT_MS)
+    };
+    for ((provider, session), began) in &known.began {
+        if counted.contains(&(*provider, session.as_str())) {
+            continue;
         }
+        let reason = match provider {
+            Provider::Antigravity | Provider::Muse => MissingReason::NotKept,
+            Provider::Claude | Provider::Codex | Provider::Omp if looked(*began) => {
+                MissingReason::NoRecord
+            }
+            Provider::Claude | Provider::Codex | Provider::Omp => continue,
+        };
+        *missing.entry((*provider, reason)).or_default() += 1;
     }
 
     let mut talks: Vec<_> = conversations.into_iter().collect();
@@ -240,7 +267,10 @@ pub fn report(
                 hosted: conversation.hosted,
                 project: names.project(&located.project),
                 worktree: located.worktree.clone(),
-                models: models.into_iter().map(|(model, _)| (*model).to_owned()).collect(),
+                models: models
+                    .into_iter()
+                    .map(|(model, _)| (*model).to_owned())
+                    .collect(),
                 from_ms: talk.from_ms,
                 until_ms: talk.until_ms,
                 figures: figures(&talk.sum),
@@ -533,8 +563,7 @@ fn week<'a>(
     own: impl Fn(&Row) -> bool,
     group: impl Fn(&Weighed<'_>) -> String,
 ) -> Option<Week> {
-    let window = windows
-        .find(|window| window.kind == WindowKind::Weekly)?;
+    let window = windows.find(|window| window.kind == WindowKind::Weekly)?;
     let latest = window.points.last()?;
     let span_ms = window
         .span_secs

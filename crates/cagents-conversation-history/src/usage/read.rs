@@ -612,7 +612,9 @@ fn omp(state: &mut State, record: OmpRecord, parent: Option<&str>) -> Option<Use
         state.parent = parent.map(str::to_owned);
         return None;
     }
-    let message = record.message.filter(|message| message.role == "assistant")?;
+    let message = record
+        .message
+        .filter(|message| message.role == "assistant")?;
     let conversation = state.conversation.clone()?;
     let usage = message.usage?;
     let tokens = Response {

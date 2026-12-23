@@ -23,8 +23,8 @@ use std::{
 pub(super) mod account_info;
 pub(super) mod account_selection;
 pub(super) mod account_workload;
-pub(super) mod usage;
 pub(super) mod candidates;
+pub(super) mod usage;
 pub(super) use account_selection::selected_account;
 mod commands;
 pub(super) use commands::{command_recipient_mode, submit_command};

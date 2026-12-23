@@ -247,6 +247,7 @@ pub struct Missing {
 pub enum MissingReason {
     /// Its agent keeps no figures, so only what cagents saw is counted.
     NotKept,
-    /// Its record was deleted before it was counted.
-    Deleted,
+    /// Its agent has no record of it: that was deleted before it was counted,
+    /// or it never got an answer.
+    NoRecord,
 }

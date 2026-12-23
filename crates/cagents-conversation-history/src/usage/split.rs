@@ -200,10 +200,7 @@ mod tests {
         assert_eq!(fit(&rises, during(&[1.0; 4])), Fit::TooEarly);
         // Ten of a percent each are five that can be compared.
         let rises = hourly(&[1.0; 10]);
-        assert!(matches!(
-            fit(&rises, during(&[1.0; 10])),
-            Fit::PerWork(_)
-        ));
+        assert!(matches!(fit(&rises, during(&[1.0; 10])), Fit::PerWork(_)));
     }
 
     #[test]

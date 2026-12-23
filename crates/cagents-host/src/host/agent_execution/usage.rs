@@ -207,11 +207,7 @@ fn watch(
     .map(drop)
 }
 
-fn count(
-    path: PathBuf,
-    watched: Arc<Mutex<Watched>>,
-    stopping: Arc<AtomicBool>,
-) -> io::Result<()> {
+fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>) -> io::Result<()> {
     let homes = Homes::installation();
     let started = Instant::now();
     let mut counter: Option<Counter> = None;
@@ -300,7 +296,8 @@ fn settle(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let provider = chat.launch.provider;
-    let path = crate::agent::native_history_path(&chat.launch);
+    let path =
+        crate::agent::native_history_path(&chat.launch).and_then(|path| path.canonicalize().ok());
     let transcript = path.as_deref().and_then(|path| {
         roots
             .iter()
@@ -340,7 +337,7 @@ fn find_roots(homes: Option<&Homes>) -> Option<Vec<Root>> {
             Some(Root {
                 provider: account.provider,
                 account: account.cache_key()?.into(),
-                path: account.resolved_home()?,
+                path: canonical(account.resolved_home()?),
             })
         })
         .collect();
@@ -349,10 +346,16 @@ fn find_roots(homes: Option<&Homes>) -> Option<Vec<Root>> {
         roots.push(Root {
             provider: Provider::Omp,
             account: format!("{}:{}", Provider::Omp.executable(), path.display()).into(),
-            path,
+            path: canonical(path),
         });
     }
     Some(roots)
+}
+
+/// `path` without links, so that a transcript has one path however it is
+/// reached.
+fn canonical(path: PathBuf) -> PathBuf {
+    path.canonicalize().unwrap_or(path)
 }
 
 /// Lets everything else on the computer go before this thread, on the
@@ -397,8 +400,8 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
     let period = query.from_ms()..query.until_ms();
     for ran in connection.conversations_ran()? {
         let key = (ran.provider, ran.session);
-        if ran.created_ms.is_some_and(|created| period.contains(&created)) {
-            known.began.insert(key.clone());
+        if let Some(created) = ran.created_ms.filter(|created| period.contains(created)) {
+            known.began.insert(key.clone(), created);
         }
         if let Some(title) = ran.title {
             // A pane's, which is read first, is the one shown.

@@ -1,0 +1,244 @@
+use super::*;
+
+const CHAT: &str = "11111111-1111-4111-8111-111111111111";
+const DAY: i64 = 86_400_000;
+
+fn used(id: u64, at_ms: i64, output: u64) -> Used {
+    Used {
+        id,
+        at_ms,
+        conversation: CHAT.into(),
+        directory: "/shop".into(),
+        model: "claude-opus-5-6".into(),
+        speed: Speed::Standard,
+        context: Context::Short,
+        helper: false,
+        tokens: Response {
+            input: 100,
+            output,
+            ..Response::default()
+        },
+        reported: None,
+    }
+}
+
+fn place(offset: u64) -> Place {
+    Place {
+        offset,
+        ..Place::default()
+    }
+}
+
+fn open() -> (tempfile::TempDir, Store) {
+    let folder = tempfile::tempdir().unwrap();
+    let store = Store::open(&folder.path().join("usage.sqlite3")).unwrap();
+    (folder, store)
+}
+
+fn advance(store: &mut Store, account: &str, path: &str, used: &[Used]) {
+    store
+        .advance(Provider::Claude, account, Path::new(path), used, &place(9))
+        .unwrap();
+}
+
+fn turn(now: Live) -> Turn<'static> {
+    Turn {
+        provider: Provider::Claude,
+        session: CHAT,
+        account: "claude:a",
+        directory: Path::new("/shop"),
+        model: "",
+        counted: true,
+        since: None,
+        now,
+    }
+}
+
+#[test]
+fn a_response_counts_once_for_the_account_that_was_read_first() {
+    let (_folder, mut store) = open();
+    advance(&mut store, "claude:a", "/a/chat", &[used(1, 5, 10)]);
+    // Continued on another account, which copies what came before.
+    advance(
+        &mut store,
+        "claude:b",
+        "/b/chat",
+        &[used(1, 5, 10), used(2, 6, 20)],
+    );
+    // A later record of the same response only adds what its output grew by.
+    advance(&mut store, "claude:b", "/b/chat", &[used(2, 6, 25)]);
+    let recorded = store.read(0, DAY).unwrap();
+    let mut rows: Vec<_> = recorded
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                recorded.accounts[&row.account].as_str(),
+                row.responses,
+                row.tokens.input,
+                row.tokens.output,
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [("claude:a", 1, 100, 10), ("claude:b", 1, 100, 25)]);
+    assert_eq!(recorded.conversations.len(), 1);
+}
+
+#[test]
+fn a_restart_keeps_the_counts_and_the_places() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("usage.sqlite3");
+    assert!(Store::open_to_read(&path).unwrap().is_none());
+    {
+        let mut store = Store::open(&path).unwrap();
+        advance(&mut store, "claude:a", "/a/chat", &[used(1, 5, 10)]);
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.places().unwrap(),
+        HashMap::from([(PathBuf::from("/a/chat"), place(9))])
+    );
+    let mut reader = Store::open_to_read(&path).unwrap().unwrap();
+    assert_eq!(reader.read(0, DAY).unwrap().rows.len(), 1);
+}
+
+#[test]
+fn only_what_was_used_in_the_period_is_read() {
+    let (_folder, mut store) = open();
+    advance(
+        &mut store,
+        "claude:a",
+        "/a/chat",
+        &[used(1, DAY - 1, 1), used(2, DAY, 2), used(3, 2 * DAY, 3)],
+    );
+    let rows = store.read(DAY, 2 * DAY).unwrap().rows;
+    assert_eq!(
+        rows.iter().map(|row| row.tokens.output).collect::<Vec<_>>(),
+        [2]
+    );
+}
+
+#[test]
+fn forgetting_a_transcript_keeps_what_it_said() {
+    let (_folder, mut store) = open();
+    advance(&mut store, "claude:a", "/a/chat", &[used(1, 5, 10)]);
+    store.forget([Path::new("/a/chat")]).unwrap();
+    assert!(store.places().unwrap().is_empty());
+    assert_eq!(store.read(0, DAY).unwrap().rows.len(), 1);
+}
+
+#[test]
+fn a_reported_cost_covers_what_was_used_since_the_last_one() {
+    let (_folder, mut store) = open();
+    let live = |cost, at_ms| Live {
+        cost: Some(cost),
+        at_ms,
+        ..Live::default()
+    };
+    // Nothing is known of what came before the first totals.
+    store.settle(&turn(live(900, 1_000))).unwrap();
+    store.settle(&turn(live(1_400, 2_000))).unwrap();
+    // The process started over, and with it the total.
+    store.settle(&turn(live(300, 3_000))).unwrap();
+    advance(
+        &mut store,
+        "claude:a",
+        "/a/chat",
+        &[used(1, 500, 1), used(2, 1_500, 2), used(3, 2_500, 4)],
+    );
+    let recorded = store.read(0, DAY).unwrap();
+    assert_eq!(
+        recorded
+            .reported
+            .iter()
+            .map(|reported| (reported.until_ms, reported.microusd))
+            .collect::<Vec<_>>(),
+        [(2_000, 500), (3_000, 300)]
+    );
+    let mut rows: Vec<_> = recorded
+        .rows
+        .iter()
+        .map(|row| (row.reported, row.tokens.output))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [(false, 1), (true, 6)]);
+    assert!(recorded.conversations.values().all(|chat| chat.hosted));
+    assert_eq!(store.settled().unwrap()[CHAT], 3_000);
+}
+
+#[test]
+fn a_chat_seen_from_its_start_claims_its_first_turn() {
+    let (_folder, mut store) = open();
+    store
+        .settle(&Turn {
+            since: Some(Live::default()),
+            ..turn(Live {
+                cost: Some(700),
+                at_ms: 1_000,
+                ..Live::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(store.read(0, DAY).unwrap().reported[0].microusd, 700);
+}
+
+#[test]
+fn a_chat_without_a_transcript_is_counted_from_its_totals() {
+    let (_folder, mut store) = open();
+    let live = |input, output, at_ms| Live {
+        input,
+        output,
+        at_ms,
+        ..Live::default()
+    };
+    for now in [live(100, 10, 1_000), live(250, 30, 2_000)] {
+        store
+            .settle(&Turn {
+                provider: Provider::Antigravity,
+                counted: false,
+                ..turn(now)
+            })
+            .unwrap();
+    }
+    let recorded = store.read(0, DAY).unwrap();
+    let [row] = &recorded.rows[..] else {
+        panic!("one row: {:?}", recorded.rows);
+    };
+    assert_eq!((row.tokens.input, row.tokens.output), (150, 20));
+    assert!(!row.reported);
+}
+
+#[test]
+fn each_helper_is_counted_once() {
+    let (_folder, mut store) = open();
+    let helper = |id| Used {
+        helper: true,
+        ..used(id, 5, 1)
+    };
+    advance(&mut store, "claude:a", "/a/one", &[helper(1)]);
+    advance(&mut store, "claude:a", "/a/one", &[helper(2)]);
+    advance(&mut store, "claude:a", "/a/two", &[helper(3)]);
+    // A copy of one adds nothing.
+    advance(&mut store, "claude:b", "/b/one", &[helper(1)]);
+    let recorded = store.read(0, DAY).unwrap();
+    let helpers: Vec<_> = recorded
+        .conversations
+        .values()
+        .map(|chat| chat.helpers)
+        .collect();
+    assert_eq!(helpers, [2]);
+}
+
+#[test]
+fn a_file_of_a_newer_version_is_left_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("usage.sqlite3");
+    drop(Store::open(&path).unwrap());
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", SCHEMA + 1)
+        .unwrap();
+    assert!(Store::open(&path).is_err());
+    assert!(Store::open_to_read(&path).is_err());
+}

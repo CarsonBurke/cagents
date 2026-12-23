@@ -323,13 +323,7 @@ impl Store {
                      ON CONFLICT(conversation, until_ms) DO UPDATE SET
                          microusd = microusd + excluded.microusd,
                          from_ms = min(from_ms, excluded.from_ms)",
-                    params![
-                        conversation,
-                        now.at_ms,
-                        before.at_ms,
-                        account,
-                        signed(cost)
-                    ],
+                    params![conversation, now.at_ms, before.at_ms, account, signed(cost)],
                 )
                 .map_err(failed)?;
             }

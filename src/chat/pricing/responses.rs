@@ -171,14 +171,7 @@ fn claude(model: &str, speed: Speed, context: Context) -> Option<(Rates, u64)> {
     };
     let times = match speed {
         Speed::Standard => 1,
-        Speed::Fast
-            if matches!(
-                model,
-                "fable-5-2" | "mythos-5-2" | "opus-5-6" | "opus-5-5" | "opus-5"
-            ) =>
-        {
-            2
-        }
+        Speed::Fast if matches!(model, "fable-5-2" | "mythos-5-2" | "opus-5-5" | "opus-5") => 2,
         _ => return None,
     };
     Some((
@@ -207,11 +200,26 @@ mod tests {
         };
         let none = Response::default();
         Some([
-            of(Response { input: MILLION, ..none })?,
-            of(Response { cached: MILLION, ..none })?,
-            of(Response { written: MILLION, ..none })?,
-            of(Response { written_long: MILLION, ..none })?,
-            of(Response { output: MILLION, ..none })?,
+            of(Response {
+                input: MILLION,
+                ..none
+            })?,
+            of(Response {
+                cached: MILLION,
+                ..none
+            })?,
+            of(Response {
+                written: MILLION,
+                ..none
+            })?,
+            of(Response {
+                written_long: MILLION,
+                ..none
+            })?,
+            of(Response {
+                output: MILLION,
+                ..none
+            })?,
         ])
     }
 
@@ -220,20 +228,80 @@ mod tests {
         use Context::{Long, Medium, Short};
         use Speed::{Fast, Standard};
         for (model, speed, context, expected) in [
-            ("claude-fable-5-2", Standard, Long, [800, 20, 1_000, 1_600, 4_000]),
-            ("claude-fable-5-1", Standard, Short, [1_000, 25, 1_250, 2_000, 5_000]),
-            ("claude-fable-5", Standard, Short, [1_000, 100, 1_250, 2_000, 5_000]),
-            ("claude-opus-5-6", Standard, Long, [400, 20, 500, 800, 2_000]),
-            ("claude-opus-5-5", Fast, Short, [800, 40, 1_000, 1_600, 4_000]),
-            ("claude-opus-4-8[1m]", Standard, Long, [500, 50, 625, 1_000, 2_500]),
-            ("claude-opus-4-1", Standard, Short, [1_500, 150, 1_875, 3_000, 7_500]),
-            ("claude-sonnet-5-6", Standard, Short, [200, 10, 250, 400, 1_000]),
-            ("claude-sonnet-4-6", Standard, Short, [300, 30, 375, 600, 1_500]),
-            ("claude-haiku-4-5-20251001", Standard, Short, [100, 10, 125, 200, 500]),
+            (
+                "claude-fable-5-2",
+                Standard,
+                Long,
+                [800, 20, 1_000, 1_600, 4_000],
+            ),
+            (
+                "claude-fable-5-1",
+                Standard,
+                Short,
+                [1_000, 25, 1_250, 2_000, 5_000],
+            ),
+            (
+                "claude-fable-5",
+                Standard,
+                Short,
+                [1_000, 100, 1_250, 2_000, 5_000],
+            ),
+            (
+                "claude-opus-5-6",
+                Standard,
+                Long,
+                [400, 20, 500, 800, 2_000],
+            ),
+            (
+                "claude-opus-5-5",
+                Fast,
+                Short,
+                [800, 40, 1_000, 1_600, 4_000],
+            ),
+            (
+                "claude-opus-4-8[1m]",
+                Standard,
+                Long,
+                [500, 50, 625, 1_000, 2_500],
+            ),
+            (
+                "claude-opus-4-1",
+                Standard,
+                Short,
+                [1_500, 150, 1_875, 3_000, 7_500],
+            ),
+            (
+                "claude-sonnet-5-6",
+                Standard,
+                Short,
+                [200, 10, 250, 400, 1_000],
+            ),
+            (
+                "claude-sonnet-4-6",
+                Standard,
+                Short,
+                [300, 30, 375, 600, 1_500],
+            ),
+            (
+                "claude-haiku-4-5-20251001",
+                Standard,
+                Short,
+                [100, 10, 125, 200, 500],
+            ),
             ("claude-haiku-5-5", Standard, Short, [10, 1, 12, 20, 50]),
             ("claude-haiku-5-5", Standard, Medium, [50, 5, 62, 100, 250]),
-            ("gpt-6.3-astra", Standard, Medium, [800, 40, 1_000, 2_000, 4_000]),
-            ("gpt-6.3-astra", Standard, Long, [1_600, 80, 2_000, 4_000, 6_000]),
+            (
+                "gpt-6.3-astra",
+                Standard,
+                Medium,
+                [800, 40, 1_000, 2_000, 4_000],
+            ),
+            (
+                "gpt-6.3-astra",
+                Standard,
+                Long,
+                [1_600, 80, 2_000, 4_000, 6_000],
+            ),
             ("gpt-6.1-terra", Fast, Short, [200, 10, 250, 500, 1_000]),
         ] {
             assert_eq!(
@@ -249,19 +317,33 @@ mod tests {
         for (model, speed) in [
             ("claude-opus-9", Speed::Standard),
             ("claude-sonnet-5-6", Speed::Fast),
+            ("claude-opus-5-6", Speed::Fast),
             ("claude-opus-5-6", Speed::Other),
             ("gpt-6.3-astra", Speed::Other),
             ("gemini-3-pro", Speed::Standard),
             ("", Speed::Standard),
         ] {
-            let response = Response { output: 1, ..Response::default() };
-            assert_eq!(response.price(model, speed, Context::Short), None, "{model}");
+            let response = Response {
+                output: 1,
+                ..Response::default()
+            };
+            assert_eq!(
+                response.price(model, speed, Context::Short),
+                None,
+                "{model}"
+            );
         }
     }
 
     #[test]
     fn stored_numbers_read_back() {
-        for speed in [Speed::Standard, Speed::Fast, Speed::Flex, Speed::Ultrafast, Speed::Other] {
+        for speed in [
+            Speed::Standard,
+            Speed::Fast,
+            Speed::Flex,
+            Speed::Ultrafast,
+            Speed::Other,
+        ] {
             assert_eq!(Speed::from_stored(speed.stored()), speed);
         }
         for (input, context) in [

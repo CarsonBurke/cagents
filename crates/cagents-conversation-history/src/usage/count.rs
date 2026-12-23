@@ -119,8 +119,7 @@ impl Counter {
     ) -> Result<(), String> {
         self.store.settle(turn)?;
         if turn.now.cost.is_some() {
-            self.settled
-                .insert(turn.session.to_owned(), turn.now.at_ms);
+            self.settled.insert(turn.session.to_owned(), turn.now.at_ms);
         }
         if let Some((root, path)) = transcript {
             for transcript in find::of_conversation(root, path, cancel) {

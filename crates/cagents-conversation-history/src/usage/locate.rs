@@ -160,7 +160,10 @@ pub fn names<'a>(projects: impl IntoIterator<Item = &'a Path>) -> HashMap<&'a Pa
         depth += 1;
         // Paths that read alike only differ in bytes that aren't text.
         if depth > 64 {
-            names.extend(left.drain(..).map(|project| (project, project.display().to_string())));
+            names.extend(
+                left.drain(..)
+                    .map(|project| (project, project.display().to_string())),
+            );
         }
     }
     names
@@ -175,7 +178,11 @@ mod tests {
         let mut locator = Locator::new([]);
         for (directory, project, worktree) in [
             ("/none/shop/.worktrees/cart/src", "/none/shop", Some("cart")),
-            ("/none/shop/.claude/worktrees/cart", "/none/shop", Some("cart")),
+            (
+                "/none/shop/.claude/worktrees/cart",
+                "/none/shop",
+                Some("cart"),
+            ),
             ("/none/shop/.worktrees", "/none/shop/.worktrees", None),
         ] {
             assert_eq!(
