@@ -14514,13 +14514,67 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
     }
 }
 
+/// The label and description of everything `runtime` shows.
+fn described(runtime: &Runtime) -> Vec<(String, String)> {
+    use iced::advanced::Layout;
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = view_at(runtime, 960.0);
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
+    a11y_nodes(&accessible)
+        .map(|node| {
+            (
+                node.node().label().unwrap_or_default().to_owned(),
+                node.node().description().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Where the provider spares background subagents, Stop asks nothing and
+/// says that they keep running.
+#[test]
+fn stop_says_which_subagents_keep_running() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.interrupt_stops_background = false;
+    for (id, says) in [
+        ("scout", "Its background subagent keeps running."),
+        ("planner", "Its 2 background subagents keep running."),
+    ] {
+        Arc::make_mut(&mut runtime.snapshot)
+            .subagents
+            .push(chat::Subagent {
+                model: None,
+                waiting: false,
+                detail: String::new(),
+                id: id.into(),
+                kind: String::new(),
+                description: String::new(),
+                status: chat::ToolStatus::Running,
+                background: true,
+                items: Vec::new(),
+            });
+        let nodes = described(&runtime);
+        assert!(
+            nodes.iter().any(
+                |(label, description)| label.starts_with("Cancel active turn")
+                    && description.ends_with(says)
+            ),
+            "{nodes:?}"
+        );
+    }
+}
+
 /// Stop and Send now are the two ways to reach a working turn, and each
 /// says how it differs from the other: Stop cancels the turn and what it
 /// started, Send now cancels nothing.
 #[test]
 fn stop_and_send_now_each_say_what_the_other_does() {
-    use iced::advanced::Layout;
-    let renderer = crate::app::tests::headless_renderer();
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -14528,27 +14582,16 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     snapshot.capabilities.send_queued_now = true;
     snapshot.capabilities.interrupt_stops_background = true;
     snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
-    let mut element = view_at(&runtime, 960.0);
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let nodes: Vec<_> = a11y_nodes(&accessible)
-        .map(|node| {
-            (
-                node.node().label().unwrap_or_default().to_owned(),
-                node.node().description().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect();
+    let nodes = described(&runtime);
     let stop = nodes
         .iter()
         .find(|(label, _)| label.starts_with("Cancel active turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
-        stop.1
-            .ends_with("Send now delivers queued messages without cancelling the turn."),
+        stop.1.ends_with(
+            "Queued messages return to the composer. Send now delivers them without \
+                 stopping the turn."
+        ),
         "{stop:?}"
     );
     let send_now = nodes

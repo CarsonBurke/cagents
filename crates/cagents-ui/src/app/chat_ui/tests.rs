@@ -11363,10 +11363,11 @@ fn ctrl_e_opens_the_account_picker_and_ctrl_a_only_selects() {
 }
 
 /// A sole signed-in account has nothing to choose: its conversation shows
-/// its usage where the account would, but neither the account shortcut nor
-/// its command opens a picker.
+/// its usage where the account would, and the account shortcut shows the
+/// account in the status bar's popup rather than a picker of one, or a
+/// complaint that there is no other. With the bar hidden it says so.
 #[test]
-fn a_sole_account_shows_its_usage_and_its_shortcut_opens_nothing() {
+fn a_sole_account_shows_its_usage_and_its_shortcut_shows_it_in_the_bar() {
     use crate::workspace_widget::GlobalShortcut;
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let system = crate::account::Account::system(Provider::Codex).id();
@@ -11381,11 +11382,24 @@ fn a_sole_account_shows_its_usage_and_its_shortcut_opens_nothing() {
         accounts.gauge.map(|gauge| gauge.label.as_str()),
         Some("Session usage: 60% left")
     );
-    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
-    assert!(!chat_runtime(&app, card).account_picker);
     drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
     assert!(!chat_runtime(&app, card).account_picker);
     assert!(!app.chat_picker_owns_keyboard());
+    assert!(app.accounts_popup_is_open());
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        None,
+        "nothing went wrong"
+    );
+
+    drop(app.update(Message::ChromeUi(super::super::chrome_ui::Action::Close)));
+    app.settings.show_status_bar = false;
+    drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
+    assert!(!app.accounts_popup_is_open());
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("This is your only Codex account. Accounts adds another.")
+    );
 }
 
 /// The account clock ticks for a footer's ring only while a conversation
@@ -39206,6 +39220,26 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
             .is_some_and(|first| sent.find("second") > Some(first)),
         "in the order they were written: {sent:?}"
     );
+}
+
+/// What a stop left to the reader does not send itself after an update
+/// either: it is saved as the draft, not as a prompt to go on its own.
+#[test]
+fn an_update_saves_what_a_stop_left_as_the_draft() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("stopped"));
+    let runtime = chat_runtime_mut(&mut app, card);
+    for (id, text) in [(1, "first"), (2, "second")] {
+        runtime
+            .followups
+            .push(Followup::new(id, text.into(), Vec::new(), None));
+    }
+    assert_eq!(runtime.update_held_prompts(true).len(), 2);
+    runtime.followups_stopped = true;
+    assert!(runtime.update_held_prompts(true).is_empty());
+    let (draft, _) = runtime.persistent_draft_without_update_held(true);
+    let first = draft.find("first").expect("kept in the draft");
+    assert!(draft.find("second").is_some_and(|second| second > first));
 }
 
 /// Prompts an update held when it closed the window go, on their own, once

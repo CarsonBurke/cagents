@@ -309,7 +309,9 @@ just that agent.
 Select Builder from its row. The first turn stays busy, so stop it before
 sending another prompt: because Stop also ends Scout and Planner, the first
 press only asks, and a second press within a few seconds confirms. The
-fixture then reports both as stopped. The next prompt starts five more
+fixture then reports both as stopped. To see a Stop that leaves them at work,
+put `2.1.323` in `fixture-claude-version` before the chat starts: one press
+stops the turn, and Scout and Planner keep running. The next prompt starts five more
 agents, numbered after the first ones (Scout 2, Planner 2, Builder 2,
 Explore 3 and Explore 4); Builder keeps its number and stays selected, and
 the finished agents fold behind "N finished" once there are more than three.

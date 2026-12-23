@@ -821,6 +821,13 @@ seconds_microseconds() {
 }
 stream_delay_us=$(seconds_microseconds "$stream_delay")
 
+# The Claude Code release this reports. Optional: fixture-claude-version holds
+# another, such as 2.1.323, from which a Stop spares background agents.
+claude_version=2.1.286
+if [ -s "$config/fixture-claude-version" ]; then
+    claude_version=$(head -n 1 "$config/fixture-claude-version")
+fi
+
 # Optional Send now: while fixture-send-now exists, each turn's init
 # advertises interrupt_send_now_v1, as Claude Code 2.1.296 does, and an
 # interrupt asking to send the queue now hands the messages queued during the
@@ -1085,9 +1092,9 @@ handle_control() {
             fi
         fi
     elif [ "$subtype" = initialize ]; then
-        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude"}]}')
+        metadata=$(jq -cn --arg version "$claude_version" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude"}]}')
         if [ "$fast_fixture" = 1 ]; then
-            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportedEffortLevels:["high"]}]}')
+            metadata=$(jq -cn --arg version "$claude_version" --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportedEffortLevels:["high"]}]}')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')
@@ -1186,7 +1193,10 @@ handle_control() {
                 done
             fi
             queued_frames=()
-            for tool in $background_agents; do stop_agent "$tool"; done
+            # Claude Code 2.1.323 and later leave them at work when asked to.
+            if [ "$(printf '%s' "$frame" | jq -r '.request.spare_background_tasks // false')" != true ]; then
+                for tool in $background_agents; do stop_agent "$tool"; done
+            fi
             if [ "$busy" = true ]; then
                 end_turn
                 log_turn interrupted
@@ -1519,8 +1529,8 @@ while next_frame; do
                     '{type:"command_lifecycle",command_uuid:$uuid,state:"started"}'
                 model_report=true
                 if [ -f "$config/fixture-unconfirmed-model" ]; then model_report=false; fi
-                jq -cn --arg session "$session" --arg model "$(resolved_model)" --argjson reported "$model_report" --argjson send_now "$send_now" \
-                    '{type:"system",subtype:"init",session_id:$session,claude_code_version:"2.1.286"} + (if $reported then {model:$model} else {} end)
+                jq -cn --arg version "$claude_version" --arg session "$session" --arg model "$(resolved_model)" --argjson reported "$model_report" --argjson send_now "$send_now" \
+                    '{type:"system",subtype:"init",session_id:$session,claude_code_version:$version} + (if $reported then {model:$model} else {} end)
                     + (if $send_now == 1 then {capabilities:["interrupt_send_now_v1"]} else {} end)'
                 if [ -n "$task_scene" ]; then
                     task_receipt_turn

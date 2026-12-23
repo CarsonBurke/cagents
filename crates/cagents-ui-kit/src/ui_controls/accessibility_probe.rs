@@ -257,3 +257,73 @@ fn names_of(controls: &[NamedControl]) -> Vec<String> {
         .map(|control| control.name.clone())
         .collect()
 }
+
+/// Whether `task` puts the keyboard inside the container `scope` of `view`,
+/// drawn with its overlays as the window draws it, and nowhere else.
+pub fn keyboard_enters<Message: 'static, T: Send + 'static>(
+    view: Element<'_, Message>,
+    task: cosmic::iced::Task<T>,
+    scope: &cosmic::widget::Id,
+) -> bool {
+    use cosmic::iced::advanced::widget::{Id, Operation, operation};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::runtime::{Action, UserInterface, task, user_interface::Cache};
+
+    struct Find<'a> {
+        scope: &'a Id,
+        entering: bool,
+        inside: bool,
+        found: Vec<bool>,
+    }
+    impl Operation for Find<'_> {
+        fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+            self.entering = id == Some(self.scope);
+        }
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            let outer = self.inside;
+            self.inside |= std::mem::take(&mut self.entering);
+            visit(self);
+            self.inside = outer;
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.found.push(self.inside);
+            }
+        }
+    }
+
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        view,
+        Size::new(1_200.0, 1_000.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    if let Some(mut stream) = task::into_stream(task) {
+        while let Some(Some(action)) = stream.next().now_or_never() {
+            let Action::Widget(mut operation) = action else {
+                continue;
+            };
+            loop {
+                ui.operate(&renderer, operation.as_mut());
+                match operation.finish() {
+                    operation::Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+    let mut find = Find {
+        scope,
+        entering: false,
+        inside: false,
+        found: Vec::new(),
+    };
+    ui.operate(&renderer, &mut find);
+    find.found == [true]
+}

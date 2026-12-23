@@ -119,7 +119,8 @@ window to a first finished piece of work.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
   Rows show matching pull requests and their CI status. See
-  [what needs you](#sidebar-marks) for how a row says what its agents are doing.
+  [which agents are working or waiting](#see-which-agents-are-working-or-waiting)
+  for how a row says what its agents are doing.
   The All and Attention views keep separate scroll
   positions.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
@@ -234,8 +235,13 @@ determine which models and permission modes are available.
 
 ### Command palette
 
-- Use the command palette to search actions, saved commands, panes, channels
-  and workspaces. Start the search with `>` for actions only, `/` for saved
+- Use the command palette to search actions, pages of Settings, saved commands,
+  panes, channels and workspaces. What matches best comes first, and of results
+  that match alike, a command comes before a page of Settings, an open pane and
+  a channel or workspace, in that order: `commit` goes to the commit message,
+  not to a channel with the word in its title. Common other words for a command
+  find it too, such as `theme` or `new chat`, and a command that would do
+  nothing now is left out. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
@@ -394,9 +400,11 @@ The Source control and Files views:
   whether to discard its changes. The focus stays on that file while others come
   and go, and moves to the next one when it leaves the list, from **Unstaged** on
   to **Untracked**. At the end it moves to the one before, and once no file is
-  left to a heading. After a discard, **Undo** in the panel puts the files back,
-  except any changed since. It stays until you use it, dismiss it or close the
-  window.
+  left to a heading. `Enter` opens the file's comparison and moves the focus
+  into it; `Escape` there returns to the file's row, or, after stepping to
+  another file or staging this one, to the row of the file now up. After a
+  discard, **Undo** in the panel puts the files back, except any changed since.
+  It stays until you use it, dismiss it or close the window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
@@ -1364,7 +1372,7 @@ open.
 
 A saved command is instructions you start an agent on again and again, such as
 "review this pull request" or "triage this issue". Press **Ctrl+P**, or the
-**Commands** button beside **Worktrees** at the top right, to open the palette
+**Saved commands** button beside **Worktrees** at the top right, to open the palette
 on them. Choose one and press **Enter**: it runs in the current project, on the
 pull request of the current worktree when it needs one. A command that needs
 something the palette cannot tell from where you are, such as an issue number
@@ -1385,6 +1393,37 @@ the time left in its window; you can pin it to chosen accounts instead.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 
+## What agents used
+
+`cagents usage` shows what agents used in the last seven days, by project.
+Every chat on this computer counts, open or closed, with its helpers, whether
+it ran in a chat, in a terminal or outside cagents.
+
+- `--by model` breaks the total down by model instead of project.
+- `--days N` counts N days, today among them.
+- `--account ACCOUNT` counts one account, and `--cagents-only` counts only
+  cagents chats, not terminal sessions or what ran outside cagents.
+- `--json` gives scripts the same figures, with the use of every day and each
+  account.
+
+**Share** adds up different agents and models by weighing each response's
+tokens by their API prices. **Reported cost** is what an agent said its work
+cost. **At API prices** is an estimate for the rest; a subscription isn't
+charged it. See [Cost estimates](codex-cost-estimates.md).
+
+An account's weekly limit is put down to projects or models only when the work
+on this computer explains how it filled up. Otherwise the report says it can't
+tell.
+
+The notes under the tables name what is missing: cagents chats whose agent
+keeps no figures or that were deleted before they were counted, and models
+without a known price. Antigravity and Muse sessions in a terminal leave
+nothing to count, and aren't named. The first time, older records are read slowly in the background,
+newest first, and the report says how far back it has got.
+
+Deleting a chat or a project keeps what it used in the totals, without its
+title or any of its text.
+
 ## Settings
 
 Open **Settings** from the gear in the lower-left corner. Valid changes save
@@ -1397,11 +1436,19 @@ every key are documented in [Configuration](configuration.md).
 
 ### Account usage in the window
 
+The bar at the bottom of the window names the account that the agent in front
+runs on, with what is left of the limit that will stop it first and when that
+resets. Any other account you are using that is nearly out, out of usage or
+signed out follows it in the warning colour. While a file or a page is in
+front, the bar goes on naming the account of the last agent that was. Press it
+for every account, those running low first; pressing one shows each of its
+limits and offers **Use for new chats**.
+
 Account usage keeps itself current, so the Accounts pane and the status bar's
-account menus have no refresh button. While one of them is on screen in the
+accounts menu have no refresh button. While one of them is on screen in the
 focused window, each account's usage is read again once it is ten minutes old
 (two minutes for a Claude account close to a limit), and as soon as you return
-to the window, open an account menu or bring the pane back into view once it is
+to the window, open the accounts menu or bring the pane back into view once it is
 five minutes old. A conversation that hits a limit has its account read at
 once. A running conversation's own usage reports, and other windows' reads,
 count as reads, and a window in the background reads nothing. Each row and
@@ -1776,6 +1823,14 @@ says so. OMP has no way to remove a queued message, and an entry longer than
 the 16 KiB preview or holding input the composer cannot represent can be
 removed but not taken back.
 
+**Stop** also takes back everything waiting, so nothing you wrote before it
+starts work by itself: the messages return to the composer in the order you
+wrote them, above anything typed since, with their attachments. What you write
+after pressing it goes once the turn has stopped. When the turn is stopped from
+another window, your phone or the command line, the messages stay in the queue
+and read **Waiting for you**. **Send now** sends them, and so does the next
+message you send. A turn that ends by itself sends the queue as usual.
+
 ### Branches and child agents
 
 The branch control opens a separate Codex conversation, either from the whole
@@ -1940,8 +1995,8 @@ credentials, history, or files. Saved conversations keep their original home;
 global and project defaults move to the retained login (preferably the provider's
 own login). To restore an archived account, link its existing home again.
 New managed sign-ins cannot duplicate a listed system, managed, or linked login.
-The account picker compares weekly allowances consistently; the status bar still
-highlights the limit currently constraining the selected account.
+The account picker compares weekly allowances consistently; the status bar
+shows whichever limit will stop the account first.
 
 A Claude account's **Weekly · Fable** row is Fable's own weekly allowance.
 Reaching it stops only Fable: the account's other models keep working, so a
@@ -2131,7 +2186,9 @@ and path so the producer can supply a concrete supported image.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit. Escape in the composer interrupts active
-  work when no picker is open. `Ctrl+End` returns to the latest messages;
+  work when no picker is open. With Claude Code 2.1.323 or later, background
+  subagents keep running and can each be stopped on their own; an older one
+  ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the conversation's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
@@ -2258,7 +2315,7 @@ preserving the original line wrapping and column coordinates.
 
 ### See which agents are working or waiting
 
-- <a id="sidebar-marks"></a>A row's mark says the most pressing thing about the
+- A row's mark says the most pressing thing about the
   agents in it, and tabs, the workspace switcher and the narrow sidebar use the
   same marks:
   - A **filled yellow box**: an agent waits for you, with a question, an

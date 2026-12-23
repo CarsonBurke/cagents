@@ -1915,7 +1915,7 @@ fn renaming_a_project_refreshes_search_and_accessible_labels() {
     assert_eq!(project.name, "Primary Checkout");
     assert!(project.matches("primary checkout"));
     assert!(!project.matches("git-metadata"));
-    assert_eq!(&*project.chrome.open_name, "Open project Primary Checkout");
+    assert_eq!(&*project.chrome.heading_name, "Project Primary Checkout");
     assert_eq!(project.chrome.open_id, open_id);
 }
 
@@ -2372,12 +2372,8 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
     );
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
-    assert!(
-        names
-            .iter()
-            .any(|name| name.starts_with("Open project Cagents")
-                && name.contains("1 agent waiting for your input"))
-    );
+    assert!(names.iter().any(|name| name.starts_with("Project Cagents")
+        && name.contains("1 agent waiting for your input")));
 }
 
 #[test]
@@ -2819,7 +2815,8 @@ fn hidden_checkouts_leave_folders_and_unowned_news_alone() {
         assert!(!names.iter().any(|name| name == "1"), "{names:?}");
         let badges = names
             .iter()
-            .filter(|name| name.starts_with("Open ") && name.ends_with(", 1 unread conversation"))
+            .filter(|name| name.starts_with("Open ") || name.starts_with("Project "))
+            .filter(|name| name.ends_with(", 1 unread conversation"))
             .count();
         (badges, names)
     };
@@ -3961,7 +3958,7 @@ fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     let key = folder.folder_key().unwrap();
-    let folder_name = format!("Open project {}", folder.name);
+    let folder_name = format!("Project {}", folder.name);
     *sidebar.model.projects = vec![folder];
     let marked = |sidebar: &mut Sidebar, name: &str| {
         let (rows, _) = sidebar.attention_frame();
@@ -4007,7 +4004,7 @@ fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
     let mut sidebar = Sidebar::roomy();
     let repository = project();
     let id = repository.id;
-    let repository_name = format!("Open project {}", repository.name);
+    let repository_name = format!("Project {}", repository.name);
     *sidebar.model.projects = vec![repository];
     tell(&mut sidebar, ChatRow::Project(id));
     assert_eq!(marked(&mut sidebar, &repository_name), 0, "its rows say it");
@@ -7130,6 +7127,150 @@ fn the_keyboard_returns_from_a_dialog_to_the_file_or_the_one_after_it() {
     assert_eq!(panel.space(&source), Some(("stage", "b.rs".into())));
 }
 
+/// A comparison gives the keyboard back to the row it was opened from, in
+/// each list, scrolled into view, and only in the panel it was opened in.
+#[test]
+fn a_comparisons_row_takes_the_keyboard_back_in_view() {
+    use cosmic::iced::advanced::widget::operation::Outcome;
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+
+    let names = (0..40)
+        .map(|index| format!("src/f{index:02}.rs"))
+        .collect::<Vec<_>>();
+    let entries = || {
+        names
+            .iter()
+            .map(|path| crate::repository::DiffEntry {
+                path: repo_path(path),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                added_lines: Some(1),
+                removed_lines: Some(0),
+            })
+            .collect::<Vec<_>>()
+    };
+    let author = CommitIdentity {
+        name: "Author".into(),
+        email: "author@example.com".into(),
+        timestamp: 0,
+        offset_minutes: 0,
+    };
+    let mut source = changed_files(&[], &names.iter().map(String::as_str).collect::<Vec<_>>());
+    source.branch_changes =
+        BranchChanges::Ready(Arc::new(BranchChangesModel::new(BranchComparison {
+            base_ref: ref_name("refs/heads/trunk"),
+            base_oid: oid_of(0x22),
+            head: oid_of(0x11),
+            merge_base: oid_of(0x22),
+            entries: entries(),
+        })));
+    source.commit_changes = Some(CommitChanges {
+        commit: CommitRow::new(
+            &CommitSummary {
+                oid: oid_of(1),
+                parents: vec![],
+                author: author.clone(),
+                committer: author,
+                subject: "Change every file".into(),
+                body: String::new(),
+            },
+            &crate::ui_controls::Calendar::now(),
+        ),
+        visible_files: 200,
+        result: Some(Ok(entries())),
+    });
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+    let renderer = headless_renderer();
+    let panel = Id::new("inspector");
+    let back = |state: &SidebarState, within: &Id, scope: &ReviewScope, path: &str| {
+        let mut element: Element<'_, SidebarAction> =
+            widget::scrollable(git_inspector_panel(&model, state, false).body)
+                .id(panel.clone())
+                .height(300.0)
+                .into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(380.0, 300.0)),
+        );
+        let task: cosmic::iced::Task<()> =
+            focus_review_row(within.clone(), &main_key(), scope, &repo_path(path));
+        let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+        let Some(Some(cosmic::iced::runtime::Action::Widget(mut walk))) =
+            actions.next().now_or_never()
+        else {
+            panic!("it asks the widgets");
+        };
+        loop {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                walk.as_mut(),
+            );
+            match walk.finish() {
+                Outcome::Chain(next) => walk = next,
+                _ => break,
+            }
+        }
+        let mut found = MarkedControls::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        found.focused.map(|index| found.controls[index])
+    };
+    let unstaged = ReviewScope::Changes(ChangeArea::Unstaged);
+    let lists = [
+        (ChangesTab::Changes, unstaged.clone()),
+        (ChangesTab::Branch, ReviewScope::Branch),
+        (ChangesTab::History, ReviewScope::Commit(oid_of(1))),
+    ];
+    for (tab, scope) in &lists {
+        state.changes_tab = *tab;
+        for path in [&names[0], &names[30], &names[39]] {
+            let row = back(&state, &panel, scope, path)
+                .unwrap_or_else(|| panic!("{tab:?}: {path} takes the keyboard"));
+            assert_eq!(
+                row.mark,
+                back(&state, &panel, scope, path).unwrap().mark,
+                "the row has a name of its own"
+            );
+            assert_eq!(row.mark.kind, crate::interaction::RowKind::Item);
+            assert!(
+                row.top >= -0.5 && row.bottom <= row.view + 0.5,
+                "{tab:?}: {path} is in view: {row:?}"
+            );
+        }
+        assert_ne!(
+            back(&state, &panel, scope, &names[0]).unwrap().mark,
+            back(&state, &panel, scope, &names[30]).unwrap().mark
+        );
+        assert!(
+            back(&state, &Id::new("another"), scope, &names[30]).is_none(),
+            "{tab:?}: another pane's copy of the list is left alone"
+        );
+    }
+
+    // What isn't drawn hands over to the folder it is collapsed in, and
+    // failing that to its list's heading.
+    state.changes_tab = ChangesTab::Changes;
+    state.apply(&SidebarAction::ToggleChangeDirectory {
+        key: main_key(),
+        scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
+        path: repo_path("src"),
+    });
+    let kind = |path: &str| back(&state, &panel, &unstaged, path).map(|row| row.mark.kind);
+    assert_eq!(kind(&names[30]), Some(crate::interaction::RowKind::Folder));
+    assert_eq!(kind("gone.rs"), Some(crate::interaction::RowKind::Heading));
+}
+
 #[test]
 fn the_focused_file_stays_in_view_as_the_staged_list_grows() {
     let names = (0..40)
@@ -9461,6 +9602,7 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
                 Some(row_interaction::RevealInset::Enter(height)) => {
                     self.member_insets.push(*height)
                 }
+                Some(row_interaction::RevealInset::Pinned) => self.member_insets.push(0.0),
                 Some(row_interaction::RevealInset::Exit) => {
                     self.member_insets.pop();
                 }
@@ -9483,7 +9625,7 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
     }
     let mut project = project();
     let owner = project.id;
-    let header_label = project.chrome.open_name.clone();
+    let header_label = project.chrome.heading_name.clone();
     project.worktrees = (20..60)
         .map(|id| worktree(id, &format!("branch-{id}"), false))
         .collect();
@@ -10958,7 +11100,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
         collapsed_tree.find(&selection_row_focus_id(row)).is_none(),
         "the wait must be exposed by the header while its child is unmounted"
     );
-    let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.open_name);
+    let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.heading_name);
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
         names.contains(&format!("{collapsed_name}, 1 agent waiting for your input")),
@@ -11371,7 +11513,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     let names = accessible_names(&headless_renderer(), header);
     let folded = format!(
         "{}, 1 channel, 2 worktrees, ",
-        model.projects[0].chrome.open_name
+        model.projects[0].chrome.heading_name
     );
     assert!(
         names.iter().any(|name| name.starts_with(&folded)
@@ -11927,7 +12069,7 @@ fn projects_header_keeps_its_controls_whole_within_the_minimum_width() {
                 utilities(false, DEFAULT_EXPANDED_WIDTH, false, 0, &shortcuts, None)
             )
             .contains(&(
-                "Toggle Projects sidebar".to_owned(),
+                "Hide Projects sidebar".to_owned(),
                 "Shortcut: Alt+B".to_owned()
             ))
         );
@@ -13285,7 +13427,7 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
     // Nothing is under this folder's heading, so pressing it opens the folder.
     let expected = project_heading_action(&folder).unwrap();
     let id = folder.chrome.open_id.clone();
-    let name = format!("Open project {}", folder.name);
+    let name = format!("Project {}", folder.name);
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![folder]);
     let state = SidebarState::default();
     thread_local! {
@@ -13604,7 +13746,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
             SelectionRow::Card(root.id),
         ]
     );
-    let plain = format!("Open project {}", folder.name);
+    let plain = format!("Project {}", folder.name);
     let pane = unknown_outcome_name("Open pane Agent");
     let (rows, _) = sidebar.attention_frame();
     assert!(
@@ -13664,7 +13806,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     assert!(
         !rows
             .iter()
-            .any(|(name, _)| name.starts_with("Open project ") && name.ends_with(", read"))
+            .any(|(name, _)| name.starts_with("Project ") && name.ends_with(", read"))
     );
     let compact = accessible_names(
         &sidebar.renderer,
@@ -13800,7 +13942,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     let key = folder.folder_key().unwrap();
-    let plain = format!("Open project {}", folder.name);
+    let plain = format!("Project {}", folder.name);
     let terminal = compact_attention_terminal(CardId::new());
     let card = terminal.id;
     let durable = Arc::new(crate::model::WorkspaceState {
@@ -14169,7 +14311,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
             ..AttentionSummary::default()
         }
     );
-    let plain = format!("Open project {}", folder.name);
+    let plain = format!("Project {}", folder.name);
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
@@ -14687,7 +14829,7 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
     }
     let names = accessible_names(&renderer, body(&model, &state, false, false));
     assert!(
-        names.iter().any(|name| name == "Open project Cagents"),
+        names.iter().any(|name| name == "Project Cagents"),
         "the project's own header is not drawn: {names:?}"
     );
 

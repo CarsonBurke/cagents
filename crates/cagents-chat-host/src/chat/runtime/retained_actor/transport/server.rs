@@ -1074,10 +1074,12 @@ impl Server {
                     InputPayload::Interrupt {
                         run,
                         including_subagents,
+                        by_owner,
                     } => (
                         super::super::super::ActorCommand::Interrupt {
                             run,
                             including_subagents,
+                            by_owner,
                         },
                         None,
                         None,

@@ -851,6 +851,8 @@ impl Cagents {
         if focus_cancel && self.browser_import.open() {
             iced::widget::operation::focus(widget::Id::new("dialog.browser-import.cancel"))
                 .map(cosmic::Action::App)
+        } else if focus_cancel {
+            self.focus_after_dialog()
         } else {
             Task::none()
         }

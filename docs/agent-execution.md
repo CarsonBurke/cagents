@@ -89,16 +89,17 @@ e65cfab6  reviewer  claude    Succeeded  4d29f256
 hint: `cagents agent status AGENT` shows its latest result
 ```
 
-An interrupt may also stop the provider's background subagents, including one
-waiting on its own background work (Claude does this). The daemon refuses that
-interrupt unless you pass `--including-subagents`, and names the subagents it
-would stop by their tasks. It checks the current tasks at provider dispatch, so a
-background task that starts after your status check remains protected. To stop
-just one task, use its subagent Stop action in chat instead. The provider console
-uses `/interrupt` with the same safeguard; `/interrupt --including-subagents`
-explicitly permits stopping the background work. Stopped background tasks do not
-resume automatically. Closing an agent ends the entire owned conversation, and
-the provider ends its background subagents as it quits.
+From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
+subagents running; `--including-subagents` stops them with it. Before 2.1.323 it
+stops them too, even one waiting on its own background work. The daemon refuses
+such an interrupt unless you pass `--including-subagents`, and names the
+subagents it would stop by their tasks. It checks the current tasks at provider
+dispatch, so a background task that starts after your status check remains
+protected. To stop just one task, use its subagent Stop action in chat instead.
+The provider console uses `/interrupt` with the same safeguard; `/interrupt
+--including-subagents` explicitly permits stopping the background work. Stopped
+background tasks do not resume automatically. Closing an agent ends the entire
+owned conversation, and the provider ends its background subagents as it quits.
 
 Closing a chat, or stopping the daemon, ends its provider the way quitting the
 provider's own CLI does, and cagents stops nothing more. Whatever the provider
@@ -728,7 +729,7 @@ A message body is at most 64 KiB, and a lineage holds at most 64 undelivered mes
 `--surface terminal` creates a real hosted terminal running a cagents console over the same native provider actor. It does not launch another provider process and does not emulate the provider's stock TUI. The console prints what the agent said and one line per finished step, plus a line for any step still running after a few seconds; command output, tool payloads and delivered reports are left out. It also prints run outcomes with their token usage, approvals, and questions. A line appears once it is complete, and a step that finishes after later text was printed appears as one new line, so the transcript is not reprinted.
 
 - Ordinary input submits a new durable run.
-- `/interrupt` requests interruption through the native adapter. It refuses an interruption that would stop running background subagents; `/interrupt --including-subagents` permits that wider impact. A successful interrupt takes the agent over; a refusal leaves its owner in control.
+- `/interrupt` requests interruption through the native adapter. It refuses an interruption that would stop running background subagents; `/interrupt --including-subagents` permits that wider impact, and also stops subagents that would otherwise be left running. A successful interrupt takes the agent over; a refusal leaves its owner in control.
 - `/answer REQUEST_ID ACTION [ANSWERS_JSON]` answers only the explicit displayed request/action. The optional JSON is an array of `{"field":"FIELD_ID","values":["VALUE"]}` objects. Unlike `cagents agent answer`, console input is a person at the agent's controls, so it takes the agent over, except when it answers a request that can grant the agent something, such as a tool approval, which a limited owner can't give itself.
 - `/quit` detaches the console; the provider remains hosted.
 - Closing the terminal card follows normal active-work confirmation and retires the exact paired actor.
