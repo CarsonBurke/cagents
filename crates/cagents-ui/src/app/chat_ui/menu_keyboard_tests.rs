@@ -41,6 +41,12 @@ fn a_footer_picker_opened_with_enter_takes_the_keyboard_and_gives_it_back() {
         assert!(!chat_runtime(keyboard.app, card).account_picker);
         assert!(!chat_runtime(keyboard.app, card).permission_picker);
         assert_eq!(keyboard.focused(), Some(opener));
+        let runtime = chat_runtime(keyboard.app, card);
+        assert!(
+            runtime.composer_keys_rest(),
+            "Escape pressed twice stops nothing"
+        );
+        runtime.composer_rests.set(None);
     }
 }
 

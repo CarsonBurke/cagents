@@ -1877,6 +1877,8 @@ impl Cagents {
                 if !open {
                     return Task::none();
                 }
+                // Escape pressed twice stops no turn.
+                runtime.rest_composer_keys();
                 return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
             }
             Action::PermissionPicker(target, open) => {
@@ -2479,6 +2481,9 @@ impl Cagents {
                     self.dismiss_chat_picker();
                 }
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    if !open && (runtime.composer_actions || runtime.branch_picker) {
+                        runtime.rest_composer_keys();
+                    }
                     runtime.composer_actions = open;
                     runtime.branch_picker = false;
                     if open {

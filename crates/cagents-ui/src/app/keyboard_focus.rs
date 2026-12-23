@@ -778,6 +778,7 @@ impl Cagents {
         {
             return (
                 self.workspace.focused().map_or_else(Task::none, |card| {
+                    self.rest_composer_of(card);
                     iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                         .map(cosmic::Action::App)
                 }),
