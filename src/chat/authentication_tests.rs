@@ -40,44 +40,29 @@ fn an_acp_provider_needs_sign_in_only_for_its_adapter_s_own_words() {
     }
 }
 
-/// Claude Code 2.1's own reports, as its stream words them.
+/// Claude Code 2.1's own reports, as its stream words them, each with the
+/// login it speaks of.
 #[test]
 fn claude_needs_sign_in_only_where_signing_in_replaces_what_was_refused() {
     use claude_login::ClaudeLogin::{self, *};
-    let limit = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs";
-    for (message, login) in [
-        (limit, Expired),
-        (
-            "Failed to authenticate: this login reached its time limit · Sign in again to continue",
-            Expired,
-        ),
-        (
-            "Failed to authenticate: OAuth session expired and could not be refreshed",
-            Expired,
-        ),
-        ("Login expired · Please run /login", Expired),
-        ("Not logged in · Please run /login", SignedOut),
-        ("Not logged in\nPlease run /login", SignedOut),
-        (
-            "Failed to authenticate: OAuth token revoked. Log in again.",
-            Refused,
-        ),
-        ("OAuth token revoked · Please run /login", Refused),
-        ("Invalid API key · Please run /login", Refused),
-        (
-            r#"Failed to authenticate. API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired"}}"#,
-            Refused,
-        ),
-        ("Invalid API key · Fix external API key", External),
-        (
-            "Failed to authenticate: OAuth token revoked. Set CLAUDE_CODE_OAUTH_TOKEN to a new token from `claude setup-token`, or unset it and run `claude auth login`.",
-            External,
-        ),
-        (
-            "OAuth access token could not be refreshed: the keychain is locked",
-            Unrenewed,
-        ),
-    ] {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        login: String,
+        text: String,
+    }
+    let refusals: Vec<Refusal> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/claude-login-refusals.json"
+    ))
+    .unwrap();
+    for Refusal {
+        login: name,
+        text: message,
+    } in &refusals
+    {
+        let login = [Expired, SignedOut, Refused, External, Unrenewed]
+            .into_iter()
+            .find(|login| format!("{login:?}") == *name)
+            .unwrap_or_else(|| panic!("no such login: {name}"));
         assert_eq!(ClaudeLogin::parse(message), Some(login), "{message}");
         let report = failure::claude_error_report("authentication_failed", message);
         assert_eq!(ClaudeLogin::parse(&report), Some(login), "{report}");

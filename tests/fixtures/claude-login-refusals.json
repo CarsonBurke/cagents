@@ -1,0 +1,15 @@
+[
+  {"login": "Expired", "text": "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs"},
+  {"login": "Expired", "text": "Failed to authenticate: this login reached its time limit · Sign in again to continue"},
+  {"login": "Expired", "text": "Failed to authenticate: OAuth session expired and could not be refreshed"},
+  {"login": "Expired", "text": "Login expired · Please run /login"},
+  {"login": "SignedOut", "text": "Not logged in · Please run /login"},
+  {"login": "SignedOut", "text": "Not logged in\nPlease run /login"},
+  {"login": "Refused", "text": "Failed to authenticate: OAuth token revoked. Log in again."},
+  {"login": "Refused", "text": "OAuth token revoked · Please run /login"},
+  {"login": "Refused", "text": "Invalid API key · Please run /login"},
+  {"login": "Refused", "text": "Failed to authenticate. API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"OAuth token has expired\"}}"},
+  {"login": "External", "text": "Invalid API key · Fix external API key"},
+  {"login": "External", "text": "Failed to authenticate: OAuth token revoked. Set CLAUDE_CODE_OAUTH_TOKEN to a new token from `claude setup-token`, or unset it and run `claude auth login`."},
+  {"login": "Unrenewed", "text": "OAuth access token could not be refreshed: the keychain is locked"}
+]
