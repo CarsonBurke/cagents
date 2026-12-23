@@ -1479,6 +1479,25 @@ mod action_tests {
     }
     #[cfg(feature = "browser-protocol-fixture")]
     #[test]
+    fn a_pages_window_knows_the_pane_that_opened_it() {
+        let spawns = BrowserHandle::record_spawns();
+        let (mut app, page, parent) = app();
+        app.browser_factory = Some(RawWaylandSubsurfaceFactory::prepared_registry_fixture());
+        app.browser_backend.parent = Some(parent);
+        app.browser_backend.phase = Phase::Available;
+        drop(app.update(Message::OpenPageWindow {
+            opener: page,
+            url: Url::parse("https://accounts.example.test/").unwrap(),
+            window: crate::browser::PageWindow::fixture(),
+        }));
+        let window = app.workspace.focused().unwrap();
+        assert_ne!(window, page);
+        assert_eq!(spawns.spawns().len(), 1);
+        assert_eq!(app.page_opener(window), Some(page));
+    }
+
+    #[cfg(feature = "browser-protocol-fixture")]
+    #[test]
     fn cloned_binding_completion_preserves_the_accepted_factory_until_parent_release() {
         let (mut app, _, parent) = app();
         let factory = RawWaylandSubsurfaceFactory::prepared_registry_fixture();

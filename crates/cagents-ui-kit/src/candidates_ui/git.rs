@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate::{
-    candidates::{Candidate, CandidateId},
+    candidates::Candidate,
     diff_view::{RenderedDiff, load_repository_diff},
     process::CancellationToken,
     repository::{DiffBasis, DiffEntry, Oid, RepositoryService, ValidatedRefName},
@@ -27,64 +27,6 @@ pub const MAX_FILES: usize = 400;
 /// How many file diffs one read renders, so the first files show while the
 /// rest are still being read.
 pub const DIFF_BATCH: usize = 24;
-
-/// The two tips a candidate's comparison is between.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Tips {
-    head: String,
-    base: String,
-}
-
-impl Tips {
-    pub(super) fn of(head: &str, base: &str) -> Self {
-        Self {
-            head: head.to_owned(),
-            base: base.to_owned(),
-        }
-    }
-}
-
-/// Lines added and removed between a candidate's merge base and its tip.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DiffStat {
-    pub files: u64,
-    pub added: u64,
-    pub removed: u64,
-}
-
-/// What a stats read needs of one candidate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatRequest {
-    pub id: CandidateId,
-    pub project: PathBuf,
-    pub branch: String,
-    pub base: String,
-    /// The tips the shown figure was computed for: unchanged tips are not
-    /// diffed again.
-    pub known: Option<Tips>,
-}
-
-impl StatRequest {
-    pub fn of(candidate: &Candidate, known: Option<Tips>) -> Self {
-        Self {
-            id: candidate.id,
-            project: candidate.project.clone(),
-            branch: candidate.branch.clone(),
-            base: candidate.base_branch.clone(),
-            known,
-        }
-    }
-}
-
-/// One candidate's figure, or why it has none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Stat {
-    Counted(Tips, DiffStat),
-    /// The tips are the ones already counted.
-    Unchanged,
-    /// The branch or its base no longer resolves.
-    Missing,
-}
 
 fn service() -> RepositoryService {
     RepositoryService::system("git")
@@ -110,117 +52,6 @@ fn run(
     git.run_checked(&command, cancellation)
         .map(|output| output.stdout)
         .map_err(|error| error.to_string())
-}
-
-/// Every local branch and remote-tracking ref's tip in one repository.
-fn ref_tips(
-    git: &RepositoryService,
-    project: &Path,
-    cancellation: &CancellationToken,
-) -> Result<HashMap<OsString, String>, String> {
-    let output = run(
-        git,
-        project,
-        vec![
-            "for-each-ref".into(),
-            "--format=%(objectname) %(refname)".into(),
-            "refs/heads/".into(),
-            "refs/remotes/".into(),
-        ],
-        cancellation,
-    )?;
-    Ok(output
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| {
-            let space = line.iter().position(|byte| *byte == b' ')?;
-            let oid = std::str::from_utf8(&line[..space]).ok()?.to_owned();
-            use std::os::unix::ffi::OsStrExt;
-            Some((
-                std::ffi::OsStr::from_bytes(&line[space + 1..]).to_owned(),
-                oid,
-            ))
-        })
-        .collect())
-}
-
-/// Each candidate's added and removed lines, reading each repository's tips
-/// once and diffing only the candidates whose tips moved.
-pub fn stats(requests: Vec<StatRequest>) -> Vec<(CandidateId, Stat)> {
-    let git = service();
-    let cancellation = CancellationToken::new();
-    let mut by_project: HashMap<PathBuf, Vec<StatRequest>> = HashMap::new();
-    for request in requests {
-        by_project
-            .entry(request.project.clone())
-            .or_default()
-            .push(request);
-    }
-    let mut out = Vec::new();
-    for (project, requests) in by_project {
-        let tips = ref_tips(&git, &project, &cancellation).unwrap_or_default();
-        for request in requests {
-            let head = tips.get(&branch_ref(&request.branch));
-            let base = tips.get(&OsString::from(&request.base));
-            let (Some(head), Some(base)) = (head, base) else {
-                out.push((request.id, Stat::Missing));
-                continue;
-            };
-            let current = Tips::of(head, base);
-            if request.known.as_ref() == Some(&current) {
-                out.push((request.id, Stat::Unchanged));
-                continue;
-            }
-            let stat = shortstat(&git, &project, base, head, &cancellation)
-                .map_or(Stat::Missing, |stat| Stat::Counted(current, stat));
-            out.push((request.id, stat));
-        }
-    }
-    out
-}
-
-fn shortstat(
-    git: &RepositoryService,
-    project: &Path,
-    base: &str,
-    head: &str,
-    cancellation: &CancellationToken,
-) -> Result<DiffStat, String> {
-    let output = run(
-        git,
-        project,
-        vec![
-            "diff".into(),
-            "--no-color".into(),
-            "--no-ext-diff".into(),
-            "--shortstat".into(),
-            format!("{base}...{head}").into(),
-        ],
-        cancellation,
-    )?;
-    Ok(parse_shortstat(&String::from_utf8_lossy(&output)))
-}
-
-/// Reads `git diff --shortstat`: ` 3 files changed, 10 insertions(+), 2
-/// deletions(-)`, any part of which Git leaves out when it is zero.
-pub fn parse_shortstat(line: &str) -> DiffStat {
-    let mut stat = DiffStat::default();
-    for part in line.trim().split(',') {
-        let mut words = part.split_whitespace();
-        let (Some(count), Some(kind)) = (words.next(), words.next()) else {
-            continue;
-        };
-        let Ok(count) = count.parse::<u64>() else {
-            continue;
-        };
-        if kind.starts_with("file") {
-            stat.files = count;
-        } else if kind.starts_with("insertion") {
-            stat.added = count;
-        } else if kind.starts_with("deletion") {
-            stat.removed = count;
-        }
-    }
-    stat
 }
 
 /// A commit as the Commits tab and the timeline name it.
@@ -469,27 +300,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_shortstat_reads_whichever_parts_git_printed() {
-        assert_eq!(
-            parse_shortstat(" 3 files changed, 10 insertions(+), 2 deletions(-)\n"),
-            DiffStat {
-                files: 3,
-                added: 10,
-                removed: 2
-            }
-        );
-        assert_eq!(
-            parse_shortstat(" 1 file changed, 1 deletion(-)"),
-            DiffStat {
-                files: 1,
-                added: 0,
-                removed: 1
-            }
-        );
-        assert_eq!(parse_shortstat(""), DiffStat::default());
-    }
-
-    #[test]
     fn commits_are_read_from_nul_separated_records() {
         // As `git log -z --format=%H%x00%an%x00%at%x00%s` writes them.
         let output = b"aaaa\0Ada\x001700000000\0First line\0bbbb\0Grace\x001700000060\0Second\0";
@@ -536,86 +346,5 @@ mod tests {
         assert_eq!(short_ref("refs/heads/main"), "main");
         assert_eq!(short_ref("refs/remotes/origin/main"), "origin/main");
         assert_eq!(short_ref("main"), "main");
-    }
-
-    #[test]
-    fn stats_counts_skips_unchanged_recounts_on_new_commit_and_marks_missing() {
-        let root = tempfile::tempdir().unwrap();
-        let git = |arguments: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(arguments)
-                .current_dir(root.path())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        git(&["init", "--quiet", "-b", "main"]);
-        std::fs::write(root.path().join("a.txt"), "one\ntwo\n").unwrap();
-        git(&["add", "a.txt"]);
-        git(&["commit", "--quiet", "-m", "Base"]);
-        git(&["checkout", "--quiet", "-b", "topic"]);
-        std::fs::write(root.path().join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
-        git(&["commit", "--quiet", "-am", "Add two lines"]);
-
-        let cid = CandidateId::from(uuid::Uuid::from_u128(42));
-        let request = |known| StatRequest {
-            id: cid,
-            project: root.path().to_path_buf(),
-            branch: "topic".into(),
-            base: "refs/heads/main".into(),
-            known,
-        };
-
-        // 1. Initial count returns Counted(tips, +2/-0).
-        let [(got_id, first)] = &stats(vec![request(None)])[..] else {
-            panic!("expected one stat");
-        };
-        assert_eq!(*got_id, cid);
-        let Stat::Counted(tips_1, diff_1) = first.clone() else {
-            panic!("expected Counted, got {first:?}");
-        };
-        assert_eq!(
-            diff_1,
-            DiffStat {
-                files: 1,
-                added: 2,
-                removed: 0
-            }
-        );
-
-        // 2. Same tips -> Unchanged.
-        let [(_, unchanged)] = &stats(vec![request(Some(tips_1.clone()))])[..] else {
-            panic!("expected one stat");
-        };
-        assert_eq!(*unchanged, Stat::Unchanged);
-
-        // 3. New commit on branch -> re-Counted with updated diff.
-        std::fs::write(root.path().join("a.txt"), "one\nthree\nfour\nfive\n").unwrap();
-        git(&["commit", "--quiet", "-am", "Modify"]);
-        let [(_, recounted)] = &stats(vec![request(Some(tips_1))])[..] else {
-            panic!("expected one stat");
-        };
-        let Stat::Counted(tips_2, diff_2) = recounted.clone() else {
-            panic!("expected Counted after commit, got {recounted:?}");
-        };
-        assert_eq!(
-            diff_2,
-            DiffStat {
-                files: 1,
-                added: 3,
-                removed: 1
-            }
-        );
-
-        // 4. Deleting the branch -> Missing.
-        git(&["checkout", "--quiet", "main"]);
-        git(&["branch", "-D", "topic"]);
-        let [(_, missing)] = &stats(vec![request(Some(tips_2))])[..] else {
-            panic!("expected one stat");
-        };
-        assert_eq!(*missing, Stat::Missing);
     }
 }

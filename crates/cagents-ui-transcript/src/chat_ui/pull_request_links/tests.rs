@@ -436,6 +436,105 @@ fn a_project_listing_labels_a_link_before_the_inspector_does() {
     assert_eq!((unknown.glyph, unknown.text.as_str()), (None, "#77"));
 }
 
+/// A listing holds only the newest pull requests, but every number before
+/// them was given to an issue or a pull request, so it links without asking
+/// GitHub which.
+#[test]
+fn a_number_older_than_the_listing_links_without_being_looked_up() {
+    let project = ProjectId::new();
+    let mut sidebar = SidebarProject::new(
+        project,
+        crate::repository::RepositoryId(project.as_uuid()),
+        "widgets".into(),
+        "/w/widgets".into(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let widgets = repository("Acme", "Widgets");
+    let mut board = Board::default();
+    let mut labels = |numbers: &[(u64, WorktreePullRequestState)]| {
+        sidebar.replace_pull_requests(listing("widgets", project, numbers));
+        board.refresh(
+            std::slice::from_ref(&sidebar),
+            |_| Some(&widgets),
+            just_polled,
+            0,
+        );
+        Arc::new(board.labels(
+            Some(project),
+            &Inspected::default(),
+            &Tooled::default(),
+            false,
+        ))
+    };
+    let open = WorktreePullRequestState::Open;
+    let before = labels(&[(300, open), (299, open)]);
+    let source = "Review #211, acme/widgets#212 and #300, not #301 or #0.";
+    let read = |source: &str| {
+        let content = super::super::markdown::Content::parse_labelled(source, before.clone());
+        let [super::super::markdown::Item::Paragraph(text)] = content.items() else {
+            panic!("one paragraph");
+        };
+        text.clone()
+    };
+    let linked = |source: &str| {
+        let style = crate::design::markdown_settings(
+            &cosmic::Theme::dark(),
+            crate::design::TEXT_TRANSCRIPT,
+        )
+        .style;
+        let mut links = read(source)
+            .spans(style)
+            .iter()
+            .filter_map(|span| span.link.as_deref().map(str::to_owned))
+            .collect::<Vec<_>>();
+        links.dedup();
+        links
+    };
+    assert_eq!(
+        linked(source),
+        [
+            "https://github.com/acme/widgets/issues/211",
+            "https://github.com/acme/widgets/issues/212",
+            "https://github.com/acme/widgets/pull/300",
+        ]
+    );
+    let text = read(source);
+    assert_eq!(copied(&text, 0..text.plain().len()), source);
+    let older = key("https://github.com/acme/widgets/pull/211");
+    let label = before.reference_label(&older, "#211");
+    assert_eq!((label.glyph, label.kind), (None, ReferenceKind::Numbered));
+
+    // No project lists the other repository, and naming it leaves the bare
+    // number ambiguous.
+    assert!(linked("Port #211 to acme/tools#212.").is_empty());
+
+    // A small number is more often a step or an option than an old issue,
+    // unless the repository is named with it.
+    let small = "Option #2 is the #1 priority after step #30, unlike acme/widgets#30.";
+    assert_eq!(linked(small), ["https://github.com/acme/widgets/issues/30"]);
+    // The address written after a number says more than the number.
+    assert_eq!(
+        linked("See #211 (https://github.com/acme/widgets/pull/211)."),
+        [
+            "https://github.com/acme/widgets/issues/211",
+            "https://github.com/acme/widgets/pull/211",
+        ]
+    );
+
+    // A newer pull request makes only the numbers up to it links.
+    let after = labels(&[(301, open), (300, open), (299, open)]);
+    let bare = |number| {
+        Named::Reference(Reference {
+            repository: None,
+            number,
+        })
+    };
+    assert!(before.reads_alike(&after, &bare(211)));
+    assert!(before.reads_alike(&after, &bare(302)));
+    assert!(!before.reads_alike(&after, &bare(301)));
+}
+
 /// The sidebar, Projects and the Work board hold a project's pull
 /// requests by the rule the chat's links follow, from the same poll, so
 /// one pull request never reads as open in one place and as unknown in
@@ -957,7 +1056,7 @@ fn a_known_reference_reads_and_opens_as_its_pull_request() {
         linked("https://github.com/acme/widgets/pull/9"),
         "\u{2007}\u{2007}Acme/\u{2060}Widgets#9"
     );
-    // Neither unknown number is a link: it may be an issue.
+    // Neither number is a link: no listing says it was given out.
     assert!(spans.iter().all(|span| {
         span.link.is_none() || !(span.text.contains("#30") || span.text.contains("#99"))
     }));

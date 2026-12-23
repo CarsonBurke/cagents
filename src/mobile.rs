@@ -1,8 +1,10 @@
 //! Phone pairing, relay configuration, and this computer's identity.
 
+pub mod access;
 pub mod commands;
 pub mod notify;
 pub mod pairing;
+pub mod phones;
 pub mod push;
 
 /// This computer's host name.

@@ -4041,6 +4041,13 @@ fn automatic_handoff(fail_publication: bool) {
         assert!(host.lock().unwrap().chat_spawning.is_empty());
         assert_eq!(std::fs::read_dir(&alternate_projects).unwrap().count(), 0);
     }
+    let subagent = |transcript: &std::path::Path| {
+        transcript
+            .with_extension("")
+            .join("subagents/agent-a1.jsonl")
+    };
+    std::fs::create_dir_all(subagent(transcript).parent().unwrap()).unwrap();
+    std::fs::write(subagent(transcript), "{\"agentId\":\"a1\"}\n").unwrap();
     let response = recover_account(
         host,
         1,
@@ -4064,12 +4071,14 @@ fn automatic_handoff(fail_publication: bool) {
             std::fs::read_to_string(divergent).unwrap(),
             "{\"conflict\":true}\n"
         );
-        assert_eq!(
-            std::fs::read_dir(divergent.parent().unwrap())
+        let files = |directory: &std::path::Path| {
+            std::fs::read_dir(directory)
                 .unwrap()
-                .count(),
-            1
-        );
+                .filter(|entry| entry.as_ref().unwrap().path().is_file())
+                .count()
+        };
+        assert_eq!(files(divergent.parent().unwrap()), 1);
+        assert_eq!(files(subagent(divergent).parent().unwrap()), 0);
         assert_eq!(
             std::fs::read_to_string(transcript).unwrap(),
             "{}\n{\"shutdown\":true}\n"
@@ -4175,6 +4184,11 @@ fn automatic_handoff(fail_publication: bool) {
     assert_eq!(session.launch.session_id.as_deref(), Some(conversation));
     assert_eq!(snapshot.session_id.as_deref(), Some(conversation));
     assert_eq!(std::fs::read(divergent).unwrap(), b"{}\n");
+    assert_eq!(
+        std::fs::read(subagent(divergent)).unwrap(),
+        std::fs::read(subagent(transcript)).unwrap(),
+        "the conversation can still message the subagents it started"
+    );
     assert!(handle.is_completed());
     assert!(host.lock().unwrap().chat_spawning.is_empty());
     process(

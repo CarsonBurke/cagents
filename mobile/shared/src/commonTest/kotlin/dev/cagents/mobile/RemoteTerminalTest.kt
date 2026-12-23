@@ -3,7 +3,9 @@ package dev.cagents.mobile
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.RemoteController
 import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.protocol.TerminalHistory
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -12,6 +14,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
@@ -71,7 +74,7 @@ class RemoteTerminalTest {
         controller.watchTerminal(T)
         connection.expectTerminal("terminal.watch", T)
         connection.send(screen(T, "before"))
-        controller.await { it.terminal?.screen != null }
+        assertTrue(controller.await { it.terminal?.screen != null }.terminal!!.followed)
 
         controller.setForeground(false)
         connection.expectTerminal("terminal.unwatch", T)
@@ -80,8 +83,10 @@ class RemoteTerminalTest {
 
         controller.setForeground(true)
         connection.expectTerminal("terminal.watch", T)
+        // What is above it can't be read before the computer follows it again.
+        assertFalse(controller.state.value.terminal!!.followed)
         connection.send(screen(T, "after"))
-        controller.await { it.terminal?.screen?.lines == listOf("after") }
+        assertTrue(controller.await { it.terminal?.screen?.lines == listOf("after") }.terminal!!.followed)
     }
 
     @Test
@@ -91,10 +96,13 @@ class RemoteTerminalTest {
         controller.start()
         val first = bridge.acceptWelcomed()
         first.expectTerminal("terminal.watch", T)
+        first.send(screen(T, "first"))
+        controller.await { it.terminal?.followed == true }
         first.hangUp()
 
         val second = bridge.acceptWelcomed()
         second.expectTerminal("terminal.watch", T)
+        assertFalse(controller.state.value.terminal!!.followed)
         second.send(screen(T, "again"))
         controller.await { it.terminal?.screen?.lines == listOf("again") }
     }
@@ -135,5 +143,27 @@ class RemoteTerminalTest {
         controller.watchTerminal(T)
         connection.error(connection.expect("terminal.watch"), "unavailable", "This terminal isn't running.")
         assertEquals("This terminal isn't running.", controller.await { it.terminal?.ended != null }.terminal!!.ended)
+    }
+
+    @Test
+    fun readsWhatIsAboveTheScreenAPageAtATime() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.watchTerminal(T)
+        connection.expectTerminal("terminal.watch", T)
+
+        val newest = async { controller.readTerminalHistory(T, above = null) }
+        val asked = connection.expect("terminal.history")
+        assertEquals(T, asked.params["session"]!!.jsonPrimitive.content)
+        assertNull(asked.params["above"])
+        connection.send("""{"type":"ok","id":${asked.id},"history":{"columns":80,"lines":["b","c"],"above":"b here"}}""")
+        assertEquals(TerminalHistory(80, listOf("b", "c"), above = "b here"), newest.await())
+
+        val above = async { controller.readTerminalHistory(T, above = "b here") }
+        val further = connection.expect("terminal.history")
+        assertEquals("b here", further.params["above"]!!.jsonPrimitive.content)
+        connection.send("""{"type":"ok","id":${further.id},"history":{"columns":80,"lines":["a"]}}""")
+        assertEquals(TerminalHistory(80, listOf("a")), above.await())
     }
 }
