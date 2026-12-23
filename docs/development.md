@@ -1379,9 +1379,10 @@ record even after the full log expires.
 The sentinel checks the store hourly and opens **Main Rust build sentinel: no
 release bundles** when bundles have stopped coming: three commits' builds have
 failed since the newest bundle, or `main` has had commits to bundle for two days.
-Builds stopped by failing tests don't count. The two days start again after a
-commit whose tests failed, and commits of a version already released are left
-out. The issue closes once `main`'s newest compiled commit is bundled, or a
+Builds stopped by failing tests don't count. The two days run from when a commit
+passed its tests, whatever fails later; an untested commit counts only after the
+last one that failed. Commits of a version already released are left out. The
+issue closes once `main`'s newest compiled commit is bundled, or a
 bundle is less than two days behind it. `status` prints the same finding first,
 as `problem`.
 
