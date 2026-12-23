@@ -12,10 +12,10 @@ use crate::agent_execution::directory::UsageLimit;
 
 /// How long what GitHub said of a pull request's checks stands. While someone
 /// looks at the work, the daemon reads the checks of their own pull requests
-/// again every five minutes, at its next poll, so an older read of them failed
-/// or was never repeated. It asks after someone else's more rarely, and those
-/// are unread in between.
-pub const FRESH_FOR_MS: u64 = 6 * 60 * 1000;
+/// again every five minutes, at its next poll, and may take two more to say that
+/// nothing else changed. An older read of them failed or was never repeated. It
+/// asks after someone else's more rarely, and those are unread in between.
+pub const FRESH_FOR_MS: u64 = 8 * 60 * 1000;
 
 /// What comes next for a piece of work, in the order it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
