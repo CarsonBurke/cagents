@@ -120,7 +120,8 @@ const CONFIRMED_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// this long.
 const REPUBLISH_RETRY: Duration = Duration::from_secs(5);
 /// The longest the publisher sleeps: unwatched, it waits for a watcher's
-/// notification, and watched, for a change or the clock to move a card.
+/// notification, and watched, for a change, the clock to move a card or a
+/// size to be tried again.
 const UNWATCHED: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
@@ -1902,16 +1903,17 @@ impl Handle {
                         REPUBLISH_RETRY
                     });
             drop(host);
-            // Only a change, a new watcher, the clock moving a card or a board
-            // held back wakes this thread.
+            // Only a change, a new watcher, the clock moving a card, a size to
+            // try again or a board held back wakes this thread.
             self.0.publisher.wait(observed, wait);
             std::thread::sleep(PUBLISH_FLOOR.saturating_sub(started.elapsed()));
         }
     }
 
     /// Sends watchers the board when it changed, and says how long it may
-    /// wait for the next change: until the clock moves a card or a board held
-    /// back is due, or, with nobody watching, until a watcher arrives.
+    /// wait for the next change: until the clock moves a card, or a size to
+    /// try again or a board held back is due, or, with nobody watching, until
+    /// a watcher arrives.
     fn republish(&self, host: &SharedHost) -> Duration {
         let mut publication = self.publication();
         publication
@@ -1953,6 +1955,7 @@ impl Handle {
                 Duration::from_millis(at.saturating_sub(now)).min(UNWATCHED)
             })
             .min(held.unwrap_or(UNWATCHED))
+            .min(sizes::retried_in(&self.shared().sizes).unwrap_or(UNWATCHED))
     }
 
     /// The one card on `board` named by `name`: its branch, its storage key or
