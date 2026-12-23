@@ -10,7 +10,7 @@ use crate::host::file_revision::{FileRevision, modified_unix_ms};
 use crate::{
     agent::Provider,
     agent_execution::{
-        Authority, HostedSession, Placement, Surface,
+        Authority, HostedSession, Placement, ResultSummary, Surface,
         directory::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
@@ -18,7 +18,7 @@ use crate::{
         transcript::{Builder, Entry, MAX_LIMIT, Page, Query, matches_cursor},
     },
     chat::{
-        self, Item, ItemContent, Launch,
+        self, Item, ItemContent, Launch, Phase, Role,
         protocol::codex::rollout::{Batch, CursorHints, IdHint, IdHints, Rollout},
     },
     model::TerminalId,
@@ -26,7 +26,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 mod antigravity;
@@ -122,6 +122,69 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     };
     let (_, (mut entries, _)) = source.page(rollouts, &query, |_| None).ok()?;
     entries.pop().map(|entry| entry.id)
+}
+
+/// What the turn of `chat`'s conversation that the run key `key` names said
+/// and used, as its provider saved it. `None` where the provider doesn't save
+/// which prompt a run sent, or never had this one.
+///
+/// Codex counts what its whole conversation used, and goes on counting there
+/// when it is opened again, so only Claude's tokens are read. No transcript
+/// says what a turn cost.
+pub(super) fn turn(
+    host: &SharedHost,
+    chat: TerminalId,
+    key: &str,
+) -> Result<Option<ResultSummary>, String> {
+    source(host, chat, false, None)?.turn(key)
+}
+
+/// `items`, oldest first, as the reply they make: what the agent said without
+/// its reasoning and its notes on the way, as a live turn reports it.
+fn reply<'a>(items: impl Iterator<Item = &'a Item>) -> String {
+    let mut reply = String::new();
+    for item in items {
+        if let ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::Final,
+        } = &item.content
+            && item.role == Role::Assistant
+        {
+            if !reply.is_empty() {
+                reply.push_str("\n\n");
+            }
+            reply.push_str(text);
+        }
+    }
+    reply
+}
+
+/// The items after the message `prompt` of a Claude conversation, oldest
+/// first, or `None` if it isn't there.
+fn after_prompt(history: &mut dyn History, prompt: &str) -> Result<Option<Vec<Item>>, String> {
+    let mut after = Vec::new();
+    let mut seen = HashSet::new();
+    let (mut items, mut earlier) = history.newest()?;
+    for _ in 0..MAX_PAGES {
+        for item in items.iter().rev() {
+            // Each block of a message is an item under the message's ID.
+            if item.role == Role::User
+                && item.id.split_once(':').is_some_and(|(id, _)| id == prompt)
+            {
+                after.reverse();
+                return Ok(Some(after));
+            }
+            if seen.insert(item.id.clone()) && item.role == Role::Assistant {
+                after.push(item.clone());
+            }
+        }
+        if !earlier {
+            return Ok(None);
+        }
+        (items, earlier) = history.earlier()?;
+    }
+    Ok(None)
 }
 
 /// The conversation a resume hint names, with its provider.
@@ -767,6 +830,39 @@ impl Source {
         }
     }
 
+    /// See [`turn`].
+    fn turn(&self, key: &str) -> Result<Option<ResultSummary>, String> {
+        let (text, usage) = if let Some(prompt) = key.strip_prefix("claude:") {
+            let Some(items) = after_prompt(&mut Claude::open(&self.launch)?, prompt)? else {
+                return Ok(None);
+            };
+            let usage = cagents_conversation_history::usage::read::claude_turn(
+                &self.path()?,
+                prompt,
+                &AtomicBool::new(false),
+            );
+            (reply(items.iter()), usage.unwrap_or_default())
+        } else if let Some(message) = key.strip_prefix("codex:") {
+            let rollout = Rollout::open(&self.path()?)?;
+            let Some(items) = rollout
+                .after_message(message)
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            (reply(items.iter()), chat::Usage::default())
+        } else {
+            return Ok(None);
+        };
+        let mut turn = ResultSummary {
+            text,
+            usage,
+            ..Default::default()
+        };
+        turn.bound();
+        Ok(Some(turn))
+    }
+
     /// When the provider last saved this conversation, in Unix milliseconds.
     pub(super) fn modified(&self) -> Option<u64> {
         modified_unix_ms(&std::fs::metadata(self.path().ok()?).ok()?)
@@ -1326,6 +1422,71 @@ mod tests {
             },
             path,
         )
+    }
+
+    /// The turn a run was in when it was cut off is read by the message that
+    /// began it, never as the latest one.
+    #[test]
+    fn a_codex_turn_is_what_followed_the_runs_own_message() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let asked = |id: &str| {
+            let item = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed",
+                "item":{"type":"UserMessage","id":"item","client_id":id,"content":[]}}});
+            format!("{item}\n")
+        };
+        let note = saved_message("n", "Looking.").replace(
+            "\"role\":\"assistant\"",
+            "\"role\":\"assistant\",\"phase\":\"commentary\"",
+        );
+        let saved = [
+            TURN,
+            &asked("first"),
+            &saved_message("a", "Before."),
+            TURN,
+            &asked("second"),
+            &saved_message("b", "Half."),
+            &note,
+            &saved_message("c", "More."),
+        ]
+        .concat();
+        std::fs::write(path, saved).unwrap();
+        let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.text);
+        assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
+        assert_eq!(turn("codex:never-saved"), None);
+        // As an older version named it.
+        assert_eq!(turn("codex-request:cagents-3"), None);
+    }
+
+    #[test]
+    fn a_claude_turn_is_what_followed_the_runs_own_prompt() {
+        let text = |id: &str, role, thinking, text: &str| Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking,
+                phase: Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        };
+        let mut history = Whole(Arc::new(vec![
+            text("first:0", Role::User, false, "Do it"),
+            text("m1:0", Role::Assistant, false, "Before."),
+            text("second:0", Role::User, false, "Go on"),
+            text("m2:0", Role::Assistant, true, "Hm."),
+            text("m2:1", Role::Assistant, false, "Half."),
+            text("steer:0", Role::User, false, "Also this"),
+            text("m3:0", Role::Assistant, false, "More."),
+        ]));
+        let mut turn = |prompt| {
+            after_prompt(&mut history, prompt)
+                .unwrap()
+                .map(|items| reply(items.iter()))
+        };
+        assert_eq!(turn("second").as_deref(), Some("Half.\n\nMore."));
+        assert_eq!(turn("secon"), None);
     }
 
     fn saved_message(id: &str, text: &str) -> String {
