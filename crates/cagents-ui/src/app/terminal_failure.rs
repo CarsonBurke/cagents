@@ -1678,7 +1678,7 @@ impl Cagents {
                             Raised::Asked,
                             terminal_notice(
                                 pane.as_deref(),
-                                "Retry couldn't reconnect the console. The agent is still running.",
+                                "Retry couldn't reconnect the console.",
                             ),
                         )
                         .with_details(refusal)

@@ -1769,7 +1769,7 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
     assert!(
         notice
             .message
-            .ends_with("Retry couldn't reconnect the console. The agent is still running."),
+            .ends_with("Retry couldn't reconnect the console."),
         "{}",
         notice.message
     );
