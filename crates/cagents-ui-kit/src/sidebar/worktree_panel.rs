@@ -695,21 +695,22 @@ fn lists_changed_files(source: &SourceControlModel, tab: ChangesTab) -> bool {
     }
 }
 
-/// Error notices beneath the header. Activity stays in the header's fixed
+/// Notices beneath the header: the last command's error, and the offer to
+/// undo a discard. Activity stays in the header's fixed
 /// icon slot so a background read or mutation cannot move the body. Why a
 /// branch can't be pushed is not one: the push control says so, disabled,
 /// in the views that offer pushing.
 ///
 /// A mutation that is taking a while is one, with its Cancel: it is what the
 /// user is waiting for, and its outcome takes the same place.
-fn source_control_notices<'a>(
+pub(super) fn source_control_notices<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     modal_open: bool,
     scope: PanelScope,
 ) -> cosmic::iced::widget::Column<'a, SidebarAction, cosmic::Theme, cosmic::Renderer> {
     let refused = source.error.as_ref().is_some_and(|problem| problem.behind);
-    widget::column::with_capacity(4)
+    widget::column::with_capacity(5)
         .spacing(space::XS)
         .push(slot(running_mutation(source, modal_open, scope)))
         .push(slot(source.error.as_ref().map(|problem| {
@@ -720,6 +721,71 @@ fn source_control_notices<'a>(
                 .then(|| pull_choice(source, refused, modal_open, scope))
                 .flatten(),
         ))
+        .push(slot(state.discard_undo(&source.key).map(|undo| {
+            discard_undo_offer(undo, source, modal_open, scope)
+        })))
+}
+
+/// The offer stays until it is used, dismissed, or the window closes, since
+/// a mistaken discard is often noticed only later.
+fn discard_undo_offer<'a>(
+    undo: &SavedDiscard,
+    source: &SourceControlModel,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    let key = &source.key;
+    let said = match undo.paths.as_slice() {
+        [] => "Some files were discarded.".to_owned(),
+        [path] => format!(
+            "Discarded {}.",
+            path.as_path()
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        ),
+        paths => format!("Discarded {} files.", paths.len()),
+    };
+    widget::row::with_children(vec![
+        design::caption(said)
+            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .into(),
+        crate::ui_controls::button::secondary("Undo")
+            .compact()
+            .name("Undo discard")
+            .id(discard_undo_id(scope, key))
+            .on_press_maybe(
+                (!source.busy())
+                    .then(|| SidebarAction::UndoDiscard { key: key.clone() })
+                    .and_then(|action| gated(action, modal_open)),
+            )
+            .into(),
+        icon_action(
+            Icon::Close,
+            "Dismiss",
+            gated(
+                SidebarAction::DismissDiscardUndo { key: key.clone() },
+                modal_open,
+            ),
+            scope.id(
+                &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
+                "panel.discard-undo.dismiss",
+                key.worktree_id,
+            ),
+        ),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+pub fn discard_undo_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.id(
+        &Id::new(format!("panel.discard-undo.{}", key.worktree_id)),
+        "panel.discard-undo",
+        key.worktree_id,
+    )
 }
 
 /// The running mutation and its Cancel, once it has kept the user waiting.
@@ -888,7 +954,8 @@ fn panel_parts<'a>(
     let key = &source.key;
     let mut notices = source_control_notices(state, source, modal_open, scope);
     let has_notices = source.error.is_some()
-        || state.asks_how_to_pull(&source.key)
+        || state.asks_how_to_pull(key)
+        || state.discard_undo(key).is_some()
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
         || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {
@@ -4226,12 +4293,12 @@ pub fn discard_confirmation_dialog(
     }
     if let ([], [file]) = (&*pending.request.tracked, &*pending.request.untracked) {
         detail.push(format!(
-            "{} will be deleted from the worktree",
+            "{} will be removed from the worktree",
             file.as_path().display()
         ));
     } else if untracked > 0 {
         detail.push(format!(
-            "{untracked} untracked {} will be deleted from the worktree",
+            "{untracked} untracked {} will be removed from the worktree",
             if untracked == 1 { "file" } else { "files" }
         ));
     }
@@ -4242,7 +4309,7 @@ pub fn discard_confirmation_dialog(
             design::body(detail.join(". "))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-            design::caption("Discarded work is not recoverable from Git.").into(),
+            design::caption("You can undo this from the Changes panel.").into(),
         ])
         .spacing(space::M),
         crate::dialog_ui::confirmation_actions(

@@ -12932,6 +12932,48 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
     }
 }
 
+/// Both write the worktree's files, and an undo changes the rows a click
+/// would be waiting for.
+#[test]
+fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    app.sidebar_state.offer_discard_undo(
+        &key,
+        crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        },
+    );
+    let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
+    let running = |app: &Cagents| {
+        let mutation = &app.source_control_mutations[&key.canonical_path];
+        (mutation.kind, mutation.queue.behind)
+    };
+    let undo = SidebarAction::UndoDiscard { key: key.clone() };
+    for kind in [MutationKind::Fetch, MutationKind::Pull] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        press(&mut app, undo.clone());
+        assert_eq!(running(&app), (kind, None));
+        source_control_mutated(&mut app, &key, id, None, false);
+    }
+    press(&mut app, undo);
+    for action in [
+        SidebarAction::Fetch {
+            key: key.clone(),
+            remote: "origin".into(),
+        },
+        SidebarAction::Stage {
+            key: key.clone(),
+            selection: vec![PathSelection::new(RepoPath::parse("b.rs").unwrap())],
+        },
+    ] {
+        press(&mut app, action);
+        assert_eq!(running(&app), (MutationKind::RestoreDiscarded, None));
+    }
+}
+
 #[test]
 fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     let mut app = context_inspector_test_app(false);
@@ -14639,6 +14681,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),
         source_control_mutations: HashMap::new(),
+        lost_discards: HashMap::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),
@@ -18576,6 +18619,49 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             .map(|problem| problem.headline.as_str()),
         Some("Discarded 3 of 4 files.")
     );
+
+    // A finished discard offers its undo, and the undo's outcome retires it.
+    let op = app
+        .begin_mutation(&key, MutationKind::Discard, None)
+        .unwrap();
+    drop(app.update(Message::SourceControlDiscarded {
+        key: key.clone(),
+        operation: op,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&key).is_some());
+    for (outcome, offered) in [
+        (Err("the device is unreachable".to_owned()), true),
+        (
+            Ok(Box::new(crate::repository::Discarded::nothing_saved(
+                MutationOutcome::Applied { paths: Vec::new() },
+            ))),
+            false,
+        ),
+    ] {
+        let failed = outcome.is_err();
+        drop(app.update(Message::Sidebar(SidebarAction::UndoDiscard {
+            key: key.clone(),
+        })));
+        let op = app.source_control_mutations[&key.canonical_path].id;
+        drop(app.update(Message::SourceControlDiscardUndone {
+            key: key.clone(),
+            operation: op,
+            recovery: "discard-1".into(),
+            outcome,
+        }));
+        assert_eq!(app.sidebar_state.discard_undo(&key).is_some(), offered);
+        if failed {
+            assert_eq!(
+                latest_notice(&app).message,
+                format!("Couldn't restore the discarded files in {shown}.")
+            );
+        }
+    }
 }
 
 #[test]

@@ -483,6 +483,7 @@ impl Cagents {
             MutationKind::Stage
             | MutationKind::Unstage
             | MutationKind::Discard
+            | MutationKind::RestoreDiscarded
             | MutationKind::Abort
             | MutationKind::Continue
             | MutationKind::Skip => None,

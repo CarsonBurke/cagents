@@ -906,7 +906,8 @@ impl Application for Editor {
                     if (self.modal_open()
                         || self
                             .tab(id)
-                            .is_some_and(|tab| tab.mutation == Some(MutationKind::Discard)))
+                            .and_then(|tab| tab.mutation)
+                            .is_some_and(MutationKind::rewrites_files))
                         && !repository_action_allowed_while_modal(&action)
                     {
                         return Task::none();
@@ -1338,6 +1339,8 @@ impl Application for Editor {
                         | SidebarAction::ConfirmAbortOperation { key, .. }
                         | SidebarAction::ContinueOperation { key, .. }
                         | SidebarAction::SkipOperation { key, .. }
+                        | SidebarAction::UndoDiscard { key }
+                        | SidebarAction::DismissDiscardUndo { key }
                         | SidebarAction::CommitMessageChanged { key, .. }
                         | SidebarAction::Commit { key, .. }
                         | SidebarAction::Push { key, .. }
@@ -1453,13 +1456,36 @@ impl Application for Editor {
                                 paths.extend(request.untracked.iter().cloned());
                                 let result = tokio::task::spawn_blocking(move || {
                                     Index::new(&RepositoryService::system("git"))
-                                        .discard(&request, &CancellationToken::default())
+                                        .discard_undoably(&request, &CancellationToken::default())
                                 })
                                 .await
                                 .map_err(|error| error.to_string())
                                 .and_then(|result| result.map_err(|error| error.to_string()));
                                 Message::Discarded(id, paths, result)
                             })
+                        }
+                        SidebarAction::UndoDiscard { key } => {
+                            let Some(undo) = self
+                                .tab(id)
+                                .and_then(|tab| tab.navigation.discard_undo(&key))
+                            else {
+                                return Task::none();
+                            };
+                            let undo = undo.clone();
+                            let recovery = undo.recovery.clone();
+                            self.git_command_reporting(
+                                id,
+                                MutationKind::RestoreDiscarded,
+                                move |service, root| {
+                                    Index::new(service).restore_discarded(
+                                        root,
+                                        None,
+                                        &recovery,
+                                        &CancellationToken::default(),
+                                    )
+                                },
+                                move |result| Message::DiscardUndone(id, undo, result),
+                            )
                         }
                         SidebarAction::Commit { message, .. } => {
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Commit)
@@ -1732,32 +1758,27 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::Discarded(id, paths, result) => {
-                    // Status refresh deliberately preserves buffers. Discard is
-                    // different: the selected files were restored or removed on
-                    // disk, so reload their clean buffers in every sibling tab.
-                    // Do this even for an uncertain outcome; disk is authoritative.
-                    let root = self
-                        .tab(id)
-                        .map(|tab| tab.runtime.descriptor.worktree.clone());
-                    let affected = self
-                        .tabs
-                        .iter()
-                        .filter(|tab| {
-                            Some(&tab.runtime.descriptor.worktree) == root.as_ref()
-                                && !tab.runtime.blocks_navigation()
-                                && tab.runtime.selected_path().is_some_and(|selected| {
-                                    paths.iter().any(|path| path.as_path() == selected)
-                                })
-                        })
-                        .map(|tab| tab.id)
-                        .collect::<Vec<_>>();
-                    let mut tasks = vec![self.update(Message::Mutation(id, result))];
-                    for id in affected {
-                        tasks.push(
-                            self.update(Message::Repository(RepositoryAction::Reload { card: id })),
-                        );
+                    let result = result.map(|discarded| {
+                        if let Some(undo) = discarded.saved()
+                            && let Some(tab) = self.tab_mut(id)
+                            && let Some(key) = tab.navigation.active_worktree().cloned()
+                        {
+                            tab.navigation.offer_discard_undo(&key, undo);
+                        }
+                        discarded.outcome
+                    });
+                    self.reload_changed_files(id, &paths, result)
+                }
+                Message::DiscardUndone(id, undo, result) => {
+                    if let Ok(undone) = &result
+                        && let Some(tab) = self.tab_mut(id)
+                        && let Some(key) = tab.navigation.active_worktree().cloned()
+                    {
+                        tab.navigation
+                            .settle_discard_undo(&key, &undo.recovery, undone);
                     }
-                    Task::batch(tasks)
+                    let result = result.map(|undone| undone.outcome);
+                    self.reload_changed_files(id, &undo.paths, result)
                 }
                 Message::StageNeedsConfirmation(id, selection, paths) => {
                     // Asked only where it can be answered; otherwise the

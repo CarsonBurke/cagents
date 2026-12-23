@@ -22,15 +22,17 @@ mod scale_support;
 
 #[cfg(feature = "ui")]
 pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
-pub use discard_recovery::DiscardRecovery;
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
 use cagents::github::{GitHubAvailability, GitHubService};
 use cagents::repository::{
     CancellationToken, GitHubRead, ProcessExecutor, RepositoryError, RepositoryReply,
-    RepositoryRequest, RepositoryService, SnapshotRead, WorkingFiles,
+    RepositoryRequest, RepositoryService, SnapshotRead, ValidationError, WorkingFiles,
 };
+
+/// How many saved discards one answer lists, each with all its paths.
+const OFFERED_DISCARDS: usize = 8;
 
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
@@ -112,7 +114,20 @@ fn run<E: ProcessExecutor>(
             RepositoryReply::Mutation(index.apply_index_patch(&request, cancellation)?)
         }
         RepositoryRequest::Discard(request) => {
-            RepositoryReply::Mutation(index.discard_in(&request, checkout, cancellation)?)
+            RepositoryReply::Mutation(index.discard_in(&request, checkout, cancellation)?.outcome)
+        }
+        RepositoryRequest::DiscardUndoably(request) => {
+            RepositoryReply::Discarded(index.discard_in(&request, checkout, cancellation)?)
+        }
+        RepositoryRequest::RestoreDiscarded { worktree, recovery } => RepositoryReply::Discarded(
+            index.restore_discarded(&worktree, checkout, &recovery, cancellation)?,
+        ),
+        RepositoryRequest::SavedDiscards { worktree } => {
+            let mut saved = index
+                .saved_discards(&worktree)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            saved.truncate(OFFERED_DISCARDS);
+            RepositoryReply::SavedDiscards(saved)
         }
         RepositoryRequest::Commit {
             request,
