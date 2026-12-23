@@ -80,9 +80,9 @@ pub fn component_base(theme: &Theme) -> Color {
     theme.current_container().component.base.into()
 }
 
-/// The fill of a `Dialog` container.
+/// The fill of a dialog's surface, `Container::Dialog(true)`.
 pub fn dialog_base(theme: &Theme) -> Color {
-    theme.cosmic().primary(theme.transparent).base.into()
+    theme.cosmic().primary(false).base.into()
 }
 
 /// A separator that reads as an edge rather than as a frame.

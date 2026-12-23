@@ -1229,6 +1229,7 @@ impl State {
             .map(|reason| crate::sidebar::RowDeletion::Failed {
                 reason: reason.as_str().into(),
                 can_keep: !self.was_deleted(id),
+                review: false,
             })
     }
 
