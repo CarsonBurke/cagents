@@ -31,8 +31,8 @@ use cagents::{
     control::ControlClient,
     conversation_search::{Found, Hit, Place, Search},
     device_service,
-    model::{CardKind, ChannelId, TerminalId},
-    workspace_model::{WorkspaceModel, views::Scope},
+    model::{CardKind, ChannelId, ProjectKind, TerminalId},
+    workspace_model::{ModelProject, WorkspaceModel, views::Scope},
 };
 
 use super::{
@@ -151,6 +151,42 @@ fn checkouts(model: &WorkspaceModel, project: Option<&str>) -> Result<Vec<Checko
         .collect())
 }
 
+/// The checkouts of every other project the computer knows: the closed ones,
+/// and the open ones the phone didn't ask for. One can sit inside a checkout
+/// that is searched, and what ran in it isn't the surrounding project's.
+fn elsewhere(model: &WorkspaceModel, searched: &[Checkout]) -> Vec<PathBuf> {
+    let closed = model.closed_projects.iter().map(|repository| {
+        // Closing a project forgets its kind.
+        let git = repository.ends_with(".git") || repository.join("HEAD").is_file();
+        ModelProject {
+            repository: repository.clone(),
+            name: String::new(),
+            kind: if git {
+                ProjectKind::Git
+            } else {
+                ProjectKind::Folder
+            },
+            ordinal: 0,
+        }
+    });
+    let open = model.projects.iter().filter(|project| {
+        !model.closed_projects.contains(&project.repository)
+            && !searched
+                .iter()
+                .any(|checkout| checkout.repository == project.repository)
+    });
+    closed
+        .chain(open.cloned())
+        .flat_map(|project| {
+            let linked = work::worktrees(&project).into_iter().map(|(_, root)| root);
+            work::main_checkout(&project)
+                .into_iter()
+                .chain(linked)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// The session a conversation is open in, running or not.
 struct Open {
     session: TerminalId,
@@ -245,6 +281,7 @@ pub fn search(control: &mut ControlClient, query: Query) -> Result<Done, api::Er
         &Search {
             query: query.text,
             places: places(&checkouts),
+            elsewhere: elsewhere(&model, &checkouts),
             placed_only: true,
             exact: None,
             from: query.from,
@@ -408,6 +445,7 @@ pub fn resume(control: &mut ControlClient, resume: Resume) -> Result<Done, api::
     let checkouts = checkouts(&model, None)?;
     let search = Search {
         places: places(&checkouts),
+        elsewhere: elsewhere(&model, &checkouts),
         placed_only: true,
         exact: Some((resume.account.clone(), resume.conversation.clone())),
         limit: 1,

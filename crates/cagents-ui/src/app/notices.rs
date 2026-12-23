@@ -748,7 +748,7 @@ impl TransientNotice {
     /// failure and what is [kept](Self::kept), which wait for them, and for
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
-        (self.severity == NoticeSeverity::Success && !self.kept).then(|| match self.key {
+        (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
             Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
