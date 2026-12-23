@@ -12,7 +12,7 @@ mod presence;
 
 use super::*;
 use cagents::mobile::{
-    access::Allowed,
+    access::{Ability, Allowed},
     pairing::{self, Added, AuthorizedKeys, Outcome, Progress},
     phones,
 };
@@ -113,16 +113,29 @@ impl Question {
     }
 }
 
-/// What a phone allowed all of [`Allowed::asked`] can do, both in the question
-/// about allowing one and beside those already paired. One allowed before it
-/// could be asked about an ability isn't allowed that until the person is asked
-/// again; its row says what it lacks.
-const CAN: &str = "read your conversations, code and pull requests, message your agents, approve \
-     what they ask, and start agents in your projects, as you";
+/// What a phone `allowed` this can do, in the same words when the person is
+/// asked about one and beside those already paired.
+fn can(allowed: &Allowed) -> String {
+    let mut can = vec![
+        "read your conversations, code and pull requests",
+        "message your agents",
+        "approve what they ask",
+    ];
+    if allowed.allows(Ability::StartWork) {
+        can.push("start agents in your projects");
+    }
+    let last = can.pop().unwrap_or_default();
+    format!("{} and {last}, as you", can.join(", "))
+}
 
-/// What the person agrees to by allowing a phone.
+/// What the person agrees to by allowing a phone: all of [`Allowed::asked`].
+/// A phone allowed by other words than these isn't allowed more until the
+/// person is asked again.
 fn allows() -> String {
-    format!("It will be able to {CAN}. You can remove it here at any time.")
+    format!(
+        "It will be able to {}. You can remove it here at any time.",
+        can(&Allowed::asked())
+    )
 }
 
 /// Of a phone in `authorized_keys` that nobody allowed, whose name is only
@@ -1183,12 +1196,15 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
         );
     }
     // For those paired when the question said less. A question that is open
-    // says it itself.
-    if state.asking.is_none()
-        && status.unknown.is_none()
-        && phones.iter().any(|paired| paired.allowed.is_some())
-    {
-        rows.push(inset(muted(format!("Paired phones can {CAN}."))).into());
+    // says it itself, and a row says what its phone can't do that others can.
+    let allowed = phones.iter().filter_map(|paired| paired.allowed.as_ref());
+    if state.asking.is_none() && status.unknown.is_none() && allowed.clone().next().is_some() {
+        let any: Allowed = Ability::ALL
+            .iter()
+            .copied()
+            .filter(|ability| allowed.clone().any(|allowed| allowed.allows(*ability)))
+            .collect();
+        rows.push(inset(muted(format!("Paired phones can {}.", can(&any)))).into());
     }
     rows
 }
@@ -1608,5 +1624,20 @@ mod tests {
             assert_eq!(task_focuses(task, &control), (true, false));
             assert_eq!(app.phone_ui.asking, None);
         }
+    }
+
+    /// What a phone paired earlier can do is said without what it can't.
+    #[test]
+    fn what_a_phone_can_do_names_only_what_it_was_allowed() {
+        assert_eq!(
+            can(&Allowed::follow()),
+            "read your conversations, code and pull requests, message your agents and approve \
+             what they ask, as you"
+        );
+        let asked = can(&Allowed::asked());
+        assert!(
+            asked.ends_with(", approve what they ask and start agents in your projects, as you")
+        );
+        assert!(allows().contains(&asked));
     }
 }
