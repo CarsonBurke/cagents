@@ -165,6 +165,11 @@ impl PendingCommand {
         matches!(self.repeat, Some(Command::StopScheduled(_)))
     }
 
+    /// Whether this command stops the turn.
+    pub(super) fn stops_turn(&self) -> bool {
+        matches!(self.repeat, Some(Command::Interrupt))
+    }
+
     /// Whether this command moves the transcript window to an item.
     pub(super) fn seeks(&self) -> bool {
         matches!(self.repeat, Some(Command::Seek { .. }))

@@ -2350,7 +2350,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         handle.check_update_readiness().unwrap(),
         UpdateReadiness::Busy
     );
-    let Rejection::Refused(refused) = handle.interrupt_owned(None, false).unwrap_err() else {
+    let Rejection::Refused(refused) = handle.interrupt_owned(None, false, true).unwrap_err() else {
         panic!("nothing was stopped");
     };
     assert!(
@@ -2359,10 +2359,10 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         "{refused}"
     );
     assert_eq!(interrupts.load(Ordering::Relaxed), 0);
-    handle.interrupt_owned(None, true).unwrap();
+    handle.interrupt_owned(None, true, true).unwrap();
     assert_eq!(interrupts.load(Ordering::Relaxed), 1);
     assert!(handle.background_subagents().is_empty());
-    handle.interrupt_owned(None, false).unwrap();
+    handle.interrupt_owned(None, false, true).unwrap();
     assert_eq!(
         interrupts.load(Ordering::Relaxed),
         2,
@@ -9666,11 +9666,11 @@ fn an_active_runs_stop_keeps_its_identity_at_adapter_dispatch() {
         .unwrap();
     assert_eq!(
         handle
-            .interrupt_owned(Some(RunId::new()), false)
+            .interrupt_owned(Some(RunId::new()), false, true)
             .unwrap_err(),
         Rejection::Refused(RUN_NO_LONGER_ACTIVE.into())
     );
-    handle.interrupt_owned(Some(run), false).unwrap();
+    handle.interrupt_owned(Some(run), false, true).unwrap();
     assert_eq!(received.try_recv().unwrap(), run);
     handle.close().unwrap();
 }
