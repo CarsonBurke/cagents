@@ -18,7 +18,10 @@ struct Desk {
     remote: tempfile::TempDir,
     github: GitHubAvailability,
     created: Vec<CreatePullRequestRequest>,
-    /// Runs in the checkout once it has been changed next, as an agent might.
+    /// Runs in the checkout before the next change, while the phone's request
+    /// waits, as an agent might.
+    first: Option<fn(&Path)>,
+    /// Runs in the checkout once it has been changed next.
     meanwhile: Option<fn(&Path)>,
     /// Whether the next change's answer is lost.
     lost: bool,
@@ -46,6 +49,7 @@ impl Desk {
             remote,
             github: GitHubAvailability::NotAssociated,
             created: Vec::new(),
+            first: None,
             meanwhile: None,
             lost: false,
         }
@@ -144,6 +148,16 @@ impl Repository for Desk {
                 availability: self.github.clone(),
                 head_repositories: Vec::new(),
             })),
+            RepositoryRequest::CommitFiles {
+                worktree,
+                oid,
+                parent,
+            } => {
+                let git = RepositoryService::system("git");
+                let never = CancellationToken::new();
+                let files = git.commit_diff_entries(&worktree, &oid, parent.as_ref(), &never);
+                Ok(RepositoryReply::Files(files.unwrap()))
+            }
             request => self.computer.ask(request),
         }
     }
@@ -157,6 +171,9 @@ impl Change for Desk {
     ) -> Result<RepositoryReply, api::Error> {
         let service = RepositoryService::system("git");
         let never = CancellationToken::new();
+        if let Some(first) = self.first.take() {
+            first(self.root());
+        }
         let reply = match request {
             // The daemon's own of these two isn't part of this lane.
             RepositoryRequest::Stage(request) => {
@@ -198,8 +215,8 @@ impl Change for Desk {
                     }
                 })
             }
-            RepositoryRequest::Push(request) => {
-                RepositoryReply::Push(service.push(&request, &never).unwrap())
+            RepositoryRequest::PushCommit { request, commit } => {
+                RepositoryReply::Push(service.push_commit(&request, &commit, &never).unwrap())
             }
             RepositoryRequest::CreatePullRequest { request, .. } => {
                 let repository = request.repository.clone();
@@ -274,6 +291,10 @@ fn what_is_staged_can_be_committed_alone() {
     assert_eq!(done, "Committed 1 file to feature.");
     let left = desk.next().commit.unwrap();
     assert_eq!(names(&left.files), ["notes.md"]);
+    // Asked for what isn't there, it doesn't commit the rest instead.
+    let refused = desk.commit(&left.seen, true).unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::BadRequest);
+    assert_eq!(names(&desk.next().commit.unwrap().files), ["notes.md"]);
 }
 
 #[test]
@@ -299,14 +320,39 @@ fn a_commit_of_other_than_what_was_shown_is_refused() {
 }
 
 #[cfg(unix)]
+fn before_commits(root: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = root.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_staged_while_the_commit_was_made_is_named() {
+    let mut desk = Desk::new();
+    before_commits(desk.root(), "echo Late > late && git add late");
+    desk.computer.write("count", "1\n2\n3\n");
+    let offer = desk.next().commit.unwrap();
+
+    let done = desk.commit(&offer.seen, false).unwrap();
+
+    assert_eq!(
+        done,
+        "Committed 2 files to feature. late went with it too, staged while the commit was being \
+         made."
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn a_hook_that_refuses_a_commit_is_heard() {
-    use std::os::unix::fs::PermissionsExt;
     let mut desk = Desk::new();
-    let hook = desk.root().join(".git/hooks/pre-commit");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho 'count is not sorted' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    before_commits(
+        desk.root(),
+        "seq 1 2000 >&2; echo 'count is not sorted' >&2; exit 1",
+    );
     desk.computer.write("count", "3\n2\n1\n");
 
     let offer = desk.next().commit.unwrap();
@@ -314,7 +360,8 @@ fn a_hook_that_refuses_a_commit_is_heard() {
 
     assert_eq!(refused.code, api::ErrorCode::Unavailable);
     assert!(refused.message.starts_with("Nothing was committed: "));
-    assert!(refused.message.contains("count is not sorted"));
+    assert!(refused.message.ends_with("\n2000\ncount is not sorted"));
+    assert!(refused.message.chars().count() < 1_100);
 }
 
 #[test]
@@ -350,6 +397,70 @@ fn a_new_branch_is_pushed_under_its_own_name() {
     let offer = desk.next().push.unwrap();
     assert_eq!(subjects(&offer.commits), ["Say it"]);
     assert!(!offer.creates);
+}
+
+#[test]
+fn a_branch_started_from_anothers_is_not_pushed_onto_it() {
+    let mut desk = Desk::new();
+    let root = desk.root();
+    git(root, &["push", "--quiet", "origin", "main:develop"]);
+    git(root, &["fetch", "--quiet"]);
+    git(
+        root,
+        &["branch", "--quiet", "--set-upstream-to=origin/develop"],
+    );
+    let develop = desk.on_remote("develop");
+
+    let offer = desk.next().push.unwrap();
+    assert!(offer.creates);
+    assert_eq!(offer.remote_branch, "feature");
+    desk.push(&offer.seen).unwrap();
+
+    assert_eq!(desk.on_remote("develop"), develop);
+    assert_eq!(desk.on_remote("feature"), desk.computer.oid("feature"));
+    let follows = ["rev-parse", "--abbrev-ref", "feature@{upstream}"];
+    assert_eq!(git(desk.root(), &follows), "origin/feature");
+}
+
+#[test]
+fn a_commit_made_while_the_push_waits_is_not_pushed() {
+    let mut desk = Desk::new();
+    let offer = desk.next().push.unwrap();
+    desk.first = Some(|root| {
+        git(
+            root,
+            &["commit", "--quiet", "--allow-empty", "-m", "Unseen"],
+        );
+    });
+
+    let refused = desk.push(&offer.seen).unwrap_err();
+
+    assert!(refused.message.starts_with("Nothing was pushed"));
+    let branches = git(desk.remote.path(), &["branch", "--list", "feature"]);
+    assert_eq!(branches, "");
+}
+
+#[test]
+fn a_remote_with_more_addresses_than_the_one_shown_is_not_pushed_to() {
+    let mut desk = Desk::new();
+    let address = desk.remote.path().to_str().unwrap().to_owned();
+    for address in [&*address, "/somewhere/else"] {
+        git(
+            desk.root(),
+            &["config", "--add", "remote.origin.pushurl", address],
+        );
+    }
+    let offer = desk.next().push.unwrap();
+
+    let refused = desk.push(&offer.seen).unwrap_err();
+
+    assert!(
+        refused.message.contains("one address"),
+        "{}",
+        refused.message
+    );
+    let branches = git(desk.remote.path(), &["branch", "--list", "feature"]);
+    assert_eq!(branches, "");
 }
 
 #[test]

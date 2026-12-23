@@ -8,7 +8,7 @@ const FOLLOW: &str = "/x/cagents daemon bridge --mobile";
 const START_WORK: &str = "/x/cagents daemon bridge --mobile --start-work";
 
 /// The most [`START_WORK`] allows.
-fn start_work() -> Allowed {
+fn starts_only() -> Allowed {
     [Ability::StartWork].into_iter().collect()
 }
 
@@ -91,7 +91,7 @@ fn writing_a_line_allows_no_phone() {
     let computer = Computer::started();
     for (command, claim) in [
         (FOLLOW.to_owned(), Claim::Unnamed(Allowed::follow())),
-        (START_WORK.to_owned(), Claim::Unnamed(start_work())),
+        (START_WORK.to_owned(), Claim::Unnamed(starts_only())),
         (named(&key(1)), Claim::Phone(key(1).fingerprint())),
     ] {
         computer.keys.add_phone(&key(1), "Phone", &command).unwrap();
@@ -120,7 +120,7 @@ fn changing_a_line_allows_its_phone_nothing_more() {
         .add_phone(&key(1), "Phone", START_WORK)
         .unwrap();
     assert_eq!(
-        computer.connect(1, Claim::Unnamed(start_work())),
+        computer.connect(1, Claim::Unnamed(starts_only())),
         Ok(Allowed::follow())
     );
     computer
@@ -162,7 +162,7 @@ fn phones_paired_before_the_record_keep_what_they_had() {
         .add_phone(&key(3), "Odd", &named(&key(3)))
         .unwrap();
     computer.start();
-    for claim in [Allowed::follow(), start_work()] {
+    for claim in [Allowed::follow(), starts_only()] {
         assert_eq!(
             computer.connect(1, Claim::Unnamed(claim.clone())),
             Ok(claim)
@@ -185,7 +185,7 @@ fn removing_or_changing_a_phone_ends_its_open_bridges() {
     }
     computer.connect_named(11, &key(1)).unwrap();
     computer.connect_named(12, &key(2)).unwrap();
-    computer.connect(13, Claim::Unnamed(start_work())).unwrap();
+    computer.connect(13, Claim::Unnamed(starts_only())).unwrap();
     // Allowing what it already is changes nothing.
     assert!(computer.allow(&key(1), Allowed::asked()).is_empty());
     // Which phone a bridge serves is unknown when its line doesn't say.

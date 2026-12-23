@@ -229,7 +229,7 @@ mod tests {
     }
 
     /// The most a line with `--start-work` allows.
-    fn start_work() -> Allowed {
+    fn starts_only() -> Allowed {
         [Ability::StartWork].into_iter().collect()
     }
 
@@ -255,7 +255,7 @@ mod tests {
             (line(CAGENTS, &other), Claim::Unnamed(Allowed::follow())),
             (
                 line(&format!("{CAGENTS} --start-work"), &other),
-                Claim::Unnamed(start_work()),
+                Claim::Unnamed(starts_only()),
             ),
             (
                 line(&named(&other), &other),
@@ -285,7 +285,7 @@ mod tests {
         let recorded = record(&[(&phone, Allowed::follow())]);
         let widened = phones(&line(&format!("{CAGENTS} --start-work"), &phone));
         assert_eq!(
-            admit(&Claim::Unnamed(start_work()), &widened, &recorded),
+            admit(&Claim::Unnamed(starts_only()), &widened, &recorded),
             Ok(Allowed::follow())
         );
         // Nor does the record allow a line more than it says.
@@ -306,13 +306,13 @@ mod tests {
         let recorded = record(&[(&mine, Allowed::asked())]);
         let start_work = format!("{CAGENTS} --start-work");
         let both = phones(&(line(&start_work, &mine) + &line(&start_work, &other)));
-        assert!(admit(&Claim::Unnamed(start_work()), &both, &recorded).is_err());
+        assert!(admit(&Claim::Unnamed(starts_only()), &both, &recorded).is_err());
         // One that differs is told apart, and one that names its phone is too.
         for elsewhere in [line(CAGENTS, &other), line(&named(&other), &other)] {
             let phones = phones(&(line(&start_work, &mine) + &elsewhere));
             assert_eq!(
-                admit(&Claim::Unnamed(start_work()), &phones, &recorded),
-                Ok(start_work())
+                admit(&Claim::Unnamed(starts_only()), &phones, &recorded),
+                Ok(starts_only())
             );
         }
         // A bridge whose line isn't there at all can't be told from any.
@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn a_phone_allowed_to_start_work_may_not_publish_until_the_person_is_asked() {
         let phone = key(1);
-        let recorded = record(&[(&phone, start_work())]);
+        let recorded = record(&[(&phone, starts_only())]);
         let allowed = admit(
             &Claim::Phone(phone.fingerprint()),
             &phones(&line(&named(&phone), &phone)),

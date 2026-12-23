@@ -26,8 +26,8 @@ use cagents::{
     repository::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
         MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteRecord,
-        RepoPath, RepositoryRequest, RepositorySnapshot, StageRequest, ValidatedBranchName,
-        ValidatedRefName, WorkRange,
+        RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot, StageRequest,
+        ValidatedBranchName, ValidatedRefName, WorkRange,
     },
     work::{Forge, PullRequestState},
 };
@@ -41,8 +41,15 @@ use super::{
     work,
 };
 
+/// Why a branch isn't pushed from the phone.
+const LANDS_HERE: &str =
+    "This is the branch the project's work lands on. Push it from the computer.";
+
 /// The most of what a hook or Git said that a phone is sent, in characters.
 const MAX_REASON: usize = 1_000;
+
+/// How much of it is read for that.
+const MAX_READ_REASON: usize = 64 * 1024;
 
 /// A step of a listed item, or what its steps are.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,7 +67,7 @@ pub enum Request {
         item: String,
         seen: String,
     },
-    OpenPullRequest {
+    Open {
         item: String,
         seen: String,
         title: String,
@@ -92,7 +99,7 @@ impl Request {
                 title,
                 body,
                 draft,
-            } => Self::OpenPullRequest {
+            } => Self::Open {
                 item,
                 seen,
                 title,
@@ -109,7 +116,7 @@ impl Request {
     }
 
     pub fn opens_pull_request(&self) -> bool {
-        matches!(self, Self::OpenPullRequest { .. })
+        matches!(self, Self::Open { .. })
     }
 
     fn item(&self) -> &str {
@@ -117,7 +124,7 @@ impl Request {
             Self::Next { item }
             | Self::Commit { item, .. }
             | Self::Push { item, .. }
-            | Self::OpenPullRequest { item, .. } => item,
+            | Self::Open { item, .. } => item,
         }
     }
 
@@ -148,7 +155,7 @@ impl Request {
                 ..
             } => steps.commit(&seen, message, staged_only)?,
             Self::Push { seen, .. } => steps.push(&seen)?,
-            Self::OpenPullRequest {
+            Self::Open {
                 seen,
                 title,
                 body,
@@ -171,7 +178,7 @@ trait Change {
         &mut self,
         request: RepositoryRequest,
         what: &str,
-    ) -> Result<cagents::repository::RepositoryReply, api::Error>;
+    ) -> Result<RepositoryReply, api::Error>;
 }
 
 impl Change for ControlClient {
@@ -179,7 +186,7 @@ impl Change for ControlClient {
         &mut self,
         request: RepositoryRequest,
         what: &str,
-    ) -> Result<cagents::repository::RepositoryReply, api::Error> {
+    ) -> Result<RepositoryReply, api::Error> {
         use cagents::device_service::{Operation, Reply};
         let request = serde_json::to_string(&request)
             .map_err(|error| unavailable(&format!("Couldn't ask for it: {error}")))?;
@@ -338,14 +345,22 @@ impl<R: Repository + Change> Steps<'_, R> {
             .project
             .is_some_and(|project| project.is_default_branch(standing.branch.as_str()))
         {
-            return Ok(Err(
-                "This is the branch the project's work lands on. Push it from the computer.".into(),
-            ));
+            return Ok(Err(LANDS_HERE.into()));
         }
         let destination = match self.destination(standing) {
             Ok(destination) => destination,
             Err(blocked) => return Ok(Err(blocked)),
         };
+        if standing
+            .snapshot
+            .remote_head(&destination.remote)
+            .is_some_and(|head| {
+                remote_branch(&standing.snapshot.remotes, head)
+                    .is_some_and(|(_, branch)| branch == destination.branch)
+            })
+        {
+            return Ok(Err(LANDS_HERE.into()));
+        }
         let (commits, more_commits) = match &destination.at {
             Some(at) if *at == head => return Ok(Ok(None)),
             Some(at) => {
@@ -400,9 +415,9 @@ impl<R: Repository + Change> Steps<'_, R> {
     }
 
     /// Where the branch goes: to its upstream, else to its own name on the
-    /// remote there is or `origin`. A branch started from `origin/main`
-    /// follows that without being meant for it, so the branch work lands on
-    /// never counts as another's upstream.
+    /// remote there is or `origin`. A branch started from `origin/develop`, or
+    /// from someone else's, follows that without being meant for it, so an
+    /// upstream of another name isn't pushed to, as Git's own default has it.
     fn destination(&self, standing: &Standing) -> Result<Destination, String> {
         let snapshot = &standing.snapshot;
         let reference = standing.branch.full_ref();
@@ -415,14 +430,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                 let (remote, branch) = remote_branch(&snapshot.remotes, &upstream)?;
                 Some((upstream, remote, branch))
             })
-            .filter(|(upstream, remote, branch)| {
-                let lands = self
-                    .reader
-                    .project
-                    .and_then(|project| project.base.as_deref())
-                    .is_some_and(|base| base == format!("{remote}/{branch}"));
-                !lands && snapshot.remote_head(remote) != Some(upstream)
-            });
+            .filter(|(_, _, branch)| branch == standing.branch.as_str());
         let at = |remote: &str, branch: &str| {
             snapshot
                 .remote_refs
@@ -604,11 +612,15 @@ impl<R: Repository + Change> Steps<'_, R> {
             return Err(changed_since("committed"));
         };
         let entries = &standing.snapshot.status.entries;
-        let files = if staged_only && !offer.staged.is_empty() {
-            offer.staged.len()
+        let shown: Vec<_> = if staged_only {
+            if offer.staged.is_empty() {
+                return Err(bad_request("Nothing is staged apart from the rest."));
+            }
+            let status = &standing.snapshot.status;
+            status.area(ChangeArea::Staged).cloned().collect()
         } else {
             self.stage(&standing, entries)?;
-            offer.files.len() + usize::try_from(offer.more_files).unwrap_or(0)
+            entries.clone()
         };
         let commit = RepositoryRequest::Commit {
             request: CommitRequest {
@@ -625,12 +637,8 @@ impl<R: Repository + Change> Steps<'_, R> {
             .into_commit()
             .map_err(|error| unsure("committed it", &error))?;
         match outcome {
-            CommitOutcome::Created { warnings, .. } => {
-                let mut text = format!(
-                    "Committed {} to {}.",
-                    count(files, "file"),
-                    standing.branch.as_str()
-                );
+            CommitOutcome::Created { oid, warnings } => {
+                let mut text = self.committed(&standing, oid, &shown);
                 for warning in &warnings {
                     text.push_str(" Afterwards: ");
                     text.push_str(&reason(warning));
@@ -645,6 +653,38 @@ impl<R: Repository + Change> Steps<'_, R> {
                 Err(unsure("committed it", &reason(&failure)))
             }
         }
+    }
+
+    /// What the commit `oid` has, from the commit itself: Git commits what is
+    /// staged once its hooks are done, which an agent at work in the checkout
+    /// or a hook may have added to since the person was `shown` it.
+    fn committed(&mut self, standing: &Standing, oid: Oid, shown: &[ChangedPath]) -> String {
+        let branch = standing.branch.as_str();
+        let read = RepositoryRequest::CommitFiles {
+            worktree: standing.worktree.clone(),
+            oid,
+            parent: standing.head.clone(),
+        };
+        let Ok(RepositoryReply::Files(files)) = self.reader.repository.ask(read) else {
+            return format!("Committed to {branch}.");
+        };
+        let mut text = format!("Committed {} to {branch}.", count(files.len(), "file"));
+        let shown = paths(shown);
+        let unseen: Vec<_> = files
+            .iter()
+            .map(|file| &file.path)
+            .filter(|path| !shown.contains(path))
+            .collect();
+        if let [first, others @ ..] = &unseen[..] {
+            let what = match others.len() {
+                0 => format!("{} went", first.display()),
+                more => format!("{} and {} went", first.display(), count(more, "more file")),
+            };
+            text.push_str(&format!(
+                " {what} with it too, staged while the commit was being made."
+            ));
+        }
+        text
     }
 
     /// Stages every change of `entries`, and makes sure nothing else is
@@ -699,17 +739,19 @@ impl<R: Repository + Change> Steps<'_, R> {
         let outcome = self
             .reader
             .repository
-            .change(RepositoryRequest::Push(push.request), "pushed it")?
+            .change(
+                RepositoryRequest::PushCommit {
+                    request: push.request,
+                    commit: push.head,
+                },
+                "pushed it",
+            )?
             .into_push()
             .map_err(|error| unsure("pushed it", &error))?;
         let place = format!("{}/{}", push.offer.remote, push.offer.remote_branch);
         match outcome {
-            PushOutcome::Pushed { oid, .. } => Ok(api::WorkDone {
-                text: if oid == push.head {
-                    format!("Pushed to {place}.")
-                } else {
-                    format!("Pushed to {place}, with what was committed since you looked.")
-                },
+            PushOutcome::Pushed { .. } => Ok(api::WorkDone {
+                text: format!("Pushed to {place}."),
                 url: None,
             }),
             PushOutcome::NotPushed { failure } => Err(unavailable(&format!(
@@ -764,7 +806,7 @@ impl<R: Repository + Change> Steps<'_, R> {
             unavailable(&format!("The pull request wasn't opened: {reason}"))
         };
         let answer = self.reader.repository.change(create, OPENED)?;
-        let cagents::repository::RepositoryReply::PullRequestCreated(outcome) = answer else {
+        let RepositoryReply::PullRequestCreated(outcome) = answer else {
             return Err(unsure(OPENED, "its daemon answered something else"));
         };
         // gh never ran.
@@ -917,15 +959,30 @@ fn described(range: &WorkRange) -> (String, String) {
 fn reason(failure: &MutationFailure) -> String {
     match failure {
         MutationFailure::Process(process) => {
-            let said = process.stderr_excerpt(MAX_REASON);
+            let said = process.stderr_excerpt(MAX_READ_REASON);
             if said.trim().is_empty() {
                 process.reported_detail()
             } else {
-                said
+                ending(&said)
             }
         }
         failure => failure.to_string(),
     }
+}
+
+/// The end of what was said, from a line's start where one is there: what a
+/// hook failed on comes last.
+fn ending(said: &str) -> String {
+    let said = said.trim_end();
+    let Some((start, _)) = said.char_indices().rev().nth(MAX_REASON - 1) else {
+        return said.to_owned();
+    };
+    if start == 0 {
+        return said.to_owned();
+    }
+    let end = &said[start..];
+    let end = end.split_once('\n').map_or(end, |(_, whole)| whole);
+    format!("…\n{end}")
 }
 
 fn count(n: usize, what: &str) -> String {

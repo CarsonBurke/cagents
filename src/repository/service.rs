@@ -2479,7 +2479,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     pub fn push_command(&self, request: &PushRequest) -> Result<CommandSpec, ValidationError> {
         let remote = CheckedRemote::simple(request.target.remote())?;
-        Ok(self.push_command_to(request, &request.target.remote_side_ref()?, remote))
+        Ok(self.push_command_to(request, None, &request.target.remote_side_ref()?, remote))
     }
 
     /// The push command for one already-resolved destination, so the ref that
@@ -2488,11 +2488,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     pub(super) fn push_command_to(
         &self,
         request: &PushRequest,
+        commit: Option<&Oid>,
         destination: &RemoteSideRef,
         remote: CheckedRemote<'_>,
     ) -> CommandSpec {
         let mut arguments = vec![OsString::from("push"), OsString::from("--porcelain")];
-        if request.target.sets_upstream() {
+        // Git only sets the upstream of a branch it is given by name.
+        if request.target.sets_upstream() && commit.is_none() {
             arguments.push(OsString::from("--set-upstream"));
         }
         arguments.push(OsString::from(remote.0));
@@ -2502,7 +2504,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // fully qualified `refs/heads/<branch>` here is also what makes the
         // tracking configuration land in the form Git expects to read back.
         // Force is never offered.
-        arguments.push(push_refspec(&request.branch, destination).into());
+        arguments.push(push_refspec(&request.branch, commit, destination).into());
         self.running_hooks(self.git_mutation(&request.worktree, arguments))
     }
 
@@ -2510,6 +2512,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     pub fn push(
         &self,
         request: &PushRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<PushOutcome, RepositoryError> {
+        self.push_from(request, None, cancellation)
+    }
+
+    /// Pushes `commit`, which the branch must still be at, and nothing
+    /// committed since: for a person shown exactly what goes and where. A
+    /// remote that pushes to several addresses is refused, as whoever showed
+    /// it can name only one.
+    pub fn push_commit(
+        &self,
+        request: &PushRequest,
+        commit: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<PushOutcome, RepositoryError> {
+        self.push_from(request, Some(commit), cancellation)
+    }
+
+    fn push_from(
+        &self,
+        request: &PushRequest,
+        commit: Option<&Oid>,
         cancellation: &CancellationToken,
     ) -> Result<PushOutcome, RepositoryError> {
         // Keep the actual mutation protected even if its UI task is dropped.
@@ -2521,7 +2545,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let destination = request.target.remote_side_ref()?;
         let remote =
             self.checked_remote(&request.worktree, request.target.remote(), cancellation)?;
-        let command = self.push_command_to(request, &destination, remote);
+        let command = self.push_command_to(request, commit, &destination, remote);
         if request.target.sets_upstream() {
             // The remote-side name is user text on a first publish, so Git
             // validates it before anything leaves the machine.
@@ -2550,7 +2574,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 },
             });
         };
-        let refspec = push_refspec(&request.branch, &destination);
+        let rejected = |reason: String| PushOutcome::NotPushed {
+            failure: MutationFailure::Rejected { reason },
+        };
+        if commit.is_some_and(|commit| *commit != local_oid) {
+            return Ok(rejected(format!(
+                "{} has other commits than the ones shown",
+                request.branch
+            )));
+        }
+        let refspec = push_refspec(&request.branch, commit, &destination);
         let pushed = |oid: Oid| PushOutcome::Pushed {
             remote: request.target.remote().to_owned(),
             remote_ref: destination.clone(),
@@ -2562,10 +2595,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Capture errors do not prevent Git from returning a definitive result.
         let destinations =
             self.push_destinations(&request.worktree, request.target.remote(), cancellation);
+        if commit.is_some() && destinations.as_ref().is_none_or(|all| all.len() != 1) {
+            return Ok(rejected(format!(
+                "{} doesn't push to one address",
+                request.target.remote()
+            )));
+        }
         // Whether Git ended by itself with no sign that it sent anything. Else
         // a remote may still be taking the update.
         let mut unattempted = false;
         let failure = match self.run(&command, cancellation) {
+            // The commit itself went, whatever the branch is at by now.
+            Ok(output) if output.success && commit.is_some() => {
+                self.follow_pushed(request, &destination);
+                return Ok(pushed(local_oid));
+            }
             Ok(output) if output.success => {
                 // The refspec names the branch so Git can retain first-publish
                 // --set-upstream behavior. Another Git client may advance it
@@ -2656,6 +2700,27 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 PushOutcome::OutcomeUnknown { failure }
             }
         })
+    }
+
+    /// Has the branch follow where its commit was pushed, as `--set-upstream`
+    /// does for a push by name. The push is done, so one that can't is no
+    /// failure of it: the next push goes to the same place.
+    fn follow_pushed(&self, request: &PushRequest, destination: &RemoteSideRef) {
+        if !request.target.sets_upstream() {
+            return;
+        }
+        let Some(branch) = destination.as_str().strip_prefix("refs/heads/") else {
+            return;
+        };
+        let command = self.git_mutation(
+            &request.worktree,
+            [
+                "branch".to_owned(),
+                format!("--set-upstream-to={}/{branch}", request.target.remote()),
+                request.branch.as_str().to_owned(),
+            ],
+        );
+        let _ = self.run(&command, &CancellationToken::new());
     }
 
     /// A slash-containing argument can also name a local repository path.

@@ -58,6 +58,12 @@ pub enum RepositoryRequest {
         amends: Option<Oid>,
     },
     Push(PushRequest),
+    /// [`RepositoryService::push_commit`]. A device from before this refuses
+    /// it, rather than push what the branch has by then.
+    PushCommit {
+        request: PushRequest,
+        commit: Oid,
+    },
     Abort {
         worktree: PathBuf,
         kind: OperationKind,
@@ -261,7 +267,7 @@ impl RepositoryRequest {
             Self::ApplyIndexPatch(request) => &request.worktree,
             Self::Discard(request) | Self::DiscardUndoably(request) => &request.worktree,
             Self::Commit { request, .. } => &request.worktree,
-            Self::Push(request) => &request.worktree,
+            Self::Push(request) | Self::PushCommit { request, .. } => &request.worktree,
         }
     }
 
@@ -306,7 +312,7 @@ impl RepositoryRequest {
                 &mut request.worktree
             }
             Self::Commit { request, .. } => &mut request.worktree,
-            Self::Push(request) => &mut request.worktree,
+            Self::Push(request) | Self::PushCommit { request, .. } => &mut request.worktree,
             Self::WriteFile(request) => &mut request.worktree,
             Self::Abort { worktree, .. }
             | Self::Continue { worktree, .. }
@@ -627,6 +633,17 @@ mod tests {
                     remote_branch: branch.clone(),
                 },
             }),
+            RepositoryRequest::PushCommit {
+                request: PushRequest {
+                    worktree: "/srv/demo".into(),
+                    branch: branch.clone(),
+                    target: PushTarget::SetUpstream {
+                        remote: "origin".into(),
+                        remote_branch: branch.clone(),
+                    },
+                },
+                commit: oid.clone(),
+            },
             RepositoryRequest::Push(PushRequest {
                 worktree: "/srv/demo".into(),
                 branch,

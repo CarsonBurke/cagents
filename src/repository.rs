@@ -2859,8 +2859,17 @@ fn parse_remote_ref_oid(
 /// The destination is a [`RemoteSideRef`] rather than a string so that this
 /// cannot be handed the remote-tracking ref for the same branch, which Git
 /// would push to happily and to no effect.
-fn push_refspec(branch: &ValidatedBranchName, destination: &RemoteSideRef) -> String {
-    format!("{}:{destination}", branch.full_ref())
+/// What goes to `destination`: `commit`, or whatever `branch` is at when Git
+/// reads it.
+fn push_refspec(
+    branch: &ValidatedBranchName,
+    commit: Option<&Oid>,
+    destination: &RemoteSideRef,
+) -> String {
+    match commit {
+        Some(commit) => format!("{}:{destination}", commit.as_str()),
+        None => format!("{}:{destination}", branch.full_ref()),
+    }
 }
 
 /// A remote argument whose path-like spelling has been checked against the
