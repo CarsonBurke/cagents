@@ -11,6 +11,9 @@ use crate::model::TerminalId;
 use crate::persistence::{Taken, UpdateResumeStore};
 use crate::update::UpdateJob;
 use crate::update::in_flight::{InFlight, Outcome, ResumePoint, TaskKind};
+use crate::{device::DeviceKey, terminal_ipc::named::LimitWaitChange};
+
+pub(super) mod out_of_usage;
 
 /// The most conversations the offer lists by name; the rest are counted.
 const LISTED: usize = 6;
@@ -32,6 +35,9 @@ pub(super) struct State {
     history_checks: HashMap<TerminalId, bool>,
     /// What is still on offer, in the update's order.
     offers: Vec<Outcome>,
+    /// The conversations out of usage that wait for the person, which no
+    /// update has to do with.
+    waits: out_of_usage::Waits,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +52,9 @@ pub enum Action {
     Resume(TerminalId),
     ResumeAll,
     Dismiss,
+    DismissUnsure,
+    /// The daemon's answer to starting or dismissing those out of usage.
+    LimitWaitsChanged(out_of_usage::Answer),
 }
 
 /// A conversation to resume once this window has taken it off the offer.
@@ -276,6 +285,7 @@ impl Cagents {
         if !job.phase.is_terminal() || !job.in_flight.iter().any(Outcome::resumable) {
             *state = State {
                 store: state.store.take(),
+                waits: std::mem::take(&mut state.waits),
                 ..State::default()
             };
             return Task::none();
@@ -285,6 +295,7 @@ impl Cagents {
         }
         *state = State {
             store: state.store.take(),
+            waits: std::mem::take(&mut state.waits),
             job: Some(job.clone()),
             ..State::default()
         };
@@ -352,19 +363,42 @@ impl Cagents {
                     channel.map_or_else(Task::none, |channel| self.navigate_to_channel(channel));
                 Task::batch([selected, cosmic::task::message(Message::FocusCard(card))])
             }
-            Action::Resume(id) => self.resume_offered([id]),
+            Action::Resume(id) => {
+                if self.overdue_here().any(|wait| wait.chat == id) {
+                    self.change_limit_waits(vec![id], LimitWaitChange::Start)
+                } else {
+                    self.resume_offered([id])
+                }
+            }
             Action::ResumeAll => {
                 let ids: Vec<_> = self.offered_here().map(|outcome| outcome.work.id).collect();
-                self.resume_offered(ids)
+                let overdue = self.overdue_here().map(|wait| wait.chat).collect();
+                Task::batch([
+                    self.change_limit_waits(overdue, LimitWaitChange::Start),
+                    self.resume_offered(ids),
+                ])
+            }
+            Action::LimitWaitsChanged(answer) => {
+                self.limit_waits_changed(answer);
+                Task::none()
+            }
+            Action::DismissUnsure => {
+                let unsure = self.unsure_here().map(|wait| wait.chat).collect();
+                self.change_limit_waits(unsure, LimitWaitChange::Stop)
             }
             Action::Dismiss => {
                 // Only what this window showed: another window's conversations
                 // stay on offer there.
                 let ids: Vec<_> = self.offered_here().map(|outcome| outcome.work.id).collect();
+                // These stay stopped, as their own notices then say.
+                let overdue = self.overdue_here().map(|wait| wait.chat).collect();
                 for id in &ids {
                     self.update_resume.handle(*id);
                 }
-                self.take_update_offer(ids, Vec::new())
+                Task::batch([
+                    self.change_limit_waits(overdue, LimitWaitChange::Stop),
+                    self.take_update_offer(ids, Vec::new()),
+                ])
             }
         }
     }
@@ -697,6 +731,7 @@ impl Cagents {
     fn update_resume_eligible(&self, outcome: &Outcome) -> bool {
         let id = outcome.work.id;
         !self.update_resume.taking.contains(&id)
+            && !self.update_resume.waits.unsure(id)
             && self.update_resume.history_checks.get(&id) != Some(&false)
             && self.session_card(id).is_some_and(|(card, _)| {
                 outcome.resume_point.as_ref().is_none_or(|point| {
@@ -707,11 +742,16 @@ impl Cagents {
             })
     }
 
-    fn offer_label(&self, outcome: &Outcome) -> String {
-        self.session_card(outcome.work.id)
+    /// The title this window shows the conversation by.
+    fn session_title(&self, id: TerminalId) -> Option<String> {
+        self.session_card(id)
             .and_then(|(card, _)| self.card_state(card))
             .map(|state| self.card_display_title(state).trim().to_owned())
             .filter(|title| !title.is_empty())
+    }
+
+    fn offer_label(&self, outcome: &Outcome) -> String {
+        self.session_title(outcome.work.id)
             .or_else(|| {
                 let label = outcome.label.trim();
                 (!label.is_empty()).then(|| label.to_owned())
@@ -720,92 +760,209 @@ impl Cagents {
     }
 
     pub(super) fn update_resume_banner(&self) -> Element<'_, Message> {
-        let offered: Vec<_> = self.offered_here().collect();
-        if offered.is_empty() {
+        let cards: Vec<_> = [self.resume_card(), self.look_first_card()]
+            .into_iter()
+            .flatten()
+            .map(|rows| {
+                widget::container(widget::column::with_children(rows).spacing(space::XS))
+                    .padding(space::M)
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Container::Dialog(false))
+                    .into()
+            })
+            .collect();
+        if cards.is_empty() {
             return iced::widget::Space::new().height(Length::Shrink).into();
         }
+        widget::column::with_children(cards)
+            .spacing(space::XS)
+            .into()
+    }
+
+    /// The conversations to resume, by what stopped them, which one press
+    /// resumes together.
+    fn resume_card(&self) -> Option<Vec<Element<'_, Message>>> {
+        let offered: Vec<_> = self.offered_here().collect();
+        let overdue: Vec<_> = self.overdue_here().collect();
         let enabled = !self.modal_is_open();
-        let heading = match offered.len() {
-            1 => "The update stopped work in 1 conversation".to_owned(),
-            count => format!("The update stopped work in {count} conversations"),
-        };
-        let mut header = widget::row::with_children(vec![
-            widget::column::with_children(vec![
-                design::heading(heading).into(),
-                design::caption(if offered.len() == 1 {
-                    "Resume asks it to check where it got to and carry on."
-                } else {
-                    "Resume asks each one to check where it got to and carry on."
-                })
-                .into(),
-            ])
-            .spacing(space::XXS)
-            .width(Length::Fill)
-            .into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center);
-        if offered.len() > 1 {
-            header = header.push(
+        let all = offered.len() + overdue.len();
+        if all == 0 {
+            return None;
+        }
+        let mut buttons: Vec<Element<'_, Message>> = Vec::new();
+        if all > 1 {
+            buttons.push(
                 crate::ui_controls::button::primary("Resume all")
                     .name("Resume every conversation listed")
-                    .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::ResumeAll))),
+                    .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::ResumeAll)))
+                    .into(),
             );
         }
-        header = header.push(crate::interaction::tooltip(
-            widget::button::icon(Icon::Close)
-                .id(widget::Id::new("update-resume.dismiss"))
-                .name("Dismiss the offer to resume stopped work")
-                .width(ICON_CONTROL_SIZE)
-                .height(ICON_CONTROL_SIZE)
-                .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::Dismiss))),
-            "Dismiss",
+        buttons.push(dismiss(
+            "update-resume.dismiss",
+            "Dismiss the offer to resume stopped work",
+            enabled.then_some(Action::Dismiss),
         ));
-        let mut rows: Vec<Element<'_, Message>> = vec![header.into()];
-        for outcome in offered.iter().take(LISTED) {
-            let id = outcome.work.id;
-            let label = self.offer_label(outcome);
-            let resume = if offered.len() == 1 {
+        let row = |id, label: String, detail| {
+            let resume = if all == 1 {
                 crate::ui_controls::button::primary("Resume")
             } else {
                 crate::ui_controls::button::secondary("Resume")
             };
-            rows.push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::button::quiet(label.clone())
-                        .name(format!("Show {label}"))
-                        .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::Show(id))))
-                        .into(),
-                    design::caption(summary(&outcome.work))
-                        .width(Length::Fill)
-                        .into(),
-                    resume
-                        .name(format!("Resume {label}"))
-                        .on_press_maybe(
-                            enabled.then_some(Message::UpdateResume(Action::Resume(id))),
-                        )
-                        .into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-            );
+            let resume = resume
+                .name(format!("Resume {label}"))
+                .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::Resume(id))));
+            conversation(id, label, detail, enabled, resume)
+        };
+        let more = |count: usize| {
+            design::caption(format!(
+                "and {} more; Resume all includes them",
+                count - LISTED
+            ))
+        };
+        let mut rows = Vec::new();
+        if !offered.is_empty() {
+            rows.push(header(
+                match offered.len() {
+                    1 => "The update stopped work in 1 conversation".to_owned(),
+                    count => format!("The update stopped work in {count} conversations"),
+                },
+                if offered.len() == 1 {
+                    "Resume asks it to check where it got to and carry on."
+                } else {
+                    "Resume asks each one to check where it got to and carry on."
+                },
+                std::mem::take(&mut buttons),
+            ));
+            for outcome in offered.iter().take(LISTED) {
+                rows.push(row(
+                    outcome.work.id,
+                    self.offer_label(outcome),
+                    summary(&outcome.work),
+                ));
+            }
+            if offered.len() > LISTED {
+                rows.push(more(offered.len()).into());
+            }
         }
-        if offered.len() > LISTED {
-            rows.push(
-                design::caption(format!(
-                    "and {} more; Resume all includes them",
-                    offered.len() - LISTED
-                ))
-                .into(),
-            );
+        if !overdue.is_empty() {
+            rows.push(header(
+                match overdue.len() {
+                    1 => "1 conversation ran out of usage over a day ago".to_owned(),
+                    count => format!("{count} conversations ran out of usage over a day ago"),
+                },
+                "After that long, cagents doesn’t continue by itself. Resume asks for the work to be finished.",
+                buttons,
+            ));
+            let calendar = crate::ui_controls::Calendar::now();
+            for wait in overdue.iter().take(LISTED) {
+                let back = wait
+                    .until_ms
+                    .and_then(crate::ui_controls::timestamp_ms)
+                    .map_or_else(String::new, |back| {
+                        format!("Usage came back {}", calendar.recent(back).in_sentence())
+                    });
+                rows.push(row(wait.chat, self.resting_label(wait.chat), back));
+            }
+            if overdue.len() > LISTED {
+                rows.push(more(overdue.len()).into());
+            }
         }
-        widget::container(widget::column::with_children(rows).spacing(space::XS))
-            .padding(space::M)
-            .width(Length::Fill)
-            .class(cosmic::theme::Container::Dialog(false))
-            .into()
+        Some(rows)
     }
+
+    /// The conversations that may have been asked to go on already. Each is
+    /// started where its last messages show, never from here.
+    fn look_first_card(&self) -> Option<Vec<Element<'_, Message>>> {
+        let unsure: Vec<_> = self.unsure_here().collect();
+        if unsure.is_empty() {
+            return None;
+        }
+        let enabled = !self.modal_is_open();
+        let mut rows = vec![header(
+            match unsure.len() {
+                1 => "Look at 1 conversation before you start it again".to_owned(),
+                count => format!("Look at {count} conversations before you start them again"),
+            },
+            if unsure.len() == 1 {
+                "It ran out of usage, and cagents can’t tell whether it was already asked to continue."
+            } else {
+                "They ran out of usage, and cagents can’t tell whether they were already asked to continue."
+            },
+            vec![dismiss(
+                "update-resume.dismiss-unsure",
+                "Dismiss the conversations to look at",
+                enabled.then_some(Action::DismissUnsure),
+            )],
+        )];
+        for wait in unsure.iter().take(LISTED) {
+            let label = self.resting_label(wait.chat);
+            let show = crate::ui_controls::button::secondary("Show")
+                .name(format!("Show {label} to look at its last messages"))
+                .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::Show(wait.chat))));
+            rows.push(conversation(wait.chat, label, String::new(), enabled, show));
+        }
+        if unsure.len() > LISTED {
+            rows.push(design::caption(format!("and {} more", unsure.len() - LISTED)).into());
+        }
+        Some(rows)
+    }
+}
+
+/// What a group of conversations has in common, and what goes for all of it.
+fn header<'a>(
+    heading: String,
+    explained: &'static str,
+    buttons: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let words = widget::column::with_children(vec![
+        design::heading(heading).into(),
+        design::caption(explained).into(),
+    ])
+    .spacing(space::XXS)
+    .width(Length::Fill);
+    widget::row::with_children(std::iter::once(words.into()).chain(buttons).collect())
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn dismiss<'a>(
+    id: &'static str,
+    name: &'static str,
+    action: Option<Action>,
+) -> Element<'a, Message> {
+    crate::interaction::tooltip(
+        widget::button::icon(Icon::Close)
+            .id(widget::Id::new(id))
+            .name(name)
+            .width(ICON_CONTROL_SIZE)
+            .height(ICON_CONTROL_SIZE)
+            .on_press_maybe(action.map(Message::UpdateResume)),
+        "Dismiss",
+    )
+}
+
+/// A conversation by its title, which shows it, with `detail` and `button`.
+fn conversation<'a>(
+    id: TerminalId,
+    label: String,
+    detail: String,
+    enabled: bool,
+    button: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let name = format!("Show {label}");
+    widget::row::with_children(vec![
+        crate::ui_controls::button::quiet(label)
+            .name(name)
+            .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::Show(id))))
+            .into(),
+        design::caption(detail).width(Length::Fill).into(),
+        button.into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 #[cfg(test)]
