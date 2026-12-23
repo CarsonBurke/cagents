@@ -43,6 +43,8 @@ pub enum ChatSendRefusal {
     QueuedAttachmentLimit,
     ImagesRefused,
     AttachmentsElsewhere,
+    ProjectUnchosen,
+    OpeningOnDevice,
 }
 
 impl ChatSendRefusal {
@@ -84,6 +86,8 @@ impl ChatSendRefusal {
             Self::QueuedAttachmentLimit => "combined queued message exceeds the attachment limit",
             Self::ImagesRefused => "provider refuses the draft's images",
             Self::AttachmentsElsewhere => "attachments cannot be sent to another computer yet",
+            Self::ProjectUnchosen => "no project chosen on this device",
+            Self::OpeningOnDevice => "chat opening on another device",
         }
     }
 }

@@ -200,6 +200,9 @@ To refresh an existing login, choose **Sign in again** in its account menu.
 Local Codex accounts also offer **Sign in again with a code**, which keeps
 the same home and works without an available local browser callback port.
 Finish or close an account's current sign-in terminal before starting another.
+When it finishes, its tab closes and the pane you started it from comes back; if
+you have gone elsewhere meanwhile, the tab stays and says that you're signed in.
+If it doesn't finish, the tab offers to try again.
 Re-login stays watched while its terminal runs, even during a long browser
 handoff; after it finishes, cagents verifies the account before accepting its
 new identity. This explicit re-login intent belongs to the window that started

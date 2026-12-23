@@ -119,11 +119,11 @@ use crate::{
     },
 };
 pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_native};
-pub(super) use native_recovery::AdoptionFailures;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
+pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -3292,6 +3292,11 @@ impl TerminalViewReservation<'_> {
         TerminalViewReservation {
             kind: TerminalViewKind::RetainedConsole { requested },
         }
+    }
+
+    /// Whether this starts the console a retained agent is owed under `id`.
+    pub(super) fn replaces_console(&self, id: TerminalId) -> bool {
+        matches!(&self.kind, TerminalViewKind::RetainedConsole { requested } if requested.id == id)
     }
 
     pub(super) fn authorizes(&self, state: &HostState, terminal_id: TerminalId) -> bool {

@@ -520,10 +520,12 @@ The notice's ignored-file inventory skips the default disposable-directory names
 `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__`,
 `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.gradle`, `.next`,
 `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and `coverage`. A directory
-name matches at any depth, including its nested contents; a regular file with
-the same name is still reported. Other ignored content, including `.env`, is
-reported as user data. `cagents work rm --landed` also reads this list: it leaves
-a worktree that holds any other ignored content, and one with an ignored file in
+name matches at any depth, including its nested contents, but only where Git
+ignores the directory as a whole. With only `.env` in `.gitignore`, `build/.env`
+is reported. A regular file with a listed name is reported too, and so is other
+ignored content, such as `.env`. The notice leaves out `.pyc` files in
+`__pycache__`. `cagents work rm --landed` also reads this list: it leaves a
+worktree that holds any other ignored content, and one with an ignored file in
 a listed directory that Git doesn't ignore as a whole. The list never deletes
 anything by itself.
 
