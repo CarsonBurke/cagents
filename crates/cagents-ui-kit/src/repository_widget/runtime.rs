@@ -4258,6 +4258,17 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Why the open file cannot show a comparison with the path it was
+    /// renamed from. None can sit beside its buffer, but one being saved is
+    /// about to have nothing left to hold it.
+    pub fn renamed_comparison_refusal(&self) -> DiffBasisRefusal {
+        if self.is_saving() {
+            DiffBasisRefusal::Saving
+        } else {
+            DiffBasisRefusal::Renamed
+        }
+    }
+
     pub(super) fn can_select_diff_basis(&self, basis: &DiffBasis) -> bool {
         self.diff_basis_refusal(basis).is_none()
     }

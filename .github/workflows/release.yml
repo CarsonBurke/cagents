@@ -8,8 +8,15 @@ name: Release
 #   scripts/release rehearse VERSION --from-draft
 #   scripts/release publish VERSION --actions
 # Run on main (automatically by fw16's sentinel after a passing test pass, or
-# by hand), it builds and smoke-tests that exact commit for later reuse.
+# by hand), it builds and smoke-tests one commit of main for later reuse: the
+# tip, or the one named by `commit`.
 # See docs/releasing.md#signing-in-github-actions.
+
+# scripts/release-actions reads which commit a run qualified from this name: a
+# run that names none keeps GitHub's own, which is "Release", and counts for the
+# commit it ran at.
+run-name: ${{ inputs.commit && format('Qualify {0}', inputs.commit) || '' }}
+
 on:
   push:
     tags:
@@ -20,17 +27,22 @@ on:
         description: Also build and verify the Apple Silicon package
         type: boolean
         default: false
+      commit:
+        description: The full SHA of the main commit to build, when not the tip
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 # A tag runs once at a time and is never cancelled by another tag. Releases are
 # not serialized with one another: a shared group would cancel a waiting run
-# when a third arrives. Manual or sentinel-dispatched qualification runs on main
-# cancel superseded in-progress main qualifications when main moves on.
+# when a third arrives. Qualification runs on main share one group: a started
+# run finishes, since its bundles stay useful when main moves on, and GitHub
+# replaces one that is only queued with the newest.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+  cancel-in-progress: false
 
 jobs:
   admit:
@@ -89,13 +101,40 @@ jobs:
           COMMIT: ${{ steps.admit.outputs.commit }}
         run: scripts/release-actions prepared-bundle "$COMMIT" macos
 
+  qualify:
+    name: Choose the commit to qualify
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - name: Check out the run's own commit with its history and tags
+        if: inputs.commit != ''
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Refuse a commit no release could use
+        if: inputs.commit != ''
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: scripts/release-actions require-qualifiable "$COMMIT"
+      - name: Name the commit
+        id: commit
+        env:
+          COMMIT: ${{ inputs.commit || github.sha }}
+        run: printf 'commit=%s\n' "$COMMIT" >> "$GITHUB_OUTPUT"
+
   build-linux-shard:
     name: Build Linux shard (${{ matrix.shard }})
-    needs: admit
+    needs: [admit, qualify]
     if: >-
       !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'
       && needs.admit.outputs.prepared_linux == '')
-      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped'))
+      || (needs.qualify.result == 'success'))
     strategy:
       fail-fast: true
       matrix:
@@ -114,6 +153,8 @@ jobs:
       - name: Check out the tagged commit with its history and tags
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          # Empty for a tag, which is checked out as itself.
+          ref: ${{ needs.qualify.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - name: Keep the tag annotated, as it is on origin
@@ -141,7 +182,7 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
-          key: release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
+          key: release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           restore-keys: |
             release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-
             release-linux-sccache-v2-${{ matrix.shard }}-
@@ -228,7 +269,7 @@ jobs:
           TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           DIST: ${{ env.CAGENTS_WORK_ROOT }}/shard-dist
           TIMINGS_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cargo-timings
-          REF: ${{ needs.admit.outputs.commit || github.sha }}
+          REF: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           SHARD: ${{ matrix.shard }}
         run: scripts/build-release-linux --ref "$REF" --output "$DIST" --build-shard "$SHARD" --timings-dir "$TIMINGS_DIR"
       - name: Save the Linux release rootfs cache
@@ -251,7 +292,7 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
-          key: release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
+          key: release-linux-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
       - name: Save the Linux Ghostty VT cache
         if: matrix.shard == 'core' && steps.ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         continue-on-error: true
@@ -295,11 +336,11 @@ jobs:
 
   build:
     name: Qualify the Linux bundle
-    needs: [admit, build-linux-shard]
+    needs: [admit, qualify, build-linux-shard]
     # A rehearsal, run by hand, has no admission and is never signed.
     if: >-
       !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
-      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped'))
+      || (needs.qualify.result == 'success'))
       && (needs.build-linux-shard.result == 'success' || needs.build-linux-shard.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 350
@@ -312,6 +353,8 @@ jobs:
       - name: Check out the tagged commit with its history and tags
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          # Empty for a tag, which is checked out as itself.
+          ref: ${{ needs.qualify.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - name: Keep the tag annotated, as it is on origin
@@ -415,7 +458,7 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
-          key: release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
+          key: release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           restore-keys: |
             release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-
             release-linux-sccache-v1-
@@ -488,7 +531,7 @@ jobs:
           TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           DIST: ${{ env.CAGENTS_WORK_ROOT }}/dist
           TIMINGS_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/cargo-timings', env.CAGENTS_WORK_ROOT) || '' }}
-          REF: ${{ needs.admit.outputs.commit || github.sha }}
+          REF: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           VERSION: ${{ needs.admit.outputs.version }}
           SHARDS_DIR: ${{ needs.build-linux-shard.result == 'success' && format('{0}/linux-shards', runner.temp) || '' }}
         run: |
@@ -535,7 +578,7 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/cache
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/registry/index
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/cargo/git/db
-          key: release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ github.sha }}
+          key: release-linux-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'packaging/release-build') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
       - name: Keep the verified Linux bundle
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -544,7 +587,7 @@ jobs:
           path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-dist', runner.temp) || format('{0}/dist/', env.CAGENTS_WORK_ROOT) }}
           if-no-files-found: error
           compression-level: 0
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Keep Linux Cargo build timings
         if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && env.CAGENTS_WORK_ROOT != ''
         continue-on-error: true
@@ -558,11 +601,11 @@ jobs:
 
   build-macos-shard:
     name: Build Apple Silicon shard (${{ matrix.shard }})
-    needs: admit
+    needs: [admit, qualify]
     if: >-
       !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'
       && needs.admit.outputs.prepared_macos == '')
-      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+      || (needs.qualify.result == 'success' && inputs.verify_macos))
     strategy:
       fail-fast: true
       matrix:
@@ -579,7 +622,7 @@ jobs:
       - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || github.sha }}
+          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Restore the Apple Silicon shard compilation cache
         id: macos-sccache
@@ -591,7 +634,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           restore-keys: |
             release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             release-macos-sccache-v2-${{ matrix.shard }}-
@@ -624,7 +667,7 @@ jobs:
         shell: bash
         env:
           ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
-          COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
+          COMMIT: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           SHARD: ${{ matrix.shard }}
           GHOSTTY_VT_CACHE_DIR: ${{ matrix.shard == 'core' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
           CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ matrix.shard == 'core' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
@@ -645,7 +688,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
       - name: Save the Apple Silicon Ghostty VT cache
         if: matrix.shard == 'core' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         continue-on-error: true
@@ -682,10 +725,10 @@ jobs:
 
   build-macos:
     name: Qualify the Apple Silicon bundle
-    needs: [admit, build-macos-shard]
+    needs: [admit, qualify, build-macos-shard]
     if: >-
       !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
-      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+      || (needs.qualify.result == 'success' && inputs.verify_macos))
       && (needs.build-macos-shard.result == 'success' || needs.build-macos-shard.result == 'skipped'))
     runs-on: macos-15
     timeout-minutes: 350
@@ -698,7 +741,7 @@ jobs:
       - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || github.sha }}
+          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Find the tagged commit's prepared Apple Silicon bundle
         id: prepared
@@ -749,7 +792,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           restore-keys: |
             release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             release-macos-sccache-v1-
@@ -785,7 +828,7 @@ jobs:
         shell: bash
         env:
           ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
-          COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
+          COMMIT: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           PREBUILT_DIR: ${{ needs.build-macos-shard.result == 'success' && format('{0}/macos-prebuilt', runner.temp) || '' }}
           GHOSTTY_VT_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
           CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
@@ -813,7 +856,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
       - name: Save the Apple Silicon Ghostty VT cache
         if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         continue-on-error: true
@@ -837,7 +880,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Keep Apple Silicon Cargo build timings
         if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
         continue-on-error: true
@@ -851,13 +894,13 @@ jobs:
 
   build-macos-fallback:
     name: Qualify the Apple Silicon bundle (fallback)
-    needs: [admit, build-macos-shard, build-macos]
+    needs: [admit, qualify, build-macos-shard, build-macos]
     # Run on macos-14 (Apple Silicon) only when macos-15 runner acquisition was
     # cancelled by capacity constraints, never when the workflow itself was
     # cancelled or when a build/verification step failed (#8118).
     if: >-
       !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
-      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+      || (needs.qualify.result == 'success' && inputs.verify_macos))
       && (needs.build-macos-shard.result == 'cancelled' || needs.build-macos.result == 'cancelled'))
     runs-on: macos-14
     timeout-minutes: 350
@@ -870,7 +913,7 @@ jobs:
       - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit || github.sha }}
+          ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           persist-credentials: false
       - name: Find the tagged commit's prepared Apple Silicon bundle
         id: prepared
@@ -921,7 +964,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           restore-keys: |
             release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             release-macos-sccache-v1-
@@ -957,7 +1000,7 @@ jobs:
         shell: bash
         env:
           ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
-          COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
+          COMMIT: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
           PREBUILT_DIR: ${{ needs.build-macos-shard.result == 'success' && format('{0}/macos-prebuilt', runner.temp) || '' }}
           GHOSTTY_VT_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
           CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ needs.build-macos-shard.result != 'success' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
@@ -985,7 +1028,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             ~/.cargo/git/db
-          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}
       - name: Save the Apple Silicon Ghostty VT cache
         if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         continue-on-error: true
@@ -1009,7 +1052,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 3 || 1 }}
       - name: Keep Apple Silicon Cargo build timings
         if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
         continue-on-error: true

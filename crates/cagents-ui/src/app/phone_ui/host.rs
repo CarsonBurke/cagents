@@ -13,7 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cagents::mobile::pairing::{self, AuthorizedKeys, Phone};
+use cagents::{
+    control::ControlClient,
+    mobile::{
+        pairing::{self, AuthorizedKeys, Phone},
+        phones::{self, Paired},
+    },
+};
 use serde::Deserialize;
 
 #[cfg(target_os = "macos")]
@@ -98,7 +104,10 @@ impl Network {
 /// What the status bar and the popover show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
-    pub phones: Result<Vec<Phone>, String>,
+    pub phones: Result<Vec<Paired>, String>,
+    /// Why the daemon can't say which of `phones` are allowed, if it can't:
+    /// none of them then says it is.
+    pub unknown: Option<String>,
     /// Why pairing can't change `authorized_keys`, if it can't.
     pub unwritable: Option<String>,
     pub connections: Vec<Connection>,
@@ -118,6 +127,13 @@ pub(crate) fn probe(network: bool) -> Status {
         ),
         Err(error) => (Err(error.to_string()), Some(error.to_string())),
     };
+    let (phones, unknown) = match phones {
+        Ok(phones) => {
+            let (phones, unknown) = allowed(phones);
+            (Ok(phones), unknown)
+        }
+        Err(error) => (Err(error), None),
+    };
     let network = network.then(|| match &fixture {
         Some(fixture) => fixture.network(),
         None => read_network(),
@@ -128,6 +144,7 @@ pub(crate) fn probe(network: bool) -> Status {
         .unwrap_or_else(|| read_connections(network.as_ref()));
     Status {
         phones,
+        unknown,
         unwritable,
         connections,
         network,
@@ -140,10 +157,33 @@ pub(super) fn fixture_connection_count() -> Option<usize> {
         .map(|connections| connections.len())
 }
 
+/// This computer's daemon, whichever device the window shows.
+pub(super) fn daemon() -> Result<ControlClient, String> {
+    let socket =
+        cagents::terminal::ipc::local_daemon_socket_path().map_err(|error| error.to_string())?;
+    ControlClient::connect(&socket).map_err(|error| error.to_string())
+}
+
+/// What each phone may do, or why that isn't known.
+fn allowed(phones: Vec<Phone>) -> (Vec<Paired>, Option<String>) {
+    if phones.is_empty() {
+        return (Vec::new(), None);
+    }
+    match daemon().and_then(|mut daemon| phones::paired(&mut daemon, phones.clone())) {
+        Ok(paired) => (paired, None),
+        Err(error) => {
+            let unknown = phones.into_iter().map(|phone| Paired {
+                phone,
+                allowed: None,
+            });
+            (unknown.collect(), Some(error))
+        }
+    }
+}
+
 fn read_connections(network: Option<&Network>) -> Vec<Connection> {
-    let endpoints = cagents::terminal::ipc::local_daemon_socket_path()
+    let endpoints = daemon()
         .ok()
-        .and_then(|socket| cagents::control::ControlClient::connect(&socket).ok())
         .and_then(|mut client| client.mobile_bridges(true).ok())
         .map_or_else(Vec::new, |(_, endpoints)| endpoints);
     let mut connections: Vec<_> = endpoints

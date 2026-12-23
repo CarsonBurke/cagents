@@ -1135,7 +1135,7 @@ fn loading_focus_preserves_anonymous_and_sidebar_controls() {
 
 #[test]
 fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
-    use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
+    use cosmic::iced::advanced::widget::operation::{self, Focusable, Outcome};
     use cosmic::iced::futures::{StreamExt, executor::block_on};
 
     struct Focus(bool);
@@ -1151,7 +1151,22 @@ fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
         }
     }
 
+    struct Scrolled;
+    impl operation::Scrollable for Scrolled {
+        fn snap_to(&mut self, _: operation::scrollable::RelativeOffset<Option<f32>>) {}
+        fn scroll_to(&mut self, _: operation::scrollable::AbsoluteOffset<Option<f32>>) {}
+        fn scroll_by(
+            &mut self,
+            _: operation::scrollable::AbsoluteOffset,
+            _: Rectangle,
+            _: Rectangle,
+        ) {
+        }
+    }
+
     let workspace = widget::Id::new("workspace.strip");
+    let tabs = widget::Id::new("workspace.tabs");
+    let tab_id = widget::Id::new("left-pane.tab");
     let sidebar_id = widget::Id::new("sidebar.search");
     let other_id = widget::Id::new("left-pane.composer");
     let target = widget::Id::new("right-pane.composer");
@@ -1160,16 +1175,23 @@ fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
         (None, true, true, true),
         (Some(&sidebar_id), true, false, false),
         (Some(&other_id), true, true, false),
+        (Some(&tab_id), true, true, false),
         (None, false, false, false),
     ] {
         for activation in [false, true] {
             let mut sidebar = Focus(held == Some(&sidebar_id));
+            let mut tab = Focus(held == Some(&tab_id));
             let mut other = Focus(held == Some(&other_id));
             let mut editor = Focus(false);
             let task = if activation {
                 focus_if_unheld::<bool>(target.clone())
             } else {
-                focus_unless_held_outside(workspace.clone(), target.clone(), Some(true), None)
+                focus_unless_held_outside(
+                    [workspace.clone(), tabs.clone()],
+                    target.clone(),
+                    Some(true),
+                    None,
+                )
             };
             let mut reported = false;
             let mut stream = cosmic::iced::runtime::task::into_stream(task)
@@ -1188,6 +1210,16 @@ fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
                     operation.container(Some(&widget::Id::new("sidebar")), bounds);
                     operation.traverse(&mut |operation| {
                         operation.focusable(Some(&sidebar_id), bounds, &mut sidebar);
+                    });
+                    operation.scrollable(
+                        Some(&tabs),
+                        bounds,
+                        bounds,
+                        cosmic::iced::Vector::ZERO,
+                        &mut Scrolled,
+                    );
+                    operation.traverse(&mut |operation| {
+                        operation.focusable(Some(&tab_id), bounds, &mut tab);
                     });
                     operation.container(Some(&workspace), bounds);
                     operation.traverse(&mut |operation| {

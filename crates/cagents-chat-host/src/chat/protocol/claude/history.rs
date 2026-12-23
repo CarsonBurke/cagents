@@ -297,9 +297,12 @@ impl History {
             let Some(uuid) = value["uuid"].as_str() else {
                 continue;
             };
-            if main && opens_turn(&value) {
+            let mut asks = (main && opens_turn(&value)).then(|| {
                 turn_starts.insert(uuid.to_owned(), record_offset);
-            }
+                user_prompt
+                    && !delivered_by_cagents(&value["message"]["content"])
+                    && crate::chat::schedule::Fired::of_id(uuid).is_none()
+            });
             let mut tool_result_carrier = false;
             let mut turn_boundary = top_level && user_prompt;
             if top_level && value["type"] == "user" {
@@ -311,6 +314,7 @@ impl History {
                 if stop_record(&value["message"]) {
                     provider_stops.insert(record_offset, uuid.to_owned());
                     turn_boundary = true;
+                    asks = Some(false);
                 } else if !stops.is_empty()
                     && results
                         .is_some_and(|blocks| blocks.iter().all(|block| block["is_error"] == true))
@@ -339,7 +343,7 @@ impl History {
             }
             // A manual compaction's output repeats the summary shown above it.
             let queued_peer = top_level && has_queued_peer_delivery(&value);
-            let queued_reader = top_level && has_queued_reader_message(&value);
+            let queued_reader = top_level && crate::agent::claude::queued_prompt(&value).is_some();
             let queued_notice = top_level
                 && value["type"] == "attachment"
                 && (recorded_notice || queued_peer || queued_reader);
@@ -511,10 +515,12 @@ impl History {
                     visible,
                     message,
                     assistant: value["type"] == "assistant",
-                    queued_reader,
+                    queued_reader: queued_reader
+                        && !delivered_by_cagents(&value["attachment"]["prompt"]),
                     task_notice,
                     top_level,
                     turn_boundary,
+                    asks,
                     tool_result_carrier,
                     range,
                     order,
@@ -851,7 +857,7 @@ impl History {
             .filter_map(Link::offset)
             .filter(|offset| user_prompts.contains(offset))
             .max();
-        let steers = index_steers(&nodes, &chain);
+        let steers = index_steers(&nodes, &seen, &chain);
         // Some turns start on a record that is never shown, as a scheduled
         // one's prompt, so the branch is searched rather than its chain.
         let latest_turn = turn_starts

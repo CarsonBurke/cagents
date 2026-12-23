@@ -16,7 +16,8 @@ What it does:
 - **Channels.** A channel's sessions as tabs, in the computer's order, as
   the desktop shows them, opening on the one that needs you. A chat tab is
   its conversation; a terminal agent's tab shows its screen as it changes,
-  read-only.
+  read-only. **Earlier output**, at the top of that screen, reads up through
+  what it printed before, and **Latest** goes back.
 - **Attention.** What waits for your answer, then runs that failed, then
   those that finished. A request whose line says all of it is answered on its
   card, such as Allow once or Deny for a short command. The rest open over
@@ -42,7 +43,9 @@ What it does:
 - **Notifications.** On a computer that can wake the phone, Settings,
   Notifications tells you when an agent waits for your answer or a run
   fails, while the app is closed. Tapping one opens its channel on that
-  agent's tab.
+  agent's tab. Its buttons answer without opening the app: directly when all
+  the agent asks fits there, or else with Review, which shows the whole
+  request over what you are doing.
 - **Reconnection.** The app stops watching in the background and keeps an
   existing connection for up to 30 seconds if Android allows it. When you
   return, the app checks the connection or reconnects, then resumes watching
@@ -133,10 +136,18 @@ by hand instead**:
 
    The command must be the absolute path of the installed `cagents`. With
    `command=` and `restrict`, the key can run the bridge and nothing else.
-   `--start-work` also lets the phone start agents in your projects, in new
-   channels and worktrees; leave it out for a phone that only reads, answers
-   and sends messages.
-3. Tap **Connect**. On first connection the app shows the computer's host key
+3. Allow the phone on the computer: press **Allow…** beside it in the phone
+   menu in the status bar, or run these in a terminal of your own. The first
+   lists the phone with its key's fingerprint, for the second:
+
+   ```sh
+   cagents mobile phones
+   cagents mobile allow SHA256:...
+   ```
+
+   It can then read your conversations, answer approvals, send messages and
+   start agents in your projects. With `--follow-only`, it can't start any.
+4. Tap **Connect**. On first connection the app shows the computer's host key
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.
    Compare the two before trusting it. A later change of key is refused until
@@ -243,6 +254,20 @@ waits for one, asks to pair again when the computer doesn't know this phone
 or its key, and says the next connection tries again when the computer
 couldn't take it.
 
+A notification offers a request's answers when the computer marks it as
+answerable in one tap, as Attention does. One that pops up has a single line
+for the request, so its buttons are the answers only where that line and the
+buttons fit all of both (`AnswerRoom`). Otherwise its one button is Review,
+which shows where the agent works and the request in full, with every answer.
+Android asks to unlock a locked phone first. With the app lock on, either asks
+for your fingerprint, face or screen lock whenever opening the app would, over
+what you are doing; dismissing that answers nothing. `AnswerWorker` then gives
+the answer over the app's connection if it is live, or else one made for it.
+Meanwhile the notification says it is being sent, and the first answer tapped
+is the one that counts (`OnTheirWay`). It goes once the computer has taken the
+answer; if it hasn't, or can't be asked, the notification alerts and says why.
+An answer not sent within two minutes, as without a signal, isn't given.
+
 Each notification names the agent and what it asks. With the app lock on, a
 phone locked with a PIN, pattern or password shows only "An agent needs you"
 on its lock screen, whatever Android's lock-screen setting says, and the full
@@ -269,8 +294,10 @@ adb shell dumpsys notification --noredact | grep -A3 dev.cagents.mobile
 
 The unit tests cover what is posted and taken down (`AgentAlertsTest`), how
 wakes are counted and spaced and the check against a fake bridge
-(`WakeCheckTest`), and when the phone subscribes and tells the computer
-(`PushPlanTest`).
+(`WakeCheckTest`), what a notification offers and how an answer from it is
+given (`NotifiedAnswerTest`), when its buttons are the answers
+(`AnswerRoomTest`), that the first of two answers counts (`OnTheirWayTest`),
+and when the phone subscribes and tells the computer (`PushPlanTest`).
 
 ### Test pairing end to end
 

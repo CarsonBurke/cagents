@@ -1,5 +1,42 @@
 use super::*;
 
+/// What a new subscriber of a chat is sent besides the reply that attached it.
+pub(super) fn chat_attachment_extras(
+    host: &SharedHost,
+    response: &ServerResponse,
+) -> Vec<ServerMessage> {
+    let ServerResponse::ChatAttached { session, .. } = response else {
+        return Vec::new();
+    };
+    // The courier tells a new subscriber the conversation's usage limit.
+    super::super::agent_execution::mailbox::wake(host);
+    // A subscriber hears of addresses only as they are learned, so it is told
+    // those known already. They only accumulate, so this and a concurrent
+    // change may arrive in either order.
+    super::super::chat::agent_addresses(host, session.id)
+        .into_iter()
+        .chain(super::super::chat::active_model(host, session.id))
+        .collect()
+}
+
+/// A conversation changing accounts is between two processes for some seconds,
+/// in part outside the control gate, so an update would find it neither
+/// running nor stopped. Nothing is prepared yet: busy asks the update to try
+/// again, as it does for any busy source.
+fn ensure_no_account_move(host: &SharedHost) -> Result<(), ProtocolError> {
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .account_moves
+        .is_empty()
+    {
+        Ok(())
+    } else {
+        tracing::info!("update preparation waits for a conversation changing accounts");
+        Err(ProtocolError::daemon_busy())
+    }
+}
+
 pub(super) fn process_admitted_request(
     host: &SharedHost,
     client_id: ClientId,
@@ -697,6 +734,7 @@ pub(super) fn process_admitted_request(
             capability,
             relaunch_agents,
         } => {
+            ensure_no_account_move(host)?;
             let (terminals, chats) =
                 super::super::state::prepare_upgrade(host, capability, relaunch_agents)?;
             Ok((
@@ -713,6 +751,7 @@ pub(super) fn process_admitted_request(
             impact,
             relaunch_agents,
         } => {
+            ensure_no_account_move(host)?;
             let (current, unsettled) =
                 super::super::state::update::inspect_fenced(host, impact.policy, true)?;
             // A provider still taking in work it accepted, as the last output
@@ -877,16 +916,7 @@ pub(super) fn process_admitted_request(
         | ClientRequest::ChatRelease { .. }) => {
             let response =
                 super::super::chat::process_admitted(host, client_id, request, &mut shared)?;
-            let mut extras = Vec::new();
-            if let ServerResponse::ChatAttached { session, .. } = &response {
-                // The courier tells a new subscriber the conversation's usage limit.
-                super::super::agent_execution::mailbox::wake(host);
-                // A subscriber hears of addresses only as they are learned,
-                // so it is told those known already. They only accumulate, so
-                // this and a concurrent change may arrive in either order.
-                extras.extend(super::super::chat::agent_addresses(host, session.id));
-                extras.extend(super::super::chat::active_model(host, session.id));
-            }
+            let extras = chat_attachment_extras(host, &response);
             Ok((response, extras, false))
         }
         ClientRequest::Connect { .. } => Err(ProtocolError::new(

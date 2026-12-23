@@ -121,6 +121,7 @@ impl Worker {
         }
         if config.adoption.is_none() {
             apply_commit_credit(&mut command, &execution, crate::agent::coauthor::enabled);
+            apply_subagent_cache(&mut command, &execution);
         }
         for name in [
             reports::REPORTER_ENV,
@@ -3408,14 +3409,20 @@ impl Worker {
                 // A group that moved mid-walk invalidates what the walk saw.
                 .filter(|_| self.foreground_group() == foreground)
         };
+        let (observation, source) = observation.unwrap_or_default();
         let ForegroundObservation {
             hint,
             agent,
             reported_session,
-        } = observation.unwrap_or_default();
+        } = observation;
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
+        self.published
+            .last_agent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .look(hint.as_deref().zip(source));
         // An exiting root stops being recognizable before its exit is
         // reported. Finding no agent then is the end of the conversation last
         // observed, not the agent leaving it for another, so it stays the one

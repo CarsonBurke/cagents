@@ -1445,6 +1445,13 @@ impl Cagents {
         {
             return task;
         }
+        if let Some((open, session)) = self.relaunch_already_open(card) {
+            let (revealed, task) = self.reveal_conversation_card(open, &session);
+            if !revealed {
+                self.report_conversation_scope_refusal();
+            }
+            return task;
+        }
         if self
             .card_state(card)
             .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)))
@@ -1617,6 +1624,7 @@ impl Cagents {
                     BrowserStart {
                         session: &session,
                         draft: draft.as_ref(),
+                        window: None,
                     },
                     profile,
                     self.browser_driven(card),

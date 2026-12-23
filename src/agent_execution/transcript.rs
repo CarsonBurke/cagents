@@ -890,6 +890,7 @@ mod tests {
                 path: path.into(),
                 reference: None,
                 description: description.into(),
+                steered: false,
             };
             let (tool, _) = tool(&content).unwrap();
             assert_eq!(tool.name, "Image");

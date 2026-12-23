@@ -1393,7 +1393,8 @@ impl Cagents {
                 let stop = if action.is_edit()
                     && let Some(id) = self.dictation_listening(target)
                 {
-                    self.dictation_stop(target, id, None)
+                    self.dictation_stop(target, id, None);
+                    dictation::focus_composer(target)
                 } else {
                     Task::none()
                 };
@@ -2062,10 +2063,7 @@ impl Cagents {
             }
             Action::Dictate(target) => return self.dictation_toggle(target, None),
             Action::DictationStop(target) => {
-                return match self.dictation_listening(target) {
-                    Some(id) => self.dictation_stop(target, id, None),
-                    None => Task::none(),
-                };
+                return self.dictation_stop_pressed(target);
             }
             Action::DictationDiscard(target) => return self.dictation_discard(target),
             Action::DictationDownload(target) => return self.dictation_download(target),
@@ -2127,7 +2125,16 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                return self.chat_send(target, Command::SendQueuedNow, false);
+                let Some(sent) = self.enqueue_chat_command(
+                    target,
+                    Command::SendQueuedNow,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Follow,
+                ) else {
+                    return Task::none();
+                };
+                return Task::batch([sent, self.follow_sent_message(target)]);
             }
             Action::CancelAutomaticSend(card) => {
                 let cancelled = self.cancel_automatic_send(card);
@@ -3535,18 +3542,6 @@ impl Cagents {
                     runtime.dismiss_composer_note();
                 }
             }
-            Action::ToggleRoutingNotice(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(notice) = &mut runtime.account_route_notice
-                {
-                    notice.expanded = !notice.expanded;
-                }
-            }
-            Action::DismissRoutingNotice(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.account_route_notice = None;
-                }
-            }
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
             }
@@ -4378,11 +4373,14 @@ impl Cagents {
                 if open {
                     // The field takes focus with the popup, so opening the
                     // picker and naming a model are one gesture.
-                    return widget::text_input::focus(card_control_id(
-                        target.card,
-                        "chat-model-search",
-                    ))
-                    .map(cosmic::Action::App);
+                    return Task::batch([
+                        widget::text_input::focus(card_control_id(
+                            target.card,
+                            "chat-model-search",
+                        ))
+                        .map(cosmic::Action::App),
+                        self.load_draft_models(target, true),
+                    ]);
                 }
             }
             Action::ModelQuery(target, query) => {

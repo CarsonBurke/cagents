@@ -537,10 +537,12 @@ pub(super) fn created_worktree_notice(
     warnings: &[crate::process::ProcessFailure],
 ) -> TransientNotice {
     let created = format!("Created worktree {}", path.display());
-    let mut lines = warnings.iter().map(|warning| match warning.stderr_line() {
-        Some(line) => format!("{}: {line}", warning.message),
-        None => warning.message.clone(),
-    });
+    let mut lines = warnings
+        .iter()
+        .map(|warning| match warning.stderr_reason() {
+            Some(line) => format!("{}: {line}", warning.message),
+            None => warning.message.clone(),
+        });
     let Some(first) = lines.next() else {
         return TransientNotice::success(created);
     };

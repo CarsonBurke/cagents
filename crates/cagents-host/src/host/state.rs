@@ -223,6 +223,8 @@ struct SharedLifecycleInner {
     /// `u16::MAX` means `None`; `0..=255` means `Some(failed_attempts as u8)`.
     ordinary_exit_cleanup_failure: AtomicU16,
     startup_custody_count: AtomicU64,
+    /// Originals held one by one; see [`StartupCustody::hold`].
+    held_originals: AtomicU64,
     #[cfg(target_os = "macos")]
     /// `u64::MAX` means `None`; otherwise `Some(promotions.len() as u64)`.
     parked_update_promotions: AtomicU64,
@@ -235,6 +237,7 @@ impl Default for SharedLifecycle {
             flags: AtomicU16::new(0),
             ordinary_exit_cleanup_failure: AtomicU16::new(u16::MAX),
             startup_custody_count: AtomicU64::new(0),
+            held_originals: AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             parked_update_promotions: AtomicU64::new(u64::MAX),
             startup_recovery: Mutex::new(None),
@@ -412,8 +415,17 @@ impl SharedLifecycle {
         self.set_flag(LifecycleSnapshot::HAS_PARKED_UPDATE, promotions.is_some());
     }
 
-    fn set_startup_custody_count(&self, count: u64) {
-        self.0.startup_custody_count.store(count, Ordering::Release);
+    fn set_startup_custody_count(&self, awaiting: u64, held: u64) {
+        // Raised before the wait it replaces ends, so no reader sees neither.
+        self.0.held_originals.store(held, Ordering::Release);
+        self.0
+            .startup_custody_count
+            .store(awaiting, Ordering::Release);
+    }
+
+    /// Whether single originals are held while the daemon is otherwise ready.
+    pub(in crate::host) fn holds_originals(&self) -> bool {
+        self.0.held_originals.load(Ordering::Acquire) != 0
     }
 
     fn set_startup_recovery(&self, message: String) {
@@ -487,6 +499,10 @@ impl SharedLifecycle {
 /// on every mutation so status and admission checks never lock `HostState`.
 pub(super) struct StartupCustody {
     ids: BTreeSet<TerminalId>,
+    /// Why each original whose restore failed by itself is held. Startup
+    /// waits for none of them, and each is held until it is closed or its
+    /// publication succeeds on a retry.
+    held: BTreeMap<TerminalId, String>,
     lifecycle: SharedLifecycle,
 }
 
@@ -494,6 +510,7 @@ impl StartupCustody {
     fn new(lifecycle: SharedLifecycle) -> Self {
         Self {
             ids: BTreeSet::new(),
+            held: BTreeMap::new(),
             lifecycle,
         }
     }
@@ -501,19 +518,44 @@ impl StartupCustody {
     pub(super) fn insert(&mut self, id: TerminalId) -> bool {
         let inserted = self.ids.insert(id);
         if inserted {
-            self.lifecycle
-                .set_startup_custody_count(self.ids.len() as u64);
+            self.publish_counts();
         }
         inserted
     }
 
     pub(super) fn remove(&mut self, id: &TerminalId) -> bool {
-        let removed = self.ids.remove(id);
+        let removed = self.ids.remove(id) | self.held.remove(id).is_some();
         if removed {
-            self.lifecycle
-                .set_startup_custody_count(self.ids.len() as u64);
+            self.publish_counts();
         }
         removed
+    }
+
+    /// Holds `id` alone, keeping the first reason it was held for.
+    fn hold(&mut self, id: TerminalId, reason: String) {
+        self.held.entry(id).or_insert(reason);
+        self.publish_counts();
+    }
+
+    fn publish_counts(&self) {
+        self.lifecycle
+            .set_startup_custody_count(self.awaiting() as u64, self.held.len() as u64);
+    }
+
+    /// Ends the hold on `id` as its record leaves. One whose outcome is still
+    /// unknown stays held until its worker is proved closed.
+    fn retire(&mut self, id: &TerminalId) {
+        if !self.ids.contains(id) && self.held.remove(id).is_some() {
+            self.publish_counts();
+        }
+    }
+
+    /// Originals whose outcome startup itself still waits for.
+    fn awaiting(&self) -> usize {
+        self.ids
+            .iter()
+            .filter(|id| !self.held.contains_key(id))
+            .count()
     }
 
     pub(super) fn contains(&self, id: &TerminalId) -> bool {
@@ -891,6 +933,7 @@ pub(crate) struct HostLock {
     codex_listeners: super::chat::SharedCodexListenerRoots,
     upgrade_evidence: SharedUpgradeEvidence,
     peers: super::device_trust::SharedPeers,
+    phone_access: super::phone_access::SharedPhoneAccess,
     client_standing: SharedClientStanding,
     exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
     chat_inventory_transfers: super::chat::inventory::SharedTransfers,
@@ -931,6 +974,7 @@ impl HostLock {
         let codex_listeners = state.codex_listeners.clone();
         let upgrade_evidence = state.upgrade_evidence.clone();
         let peers = state.peers.clone();
+        let phone_access = state.phone_access.clone();
         let client_standing = state.client_standing.clone();
         let exited_queue_transfers = state.exited_queue_transfers.clone();
         let chat_inventory_transfers = state.chat_inventory_transfers.clone();
@@ -969,6 +1013,7 @@ impl HostLock {
             codex_listeners,
             upgrade_evidence,
             peers,
+            phone_access,
             client_standing,
             exited_queue_transfers,
             chat_inventory_transfers,
@@ -1161,6 +1206,10 @@ impl HostLock {
 
     pub(in crate::host) fn peers(&self) -> &super::device_trust::SharedPeers {
         &self.peers
+    }
+
+    pub(in crate::host) fn phone_access(&self) -> &super::phone_access::SharedPhoneAccess {
+        &self.phone_access
     }
 
     pub(in crate::host) fn client_standing(&self) -> &SharedClientStanding {
@@ -1722,6 +1771,7 @@ pub(crate) struct HostState {
     pub(super) client_standing: SharedClientStanding,
     /// What linked computers' sessions hold on their connections.
     pub(super) peers: super::device_trust::SharedPeers,
+    phone_access: super::phone_access::SharedPhoneAccess,
     /// Lock-independent background service handles shared with [`HostLock`].
     pub(super) services: services::ServiceHandles,
     /// Recent parsed Codex transcripts shared by the daemon's request workers.
@@ -1791,6 +1841,10 @@ pub(crate) struct HostState {
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
+    /// The session taking over each conversation that is changing accounts.
+    /// The original stays in `chat_spawning` until the successor has taken
+    /// its place, though the move leaves the control gate in between.
+    pub(super) account_moves: BTreeMap<TerminalId, TerminalId>,
     /// Terminal handoffs may resolve a different transcript than the request named.
     pub(super) transcript_handoffs: usize,
     /// Resident releases fence an allocation without advertising a new owner.
@@ -1967,6 +2021,7 @@ impl HostState {
             return false;
         }
         self.chat_spawning.remove(&source.id);
+        self.account_moves.remove(&source.id);
         if let Some(retirement) = self.retiring_providers.remove(&source.id) {
             retirement.finish();
             if let Some(courier) = self.services.mailbox() {
@@ -2049,6 +2104,7 @@ impl HostState {
             workspace_deferred_interaction: BTreeMap::new(),
             client_standing: SharedClientStanding::new(Arc::clone(&leaf_watch)),
             peers: Default::default(),
+            phone_access: Default::default(),
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
@@ -2085,6 +2141,7 @@ impl HostState {
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
+            account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),
@@ -2189,6 +2246,7 @@ impl HostState {
         self.forget_reopening_model(client_id);
         self.client_standing.disconnect(client_id);
         self.peers.disconnect(client_id);
+        self.phone_access.disconnect(client_id);
     }
 
     /// Installs the durable shared sidebar model.
@@ -2743,6 +2801,7 @@ impl HostState {
         self.forget_reopening_model(client_id);
         self.client_standing.disconnect(client_id);
         self.peers.disconnect(client_id);
+        self.phone_access.disconnect(client_id);
         handles
     }
 
@@ -3060,7 +3119,12 @@ impl HostState {
     }
 
     pub(super) fn retire_terminal(&mut self, terminal_id: TerminalId) -> Option<TerminalRecord> {
+        // Every route here proved this worker closed or saw it complete, also
+        // when it closed with its chat, so nothing is left to await or hold.
+        let handle = self.terminals.get(&terminal_id)?.handle.clone();
+        self.startup_closed(terminal_id, &handle);
         let record = self.remove_terminal_record(terminal_id)?;
+        self.startup_custody.retire(&terminal_id);
         self.execution.remove_console_run_read(terminal_id);
         // A long-lived resident can outlast the bounded publication history.
         // Retain this actual departing worker before absence becomes visible.
@@ -3195,6 +3259,9 @@ impl HostState {
                 "This conversation is starting or closing elsewhere in Cagents; open it in a terminal once that finishes",
                 true,
             ));
+        }
+        if let Some(spawned) = spawned.filter(|_| !adopting) {
+            super::recovery_admission::admit_launch(self, &spawned.launch)?;
         }
         if self.terminals.len() + self.spawning.len() >= MAX_TERMINALS {
             return Err(ProtocolError::new(
@@ -4079,7 +4146,7 @@ impl HostState {
             return Some(held.detail());
         }
         self.startup_recovery.as_deref().or_else(|| {
-            (!self.startup_custody.is_empty())
+            (self.startup_custody.awaiting() != 0)
                 .then_some("Original terminal ownership is awaiting its startup outcome")
         })
     }
@@ -4103,6 +4170,42 @@ impl HostState {
 
     pub(super) fn startup_custody_contains(&self, id: TerminalId) -> bool {
         self.startup_custody.contains(&id)
+    }
+
+    /// Why `id` is held by itself, when only its own restore failed.
+    pub(super) fn original_hold(&self, id: TerminalId) -> Option<&str> {
+        let reason = self.startup_custody.held.get(&id)?;
+        self.needs_close(id).then_some(reason.as_str())
+    }
+
+    /// Whether a held original still owes its Close: one that exited with its
+    /// outcome known does not.
+    fn needs_close(&self, id: TerminalId) -> bool {
+        self.startup_custody.contains(&id)
+            || self
+                .terminals
+                .get(&id)
+                .is_some_and(|record| !record.handle.is_completed())
+    }
+
+    /// The originals held by themselves that still need their Close.
+    pub(super) fn held_originals(&self) -> impl Iterator<Item = (TerminalId, &str)> {
+        self.startup_custody
+            .held
+            .iter()
+            .filter(|(id, _)| self.needs_close(**id))
+            .map(|(id, reason)| (*id, reason.as_str()))
+    }
+
+    /// Holds one original whose own restore failed, and nothing else: what
+    /// became of it is unknown, but every other restore is unaffected.
+    pub(super) fn hold_original(&mut self, id: TerminalId, reason: String) {
+        self.startup_custody.hold(id, reason);
+        if self.startup_state() == StartupState::Ready {
+            self.recheck_history_readers();
+        }
+        crate::daemon::wake();
+        self.keep_running_for_recovery();
     }
 
     /// The update checkpoint this daemon's restore accepted, which names every
@@ -4164,6 +4267,10 @@ impl HostState {
                 crate::daemon::wake();
             }
         }
+        self.keep_running_for_recovery();
+    }
+
+    fn keep_running_for_recovery(&mut self) {
         // A late startup result cannot revoke already-owned ordinary exit.
         if !self.ordinary_exit_admitted() {
             if self.shutting_down()
@@ -4203,6 +4310,14 @@ impl HostState {
     /// the hold is independent of it and stops as on any shutdown.
     pub(super) fn recovery_owns_work(&self) -> bool {
         let held = |id: &TerminalId| !self.recovery_independence.contains(*id);
+        let live = |id: &TerminalId| {
+            self.terminals
+                .get(id)
+                .is_some_and(|record| !record.handle.is_completed())
+        };
+        if self.startup_custody.held.keys().any(live) {
+            return true;
+        }
         self.startup_recovery().is_some()
             && (self
                 .terminals

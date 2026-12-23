@@ -67,9 +67,10 @@ pub(in crate::host) struct PresentationWorker {
     /// Settings-derived permission ceiling captured at launch, mirrored from
     /// `TerminalRecord::launched_ceiling`.
     pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
-    /// Latest provider resume hint mirrored from `TerminalRecord::session.resume_hint`
-    /// so transcript source lookups never serialize on `HostMutex<HostState>`.
-    pub(super) resume_hint: Option<String>,
+    /// The last resume hint this terminal's record had. It can name a
+    /// conversation the worker can't see, such as one an earlier daemon saw or
+    /// a person confirmed; read it through [`Self::last_agent_hint`].
+    recorded_hint: Option<String>,
     /// Latest provider-reported conversation title for terminal notifications,
     /// mirrored from `TerminalRecord::conversation_title`.
     pub(in crate::host) conversation_title: Option<String>,
@@ -85,6 +86,36 @@ pub(in crate::host) struct PresentationWorker {
     /// Finite presentation revisions outlive disconnected viewports. Hidden
     /// reconnects suppress replay instead of sending their retained revision.
     pub(super) watermark: u64,
+}
+
+impl PresentationWorker {
+    /// The agent observed here, or the last one, as its resume hint, in the
+    /// conversation it was last seen in once it has left. Transcript lookups
+    /// never serialize on `HostMutex<HostState>`. Unlike the live
+    /// `TerminalRecord::session.resume_hint`, which relaunch and recovery act
+    /// on, it outlives the agent: a shell the agent was typed into still shows
+    /// its conversation. Nothing may resume an agent from it.
+    fn last_agent_hint(&self) -> Option<String> {
+        use crate::model::agent_recovery::recipe_from_hint;
+        let names_conversation = |hint: &String| recipe_from_hint(hint).is_some();
+        let seen = self.handle.last_agent_hint();
+        if seen.as_ref().is_some_and(names_conversation) {
+            return seen;
+        }
+        self.recorded_hint
+            .clone()
+            .filter(|recorded| seen.is_none() || names_conversation(recorded))
+            .or(seen)
+    }
+}
+
+/// The last agent observed in a hosted terminal.
+pub(in crate::host) struct LastAgent {
+    pub(in crate::host) id: TerminalId,
+    pub(in crate::host) hint: String,
+    pub(in crate::host) title: Option<String>,
+    pub(in crate::host) directory: PathBuf,
+    pub(in crate::host) handle: TerminalHandle,
 }
 
 #[derive(Default)]
@@ -156,7 +187,7 @@ impl SharedPresentation {
                 execution_launch: record.execution_launch().clone(),
                 session_launch: record.session.launch.clone(),
                 launched_ceiling: record.launched_ceiling.clone(),
-                resume_hint: record.session.resume_hint.clone(),
+                recorded_hint: record.session.resume_hint.clone(),
                 conversation_title: record.conversation_title().map(str::to_owned),
                 display_title: record.display_title.clone(),
                 is_console_agent: crate::agent_execution::console_agent(&record.session.launch)
@@ -167,19 +198,22 @@ impl SharedPresentation {
         );
     }
 
+    /// Mirrors the terminal's changed resume hint. `None` says that no agent
+    /// runs there now, which leaves the last one's conversation readable.
     pub(in crate::host) fn set_resume_hint(
         &self,
         id: TerminalId,
         expected: &TerminalHandle,
         hint: Option<String>,
     ) {
+        let Some(hint) = hint else { return };
         let mut inner = self.lock();
         if let Some(worker) = inner
             .workers
             .get_mut(&id)
             .filter(|worker| worker.handle.same_worker(expected))
         {
-            worker.resume_hint = hint;
+            worker.recorded_hint = Some(hint);
         }
     }
 
@@ -199,15 +233,15 @@ impl SharedPresentation {
         })
     }
 
-    /// Captures a hosted terminal's handle and mirrored resume hint for
-    /// transcript lookups without acquiring `HostMutex<HostState>`.
+    /// Captures a hosted terminal's handle and the hint of the last agent seen
+    /// in it for transcript lookups without acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn transcript_source(
         &self,
         id: TerminalId,
     ) -> Option<(TerminalHandle, Option<String>)> {
         let inner = self.lock();
         let worker = inner.workers.get(&id)?;
-        Some((worker.handle.clone(), worker.resume_hint.clone()))
+        Some((worker.handle.clone(), worker.last_agent_hint()))
     }
 
     /// Returns the worker handle of a non-completed terminal without acquiring
@@ -251,41 +285,36 @@ impl SharedPresentation {
             .and_then(|worker| worker.launched_ceiling.clone())
     }
 
-    /// Captures each hosted terminal's mirrored resume hint without acquiring
-    /// `HostMutex<HostState>`.
-    pub(in crate::host) fn resume_hints(&self) -> Vec<(TerminalId, String)> {
+    /// Captures the hint of the last agent seen in each hosted terminal
+    /// without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn last_agent_hints(&self) -> Vec<(TerminalId, String)> {
         let inner = self.lock();
         inner
             .workers
             .iter()
-            .filter_map(|(&id, worker)| Some((id, worker.resume_hint.clone()?)))
+            .filter_map(|(&id, worker)| Some((id, worker.last_agent_hint()?)))
             .collect()
     }
 
-    /// Captures completed non-console terminals with a recorded resume hint
-    /// (excluding terminals paired with chats in `exclude_chats`) without
-    /// acquiring `HostMutex<HostState>`.
-    pub(in crate::host) fn completed_non_console_terminals(
+    /// Captures the non-console terminals an agent was seen in, whether or not
+    /// it still runs (excluding terminals paired with chats in
+    /// `exclude_chats`), without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn terminals_with_last_agent(
         &self,
         exclude_chats: &std::collections::HashSet<TerminalId>,
-    ) -> Vec<(TerminalId, String, Option<String>, PathBuf)> {
-        let inner = self.lock();
-        inner
+    ) -> Vec<LastAgent> {
+        self.lock()
             .workers
             .iter()
-            .filter(|(id, worker)| {
-                worker.handle.is_completed()
-                    && !exclude_chats.contains(id)
-                    && !worker.is_console_agent
-            })
+            .filter(|(id, worker)| !exclude_chats.contains(id) && !worker.is_console_agent)
             .filter_map(|(&id, worker)| {
-                let hint = worker.resume_hint.clone()?;
-                Some((
+                Some(LastAgent {
                     id,
-                    hint,
-                    worker.conversation_title.clone(),
-                    worker.working_directory.clone(),
-                ))
+                    hint: worker.last_agent_hint()?,
+                    title: worker.conversation_title.clone(),
+                    directory: worker.working_directory.clone(),
+                    handle: worker.handle.clone(),
+                })
             })
             .collect()
     }

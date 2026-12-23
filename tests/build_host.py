@@ -1472,6 +1472,53 @@ while True:
         self.assertTrue(select.select([background], [], [], HANG_GUARD)[0],
                         "the background job outlived its build")
 
+    def signalled_at_its_start(self, run):
+        """Calls `run` with a command that starts a background job, sends
+        this process SIGTERM before the command's start has returned, and
+        checks that neither outlives the interruption."""
+        background = self.root / "background"
+        command = ["/bin/sh", "-c", 'sleep infinity & echo $! >"$1.new"; mv "$1.new" "$1"; wait', "script",
+                   str(background)]
+        popen = subprocess.Popen
+        opened = []
+
+        def start(arguments, **options):
+            child = popen(arguments, **options)
+            if arguments == command:
+                self.wait_for(background.exists, "the background job")
+                opened.extend(os.pidfd_open(pid) for pid in (child.pid, int(background.read_text())))
+                os.kill(os.getpid(), signal.SIGTERM)
+            return child
+
+        def stop(number, _frame):
+            raise build_host.Interrupted(number)
+
+        # As build-host's `main` has it until a command runs.
+        previous = signal.signal(signal.SIGTERM, stop)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        try:
+            with unittest.mock.patch.object(build_host.subprocess, "Popen", start):
+                with self.assertRaises(build_host.Interrupted) as raised:
+                    run(command)
+            self.assertEqual(raised.exception.number, signal.SIGTERM)
+            for descriptor, label in zip(opened, ("the command", "its background job"), strict=True):
+                self.assertTrue(select.select([descriptor], [], [], 5)[0], f"{label} outlived its interruption")
+        finally:
+            for descriptor in opened:
+                with contextlib.suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                os.close(descriptor)
+        self.assertIs(signal.getsignal(signal.SIGTERM), stop)
+        self.assertFalse(signal.pthread_sigmask(signal.SIG_BLOCK, []) & set(build_host.SIGNALS))
+
+    def test_a_signal_as_the_command_starts_ends_what_it_started(self):
+        self.signalled_at_its_start(lambda command: build_host.run(command, self.env, scoped=False))
+
+    def test_a_signal_as_a_probe_starts_ends_what_it_started(self):
+        with unittest.mock.patch.object(build_host, "prepare_slice", lambda: False):
+            probe = build_host.Probe(str(self.root), None)
+        self.signalled_at_its_start(lambda command: probe.run(command, self.env))
+
     def test_a_signal_while_waiting_ends_the_wait_and_releases_only_its_own(self):
         other = self.hold(self.lock)
         directory = self.root / "shims"

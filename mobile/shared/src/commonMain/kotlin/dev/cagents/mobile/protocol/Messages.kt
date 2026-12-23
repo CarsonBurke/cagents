@@ -80,6 +80,12 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** [Item.step], [FileChange.preview] and [ConversationState.finished]: steps named as the desktop names them. */
     StepTitles("step_titles"),
+
+    /** Reading what a watched terminal agent printed above its screen, and [TerminalScreen.earlier]. */
+    TerminalHistory("terminal_history"),
+
+    /** Choosing a new agent's model, reasoning effort and account: [StartOffer.models] and [StartProvider.accounts]. */
+    StartChoices("start_choices"),
 }
 
 /**
@@ -180,7 +186,17 @@ data class TerminalScreen(
     val rows: Int,
     val lines: List<String> = emptyList(),
     val clipped: Boolean = false,
+    /** Whether [Call.ReadTerminalHistory] has rows above these. */
+    val earlier: Boolean = false,
 )
+
+/**
+ * Rows a terminal printed, from top to bottom, as they stood when read. While
+ * there are more, [above] is where these start: what [Call.ReadTerminalHistory]
+ * takes to read the rows that end there.
+ */
+@Serializable
+data class TerminalHistory(val columns: Int, val lines: List<String> = emptyList(), val above: String? = null)
 
 @Serializable
 data class TerminalEnded(
@@ -310,6 +326,56 @@ data class StartProvider(
     val model: String? = null,
     /** The reasoning effort the desktop would start [model] at, such as `high`; absent leaves it to the provider. */
     val reasoning: String? = null,
+    /** The models it can start on; empty while the computer hasn't seen its list. */
+    val models: List<ModelChoice> = emptyList(),
+    /** The one of [models] it runs on when a start names none, where the provider says. */
+    @SerialName("default_model") val defaultModel: String? = null,
+    /** Its accounts on the computer, in the desktop's order; empty where there are fewer than two. */
+    val accounts: List<StartAccount> = emptyList(),
+    /** The account a start that names none runs and stays on; absent beside [accounts] when the computer picks one itself. */
+    @SerialName("default_account") val defaultAccount: String? = null,
+    /** The account the computer picks while it can take work; absent when it compares them. */
+    @SerialName("preferred_account") val preferredAccount: String? = null,
+) {
+    /** What it can start with when the start names no account. */
+    val offer: StartOffer get() = StartOffer(permissionModes, defaultPermissionMode, models, defaultModel, model, reasoning)
+}
+
+/** What an agent can start with, and what the desktop would start it with; each as in [StartProvider]. */
+@Serializable
+data class StartOffer(
+    @SerialName("permission_modes") val permissionModes: List<PermissionMode> = emptyList(),
+    @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
+    val models: List<ModelChoice> = emptyList(),
+    @SerialName("default_model") val defaultModel: String? = null,
+    val model: String? = null,
+    val reasoning: String? = null,
+)
+
+/** An account an agent can start on. */
+@Serializable
+data class StartAccount(
+    val id: String,
+    /** What the desktop calls it. */
+    val label: String = id,
+    /** Such as `Max 20x`. */
+    val plan: String? = null,
+    /** Absent when the computer has no figure for it. */
+    val allowance: Allowance? = null,
+    /** It has run out until its allowance resets. */
+    val limited: Boolean = false,
+    /** It needs signing in again on the computer. */
+    @SerialName("signed_out") val signedOut: Boolean = false,
+    /** What an agent on it can start with, where that isn't the provider's own [StartProvider.offer]. */
+    val offer: StartOffer? = null,
+)
+
+/** The limit an account is closest to, such as its week's. */
+@Serializable
+data class Allowance(
+    val label: String = "",
+    @SerialName("left_percent") val leftPercent: Int = 0,
+    @SerialName("resets_at") val resetsAt: Long? = null,
 )
 
 // ---------------------------------------------------------------------------
@@ -339,7 +405,13 @@ data class Catalog(
 )
 
 @Serializable
-data class ModelChoice(val id: String, val label: String = id, val reasoning: List<String> = emptyList())
+data class ModelChoice(
+    val id: String,
+    val label: String = id,
+    val reasoning: List<String> = emptyList(),
+    /** The one of [reasoning] it runs at unless another is chosen, where the provider says. */
+    @SerialName("default_reasoning") val defaultReasoning: String? = null,
+)
 
 @Serializable
 data class PermissionMode(val id: String, val label: String = id, val description: String = "")

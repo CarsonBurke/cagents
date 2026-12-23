@@ -14,7 +14,17 @@ A pane that hibernates, or that cagents reopens after a restart, comes
 back on the page it showed, scrolled where it was left, with its back and
 forward history.
 
-A page's popup becomes a new-window request. Only text reaches the
+A window a page opens gets a pane of its own, beside the page's, and the two
+stay connected as in any browser: a sign-in's popup reaches the page that opened
+it through `window.opener`, and closing itself closes its pane and gives the
+keyboard back to the page. A page that opens one after the person has gone on to
+another pane or channel leaves them there; the window waits beside its page.
+While a page and a popup window it opened are both open, neither hibernates,
+which would part them, and the page stays another 30 seconds once the window
+closes, to finish what the window told it. Pages opened as tabs hibernate as
+usual. A restart, or a switch to drawing in software after a GPU failure,
+reopens each page on its own. An agent's page opens its windows through the
+daemon, as separate pages of the agent's. Only text reaches the
 clipboard: a page that copies an image is refused, and a page that reads
 the clipboard with `navigator.clipboard.read` or `readText` reads its text
 only, and only once the person allows it each time. A paste is plain
@@ -259,6 +269,17 @@ Chromium's subprocesses.
   no button press began.
 - Chromium opens a page's file dialog itself, through the desktop's file
   chooser portal.
+- A page's `alert`, `confirm`, `prompt` and `beforeunload` dialogs wait for
+  the person under the pane's toolbar, named by the origin that asks and, for
+  an embedded page, the one around it. Only then does the page go on, and it
+  takes no presses or typing meanwhile. The page chooses when a dialog
+  appears, so accepting takes no press or key for the first half second, nor
+  for half a second after the person last typed what they were typing then.
+  One dialog shows at a time, and another frame's waits for it, except that
+  the question before leaving goes first. A dialog goes when its page does,
+  when the pane is told to go elsewhere, after which the page asks nothing
+  more, and with a pane that hibernates. An agent answers the dialogs of a
+  pane it drives over DevTools; while it isn't connected they are dismissed.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in

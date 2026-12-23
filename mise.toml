@@ -295,9 +295,9 @@ run = "scripts/check-format --write"
 description = "Check formatting without rewriting anything"
 run = "scripts/check-format"
 
-# What GitHub CI runs; none of it compiles Rust.
+# What GitHub CI runs, except the Rust lanes, which test:cli and test:editor run.
 [tasks.ci]
-description = "Run the checks GitHub CI runs: formatting, protocol contracts, bundled asset hashes and script suites"
+description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'
 run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check", "check:protocol", "check:bundled", "test:scripts"] }]
 

@@ -125,10 +125,11 @@ impl LocalHandle {
     ) -> Result<Self, String> {
         let scope = resolve_retained_launch_scope(source.launch.provider, &spec)?;
         if source.launch.provider == crate::agent::Provider::Claude {
-            super::super::protocol::claude::apply_spawn_attribution(
-                &mut spec,
-                store.retained_directory()?,
-            );
+            use super::super::protocol::claude;
+            claude::apply_subagent_cache(&mut spec, &source.launch.recipe, |name| {
+                std::env::var_os(name)
+            });
+            claude::apply_spawn_attribution(&mut spec, store.retained_directory()?);
         }
         let confirmed_session = Arc::new(Mutex::new(None));
         let followed = confirmed_session.clone();

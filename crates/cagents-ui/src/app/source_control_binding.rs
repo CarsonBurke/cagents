@@ -3,6 +3,13 @@
 use super::*;
 use cosmic::app::Task;
 
+/// How long a commit or push runs before the panel says so in words. Most
+/// finish sooner, and a row that comes and goes would only flicker.
+const MUTATION_BRIEF: Duration = Duration::from_secs(1);
+
+/// How long a closing window leaves its Git command to finish.
+const MUTATION_EXIT_LIMIT: Duration = Duration::from_secs(120);
+
 impl Cagents {
     /// Rebinds the source-control panel to whatever worktree is now focused,
     /// and loads a snapshot when that is a different worktree.
@@ -57,11 +64,7 @@ impl Cagents {
         }
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
-                promoted.set_mutation(
-                    self.source_control_mutations
-                        .get(&key.canonical_path)
-                        .map(|mutation| mutation.kind),
-                );
+                promoted.resume_mutation(self.running_mutation(&key.canonical_path));
                 self.sidebar_model.source_control = Some(promoted);
                 if needs_reload {
                     self.source_control_snapshot_task(key)
@@ -74,11 +77,7 @@ impl Cagents {
                 } else {
                     SourceControlModel::loading(key.clone())
                 };
-                source.set_mutation(
-                    self.source_control_mutations
-                        .get(&key.canonical_path)
-                        .map(|mutation| mutation.kind),
-                );
+                source.resume_mutation(self.running_mutation(&key.canonical_path));
                 self.sidebar_model.source_control = Some(source);
                 self.source_control_snapshot_task(key)
             };
@@ -250,12 +249,9 @@ impl Cagents {
         let target = worktree.join(path);
         let editing = |card: CardId| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
-            if runtime.blocks_navigation()
-                && runtime
-                    .selected_path()
-                    .is_some_and(|selected| {
-                        same_file(&runtime.descriptor.worktree.join(selected), &target)
-                    }))
+                if runtime.blocks_navigation()
+                    && runtime.selected_path().is_some_and(|selected|
+                        same_file(&runtime.descriptor.worktree.join(selected), &target)))
         };
         let mut panes = self.active_repository_panes().map(|(card, _)| card);
         self.workspace
@@ -763,6 +759,8 @@ impl Cagents {
                 id,
                 kind,
                 commit_revision,
+                cancellation: CancellationToken::default(),
+                wait: sidebar::MutationWait::Brief,
             },
         );
         if let Some(source) = self.source_control_model_mut(key) {
@@ -832,11 +830,101 @@ impl Cagents {
         })
     }
 
+    /// The mutation running in `worktree`, as its panels show it.
+    pub(super) fn running_mutation(
+        &self,
+        worktree: &Path,
+    ) -> Option<(MutationKind, sidebar::MutationWait)> {
+        self.source_control_mutations
+            .get(worktree)
+            .map(|mutation| (mutation.kind, mutation.wait))
+    }
+
+    /// Shows how the mutation in `key`'s worktree keeps the user waiting, in
+    /// every panel on that worktree.
+    fn set_mutation_wait(&mut self, key: &ActiveWorktreeKey, wait: sidebar::MutationWait) {
+        let Some(mutation) = self.source_control_mutations.get_mut(&key.canonical_path) else {
+            return;
+        };
+        mutation.wait = wait;
+        for source in self
+            .sidebar_model
+            .source_control
+            .iter_mut()
+            .chain(
+                self.inspector_sources
+                    .entries
+                    .values_mut()
+                    .map(|entry| &mut entry.model),
+            )
+            .filter(|source| source.key.canonical_path == key.canonical_path)
+        {
+            source.set_mutation_wait(wait);
+        }
+    }
+
+    /// Spells out a mutation that has run for [`MUTATION_BRIEF`], and offers
+    /// to stop it where that is possible.
+    pub(super) fn source_control_mutation_slow(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        operation: uuid::Uuid,
+    ) {
+        if self
+            .source_control_mutations
+            .get(&key.canonical_path)
+            .is_some_and(|mutation| {
+                mutation.id == operation && mutation.wait == sidebar::MutationWait::Brief
+            })
+        {
+            self.set_mutation_wait(
+                key,
+                sidebar::MutationWait::Long {
+                    // The daemon of another device runs Git to its end.
+                    cancellable: !crate::device::is_remote(),
+                },
+            );
+        }
+    }
+
+    /// Asks the running mutation to stop. It still settles through
+    /// [`Message::SourceControlMutated`], once Git and its hooks have.
+    pub(super) fn cancel_mutation(&mut self, key: &ActiveWorktreeKey) {
+        if let Some(mutation) = self.source_control_mutations.get(&key.canonical_path)
+            && mutation.wait == (sidebar::MutationWait::Long { cancellable: true })
+        {
+            mutation.cancellation.cancel();
+            self.set_mutation_wait(key, sidebar::MutationWait::Cancelling);
+        }
+    }
+
+    /// Leaves Git running as the window closes, but not for ever: the process
+    /// waits for it, and nobody is left to cancel a hook that never ends.
+    pub(super) fn abandon_mutations(&mut self) {
+        let running: Vec<_> = self
+            .source_control_mutations
+            .drain()
+            .map(|(_, mutation)| mutation.cancellation)
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("git-exit-limit".into())
+            .spawn(move || {
+                std::thread::sleep(MUTATION_EXIT_LIMIT);
+                for cancellation in running {
+                    cancellation.cancel();
+                }
+            });
+    }
+
     /// The task one finished mutation turns into: run `request` where the
     /// worktree is, report what Git did, then re-read the worktree, because
     /// the index is the only authority on what the mutation left behind.
     /// `report` builds the structured outcome and says whether a commit was made.
     pub(super) fn mutation_task(
+        &self,
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
         action: MutationOperation,
@@ -845,12 +933,34 @@ impl Cagents {
         + Send
         + 'static,
     ) -> Task<Message> {
-        cosmic::task::future(async move {
+        let mutation = self
+            .source_control_mutations
+            .get(&key.canonical_path)
+            .filter(|mutation| mutation.id == operation);
+        let cancellation = mutation
+            .map(|mutation| mutation.cancellation.clone())
+            .unwrap_or_default();
+        let slow = if mutation.is_some_and(|mutation| mutation.kind.runs_long()) {
+            let key = key.clone();
+            cosmic::task::future(async move {
+                tokio::time::sleep(MUTATION_BRIEF).await;
+                Message::SourceControlMutationSlow { key, operation }
+            })
+        } else {
+            Task::none()
+        };
+        let run = cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
-                report(cagents_source_control::answer_repository(
+                let (outcome, committed) = report(cagents_source_control::answer_repository(
                     request,
-                    &CancellationToken::default(),
-                ))
+                    &cancellation,
+                ));
+                let outcome = if cancellation.is_cancelled() {
+                    outcome.map(MutationReport::cancelled)
+                } else {
+                    outcome
+                };
+                (outcome, committed)
             })
             .await;
             let (report, committed) = match joined {
@@ -863,6 +973,7 @@ impl Cagents {
                 report,
                 committed,
             }
-        })
+        });
+        Task::batch([run, slow])
     }
 }

@@ -176,8 +176,18 @@ pub(super) fn prompt_answering_view<'a>(
         .into();
     }
     let (note_text, switch, enabled) = match note.review {
-        PromptReview::Answers => (
-            format!("{name} is deciding this; after a minute it stays for you"),
+        PromptReview::Deciding => (
+            format!("{name} is deciding this; you can answer first"),
+            "Turn off for this session",
+            false,
+        ),
+        PromptReview::Queued => (
+            format!("{name} will decide this; you can answer first"),
+            "Turn off for this session",
+            false,
+        ),
+        PromptReview::Retrying => (
+            format!("{name} couldn't decide this yet and will try again; you can answer first"),
             "Turn off for this session",
             false,
         ),

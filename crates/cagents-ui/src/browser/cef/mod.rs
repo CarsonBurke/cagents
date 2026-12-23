@@ -11,7 +11,8 @@
 //! keyboard and input methods, and share text with the system clipboard.
 //! Chromium opens a page's file dialogs itself. A pane reopens with its
 //! back and forward history and its scroll offset; see [`navigation`].
-//! Touch and popups as panes come in later phases of #5557.
+//! A window a page opens is open in the host before its card is; see
+//! [`popup`].
 //!
 //! Sign-ins imported from another browser go to the host, which keeps them
 //! in the person's profile; the host also says when to offer that import.
@@ -20,7 +21,10 @@ mod devtools;
 mod host;
 mod input;
 mod navigation;
+mod popup;
 mod surface;
+
+pub use popup::PageWindow;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -98,6 +102,11 @@ impl Import {
             .map(|asked| (asked + CANCEL_DEADLINE).saturating_duration_since(now))
     }
 }
+
+/// How long a page stays open after a window it opened has closed, for it to
+/// act on what the window told it: a sign-in's page trades that for a session,
+/// which would be lost with it.
+const PARTED_GRACE: Duration = Duration::from_secs(30);
 
 /// Why a download under way stopped with its page's browser: the window or
 /// pane closed it, the page closed itself, the page stopped, or the host did.
@@ -219,6 +228,7 @@ pub(crate) fn shutdown() {
 }
 
 /// An eventfd the panes' mailboxes and the registry signal.
+#[derive(Debug)]
 struct Wake(OwnedFd);
 
 impl Wake {
@@ -341,6 +351,15 @@ struct Card {
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
+    /// The pane of the page that opened its browser as a window and waits
+    /// for it, as for a sign-in. Neither hibernates while both are open,
+    /// which would part them.
+    opener: Option<PaneId>,
+    /// When the last window its page opened closed, within [`PARTED_GRACE`].
+    parted: Option<Instant>,
+    /// Its page closed itself, so its pane is on its way out: showing it,
+    /// as a dialog that covered it goes, opens no browser. Asking for it does.
+    closed_by_page: bool,
     /// Its history across the browsers it opens; `restore` holds what it
     /// shows and reopens.
     history: navigation::PaneHistory,
@@ -545,6 +564,8 @@ struct Client {
     /// downloads were still running; the host closes each once its last active
     /// download ends or is cancelled.
     retired_panes: HashSet<PaneId>,
+    /// The windows pages opened that no card shows yet.
+    windows: popup::Windows,
     /// Next correlation ID for [`Request::StartDownload`].
     next_retry: u64,
     /// `"Try again"` requests sent to the host and awaiting [`Event::DownloadRetry`].
@@ -559,6 +580,7 @@ impl Client {
         downloads_bridge.set_waker(Some(Waker(Box::new(move || download_wake.wake()))));
         let mut client = Client {
             registrations: Some(registrations),
+            windows: popup::Windows::new(wake.clone()),
             wake,
             cards: Vec::new(),
             host: None,
@@ -583,6 +605,7 @@ impl Client {
         loop {
             client.wake.clear();
             client.accept_registrations();
+            client.close_abandoned_windows();
             client.take_connected();
             client.serve_cards();
             client.serve_downloads();
@@ -593,6 +616,7 @@ impl Client {
             client.pass_on_cookies_without_keyring();
             client.read_compositor();
             client.reap();
+            client.hibernate_deferred(Instant::now());
             if client.registrations.is_none() && client.cards.is_empty() {
                 break;
             }
@@ -633,6 +657,7 @@ impl Client {
             restore,
             visible,
             subsurface_factory,
+            window,
             teardown,
         } = registration;
         let restore = restore.normalized();
@@ -660,6 +685,9 @@ impl Client {
             hibernation_deferred: false,
             pdf_fetch: None,
             pane: None,
+            opener: None,
+            parted: None,
+            closed_by_page: false,
             history: navigation::PaneHistory::default(),
             requests: HashMap::new(),
             surface: None,
@@ -670,9 +698,86 @@ impl Client {
         });
         let last = self.cards.len() - 1;
         self.cards[last].set_connected(&self.connected);
-        if self.cards[last].wants_browser() {
+        if let Some(waiting) = window.and_then(|window| self.windows.take(&window)) {
+            self.adopt(last, waiting);
+        } else if self.cards[last].wants_browser() {
             self.open(last);
         }
+    }
+
+    /// Shows the window a page opened in card `index`, which opened for it.
+    fn adopt(&mut self, index: usize, waiting: popup::Waiting) {
+        let popup::Waiting {
+            pane,
+            opener,
+            software,
+            events,
+            ..
+        } = waiting;
+        let surface = match self.surface(index) {
+            Ok(surface) => surface,
+            Err(error) => {
+                if let Some(host) = &mut self.host {
+                    host.send(Request::Close { pane });
+                }
+                self.cards[index].fault(format!("Browser initialization failed: {error}"));
+                return;
+            }
+        };
+        let card = &mut self.cards[index];
+        card.history.open(&mut card.restore);
+        card.software = software;
+        card.opener = opener;
+        let (size, scale) = (size(card.restore.viewport), card.restore.scale_factor);
+        let (hidden, focused) = (card.hidden(), card.focused);
+        self.opened(index, pane, surface);
+        self.send(index, |pane| Request::Resize { pane, size, scale });
+        self.send(index, |pane| Request::SetHidden { pane, hidden });
+        if focused {
+            self.send(index, |pane| Request::SetFocus { pane, focused });
+        }
+        for (event, fds) in events {
+            self.host_event(event, fds);
+        }
+    }
+
+    /// Closes the windows pages opened that no card is going to show.
+    fn close_abandoned_windows(&mut self) {
+        let abandoned = self.windows.abandoned();
+        self.close_panes(abandoned);
+    }
+
+    fn close_panes(&mut self, panes: Vec<PaneId>) {
+        if let Some(host) = &mut self.host {
+            for pane in panes {
+                host.send(Request::Close { pane });
+            }
+        }
+    }
+
+    /// A window of the page in `opener` closed.
+    fn parted(&mut self, opener: Option<PaneId>) {
+        if let Some(index) = opener.and_then(|opener| self.card_for(opener)) {
+            self.cards[index].parted = Some(Instant::now());
+        }
+    }
+
+    /// Whether card `index`'s page and one it opened as a window, in a card or
+    /// not yet, or the one that opened it, are both open, or such a window
+    /// closed only just now: see [`Card::opener`].
+    fn has_window_open(&self, index: usize) -> bool {
+        let card = &self.cards[index];
+        card.pane.is_some_and(|pane| {
+            card.parted.is_some()
+                || self.windows.opened_by(pane)
+                || card
+                    .opener
+                    .is_some_and(|opener| self.card_for(opener).is_some())
+                || self
+                    .cards
+                    .iter()
+                    .any(|other| other.pane.is_some() && other.opener == card.pane)
+        })
     }
 
     /// Opens a browser for card `index` in the host, starting the host and
@@ -683,16 +788,21 @@ impl Client {
         }
     }
 
-    fn try_open(&mut self, index: usize) -> Result<(), String> {
+    /// A surface for card `index`'s browser, starting the host if need be.
+    fn surface(&mut self, index: usize) -> Result<surface::PaneSurface, String> {
         let shared = self.start_host(index)?;
         let presenter = self.presenter.as_ref().ok_or("no presenter")?;
         let card = &self.cards[index];
-        let surface = presenter.surface(
+        presenter.surface(
             shared,
             card.placement,
             card.mailbox.position().clone(),
             card.visible,
-        )?;
+        )
+    }
+
+    fn try_open(&mut self, index: usize) -> Result<(), String> {
+        let surface = self.surface(index)?;
         self.panes += 1;
         let pane = PaneId(self.panes);
         let card = &mut self.cards[index];
@@ -728,7 +838,15 @@ impl Client {
                 connected: true,
             });
         }
+        self.opened(index, pane, surface);
+        Ok(())
+    }
+
+    /// Card `index` has the browser `pane` in the host, shown on `surface`.
+    fn opened(&mut self, index: usize, pane: PaneId, surface: surface::PaneSurface) {
+        let card = &mut self.cards[index];
         card.pane = Some(pane);
+        card.closed_by_page = false;
         // Requests from a browser the card had before can't be answered.
         card.requests.clear();
         card.surface = Some(surface);
@@ -741,7 +859,6 @@ impl Client {
         card.lifecycle_changed();
         let change = card.loading.opened(card.visible);
         card.emit_loading(change);
-        Ok(())
     }
 
     /// Starts the host and the presenter, in card `index`'s window, unless
@@ -794,10 +911,13 @@ impl Client {
         retire_downloads: bool,
         downloads: &str,
     ) {
+        let opener;
         let pane = {
             let card = &mut self.cards[index];
             card.history.close(&mut card.restore);
             let pane = card.pane.take();
+            opener = card.opener.take();
+            card.parted = None;
             if pane.is_some() {
                 gone(self.relay.as_ref(), card);
                 card.pdf_fetch_lost(downloads);
@@ -806,6 +926,8 @@ impl Client {
                 card.events.semantic(BrowserEvent::InputMethod(None));
                 card.events
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
+                // Nor does anything wait on an answer.
+                card.events.semantic(BrowserEvent::Dialog(None));
             }
             card.surface = None;
             if emit_loading {
@@ -816,6 +938,7 @@ impl Client {
             }
             pane
         };
+        self.parted(opener);
         if let Some(pane) = pane {
             if retire_downloads && self.pane_has_downloads(pane) {
                 self.retired_panes.insert(pane);
@@ -1177,6 +1300,32 @@ impl Client {
                 self.send(index, |pane| Request::Reload { pane, fresh })
             }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
+            Command::Find {
+                text,
+                match_case,
+                forward,
+                next,
+            } => self.send(index, |pane| Request::Find {
+                pane,
+                text,
+                match_case,
+                forward,
+                next,
+            }),
+            Command::StopFinding => self.send(index, |pane| Request::StopFinding { pane }),
+            Command::Zoom(step) => self.send(index, |pane| Request::Zoom { pane, step }),
+            Command::AnswerDialog {
+                id,
+                accept,
+                text,
+                silence,
+            } => self.send(index, |pane| Request::AnswerDialog {
+                pane,
+                id,
+                accept,
+                text,
+                silence,
+            }),
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
             Command::Import(request) => self.import(index, request),
@@ -1358,7 +1507,10 @@ impl Client {
     /// Hibernates card `index` once nothing holds it open, if the window let
     /// it hibernate meanwhile.
     fn hibernate_when_idle(&mut self, index: usize) {
-        if !self.card_has_downloads(index) && !self.card_has_pending_retries(index) {
+        if !self.card_has_downloads(index)
+            && !self.card_has_pending_retries(index)
+            && !self.has_window_open(index)
+        {
             let card = &mut self.cards[index];
             if card.pdf_fetch.is_none()
                 && !card.driven
@@ -1366,6 +1518,19 @@ impl Client {
                 && std::mem::take(&mut card.hibernation_deferred)
             {
                 self.hibernate(index);
+            }
+        }
+    }
+
+    /// Hibernates the cards whose hibernation waited for a window that has
+    /// closed, once their time after it is over.
+    fn hibernate_deferred(&mut self, now: Instant) {
+        for index in 0..self.cards.len() {
+            self.cards[index]
+                .parted
+                .take_if(|parted| now.saturating_duration_since(*parted) >= PARTED_GRACE);
+            if self.cards[index].hibernation_deferred {
+                self.hibernate_when_idle(index);
             }
         }
     }
@@ -1451,6 +1616,10 @@ impl Client {
             let visible = card.residency && card.presentation;
             if visible != card.visible {
                 card.visible = visible;
+                if visible {
+                    // Hidden again, it waits its whole time out again.
+                    card.hibernation_deferred = false;
+                }
                 if card.pane.is_some() {
                     let released = card
                         .surface
@@ -1470,7 +1639,7 @@ impl Client {
                     }
                     let hidden = self.cards[index].hidden();
                     self.send(index, |pane| Request::SetHidden { pane, hidden });
-                } else if visible {
+                } else if visible && !card.closed_by_page {
                     self.restore(index);
                 }
             }
@@ -1528,6 +1697,7 @@ impl Client {
             || self.card_has_downloads(index)
             || self.card_has_pending_retries(index)
             || self.cards[index].pdf_fetch.is_some()
+            || self.has_window_open(index)
         {
             self.cards[index].hibernation_deferred = true;
             return;
@@ -1746,6 +1916,7 @@ impl Client {
                     .into(),
             ));
         }
+        self.windows.clear();
         self.all_downloads_lost(DOWNLOAD_HOST_GONE);
         self.fail_all_pending_retries();
         for card in &mut self.cards {
@@ -1758,6 +1929,26 @@ impl Client {
     }
 
     fn host_event(&mut self, event: Event, fds: Vec<OwnedFd>) {
+        if let Event::Popup {
+            pane,
+            opened: Some(opened),
+            ..
+        } = event
+        {
+            let software = self
+                .card_for(pane)
+                .map_or(self.software, |opener| self.cards[opener].software);
+            // Known already, if its opener waited for a card itself.
+            if !self.windows.waits(opened.pane) {
+                self.windows.opened(pane, opened, software);
+            }
+        }
+        let mut close = Vec::new();
+        let kept = self.windows.keep((event, fds), &mut close);
+        self.close_panes(close);
+        let Some((event, fds)) = kept else {
+            return;
+        };
         let pane = match &event {
             Event::Ready {
                 protocol,
@@ -1911,6 +2102,16 @@ impl Client {
             if let Event::Closed { pane } | Event::Terminated { pane, .. } = event {
                 self.fail_pending_retries_for_pane(pane);
             }
+            // Its opener's card closed meanwhile.
+            if let Event::Popup {
+                opened: Some(opened),
+                ..
+            } = event
+            {
+                let mut close = Vec::new();
+                self.windows.refuse(opened.pane, &mut close);
+                self.close_panes(close);
+            }
             return;
         };
         let card = &mut self.cards[index];
@@ -1921,6 +2122,8 @@ impl Client {
         let mut reopen = None;
         // A paste the UI couldn't take, answered at once.
         let mut paste = None;
+        // It was this page's window, and has closed.
+        let mut parted = None;
         // Its last download ended while its hibernation waited for it.
         let mut rehibernate = false;
         match event {
@@ -1996,6 +2199,12 @@ impl Client {
             }
             Event::Title { title, .. } => {
                 card.events.semantic(BrowserEvent::TitleChanged(title));
+            }
+            Event::Found { current, total, .. } => {
+                card.events.semantic(BrowserEvent::Found { current, total });
+            }
+            Event::Zoomed { percent, .. } => {
+                card.events.semantic(BrowserEvent::Zoomed(percent));
             }
             Event::Document { arrival, .. } => {
                 let arrival = match arrival {
@@ -2137,13 +2346,20 @@ impl Client {
                         can_select_all: edit.select_all,
                     }));
             }
+            Event::Dialog { dialog, .. } => {
+                card.events.semantic(BrowserEvent::Dialog(dialog));
+            }
             Event::ContextMenuGone { id, .. } => {
                 card.events.semantic(BrowserEvent::ContextMenuGone(id));
             }
-            Event::Popup { url, .. } => {
+            Event::Popup { url, opened, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
+                let window = opened.and_then(|opened| self.windows.handle(opened.pane));
                 card.events
-                    .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow { url }));
+                    .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
+                        url,
+                        window,
+                    }));
             }
             Event::Target { target, .. } => {
                 if let (Some(relay), Some(browser)) = (&self.relay, card.browser) {
@@ -2169,6 +2385,9 @@ impl Client {
                 // A browser the card closed is no longer its pane, so this
                 // is one the page closed itself.
                 card.pane = None;
+                card.parted = None;
+                card.closed_by_page = true;
+                parted = card.opener.take();
                 lost_downloads = Some((pane, DOWNLOAD_CLOSED_BY_PAGE));
                 card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
@@ -2236,6 +2455,7 @@ impl Client {
         if let Some(reason) = reopen {
             self.reopen_in_software(index, &reason);
         }
+        self.parted(parted);
         if rehibernate {
             self.hibernate_when_idle(index);
         }
@@ -2458,10 +2678,21 @@ impl Client {
         // SAFETY: polling descriptors this thread holds open throughout.
         // Sleep indefinitely unless a cancelled import is waiting on its
         // confirmation deadline; cancelling wakes the client via `self.wake` (#8095).
+        // Or unless a page is to hibernate a while after its window closed.
+        let now = Instant::now();
+        let parted = self
+            .cards
+            .iter()
+            .filter(|card| card.hibernation_deferred)
+            .filter_map(|card| card.parted)
+            .map(|parted| (parted + PARTED_GRACE).saturating_duration_since(now));
         let timeout = self
             .import
             .as_ref()
-            .and_then(|import| import.wake_within(Instant::now()))
+            .and_then(|import| import.wake_within(now))
+            .into_iter()
+            .chain(parted)
+            .min()
             .map_or(-1, |wait| {
                 // Rounded up, so it never wakes just short of the deadline.
                 wait.as_micros()
@@ -2772,6 +3003,7 @@ mod tests {
     fn an_import_fails_when_the_host_goes_and_a_late_answer_is_ignored() {
         let mut client = Client {
             registrations: None,
+            windows: popup::Windows::new(Arc::new(Wake::new().unwrap())),
             wake: Arc::new(Wake::new().unwrap()),
             cards: Vec::new(),
             host: None,
@@ -2902,13 +3134,7 @@ mod tests {
         );
     }
 
-    fn test_client_with_card(pane: PaneId, keep_alive: bool) -> (Client, Receiver<()>) {
-        let (reg_tx, reg_rx) = crossbeam_channel::unbounded();
-        if !keep_alive {
-            drop(reg_tx);
-        } else {
-            std::mem::forget(reg_tx);
-        }
+    fn test_card(pane: PaneId) -> (Card, Receiver<()>) {
         let (teardown_tx, teardown_rx) = crossbeam_channel::bounded(0);
         let restore = BrowserRestoreState {
             url: Url::parse("https://example.test/").unwrap(),
@@ -2936,6 +3162,9 @@ mod tests {
             driven: false,
             hibernation_deferred: false,
             pane: Some(pane),
+            opener: None,
+            parted: None,
+            closed_by_page: false,
             history: navigation::PaneHistory::default(),
             requests: HashMap::new(),
             surface: None,
@@ -2945,8 +3174,20 @@ mod tests {
             _teardown: teardown_tx,
             closed: false,
         };
+        (card, teardown_rx)
+    }
+
+    fn test_client_with_card(pane: PaneId, keep_alive: bool) -> (Client, Receiver<()>) {
+        let (reg_tx, reg_rx) = crossbeam_channel::unbounded();
+        if !keep_alive {
+            drop(reg_tx);
+        } else {
+            std::mem::forget(reg_tx);
+        }
+        let (card, teardown_rx) = test_card(pane);
         let client = Client {
             registrations: keep_alive.then_some(reg_rx),
+            windows: popup::Windows::new(Arc::new(Wake::new().unwrap())),
             wake: Arc::new(Wake::new().unwrap()),
             cards: vec![card],
             host: None,
@@ -3285,6 +3526,120 @@ mod tests {
         assert_eq!(lost.id, fourth);
         assert_eq!(lost.update, DownloadUpdate::RetryUnavailable);
         assert!(client.pending_retries.is_empty());
+    }
+
+    /// A page and the window it opened, both off screen, and what the host is
+    /// asked.
+    fn page_with_window() -> (
+        Client,
+        cagents_browser::transport::Channel,
+        [Receiver<()>; 2],
+    ) {
+        let (page, window) = (PaneId(1), PaneId::opened(1));
+        let (mut client, page_teardown) = test_client_with_card(page, true);
+        let (mut card, window_teardown) = test_card(window);
+        card.opener = Some(page);
+        client.cards.push(card);
+        for card in &mut client.cards {
+            card.visible = false;
+        }
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+        (client, peer, [page_teardown, window_teardown])
+    }
+
+    #[test]
+    fn a_page_and_its_window_stay_open_together_and_the_page_a_while_after() {
+        let (mut client, _peer, _teardown) = page_with_window();
+        let (page, window) = (PaneId(1), PaneId::opened(1));
+        client.hibernate(0);
+        client.hibernate(1);
+        client.hibernate_deferred(Instant::now());
+        assert_eq!(client.cards[0].pane, Some(page));
+        assert_eq!(client.cards[1].pane, Some(window));
+
+        // The window answered its page, which has yet to act on it.
+        client.host_event(Event::Closed { pane: window }, Vec::new());
+        let closed = client.cards[0].parted.expect("its window closed");
+        client.hibernate_deferred(closed + PARTED_GRACE / 2);
+        assert_eq!(client.cards[0].pane, Some(page));
+        client.hibernate_deferred(closed + PARTED_GRACE);
+        assert_eq!(client.cards[0].pane, None);
+    }
+
+    #[test]
+    fn a_page_stays_open_while_its_window_waits_for_a_card() {
+        let (mut client, _peer, _teardown) = page_with_window();
+        client.close_browser(1, false, DOWNLOAD_CLOSED);
+        client.cards[0].parted = None;
+        let page = PaneId(1);
+        let waiting = PaneId::opened(2);
+        let opened = wire::Opened {
+            pane: waiting,
+            window: true,
+        };
+        client.windows.opened(page, opened, false);
+        let handle = client.windows.handle(waiting);
+        client.hibernate(0);
+        client.hibernate_deferred(Instant::now());
+        assert_eq!(client.cards[0].pane, Some(page));
+        drop(handle);
+        client.close_abandoned_windows();
+        client.hibernate_deferred(Instant::now());
+        assert_eq!(client.cards[0].pane, None);
+    }
+
+    #[test]
+    fn a_window_outlives_its_page_no_longer_than_any_pane() {
+        let (mut client, _peer, _teardown) = page_with_window();
+        client.hibernate(1);
+        assert!(client.cards[1].pane.is_some());
+        client.close_browser(0, false, DOWNLOAD_CLOSED);
+        client.hibernate_deferred(Instant::now());
+        assert_eq!(client.cards[1].pane, None);
+    }
+
+    #[test]
+    fn a_page_that_closed_itself_does_not_open_again_as_a_dialog_uncovers_it() {
+        let (mut client, _peer, _teardown) = page_with_window();
+        client.host_event(
+            Event::Closed {
+                pane: PaneId::opened(1),
+            },
+            Vec::new(),
+        );
+        for presented in [true, false, true] {
+            client.cards[1]
+                .mailbox
+                .update_coalesced(|state| state.presented = Some(presented))
+                .unwrap();
+            client.serve_cards();
+            assert_eq!(client.cards[1].visible, presented);
+        }
+        assert!(client.cards[1].pane.is_none());
+        // The fixture has no presenter, so opening one would have failed it.
+        assert!(!client.cards[1].closed, "it tried to open a browser");
+    }
+
+    #[test]
+    fn a_window_whose_page_has_no_card_closes() {
+        let (mut client, peer, _teardown) = page_with_window();
+        let window = PaneId::opened(7);
+        client.host_event(
+            Event::Popup {
+                pane: PaneId(99),
+                url: None,
+                opened: Some(wire::Opened {
+                    pane: window,
+                    window: true,
+                }),
+            },
+            Vec::new(),
+        );
+        client.flush();
+        let request: Request = peer.try_recv().unwrap().unwrap().message;
+        assert!(matches!(request, Request::Close { pane } if pane == window));
+        assert!(!client.windows.waits(window));
     }
 
     #[test]

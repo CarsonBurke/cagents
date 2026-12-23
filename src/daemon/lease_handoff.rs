@@ -171,7 +171,7 @@ impl LeaseHandoff {
             }
         }
         validate_inode(&lock, paths)?;
-        if let Ok(stored) = serde_json::from_reader::<_, StoredLockMetadata>(&lock)
+        if let Ok(stored) = read_lock_metadata::<StoredLockMetadata>(&lock)
             && stored.pid != expected_pid
         {
             eprintln!(

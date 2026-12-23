@@ -440,7 +440,7 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     let automation = test_support::automation();
     waiting.automation = automation.id;
     let mut state = State {
-        rows: vec![automation.summary(None)],
+        rows: vec![automation.summary(None)].into(),
         selected: Some(automation),
         ..Default::default()
     };
@@ -595,7 +595,7 @@ fn latest_outcome_follows_history_without_older_details_overwriting_it() {
     use crate::automations::{FiringState, HistoryPage};
     let selected = automation();
     let mut state = State {
-        rows: vec![selected.summary(None)],
+        rows: vec![selected.summary(None)].into(),
         selected: Some(selected.clone()),
         ..Default::default()
     };
@@ -652,8 +652,8 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
     newer.automation = selected.id;
     let mut state = State {
         section: Section::RunHistory,
-        rows: vec![selected.summary(Some(loaded.state))],
-        history: vec![loaded.clone()],
+        rows: vec![selected.summary(Some(loaded.state))].into(),
+        history: vec![loaded.clone()].into(),
         history_status: HistoryStatus::Loaded,
         pending: Some((1, Pending::RefreshHistory { scope: None })),
         ..Default::default()
@@ -703,7 +703,7 @@ fn authoritative_list_outcomes_retire_earlier_detail_fences() {
     let mut old = history_firing(100, FiringState::Succeeded);
     old.automation = automation.id;
     let mut state = State {
-        rows: vec![automation.summary(Some(old.state))],
+        rows: vec![automation.summary(Some(old.state))].into(),
         last_firings: BTreeMap::from([(automation.id, (old.created_ms, old.id))]),
         pending: Some((1, Pending::List { append: false })),
         ..Default::default()
@@ -737,7 +737,7 @@ fn periodic_list_reads_allow_search_and_new_drafts_without_accepting_late_replie
     let automation = automation();
     let row = automation.summary(None);
     let mut state = State {
-        rows: vec![row.clone()],
+        rows: vec![row.clone()].into(),
         ..Default::default()
     };
     let Some(Effect::Request { sequence: poll, .. }) = state.update(Action::Tick) else {
@@ -807,7 +807,7 @@ fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
 /// Where the pane's text, its one text field and its scrolling regions
 /// land, in the order the view builds them.
 #[derive(Default)]
-struct Outline {
+pub(super) struct Outline {
     texts: Vec<(String, cosmic::iced::Rectangle)>,
     field: Option<cosmic::iced::Rectangle>,
     /// Each scrolling region's viewport and the content it scrolls.
@@ -845,7 +845,7 @@ impl cosmic::iced::advanced::widget::Operation for Outline {
 }
 
 impl Outline {
-    fn of(state: &State, width: f32, height: f32) -> Self {
+    pub(super) fn of(state: &State, width: f32, height: f32) -> Self {
         use cosmic::iced::Size;
         use cosmic::iced::advanced::{Layout, layout, widget::Tree};
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -864,7 +864,7 @@ impl Outline {
     }
 
     /// The first text that reads `label`.
-    fn text(&self, label: &str) -> cosmic::iced::Rectangle {
+    pub(super) fn text(&self, label: &str) -> cosmic::iced::Rectangle {
         self.texts
             .iter()
             .find(|(text, _)| text == label)
@@ -1054,7 +1054,7 @@ fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
     enabled.enabled = true;
     enabled.definition.name = "Weekly audit".into();
     let mut state = State {
-        rows: vec![paused.summary(None), enabled.summary(None)],
+        rows: vec![paused.summary(None), enabled.summary(None)].into(),
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
@@ -1112,7 +1112,7 @@ fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
 #[test]
 fn automation_list_reads_views_then_search_then_rows_at_every_width() {
     let state = State {
-        rows: vec![automation().summary(None)],
+        rows: vec![automation().summary(None)].into(),
         ..Default::default()
     };
     // Either side of the split between stacked and side-by-side lists.
@@ -1194,9 +1194,9 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
             jiff::Timestamp::now(),
             jiff::tz::TimeZone::UTC,
         )),
-        rows: vec![owner.summary(None)],
+        rows: vec![owner.summary(None)].into(),
         selected: Some(owner.clone()),
-        history: vec![firing],
+        history: vec![firing].into(),
         list_status: ListStatus::Loaded,
         history_status: HistoryStatus::Loaded,
         ..Default::default()
@@ -1282,7 +1282,7 @@ fn a_short_stacked_pane_keeps_the_selected_automation_scrollable() {
         rows.push(other.summary(None));
     }
     let state = State {
-        rows,
+        rows: rows.into(),
         selected: Some(owner),
         list_status: ListStatus::Loaded,
         history_status: HistoryStatus::Loaded,
@@ -1350,7 +1350,7 @@ fn automation_switcher_selects_the_view_on_screen_and_a_run_keeps_its_origin() {
     // A run opened from history stays inside it; its trail leads back to
     // the loaded page rather than reading it again.
     let firing = history_firing(100, FiringState::Succeeded);
-    state.history = vec![firing.clone()];
+    state.history = vec![firing.clone()].into();
     state.history_status = HistoryStatus::Loaded;
     let detail = RunDetail {
         chat_detached: false,
@@ -1528,9 +1528,9 @@ fn refreshing_with_an_automation_open_reads_the_list_it_and_its_newest_runs() {
     use crate::automations::FiringState;
     let owner = automation();
     let mut state = State {
-        rows: vec![owner.summary(None)],
+        rows: vec![owner.summary(None)].into(),
         selected: Some(owner.clone()),
-        history: vec![history_firing(100, FiringState::Succeeded)],
+        history: vec![history_firing(100, FiringState::Succeeded)].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -1574,9 +1574,9 @@ fn a_failed_refresh_keeps_the_loaded_history_for_the_poll_to_refresh() {
     let owner = automation();
     let kept = history_firing(100, FiringState::Succeeded);
     let mut state = State {
-        rows: vec![owner.summary(None)],
+        rows: vec![owner.summary(None)].into(),
         selected: Some(owner.clone()),
-        history: vec![kept.clone()],
+        history: vec![kept.clone()].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -1614,7 +1614,7 @@ fn a_failed_refresh_keeps_the_loaded_history_for_the_poll_to_refresh() {
 
 /// The buttons the pane announces, by accessible name, and whether each
 /// can be pressed.
-fn buttons(state: &State, width: f32) -> Vec<(String, bool)> {
+pub(super) fn buttons(state: &State, width: f32) -> Vec<(String, bool)> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -1643,7 +1643,7 @@ fn buttons(state: &State, width: f32) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn run_of(owner: &Automation) -> RunDetail {
+pub(super) fn run_of(owner: &Automation) -> RunDetail {
     let mut firing = history_firing(100, crate::automations::FiringState::Succeeded);
     firing.automation = owner.id;
     RunDetail {
@@ -1950,7 +1950,7 @@ fn a_run_trail_never_leaves_run_history_or_links_an_automation_it_cannot_show() 
     // the loaded page must survive, so the name is not a way out.
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![detail.firing.clone()],
+        history: vec![detail.firing.clone()].into(),
         history_status: HistoryStatus::Loaded,
         run: Some(detail.clone()),
         ..Default::default()
@@ -1966,7 +1966,7 @@ fn a_run_trail_never_leaves_run_history_or_links_an_automation_it_cannot_show() 
     state.history.clear();
     assert!(!links_name(&state), "{:?}", buttons(&state, 900.0));
     // A listed automation can be shown.
-    state.rows = vec![owner.summary(None)];
+    state.rows = vec![owner.summary(None)].into();
     assert!(links_name(&state), "{:?}", buttons(&state, 900.0));
 }
 
@@ -1981,7 +1981,7 @@ fn the_current_tab_returns_to_its_view_from_anything_open_beneath_it() {
             .1
     };
     let mut state = State {
-        rows: vec![owner.summary(None)],
+        rows: vec![owner.summary(None)].into(),
         ..Default::default()
     };
     assert!(
@@ -2127,7 +2127,7 @@ fn a_draft_trail_returns_to_the_view_it_was_started_from() {
     // An edit leads back to the automation it changes.
     let owner = automation();
     let mut state = State {
-        rows: vec![owner.summary(None)],
+        rows: vec![owner.summary(None)].into(),
         selected: Some(owner),
         ..Default::default()
     };
@@ -2142,7 +2142,7 @@ fn a_draft_trail_returns_to_the_view_it_was_started_from() {
 #[test]
 fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
     let state = State {
-        rows: vec![automation().summary(None)],
+        rows: vec![automation().summary(None)].into(),
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
@@ -2168,7 +2168,7 @@ fn a_narrow_header_draws_its_tabs_compact_ahead_of_its_commands() {
 #[test]
 fn the_header_offers_no_refresh_and_shows_a_read_in_flight_as_progress() {
     let state = |pending| State {
-        rows: vec![automation().summary(None)],
+        rows: vec![automation().summary(None)].into(),
         list_status: ListStatus::Loaded,
         pending,
         ..Default::default()
@@ -2201,7 +2201,7 @@ fn user_navigation_supersedes_background_history_without_accepting_its_late_repl
     old_run.automation = selected.id;
     let mut state = State {
         selected: Some(selected.clone()),
-        history: vec![old_run.clone()],
+        history: vec![old_run.clone()].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -2311,7 +2311,7 @@ fn background_history_refresh_preserves_older_pages_and_updates_active_rows() {
         };
         let mut state = State {
             section: Section::RunHistory,
-            history: vec![newest.clone(), older.clone()],
+            history: vec![newest.clone(), older.clone()].into(),
             history_next: Some(cursor.clone()),
             history_status: HistoryStatus::Loaded,
             ..Default::default()
@@ -2391,7 +2391,7 @@ fn background_new_runs_join_the_top_and_keep_the_older_pages_beneath() {
     };
     let mut state = State {
         section: Section::RunHistory,
-        history: original.clone(),
+        history: original.clone().into(),
         history_next: Some(cursor.clone()),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
@@ -2670,7 +2670,7 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     let now = "2025-12-02T07:40:00Z".parse().unwrap();
     let read_in = |zone: &str| State {
         calendar: Some(Calendar::new(now, jiff::tz::db().get(zone).unwrap())),
-        rows: vec![selected.summary(None)],
+        rows: vec![selected.summary(None)].into(),
         selected: Some(selected.clone()),
         ..Default::default()
     };
@@ -3225,7 +3225,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         )
     };
     let mut state = State {
-        rows: vec![automation.summary(None)],
+        rows: vec![automation.summary(None)].into(),
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
@@ -3310,7 +3310,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
     // A read that fails leaves the header as it was, and isn't repeated
     // for the same pause.
     let mut state = State {
-        rows: vec![automation.summary(None)],
+        rows: vec![automation.summary(None)].into(),
         list_status: ListStatus::Loaded,
         ..Default::default()
     };
@@ -3567,9 +3567,9 @@ fn shown_lifecycle_receipts_stay_current_until_hidden() {
     let list = [selected.summary(None)];
     let mut state = State {
         selected: Some(selected.clone()),
-        rows: list.to_vec(),
+        rows: list.to_vec().into(),
         list_status: ListStatus::Loaded,
-        history: runs.clone(),
+        history: runs.clone().into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -3646,7 +3646,7 @@ fn the_list_beside_an_open_automation_follows_changes_and_its_removal() {
     other.definition.name = "Added elsewhere".into();
     let mut state = State {
         selected: Some(selected.clone()),
-        rows: vec![selected.summary(None)],
+        rows: vec![selected.summary(None)].into(),
         list_status: ListStatus::Loaded,
         history_status: HistoryStatus::Loaded,
         ..Default::default()
@@ -3698,7 +3698,7 @@ fn a_pane_left_open_keeps_a_bounded_history() {
             .collect::<Vec<_>>();
         let mut state = State {
             section: Section::RunHistory,
-            history: loaded.clone(),
+            history: loaded.clone().into(),
             history_next: Some(history_cursor(history_key(loaded.last().unwrap()))),
             history_status: HistoryStatus::Loaded,
             ..Default::default()
@@ -3741,7 +3741,7 @@ fn opening_an_automation_mid_poll_reads_no_list() {
     other.id = Uuid::from_u128(selected.id.as_u128().wrapping_add(1));
     let mut state = State {
         selected: Some(selected.clone()),
-        rows: vec![selected.summary(None), other.summary(None)],
+        rows: vec![selected.summary(None), other.summary(None)].into(),
         list_status: ListStatus::Loaded,
         history_status: HistoryStatus::Loaded,
         ..Default::default()
@@ -4124,7 +4124,7 @@ fn loaded_automation_pages_refresh_outcomes_without_moving_native_search_or_pagi
         panic!()
     };
     receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-    assert_eq!(state.rows, rows[..PAGE]);
+    assert_eq!(*state.rows, rows[..PAGE]);
     assert_eq!(state.after, Some(rows[PAGE - 1].id));
     assert!(state.more);
 
@@ -4392,7 +4392,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
             result: std::sync::Arc::new(result),
         });
         assert_eq!(
-            state.rows, rows,
+            *state.rows, rows,
             "{bad} may not partly update a valid prefix"
         );
         assert_eq!((state.after, state.more), manual);
@@ -4426,7 +4426,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
         let mut stale = rows[..PAGE].to_vec();
         stale[0].enabled = false;
         receive_list(&mut state, old, stale);
-        assert_eq!(state.rows, rows, "{intent} retires the old read");
+        assert_eq!(*state.rows, rows, "{intent} retires the old read");
         assert_eq!((state.after, state.more), manual);
         assert_eq!(state.pending.map(|(sequence, _)| sequence), accepted);
         match intent {
@@ -4863,7 +4863,7 @@ fn compacted_history_drops_the_merged_runs_and_keeps_unresolved_work() {
         .last_occurrence_ms = 200;
     assert!(budget_poll(&mut state, &[first.clone()]).is_none());
     assert_eq!(
-        state.history,
+        *state.history,
         vec![first, active, held],
         "the compacted run leaves; unresolved work stays until a read settles it"
     );
@@ -4879,7 +4879,7 @@ fn compacted_history_drops_the_merged_runs_and_keeps_unresolved_work() {
     let original = state.history.clone();
     assert!(budget_poll(&mut state, &backend).is_none());
     assert_eq!(
-        state.history, original,
+        *state.history, original,
         "older settled pages remain outside the covered range"
     );
 }
@@ -4976,7 +4976,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
         budget_poll(&mut state, &burst).is_none(),
         "a newest page that doesn't reach the loaded runs replaces them"
     );
-    assert_eq!(state.history, burst[..PAGE]);
+    assert_eq!(*state.history, burst[..PAGE]);
     assert_eq!(
         state.history_next,
         Some(history_cursor(history_key(&burst[PAGE - 1])))
@@ -5091,7 +5091,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
             )))),
         });
         assert_eq!(
-            state.history, snapshot,
+            *state.history, snapshot,
             "late valid page cannot cross foreground context"
         );
         assert_eq!(state.pending.map(|(sequence, _)| sequence), pending);
@@ -5134,7 +5134,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
                 .is_none()
         );
         assert_eq!(
-            state.history, snapshot,
+            *state.history, snapshot,
             "newest malformed page cannot enter known rows: {bad}"
         );
         assert_eq!(
@@ -5206,7 +5206,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
             .is_none()
     );
     assert_eq!(
-        state.history, snapshot,
+        *state.history, snapshot,
         "unseen foreign firing cannot change a selected scope"
     );
     assert!(matches!(state.history_status, HistoryStatus::Failed(_)));
@@ -5263,7 +5263,7 @@ fn history_batch_cursor_survives_new_arrivals_compaction_errors_and_foreground_s
                 .is_none()
         );
         assert_eq!(
-            state.history, snapshot,
+            *state.history, snapshot,
             "atomic rejection/absence preserves loaded rows: {bad}"
         );
         assert_eq!(state.history_next, manual);
@@ -5289,10 +5289,10 @@ fn refused_removal_survives_periodic_refresh_until_the_user_changes_subject() {
     let mut firing = history_firing(100, FiringState::Succeeded);
     firing.automation = owner.id;
     let mut state = State {
-        rows: vec![owner.summary(Some(firing.state)), other.summary(None)],
+        rows: vec![owner.summary(Some(firing.state)), other.summary(None)].into(),
         selected: Some(owner.clone()),
         list_status: ListStatus::Loaded,
-        history: vec![firing.clone()],
+        history: vec![firing.clone()].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -5410,7 +5410,7 @@ fn transient_list_history_and_run_read_errors_recover_through_polling() {
         let owner = automation();
         let detail = run_of(&owner);
         let mut state = State {
-            rows: vec![owner.summary(None)],
+            rows: vec![owner.summary(None)].into(),
             selected: (surface != "list").then_some(owner.clone()),
             run: (surface == "run").then_some(detail.clone()),
             ..Default::default()
@@ -5469,7 +5469,7 @@ fn a_run_that_could_not_open_says_why_until_the_next_choice() {
     let refusal = "This run's details are no longer available.";
     let owner = automation();
     let mut state = State {
-        rows: vec![owner.summary(None)],
+        rows: vec![owner.summary(None)].into(),
         selected: Some(owner),
         ..Default::default()
     };
@@ -5559,7 +5559,7 @@ fn uncertain_manual_retry_does_not_duplicate_polled_history() {
     let owner = automation();
     let mut state = State {
         selected: Some(owner.clone()),
-        rows: vec![owner.summary(None)],
+        rows: vec![owner.summary(None)].into(),
         history_status: HistoryStatus::Loaded,
         ..State::default()
     };
@@ -5610,7 +5610,7 @@ fn uncertain_manual_retry_does_not_duplicate_polled_history() {
             false,
         )))),
     });
-    assert_eq!(state.history, vec![firing.clone()]);
+    assert_eq!(*state.history, vec![firing.clone()]);
     assert_eq!(
         state.manual_requests.get(&owner.id),
         Some(&(owner.execution_revision, request))
@@ -5647,7 +5647,7 @@ fn uncertain_manual_retry_does_not_duplicate_polled_history() {
         1,
         "one idempotent run must appear only once in history"
     );
-    assert_eq!(state.history, vec![firing]);
+    assert_eq!(*state.history, vec![firing]);
     assert!(!state.manual_requests.contains_key(&owner.id));
 }
 
@@ -5669,7 +5669,7 @@ fn manual_firing_receipts_update_in_place_and_prepend_only_new_runs() {
     let next = history_cursor(history_key(&older));
     let mut state = State {
         selected: Some(owner.clone()),
-        history: vec![newer.clone(), firing.clone(), older.clone()],
+        history: vec![newer.clone(), firing.clone(), older.clone()].into(),
         history_status: HistoryStatus::Loaded,
         history_next: Some(next.clone()),
         manual_requests: std::collections::BTreeMap::from([(
@@ -5711,7 +5711,7 @@ fn manual_firing_receipts_update_in_place_and_prepend_only_new_runs() {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Firing(receipt))),
         });
-        assert_eq!(state.history, expected);
+        assert_eq!(*state.history, expected);
         assert_eq!(state.history_next, Some(next.clone()));
         assert!(!state.manual_requests.contains_key(&owner.id));
     }
@@ -5746,7 +5746,7 @@ fn completed_run_notice_stays_with_its_automation_and_not_a_new_selection() {
     b.id = Uuid::new_v4();
     b.definition.name = "Unrequested automation B".into();
     let mut state = State {
-        rows: vec![a.summary(None), b.summary(None)],
+        rows: vec![a.summary(None), b.summary(None)].into(),
         selected: Some(a.clone()),
         ..Default::default()
     };

@@ -1575,7 +1575,7 @@ struct Tab;
 
 impl Tab {
     fn admits_open(state: &CandidateState) -> bool {
-        crate::candidates_ui::Tab::Open.admits(state)
+        crate::candidates_ui::rows::is_open(state)
     }
 }
 

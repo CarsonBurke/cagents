@@ -255,6 +255,93 @@ fn focus_within_walks_the_scope_alone() {
     assert_eq!(focused(&mut run), [second], "no stops leave the focus");
 }
 
+/// A line that has just listed more beneath it is brought near the top of
+/// its list, with some of what precedes it still in view, and no further
+/// than the list scrolls.
+#[test]
+fn a_line_is_revealed_with_some_of_its_list_above_it() {
+    use cosmic::iced::advanced::widget::{
+        Operation, Tree,
+        operation::{self, Outcome},
+    };
+    use cosmic::iced::advanced::{Layout, layout};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::{Rectangle, Size, Vector};
+
+    struct Offset(f32);
+    impl Operation for Offset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            _content: Rectangle,
+            translation: Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            self.0 = translation.y;
+        }
+    }
+
+    let renderer = headless_renderer();
+    let list = widget::Id::new("list");
+    let line = |line: usize| widget::Id::new(format!("line {line}"));
+    // 20 lines of 30 px in 200 px, so the list scrolls 400 px.
+    let lines: Vec<Element<'static, ()>> = (0..20)
+        .map(|index| {
+            widget::button::custom(widget::Space::new())
+                .id(line(index))
+                .padding(0)
+                .width(iced::Length::Fill)
+                .height(30.0)
+                .on_press(())
+                .into()
+        })
+        .collect();
+    let mut element: Element<'static, ()> =
+        widget::scrollable(widget::column::with_children(lines))
+            .id(list.clone())
+            .height(200.0)
+            .into();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0)),
+    );
+    let mut revealed = |index: usize| {
+        let task = reveal_near_top::<()>(line(index), list.clone(), 120.0);
+        let mut actions = cosmic::iced::runtime::task::into_stream(task).expect("an operation");
+        while let Some(Some(action)) = actions.next().now_or_never() {
+            let cosmic::iced::runtime::Action::Widget(mut operation) = action else {
+                continue;
+            };
+            loop {
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+        let mut offset = Offset(0.0);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut offset);
+        offset.0
+    };
+    assert_eq!(revealed(10), 300.0 - 120.0);
+    assert_eq!(revealed(2), 0.0, "nothing is above the first line");
+    assert_eq!(revealed(19), 400.0, "the list ends there");
+}
+
 /// A Work card's actions menu is a popover inside the card's
 /// `button::custom`; it must open beneath its anchor, not displaced by
 /// the card's origin.
@@ -1532,5 +1619,249 @@ fn surface_popover_frames_dismiss_on_escape_with_or_without_focus() {
                 "Escape dismisses surface frame (scrolling={scrolling}, focused={focused})"
             );
         }
+    }
+}
+
+/// A pane is not passed a press that a widget before it, such as the
+/// sidebar, took, as a layer beneath another isn't. The press closes what is
+/// open in the pane all the same, once, and does what it would.
+#[test]
+fn a_press_the_popovers_pane_never_sees_closes_it() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse};
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Pressed {
+        Beside,
+        Chosen,
+        Closed,
+        Placed,
+    }
+
+    let close = || {
+        Close::new(Pressed::Closed, widget::Id::new("opener"), |_| {
+            Pressed::Closed
+        })
+    };
+    let anchor = || iced::widget::Space::new().width(20).height(20);
+    let choice = || {
+        widget::button::custom(iced::widget::Space::new().width(60).height(20))
+            .on_press(Pressed::Chosen)
+    };
+    type Build<'a> = Box<dyn Fn(bool) -> Element<'static, Pressed> + 'a>;
+    let kinds: [(&str, Build<'_>); 6] = [
+        (
+            "a popover",
+            Box::new(|open| {
+                popover(
+                    anchor(),
+                    open.then(|| choice().into()),
+                    widget::popover::Position::Bottom,
+                    close(),
+                )
+            }),
+        ),
+        (
+            "a popover placed by its anchor",
+            Box::new(|open| {
+                scrolling_popover(
+                    anchor(),
+                    open.then(|| choice().into()),
+                    widget::popover::Position::Bottom,
+                    close().placed_by_anchor([widget::Id::new("toggle")]),
+                )
+            }),
+        ),
+        (
+            "a menu",
+            Box::new(|open| {
+                popover_menu(
+                    anchor(),
+                    open.then(|| vec![menu_item("Copy", None, Some(Pressed::Chosen))]),
+                    widget::popover::Position::Point(Point::ORIGIN),
+                    close(),
+                )
+            }),
+        ),
+        (
+            "a popover drawn as its own surface",
+            Box::new(|open| {
+                surface_popover(
+                    anchor(),
+                    open.then(|| {
+                        Box::new(|_| Pressed::Placed) as Box<dyn Fn(iced::Rectangle) -> Pressed>
+                    }),
+                    close(),
+                )
+            }),
+        ),
+        (
+            "a menu drawn as its own surface",
+            Box::new(|open| menu_anchor(anchor(), open.then_some(Pressed::Closed))),
+        ),
+        (
+            "the composer's menu",
+            Box::new(|open| {
+                crate::interaction::composer_popover(
+                    anchor(),
+                    open.then(|| choice().into()),
+                    Pressed::Closed,
+                )
+            }),
+        ),
+    ];
+    let beside = Point::new(370.0, 280.0);
+    let mut renderer = headless_renderer();
+    for (kind, build) in kinds {
+        for open in [true, false] {
+            let element = iced::widget::stack![
+                // The base fills the window, as it sizes the layer over it.
+                widget::container(build(open))
+                    .padding(100)
+                    .width(iced::Length::Fill)
+                    .height(iced::Length::Fill),
+                widget::container(
+                    widget::button::custom(iced::widget::Space::new().width(60).height(40))
+                        .padding(0)
+                        .on_press(Pressed::Beside),
+                )
+                .align_right(400)
+                .align_bottom(300),
+            ];
+            let mut ui = UserInterface::build(
+                element,
+                Size::new(400.0, 300.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: beside }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(beside),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages.retain(|message| *message != Pressed::Placed);
+            let expected: &[Pressed] = if open {
+                &[Pressed::Closed, Pressed::Beside]
+            } else {
+                &[Pressed::Beside]
+            };
+            assert_eq!(messages, expected, "{kind}, open: {open}");
+        }
+    }
+}
+
+/// Only the part of an anchor in view is spared: a press on what covers the
+/// rest, as the sidebar covers a pane scrolled beneath it, closes the
+/// popover, and one on the toggle still in view is the toggle's.
+#[test]
+fn a_press_on_what_covers_a_scrolled_anchor_closes_its_popover() {
+    use cosmic::iced::advanced::{clipboard, widget::operation};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse};
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Pressed {
+        Covering,
+        Toggled,
+        Closed,
+    }
+
+    let strip = widget::Id::new("strip");
+    let toggle = widget::Id::new("toggle");
+    let mut renderer = headless_renderer();
+    // The strip shows 300 of a 500 wide footer to the right of a 100 wide
+    // sidebar, scrolled to the footer's end, where its toggle is. A chip in
+    // the footer that opens a picker of its own is wholly beneath the sidebar.
+    for (chip, at, expected) in [
+        (
+            true,
+            Point::new(30.0, 220.0),
+            [Pressed::Closed, Pressed::Covering].as_slice(),
+        ),
+        (
+            false,
+            Point::new(50.0, 220.0),
+            [Pressed::Closed, Pressed::Covering].as_slice(),
+        ),
+        (false, Point::new(380.0, 220.0), &[Pressed::Toggled]),
+        (false, Point::new(200.0, 220.0), &[Pressed::Closed]),
+    ] {
+        let content = || iced::widget::Space::new().width(80).height(40).into();
+        let footer = widget::row::with_children(vec![
+            iced::widget::Space::new().width(100).height(40).into(),
+            popover(
+                iced::widget::Space::new().width(60).height(40),
+                chip.then(content),
+                widget::popover::Position::Top,
+                Close::new(Pressed::Closed, widget::Id::new("chip"), |_| {
+                    Pressed::Closed
+                }),
+            ),
+            iced::widget::Space::new().width(280).height(40).into(),
+            widget::button::custom(iced::widget::Space::new().width(60).height(40))
+                .padding(0)
+                .id(toggle.clone())
+                .on_press(Pressed::Toggled)
+                .into(),
+        ]);
+        let picker = scrolling_popover(
+            footer,
+            (!chip).then(content),
+            widget::popover::Position::Top,
+            Close::new(Pressed::Closed, toggle.clone(), |_| Pressed::Closed)
+                .placed_by_anchor([toggle.clone()]),
+        );
+        let element = iced::widget::stack![
+            widget::container(
+                cosmic::widget::scrollable::horizontal(picker)
+                    .id(strip.clone())
+                    .width(300),
+            )
+            .padding(iced::Padding::ZERO.left(100).top(200)),
+            widget::button::custom(iced::widget::Space::new().width(100).height(300))
+                .padding(0)
+                .on_press(Pressed::Covering),
+        ];
+        let mut ui = UserInterface::build(
+            element,
+            Size::new(400.0, 300.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::snap_to::<()>(
+                strip.clone(),
+                operation::scrollable::RelativeOffset {
+                    x: Some(1.0),
+                    y: None,
+                },
+            ),
+        );
+        let mut messages = Vec::new();
+        for events in [
+            vec![Event::Mouse(mouse::Event::CursorMoved { position: at })],
+            vec![
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+        ] {
+            let _ = ui.update(
+                &events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+        }
+        assert_eq!(messages, expected, "press at {at:?}, chip: {chip}");
     }
 }
