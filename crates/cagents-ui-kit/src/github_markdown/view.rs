@@ -14,7 +14,7 @@ use cosmic::{
         alignment::Horizontal,
         widget::{
             Stack, scrollable,
-            text::{LineHeight, Wrapping},
+            text::{LineHeight, Shaping, Wrapping},
         },
     },
     widget::{
@@ -91,9 +91,12 @@ impl<'a> Page<'a> {
         let said = if open {
             self.items(&section.items)
         } else {
-            // Set on the line it stands on once the section is open.
+            // Set on the line it stands on once the section is open, letter
+            // for letter as that is.
             FadeText::transcript(section.line.as_str())
                 .line_height(LineHeight::default())
+                .font(self.settings.style.font)
+                .shaping(Shaping::Advanced)
                 .width(Length::Fill)
                 .into()
         };
@@ -394,12 +397,13 @@ mod tests {
     }
 
     /// Opening a section shows more of it and moves nothing that was there,
-    /// wherever on the screen's grid it lies.
+    /// wherever on the screen's grid it lies. The line starts with a pair of
+    /// letters that kerning draws together.
     #[test]
     fn a_section_opens_without_moving_what_was_read() {
         let mut article = Article::new(SyntaxTheme::default(), false);
         article.show_now(
-            "Opens it.\n\n## Testing\n\nRan every case. Twice, on both machines.",
+            "Opens it.\n\n## Testing\n\nToday every case ran. Twice, on both machines.",
             None,
         );
         let mut renderer = headless_renderer_in(cosmic::font::default());
