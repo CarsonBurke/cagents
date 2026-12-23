@@ -1804,7 +1804,8 @@ mod tests {
                 assert_eq!(failure.reset.as_deref(), reset);
                 assert_eq!(failure.details, raw);
                 assert_eq!(failure.details.as_ptr(), raw.as_ptr());
-                assert!(!failure.action.is_empty());
+                // A provider at capacity gives no time, so none is made up.
+                assert_eq!(failure.action.is_empty(), kind == FailureKind::Capacity);
                 if let Some(reset) = reset {
                     let plain = format!("You've hit your limit · resets {reset}");
                     assert_eq!(
