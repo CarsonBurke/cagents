@@ -3351,8 +3351,9 @@ fn pull_choice<'a>(
         };
         return refused.then(|| {
             let advice = if new > 0 {
+                // Still counted once cherry-picked, as copies of them.
                 format!(
-                    "A force push would also delete {} from elsewhere, so cherry-pick {} onto {} first, in a terminal.",
+                    "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then run “git push --force-with-lease”.",
                     digest::commits(new),
                     if new == 1 { "it" } else { "them" },
                     branch.as_str()

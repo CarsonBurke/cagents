@@ -6305,7 +6305,8 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     assert_eq!(pulls, 0);
     assert!(names.contains("would bring them back"), "{names}");
     assert!(names.contains("--force-if-includes"), "{names}");
-    // Nor would replacing them be safe with someone else's on top.
+    // Nor would replacing them be safe with someone else's on top, which the
+    // branch has to take up first.
     let mut shared = clean("main", 1);
     shared.tracking = TrackingState::Compared {
         upstream: "refs/remotes/origin/main".into(),
@@ -6315,7 +6316,8 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     let (pulls, names) = shows(refused(shared, true));
     assert_eq!(pulls, 0);
     assert!(names.contains("1 commit from elsewhere"), "{names}");
-    assert!(!names.contains("--force"), "{names}");
+    assert!(names.contains("cherry-pick it onto main"), "{names}");
+    assert!(!names.contains("--force-if-includes"), "{names}");
     // The refusal was another branch's.
     let mut switched = clean("other", 0);
     refused(clean("main", 0), true).carry_mutation_into(&mut switched);
