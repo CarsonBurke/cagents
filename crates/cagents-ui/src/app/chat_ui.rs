@@ -183,7 +183,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
-mod limit_wait;
+pub(in crate::app) mod limit_wait;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;

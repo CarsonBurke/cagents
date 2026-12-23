@@ -2366,7 +2366,7 @@ fn a_usage_limit_the_daemon_judges_reads_limited_until_it_lifts_even_unseen() {
         chat_runtime(&app, card).conversation_status(false),
         (
             Some(Icon::UsageLimit),
-            "Stopped by a usage limit · resets Nov 8, 8am (America/Vancouver)".to_owned()
+            "Out of usage · resets Nov 8, 8am (America/Vancouver)".to_owned()
         )
     );
     // Once the reset passes, the failure is still the last outcome, but
@@ -2660,7 +2660,7 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
         assert!(
             // Said once, by the member it stops.
             names.iter().any(|name| name.contains("Limited channel")
-                && name.matches("stopped by a usage limit").count() == 1),
+                && name.matches("out of usage").count() == 1),
             "{mode:?}: the read channel still needs its Limited badge in the compact view: {names:?}"
         );
         assert!(

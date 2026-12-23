@@ -419,7 +419,7 @@ impl Cagents {
                 self.sync_decision_inbox_summary();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
-                    self.refresh_candidate_halts();
+                    self.refresh_limit_rows();
                 }
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
@@ -481,7 +481,7 @@ impl Cagents {
                 runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
-                    self.refresh_candidate_halts();
+                    self.refresh_limit_rows();
                 }
                 // The daemon tells of the same limit again when what the
                 // conversation waits for changes.

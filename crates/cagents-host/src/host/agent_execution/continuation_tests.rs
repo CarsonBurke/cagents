@@ -750,6 +750,53 @@ fn a_conversation_waits_while_every_account_is_out() {
     });
 }
 
+/// A window's rows say until when, which another account can bring sooner than
+/// the one that ran out.
+#[test]
+fn a_window_is_told_when_the_conversation_goes_on() {
+    if isolated("host::agent_execution::continuation::tests::a_window_is_told_when_the_conversation_goes_on").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.run_out();
+    chat.settled();
+    let subscriber = 9_001;
+    let queue = {
+        let mut state = chat.host.lock().unwrap();
+        let queue = state.register_client(subscriber);
+        let record = state.chats.get_mut(&chat.chat.id).unwrap();
+        record.stream().subscribers.insert(subscriber, false);
+        queue
+    };
+    let (limits, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(outbound) = queue.pop() {
+            if let crate::terminal_ipc::ServerMessage::ChatLimit { limit, .. } =
+                outbound.into_message()
+            {
+                let _ = limits.send(limit.and_then(|limit| limit.resets_at));
+            }
+        }
+    });
+    let mut last = None;
+    let mut told = |wanted: &dyn Fn(Option<i64>) -> bool| {
+        eventually("the window being told", || {
+            chat.scan();
+            last = heard.try_iter().last().or(last);
+            last.is_some_and(wanted)
+        });
+    };
+    let until = now() / 1000 + 7_200;
+    let goes_on = i64::try_from(until).ok();
+    chat.change_wait(|wait| wait.waits_for.as_mut().unwrap().until_ms = Some(until * 1000));
+    told(&|resets_at| resets_at == goes_on);
+    // Nothing goes on then once the person stopped it.
+    chat.plan(Some(LimitWaitChange::Stop));
+    told(&|resets_at| resets_at != goes_on);
+}
+
 /// The accounts are read again once a reset has passed, and now and then
 /// where nobody knows it.
 #[test]

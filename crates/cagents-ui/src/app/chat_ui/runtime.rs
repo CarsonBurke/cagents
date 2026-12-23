@@ -3052,6 +3052,15 @@ impl Runtime {
         )
     }
 
+    /// The same for the row that speaks for its chat.
+    pub(in crate::app) fn limit_fact(&self) -> Option<crate::chat::unfinished::Fact> {
+        crate::agents_ui::limit_fact(
+            self.usage_limit.as_ref()?,
+            self.session.launch.provider,
+            self.source_now_ms().unwrap_or_default(),
+        )
+    }
+
     pub(in crate::app) fn reported_account_limit(&self) -> bool {
         let now = self.source_now_ms().unwrap_or_default();
         self.usage_limit.as_ref().is_some_and(|limit| {

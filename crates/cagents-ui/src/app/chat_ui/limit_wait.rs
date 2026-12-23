@@ -90,6 +90,26 @@ fn said(
     }
 }
 
+/// A connection to the daemon that keeps this computer's conversations.
+pub(in crate::app) fn connect() -> Result<crate::control::ControlClient, String> {
+    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    crate::control::ControlClient::connect(&socket).map_err(said_by_the_daemon)
+}
+
+pub(in crate::app) fn ask(
+    client: &mut crate::control::ControlClient,
+    request: LimitWaits,
+) -> Result<Option<LimitWaitsReply>, String> {
+    client.limit_waits(request).map_err(said_by_the_daemon)
+}
+
+fn said_by_the_daemon(error: crate::control::ControlError) -> String {
+    match error {
+        crate::control::ControlError::Remote { message, .. } => message,
+        error => error.to_string(),
+    }
+}
+
 impl Runtime {
     /// Forgets what a conversation waits for that this pane shows no more.
     pub(super) fn forget_limit_wait(&mut self) {
@@ -210,18 +230,9 @@ impl Cagents {
             change,
         };
         cosmic::task::future(async move {
-            let answer = tokio::task::spawn_blocking(move || {
-                let socket = crate::terminal::ipc::daemon_socket_path()
-                    .map_err(|error| error.to_string())?;
-                crate::control::ControlClient::connect(&socket)
-                    .and_then(|mut client| client.limit_waits(request))
-                    .map_err(|error| match error {
-                        crate::control::ControlError::Remote { message, .. } => message,
-                        error => error.to_string(),
-                    })
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()));
+            let answer = tokio::task::spawn_blocking(move || ask(&mut connect()?, request))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
             Message::ChatUi(Action::LimitWaitRead(target, asked, answer))
         })
     }
@@ -248,7 +259,10 @@ impl Cagents {
         match answer {
             Ok(reply) => {
                 // None from a daemon that has nothing go on by itself.
-                waits.view = reply.and_then(|mut reply| reply.waits.pop());
+                let view = reply.and_then(|mut reply| reply.waits.pop());
+                waits.view.clone_from(&view);
+                let chat = runtime.session.id;
+                self.limit_wait_told(chat, view);
                 Task::none()
             }
             Err(error) if changed => {

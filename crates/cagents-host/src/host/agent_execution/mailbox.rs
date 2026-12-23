@@ -1943,6 +1943,13 @@ impl Handle {
                 .map(|limit| (*id, limit))
             })
             .collect();
+        // Windows are told when the conversation goes on, which another account
+        // can bring sooner. Delivery goes by the account it has.
+        let until = if limits.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.limited_until(limits.keys())
+        };
         let mut told = self.0.limits.lock().unwrap_or_else(|p| p.into_inner());
         let proof = host.proof().clone();
         let streams = host.chat_presentation().subscriber_snapshot();
@@ -1953,13 +1960,18 @@ impl Handle {
             std::mem::take(&mut *self.0.replanned.lock().unwrap_or_else(|p| p.into_inner()));
         let watchers = host.watchers();
         for (id, subscribers) in streams {
-            let limit = limits.get(&id);
+            let limit = limits.get(&id).cloned().map(|mut limit| {
+                if let Some(until) = until.get(&id) {
+                    directory::until_it_goes_on(&mut limit, *until);
+                }
+                limit
+            });
             let known = told.entry(id).or_insert_with(|| Told {
                 limit: None,
                 clients: subscribers.iter().copied().collect(),
             });
-            if known.limit.as_ref() != limit || replanned.contains(&id) {
-                known.limit = limit.cloned();
+            if known.limit != limit || replanned.contains(&id) {
+                known.limit = limit;
                 known.clients.clear();
             }
             known.clients.retain(|client| subscribers.contains(client));
@@ -1988,6 +2000,24 @@ impl Handle {
             }
         }
         limits
+    }
+
+    /// When each of `chats` that waits for usage goes on by itself, where that
+    /// is known.
+    fn limited_until<'a>(
+        &self,
+        chats: impl Iterator<Item = &'a TerminalId>,
+    ) -> BTreeMap<TerminalId, u64> {
+        let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        chats
+            .filter_map(|chat| match registry.limit_wait_of(*chat) {
+                Ok(wait) => Some((*chat, wait?.goes_on_ms()?)),
+                Err(error) => {
+                    tracing::warn!(%chat, %error, "cannot read when a limited conversation goes on");
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Gives each lineage with a live, idle conversation the messages waiting
