@@ -163,6 +163,11 @@ retried, backing off to five minutes, until it would expire after an hour;
 other wakes expire after six hours and are tried at most three times. The
 daemon honors the service's rate limits.
 
+Wakes the daemon has yet to send are saved beside the attention journal, in
+`phone-wakes.json`. After a restart, about 30 seconds later, it sends those
+whose notices are still unread and doesn't repeat the ones it had sent. Time
+the daemon was away counts towards a wake's expiry, so none arrives days late.
+
 The daemon signs wakes with a key stored in `mobile-push-vapid.key` beside the
 notification settings. The app's registrations are stored in
 `mobile-push.json`. Both files are readable only by you. Each registration
