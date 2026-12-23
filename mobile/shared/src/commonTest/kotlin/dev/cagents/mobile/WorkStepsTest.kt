@@ -67,7 +67,16 @@ class WorkStepsTest {
         assertEquals(WaitsOn.Others, waits(open.copy(review = ReviewState.Required)))
         assertEquals(WaitsOn.Others, waits(open.copy(checks = CheckCounts(passed = 3, pending = 1))))
         assertEquals(WaitsOn.Others, waits(open.copy(draft = true)))
-        assertEquals(WaitsOn.Others, waits(open.copy(conflicts = true)), "its problems weren't sent to anyone")
+    }
+
+    @Test
+    fun problemsNobodyHasWaitForThePerson() {
+        val failing = open.copy(checks = CheckCounts(passed = 2, failed = 1, pending = 1))
+        assertEquals(WaitsOn.You, waits(failing))
+        assertEquals(WaitsOn.You, waits(open.copy(conflicts = true)))
+        assertEquals(WaitsOn.You, waits(open.copy(review = ReviewState.ChangesRequested)))
+        assertEquals(WaitsOn.Agent, waits(failing, agent = RowState.Working), "its agent is at work on it")
+        assertEquals(WaitsOn.Others, waits(failing.copy(draft = true)), "a draft isn't finished")
     }
 
     @Test

@@ -75,6 +75,10 @@ val WorkPullRequest.ready: Boolean
         checks.let { it == null || it.failed == 0 && it.pending == 0 && it.cancelled == 0 } &&
         (review == null || review == ReviewState.Approved)
 
+/** Whether an open pull request can't go on until someone changes it, as far as the list says. */
+private val WorkPullRequest.stopped: Boolean
+    get() = !draft && (conflicts || review == ReviewState.ChangesRequested || checks.let { it != null && it.failed > 0 })
+
 /** Who a pull request waits on, in the order a list shows them. */
 enum class WaitsOn { You, Agent, Others }
 
@@ -83,8 +87,9 @@ enum class WaitsOn { You, Agent, Others }
  * state of the agents at work in its checkout.
  *
  * The person: when its agent asks them something, when its problems came back
- * to them, or when nothing is left to do but merge it. Its agent: while it
- * works on it or has its problems. Others: checks and reviewers.
+ * to them or nobody has them, or when nothing is left to do but merge it. Its
+ * agent: while it works on it or has its problems. Others: checks and
+ * reviewers, or it is still a draft.
  */
 fun waitsOn(item: WorkItem, agent: RowState?): WaitsOn {
     val pullRequest = item.pullRequest
@@ -94,7 +99,7 @@ fun waitsOn(item: WorkItem, agent: RowState?): WaitsOn {
         agent == RowState.Working -> WaitsOn.Agent
         item.sentBack?.needsYou == true -> WaitsOn.You
         item.sentBack != null -> WaitsOn.Agent
-        pullRequest.ready -> WaitsOn.You
+        pullRequest.ready || pullRequest.stopped -> WaitsOn.You
         else -> WaitsOn.Others
     }
 }
