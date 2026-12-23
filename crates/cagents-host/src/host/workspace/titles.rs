@@ -108,13 +108,13 @@ pub(in crate::host) fn install(host: &SharedHost) {
                         return Ok(());
                     };
                     let opening = match &dormant.picked {
-                        Some(picked) => {
-                            crate::agent::muse::instead_of_own_name(&dormant.launch, picked)
-                                .map(|title| {
-                                    stored_title(&title, dormant.launch.provider)
-                                        .unwrap_or_default()
-                                })
-                        }
+                        Some(picked) => crate::agent::muse::instead_of_own_name(
+                            &dormant.launch,
+                            picked,
+                        )
+                        .map(|title| {
+                            stored_title(&title, dormant.launch.provider).unwrap_or_default()
+                        }),
                         None => openings
                             .entry(dormant.key())
                             .or_insert_with(|| {

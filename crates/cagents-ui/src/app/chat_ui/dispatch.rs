@@ -690,6 +690,7 @@ impl Cagents {
             Action::RetryOpeningName(card, conversation, due) => {
                 return self.retry_opening_name(card, conversation, due, Instant::now());
             }
+            Action::MuseTitles(titles) => self.retitle_muse_panes(titles),
             Action::DraftPermissionResolved(target, read, reading) => {
                 let starting = self.chat_start_pending(target.card);
                 if let Some(runtime) = self.chat_card_runtime_mut(target)

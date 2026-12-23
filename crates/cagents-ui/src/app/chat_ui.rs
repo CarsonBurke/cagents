@@ -1071,6 +1071,8 @@ pub(super) struct State {
     channel_names: HashMap<Target, ChannelNameObservation>,
     /// Opening-name reads belonging to each pane's conversation.
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
+    /// The Muse conversations whose saved titles were checked.
+    checked_titles: HashSet<String>,
     /// The image viewer as a dialog, for an image no conversation shows. A
     /// conversation's own images open in its pane: [`Runtime::image_viewer`].
     pub(super) image_dialog: Option<images::Gallery>,
@@ -1235,6 +1237,7 @@ impl Default for State {
             image_dialog: None,
             channel_names: HashMap::new(),
             opening_names: HashMap::new(),
+            checked_titles: HashSet::new(),
             sender,
             receiver,
             generation: 0,
@@ -1377,6 +1380,7 @@ impl State {
             deferred_pane_resumes: _,
             // Intentionally outlive card tombstoning (in-flight stops, return
             // guards, cross-card queue recovery checkpoints, or window-wide state):
+            checked_titles: _,
             image_dialog: _,
             sender: _,
             receiver: _,
@@ -3175,6 +3179,16 @@ impl ChannelNameObservation {
         }
         self.pending |= self.title != previous;
         self.pending.then(|| self.title.clone()).flatten()
+    }
+
+    /// Takes `title`, the short form of what the person asked, for a
+    /// conversation that has said nothing of its name.
+    fn take_request(&mut self, title: String) {
+        if !crate::workspace_model::names_task(&title) {
+            self.before_task = Some(title.clone());
+        }
+        self.title = Some((title, crate::model::ChannelTitleSource::Prompt));
+        self.pending = true;
     }
 
     /// Whether a pane saved as `current` takes `title`, so that a title once

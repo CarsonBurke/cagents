@@ -151,6 +151,8 @@ pub enum Action {
         Result<Option<String>, crate::device_service::ReadFailure>,
     ),
     RetryOpeningName(CardId, String, Instant),
+    /// What to call panes saved under a name Muse picked at random.
+    MuseTitles(Vec<opening_name::Retitle>),
     UpdatesAcknowledged(Target, Result<(), String>, bool),
     Reconnect(Target),
     DraftStartCheckpointed(
@@ -828,6 +830,7 @@ impl Action {
             Self::Wake(..) => "Wake",
             Self::OpeningName(..) => "OpeningName",
             Self::RetryOpeningName(..) => "RetryOpeningName",
+            Self::MuseTitles(..) => "MuseTitles",
             Self::UpdatesAcknowledged(..) => "UpdatesAcknowledged",
             Self::Reconnect(..) => "Reconnect",
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",

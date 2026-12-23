@@ -166,7 +166,10 @@ fn best_task(lines: impl Iterator<Item = (Option<usize>, String)>) -> Option<Str
 
 /// Each line that could title the prompt, in order, with its score as a task,
 /// or `None` for one whose words name none.
-fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (Option<usize>, String)> + '_ {
+fn candidates(
+    prompt: &str,
+    mut has_image: bool,
+) -> impl Iterator<Item = (Option<usize>, String)> + '_ {
     let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
     let prompt = &prompt[..limit];
     let command = crate::chat::claude_command_parts(prompt);
@@ -315,7 +318,11 @@ fn words(line: &str) -> Option<String> {
 }
 
 /// How cagents introduces what it attaches to a prompt.
-const ATTACHMENT_CAPTIONS: &[&str] = &["image inputs (in order)", "unlabeled image", "attached file"];
+const ATTACHMENT_CAPTIONS: &[&str] = &[
+    "image inputs (in order)",
+    "unlabeled image",
+    "attached file",
+];
 
 /// `line` less a courtesy such as "please", whose next word then opens it.
 /// A word that isn't plain, such as a file's name, keeps its spelling.

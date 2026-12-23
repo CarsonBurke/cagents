@@ -353,7 +353,7 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
 }
 
 #[test]
-fn delegated_sessions_show_their_owners_and_own_task_titles() {
+fn delegated_sessions_show_their_owners() {
     let id = TerminalId::new();
     let owner = Lineage(TerminalId::new());
     let agent = AgentId::new();
@@ -390,7 +390,7 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         context: None,
         request: None,
     };
-    let translated = session(&member, &HashMap::new(), &mut unnamed);
+    let translated = session(&member, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
     assert_eq!(translated.provider.as_deref(), Some("codex"));
     assert_eq!(translated.activity, api::Activity::Working);
@@ -404,30 +404,7 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
             run: Some(api::RunState::Running),
         })
     );
-
-    // The phone sees the agent's own accepted task even when the directory
-    // title was inherited from its parent or supplied by a provider.
-    let mut other = member.clone();
-    let other_agent = AgentId::new();
-    other.session.delegation.as_mut().unwrap().agent = other_agent;
-    let mut parent = member.clone();
-    parent.session.delegation = None;
-    let labels = HashMap::from([
-        (agent, "rust · check the host lane".into()),
-        (other_agent, "android · review the fake bridge".into()),
-    ]);
-    assert_eq!(
-        session(&member, &labels, &mut unnamed).title.as_deref(),
-        Some("rust · check the host lane")
-    );
-    assert_eq!(
-        session(&other, &labels, &mut unnamed).title.as_deref(),
-        Some("android · review the fake bridge")
-    );
-    assert_eq!(
-        session(&parent, &labels, &mut unnamed).title.as_deref(),
-        Some("Fix the build")
-    );
+    assert_eq!(translated.title.as_deref(), Some("Fix the build"));
 }
 
 #[test]
@@ -462,7 +439,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         context: None,
         request: None,
     };
-    let translated = session(&member, &HashMap::new(), &mut by_directory);
+    let translated = session(&member, &mut by_directory);
     assert_eq!(
         translated.project_id.as_deref(),
         Some("/home/person/project")
@@ -476,7 +453,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     // says only that it waits.
     member.session.worktree = Some("/home/person/project".into());
     member.session.state = ActivityState::Waiting;
-    let translated = session(&member, &HashMap::new(), &mut unnamed);
+    let translated = session(&member, &mut unnamed);
     assert_eq!(translated.worktree, None);
     assert_eq!(translated.activity, api::Activity::Waiting);
     assert_eq!(translated.waiting_for, None);
@@ -493,7 +470,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         quick: Vec::new(),
     });
     assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed).request,
+        session(&member, &mut unnamed).request,
         Some(api::RequestSummary {
             kind: api::RequestKind::Approval,
             summary: "Move invoices to the new ledger".into(),
@@ -521,7 +498,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         }],
     });
     assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed)
+        session(&member, &mut unnamed)
             .request
             .map(|request| request.quick),
         Some(vec![api::QuickAnswer {
@@ -537,16 +514,10 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     member.session.state = ActivityState::Plan;
     // Once it stops waiting, or exits, a summary left behind is not sent.
     member.session.state = ActivityState::Working;
-    assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed).request,
-        None
-    );
+    assert_eq!(session(&member, &mut unnamed).request, None);
     member.session.state = ActivityState::Plan;
     member.exited = true;
-    assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed).request,
-        None
-    );
+    assert_eq!(session(&member, &mut unnamed).request, None);
 }
 
 #[test]

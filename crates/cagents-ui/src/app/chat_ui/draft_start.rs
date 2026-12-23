@@ -286,8 +286,7 @@ impl Cagents {
         if !self.channel_lacks_name(target.card) {
             return;
         }
-        let Some(title) =
-            crate::workspace_model::request_title_with_images(prompt, has_image)
+        let Some(title) = crate::workspace_model::request_title_with_images(prompt, has_image)
         else {
             return;
         };
@@ -303,8 +302,7 @@ impl Cagents {
             return;
         }
         let source = crate::model::ChannelTitleSource::Prompt;
-        observation.title = Some((title.clone(), source));
-        observation.pending = true;
+        observation.take_request(title.clone());
         self.publish_observed_channel_name(target, title, source);
     }
 
@@ -353,7 +351,7 @@ impl Cagents {
     pub(in crate::app) fn refresh_channel_naming(&mut self) -> Task<Message> {
         let task = self.refresh_channel_title_suggestions();
         self.restore_channel_names();
-        task
+        task.chain(self.check_muse_titles())
     }
 
     pub(in crate::app) fn refresh_channel_title_suggestions(&mut self) -> Task<Message> {

@@ -247,9 +247,13 @@ impl Opening {
     /// [`Self::read`] for each of `ids`, finding them in one look through
     /// Muse's folders. One whose log cannot be read is left out.
     pub fn read_all(data: &Path, ids: &HashSet<&str>) -> Vec<(String, Self)> {
-        let Ok(sessions) = Root::open(data).map_err(|error| error.to_string()).and_then(|root| {
-            open_directory_beneath(&root, Path::new("sessions")).map_err(|error| error.to_string())
-        }) else {
+        let Ok(sessions) = Root::open(data)
+            .map_err(|error| error.to_string())
+            .and_then(|root| {
+                open_directory_beneath(&root, Path::new("sessions"))
+                    .map_err(|error| error.to_string())
+            })
+        else {
             return Vec::new();
         };
         let mut remaining = MAX_DATE_ENTRIES;
@@ -261,8 +265,7 @@ impl Opening {
             remaining -= entries.len();
             for id in entries.iter().filter_map(|entry| entry.to_str()) {
                 if ids.contains(id)
-                    && let Ok(log) =
-                        open_beneath(&sessions, &date.join(id).join("session.jsonl"))
+                    && let Ok(log) = open_beneath(&sessions, &date.join(id).join("session.jsonl"))
                     && log.metadata().is_ok_and(|metadata| metadata.is_file())
                 {
                     found.push((id.to_owned(), Self::of(id, log)));
@@ -315,7 +318,10 @@ impl Opening {
             }
             Some("runtime.session") if self.request.is_none() && payload["kind"] == "run" => {
                 let event = &payload["event"];
-                if matches!(event["kind"].as_str(), Some("started" | "user_prompt_display")) {
+                if matches!(
+                    event["kind"].as_str(),
+                    Some("started" | "user_prompt_display")
+                ) {
                     self.request = event["prompt"]
                         .as_str()
                         .filter(|prompt| !prompt.trim().is_empty())
@@ -372,7 +378,11 @@ fn opening(launch: &crate::chat::Launch) -> Option<Opening> {
     if launch.provider != Provider::Muse {
         return None;
     }
-    let known = READ.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned();
+    let known = READ
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned();
     if known.is_some() {
         return known;
     }

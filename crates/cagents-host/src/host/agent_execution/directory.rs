@@ -764,8 +764,7 @@ fn saved_chats(
                 surface: Surface::Chat,
                 provider: Some(session.launch.provider),
                 title: Some(pane.title.clone()).filter(|title| {
-                    !title.trim().is_empty()
-                        && !is_unnamed_chat(title, session.launch.provider)
+                    !title.trim().is_empty() && !is_unnamed_chat(title, session.launch.provider)
                 }),
                 terminal_title: None,
                 state: ActivityState::Idle,

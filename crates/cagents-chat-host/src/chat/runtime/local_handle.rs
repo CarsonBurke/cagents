@@ -2150,7 +2150,8 @@ impl LocalHandle {
 
     /// What the conversation is called, read without loading the transcript.
     pub(crate) fn title(&self) -> Option<String> {
-        let naming = ConversationNaming::of(&self.0.state.lock().unwrap_or_else(|p| p.into_inner()));
+        let naming =
+            ConversationNaming::of(&self.0.state.lock().unwrap_or_else(|p| p.into_inner()));
         naming.title().map(|(title, _)| title)
     }
     #[cfg(any(test, feature = "test-support"))]

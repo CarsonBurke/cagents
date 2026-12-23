@@ -2084,7 +2084,13 @@ impl Cagents {
                         })
                     });
                 // A checkout names where a shell is, so its title need not.
-                let title = self.titled_beside_place(card, title, checkout).to_owned();
+                let title = self
+                    .titled_beside_place(
+                        card,
+                        self.chrome_ui.chat_names.shown(card.id, title),
+                        checkout,
+                    )
+                    .to_owned();
                 let place = place.unwrap_or(Cow::Borrowed("Global"));
                 let detail = if live_status {
                     Detail::PaneStatus(card.id)
