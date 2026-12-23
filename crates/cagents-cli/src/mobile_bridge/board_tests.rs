@@ -2,6 +2,7 @@ use std::{collections::VecDeque, path::Path};
 
 use cagents::{
     agent::Provider,
+    agent_execution::Lineage,
     github,
     model::TerminalId,
     process::CancellationToken,
@@ -295,7 +296,7 @@ fn the_list_is_the_candidates_last_touched_first() {
         ],
         ..Holders::default()
     };
-    let work = list(&board, &holders, 0);
+    let work = list(&board, Some(&holders), 0);
 
     let project = translate::path_text(&computer.root().join(".git"));
     assert_eq!(
@@ -366,11 +367,7 @@ fn the_list_is_the_candidates_last_touched_first() {
     board.projects[0].forge = Forge::Unavailable {
         reason: "error connecting to api.github.com".into(),
     };
-    let problem = list(&board, &Holders::default(), 0)
-        .projects
-        .remove(0)
-        .problem
-        .unwrap();
+    let problem = list(&board, None, 0).projects.remove(0).problem.unwrap();
     assert!(problem.ends_with(" can't reach GitHub."), "{problem}");
     assert!(!problem.contains("api.github.com"), "{problem}");
 
@@ -383,8 +380,9 @@ fn the_list_is_the_candidates_last_touched_first() {
     };
     let mut board = computer.board(vec![elsewhere]);
     board.projects[0].forge = Forge::Pending;
-    let work = list(&board, &Holders::default(), 0);
+    let work = list(&board, None, 0);
     assert_eq!(work.items[0].branch, None);
+    assert_eq!(work.items[0].next_step, None, "nobody said whose it is");
     assert!(work.projects[0].reading, "GitHub hasn't answered yet");
 }
 
@@ -429,7 +427,44 @@ fn what_comes_next_gives_a_reason_only_where_the_item_does_not() {
         Some((NeedsYou, None)),
         "its session's state says so"
     );
+    assert_eq!(
+        with(&|_, it| it.contains_local_head = false),
+        Some((NeedsYou, Some("Has commits that aren't pushed".into())))
+    );
     assert_eq!(with(&|_, it| it.draft = true), None);
+
+    // An agent at work on it from another checkout is on no row of it.
+    let session = TerminalId::new();
+    let holder = work::holders::Contributor {
+        session,
+        lineage: Lineage(session),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: work::holders::Standing::Waiting,
+        account: None,
+        limit: None,
+        cache: None,
+        relation: work::Relation::Pushed,
+        first_at_unix_ms: 0,
+        last_at_unix_ms: 0,
+        by_subagent: false,
+        moved_on: false,
+    };
+    let item = computer.item();
+    let holders = Holders {
+        cards: vec![work::holders::Held {
+            project: item.project.clone(),
+            key: item.key.clone(),
+            holder,
+        }],
+        ..Holders::default()
+    };
+    let step = next(&item, &holders, now).unwrap();
+    assert_eq!(step.group, NeedsYou);
+    assert_eq!(
+        step.reason.as_deref(),
+        Some("Its agent waits for your answer")
+    );
 }
 
 #[test]

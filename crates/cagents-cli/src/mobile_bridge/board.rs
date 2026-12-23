@@ -66,14 +66,15 @@ pub struct Topic {
 }
 
 /// Who holds the board's items and what became of the problems of its pull
-/// requests. The daemon sends the board again when either changes. One that
-/// predates them, or refuses to say, takes only this from the list.
-fn holders(control: &mut ControlClient) -> Result<Holders, ControlError> {
+/// requests. The daemon sends the board again when either changes. `None` from
+/// one that predates them or refuses to say, which takes only this from the
+/// list: what comes next isn't guessed without knowing whose work it is.
+fn holders(control: &mut ControlClient) -> Result<Option<Holders>, ControlError> {
     match control.work_holders(Scope::All) {
-        Ok(holders) => Ok(holders.unwrap_or_default()),
+        Ok(holders) => Ok(holders),
         Err(error @ ControlError::Remote { .. }) => {
             tracing::debug!(%error, "who holds the work can't be read");
-            Ok(Holders::default())
+            Ok(None)
         }
         Err(error) => Err(error),
     }
@@ -96,7 +97,11 @@ impl overview::Topic for Topic {
         let (revision, board) = watch_work(control).map_err(daemon_lost)?;
         self.revision = revision;
         let holders = holders(control).map_err(daemon_lost)?;
-        Ok(api::Event::Work(list(&board, &holders, now_unix_ms())))
+        Ok(api::Event::Work(list(
+            &board,
+            holders.as_ref(),
+            now_unix_ms(),
+        )))
     }
 
     fn changed(&mut self, control: &mut ControlClient) -> Result<(), ControlError> {
@@ -109,12 +114,16 @@ impl overview::Topic for Topic {
     fn read(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError> {
         let board = self.board.take().expect("read follows a change");
         let holders = holders(control)?;
-        Ok(api::Event::Work(list(&board, &holders, now_unix_ms())))
+        Ok(api::Event::Work(list(
+            &board,
+            holders.as_ref(),
+            now_unix_ms(),
+        )))
     }
 }
 
 /// The candidates of `board`, last touched first.
-fn list(board: &Board, holders: &Holders, now_unix_ms: u64) -> api::Work {
+fn list(board: &Board, holders: Option<&Holders>, now_unix_ms: u64) -> api::Work {
     let mut items: Vec<_> = board
         .items
         .iter()
@@ -126,8 +135,8 @@ fn list(board: &Board, holders: &Holders, now_unix_ms: u64) -> api::Work {
                 .is_some_and(|project| item.is_candidate(project))
         })
         .map(|item| api::WorkItem {
-            sent_back: problems(item, holders),
-            next_step: next(item, holders, now_unix_ms),
+            sent_back: holders.and_then(|holders| problems(item, holders)),
+            next_step: holders.and_then(|holders| next(item, holders, now_unix_ms)),
             ..work_item(item)
         })
         .collect();
@@ -239,8 +248,8 @@ fn says(item: &Item, step: &NextStep) -> bool {
         )
         | NextStep::ReadyToMerge(_)
         | NextStep::UnderWay(Going::ChecksRunning(_)) => true,
-        NextStep::NeedsYou(Need::Unpushed) => unpushed(item),
-        NextStep::NeedsYou(Need::Problem(_)) | NextStep::UnderWay(_) => false,
+        // The phone says what isn't pushed last, where a row may cut it off.
+        NextStep::NeedsYou(Need::Unpushed | Need::Problem(_)) | NextStep::UnderWay(_) => false,
     }
 }
 

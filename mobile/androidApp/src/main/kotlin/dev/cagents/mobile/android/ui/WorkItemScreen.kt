@@ -572,7 +572,7 @@ private fun LazyListScope.problems(item: WorkItem, page: PullRequestPage?, onOpe
         item(key = "review", contentType = "problem") { ProblemRow("A reviewer asked for changes", onOpen = page?.url?.let { { onOpen(it) } }) }
     }
     val step = item.stepText()
-    if (open && step != null) {
+    if (step != null && (open || item.pullRequest == null)) {
         item(key = "step", contentType = "step") {
             Text(
                 step,
