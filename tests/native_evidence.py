@@ -2250,6 +2250,7 @@ class Evidence(EvidenceFixture):
         os.kill(original_pid, 15)
         (self.task / "niri" / "session.rc").write_text("0")
         (self.logs / "ui-absent").touch()
+        self.wait_for((self.task / "session/app-exited").exists, "the first app to report its exit")
         cargo_before = (self.logs / "cargo").read_text()
         identity = (self.task / "fixture" / "home" / ".claude").stat().st_ino
         output = self.logs / "relaunch-output"
