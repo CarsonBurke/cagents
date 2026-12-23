@@ -452,3 +452,58 @@ fn a_replacement_that_was_cut_short_leaves_the_next_console_replaceable() {
     fixture.goes_on(&daemon, 2);
     fixture.close(daemon);
 }
+
+impl Fixture {
+    /// Moves the agent to another account, as when its own reached a limit.
+    fn moves(&self, daemon: &Daemon) {
+        use crate::account::routing::Hold;
+        let home = self.root.join("home/alternate-claude");
+        fs::create_dir_all(&home).unwrap();
+        let (_, handle) = daemon.chat(self.agent);
+        let source = self.put_away(daemon).unwrap();
+        let mut replacement = source.account_successor();
+        if Hold::recorded(&replacement.launch.recipe).is_none() {
+            Hold::Preferred.record(&mut replacement.launch.recipe);
+        }
+        let home = home.to_str().unwrap().into();
+        let environment = &mut replacement.launch.recipe.environment;
+        environment.insert("CLAUDE_CONFIG_DIR".into(), home);
+        let generation = handle.snapshot(None).unwrap().generation;
+        let moved = crate::host::chat::recover_account(
+            &daemon.host,
+            EXECUTION_CLIENT,
+            source.clone(),
+            replacement,
+            Some(crate::host::chat::AutomaticSwitch {
+                generation,
+                shared: None,
+                until: std::time::Instant::now(),
+                withdrawn: &|| false,
+            }),
+            Default::default(),
+        );
+        let Ok(crate::terminal_ipc::ServerResponse::ChatAttached { session, .. }) = moved else {
+            panic!("the agent did not move: {moved:?}");
+        };
+        super::resume::save_pane(&daemon.host, &daemon.registry, &source, &session);
+        consoles::open(&daemon.host, session.id, None);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_agent_that_moved_to_another_account_keeps_a_console_through_a_killed_daemon() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    fixture.moves(&daemon);
+    assert!(daemon.settled(fixture.agent).is_some());
+    fixture.goes_on(&daemon, 2);
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    assert!(daemon.settled(fixture.agent).is_some());
+    fixture.one_console_runs();
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}
