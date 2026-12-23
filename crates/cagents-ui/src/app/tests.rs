@@ -8292,7 +8292,9 @@ fn an_agent_waits_out_its_worktrees_deletion_for_its_row_attach() {
     let _ = app.update(Message::ProjectUi(project_ui::Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Err("the worktree has changes".into()),
+        result: Err(worktree_deletion::Failure::retry(
+            "the worktree has changes",
+        )),
     }));
     // The card is started, by the row attach or by the sweep hydrating it
     // outright, and no hibernated agent is left waiting on the deletion.
@@ -18066,6 +18068,8 @@ fn deleting_a_worktree_mounts_its_confirmation_and_confirming_starts_the_deletio
         "with nothing blocking it, the confirming button is offered: {labels:?}"
     );
 
+    app.project_ui
+        .answer_deletion_check(worktree_id, worktree_deletion::Answer::clean());
     let _ = app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete));
     assert!(
         app.project_ui
@@ -18098,9 +18102,13 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
     );
     let _ = app.open_candidates(None);
     let candidate = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(candidate, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        candidate,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent().unwrap(),
+        ),
+    );
 
     let _ = app.delete_dismissed_worktrees(
         vec![candidate],
@@ -18156,9 +18164,13 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
         worktree_gone: false,
         session_ended: false,
     };
-    app.candidates_selection_ui
-        .confirmed
-        .insert(id, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        id,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent().unwrap(),
+        ),
+    );
     app.settings.set_candidates_enabled(false);
     let _ = app.sync_candidates_enabled();
     assert!(!app.candidates_ui.reading());
@@ -18261,9 +18273,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // One confirmed under another identity is kept, and the notice says so
     // after the dismissal's own summary.
-    app.candidates_selection_ui
-        .confirmed
-        .insert(named, (project, WorktreeId::new(), "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        named,
+        (
+            (project, WorktreeId::new(), "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent().unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(
@@ -18280,9 +18296,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Two candidates confirmed with the same checkout delete it once.
     for id in [named, unnamed] {
-        app.candidates_selection_ui
-            .confirmed
-            .insert(id, (project, worktree, "/repo/feature".into()));
+        app.candidates_selection_ui.confirmed.insert(
+            id,
+            (
+                (project, worktree, "/repo/feature".into()),
+                worktree_deletion::Answer::clean().consent().unwrap(),
+            ),
+        );
     }
     let _ = app.delete_dismissed_worktrees(
         vec![named, unnamed],
@@ -18298,9 +18318,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Another batch's completion leaves this one's confirmation alone.
     let pending = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(pending, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        pending,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent().unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));
