@@ -15,6 +15,7 @@ if [ ! -f "$fixture_guard" ] && [ -n "${CAGENTS_EVIDENCE_TASK:-}" ]; then
     fixture_guard=$CAGENTS_EVIDENCE_TASK/fixture/bin/lib/fixture-home.sh
 fi
 . "$fixture_guard"
+. "$(dirname -- "$fixture_guard")/palette.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 scene=${1:?usage: seed-refusal-scene.sh seed|refuse|notice|retry}
@@ -38,10 +39,7 @@ shot() {
     evidence shot "$1"
 }
 open_channel() {
-    evidence drive key ctrl+shift+p >/dev/null
-    evidence drive wait 'Search commands' --timeout 10 >/dev/null
-    evidence drive type '# Release planning' >/dev/null
-    evidence drive key Return >/dev/null
+    palette '# Release planning'
     sleep 2
 }
 case "$scene" in

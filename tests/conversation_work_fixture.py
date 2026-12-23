@@ -66,6 +66,21 @@ class ConversationWork(unittest.TestCase):
         self.assertIn(f"fixture-home: refusing HOME={Path(self.directory.name).resolve()}", elsewhere.stderr)
         self.assertFalse((self.fixture / "home" / ".claude" / "fixture-frames.jsonl").exists())
 
+    def test_a_survey_names_pull_requests_on_both_sides_of_the_window_s_listing(self):
+        self.helper(arguments=("--survey",))
+        frames = [json.loads(line) for line in
+                  (self.fixture / "home/.claude/fixture-frames.jsonl").read_text().splitlines()]
+        self.assertEqual(frames[-1], {"_end": True})
+        text = frames[0]["message"]["content"][0]["text"]
+        named = {int(number) for number in re.findall(r"#(\d+)", text)}
+        listed = [row["number"] for row in self.gh("pr", "list", "--state", "all", "--limit", "100",
+                                                 "--json", "number")]
+        self.assertLessEqual(named, set(listed))
+        # The window lists the fifty newest.
+        newest = set(listed[:50])
+        self.assertEqual(len(named), 20)
+        self.assertTrue(named & newest and named - newest)
+
     def test_it_refuses_a_project_it_cannot_prepare(self):
         project = self.fixture / "project"
         (project / "notes.txt").write_text("someone's work\n")

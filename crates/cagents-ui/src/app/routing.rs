@@ -57,6 +57,16 @@ pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
 
 #[cfg(target_os = "linux")]
 pub(super) fn browser_shortcut(card: CardId, event: &keyboard::Event) -> Option<Message> {
+    if let keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        ..
+    } = event
+        && let Some(step) = crate::interaction::font_zoom_chord(key, *physical_key, *modifiers)
+    {
+        return Some(Message::BrowserView(card, browser_view::Action::Zoom(step)));
+    }
     let chords: Vec<_> = browser_chords()
         .into_iter()
         .filter_map(|(chord, message)| Some((settings::parse_shortcut(&chord).ok()?, message)))
@@ -138,6 +148,8 @@ pub(super) use sidebar::{
 
 pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {
+        #[cfg(target_os = "linux")]
+        Message::BrowserDialog(..) => true,
         Message::TerminalFailure(action) => action.is_user_action(),
         Message::SavedTerminal(action) => action.is_user_action(),
         Message::TerminalTransfer(action) => action.is_user_action(),
@@ -246,6 +258,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::BrowserForward(_)
         | Message::BrowserReload(_)
         | Message::BrowserStop(_)
+        | Message::BrowserView(..)
         | Message::FocusBrowserAddress(_)
         | Message::BrowserAddressChanged { .. }
         | Message::BrowserNavigate(_) => true,
@@ -294,7 +307,7 @@ pub(super) fn background_poll(message: &Message) -> bool {
                 phone_ui::Action::Tick
                     | phone_ui::Action::ConnectionsObserved { .. }
                     | phone_ui::Action::Probed(_)
-                    | phone_ui::Action::Progressed(_)
+                    | phone_ui::Action::Progressed(..)
             )
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
@@ -309,6 +322,11 @@ pub(super) fn background_poll(message: &Message) -> bool {
 }
 
 pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
+    // The page's browser is about to go, and the window with it.
+    #[cfg(target_os = "linux")]
+    if let Message::OpenPageWindow { .. } = message {
+        return true;
+    }
     user_workspace_message_blocked_while_modal(message)
         || matches!(
             message,
@@ -487,6 +505,10 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
 }
 
 pub(super) fn completion_navigates(message: &Message) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Message::OpenPageWindow { .. } | Message::PageClosed(_) = message {
+        return true;
+    }
     matches!(
         message,
         Message::PullRequestCheckoutReady { .. }

@@ -46,20 +46,24 @@ fn phones_are_the_bridge_lines_however_they_are_quoted() {
          command=\"/x/cagents daemon bridge --mobile; sh\",restrict {key} sneaky\n\
          command=\"/x/cagents daemon bridge --mobile --start-work\",restrict {key} Pixel 10\n\
          command=\"/x/cagents daemon bridge --start-work --mobile\",restrict {key} reordered\n\
-         command=\"/x/cagents daemon bridge --mobile --start-work --multiplex\",restrict {key} more\n"
+         command=\"/x/cagents daemon bridge --mobile --start-work --multiplex\",restrict {key} more\n\
+         command=\"/x/cagents daemon bridge --mobile --phone SHA256:a+b/c\",restrict {key} Pixel 11\n\
+         command=\"/x/cagents daemon bridge --mobile --phone\",restrict {key} nobody\n\
+         command=\"/x/cagents daemon bridge --mobile --phone a --start-work\",restrict {key} both\n"
     );
     let phones = phones(&contents);
     let summary: Vec<_> = phones
         .iter()
-        .map(|phone| (phone.name.as_str(), phone.restricted, phone.starts_work))
+        .map(|phone| (phone.name.as_str(), phone.restricted, phone.claim.clone()))
         .collect();
     assert_eq!(
         summary,
         [
-            ("Pixel 9", true, false),
-            ("Phone", true, false),
-            ("open phone", false, false),
-            ("Pixel 10", true, true),
+            ("Pixel 9", true, Claim::Unnamed(Allowed::follow())),
+            ("Phone", true, Claim::Unnamed(Allowed::follow())),
+            ("open phone", false, Claim::Unnamed(Allowed::follow())),
+            ("Pixel 10", true, Claim::Unnamed(Allowed::asked())),
+            ("Pixel 11", true, Claim::Phone("SHA256:a+b/c".into())),
         ]
     );
     assert_eq!(
@@ -81,18 +85,23 @@ fn device_names_keep_only_plain_text() {
 }
 
 #[test]
-fn commands_quote_paths_only_when_they_must() {
+fn commands_name_the_phone_and_quote_paths_only_when_they_must() {
+    let key = phone_key();
+    let bridge_command = |path| bridge_command(path, &key);
+    let phone = key.fingerprint();
     assert_eq!(
         bridge_command(Path::new(
             "/home/a/.local/share/cagents-install/current/bin/cagents"
         ))
         .unwrap(),
-        "/home/a/.local/share/cagents-install/current/bin/cagents daemon bridge --mobile \
-         --start-work"
+        format!(
+            "/home/a/.local/share/cagents-install/current/bin/cagents daemon bridge --mobile \
+             --phone {phone}"
+        )
     );
     assert_eq!(
         bridge_command(Path::new("/home/a b/cagents")).unwrap(),
-        "'/home/a b/cagents' daemon bridge --mobile --start-work"
+        format!("'/home/a b/cagents' daemon bridge --mobile --phone {phone}")
     );
     for refused in [
         "/a'b/cagents",
@@ -151,11 +160,11 @@ fn adding_a_phone_creates_private_files_and_keeps_the_previous_contents() {
 }
 
 #[test]
-fn a_phone_paired_before_start_work_is_paired_again_in_place() {
+fn a_phone_paired_before_its_line_named_it_is_paired_again_in_place() {
     let scene = scene();
     let key = phone_key();
-    let older = "/x/cagents daemon bridge --mobile";
-    let command = "/x/cagents daemon bridge --mobile --start-work";
+    let older = "/x/cagents daemon bridge --mobile --start-work";
+    let command = &bridge_command(Path::new("/x/cagents"), &key).unwrap();
     // The pairing's own one-time line, which allowing removes.
     let pairing_line = scene.keys.read().unwrap();
     assert!(!pairing_line.is_empty());
@@ -172,7 +181,7 @@ fn a_phone_paired_before_start_work_is_paired_again_in_place() {
     .unwrap();
     let phones = scene.keys.phones().unwrap();
     assert_eq!(phones.len(), 1);
-    assert!(!phones[0].starts_work);
+    assert_eq!(phones[0].claim, Claim::Unnamed(Allowed::asked()));
     let generation = scene.keys.prepare_notification_phone(&key).unwrap();
 
     let request = Request {
@@ -193,7 +202,7 @@ fn a_phone_paired_before_start_work_is_paired_again_in_place() {
     );
     let phones = scene.keys.phones().unwrap();
     assert_eq!(phones.len(), 1);
-    assert!(phones[0].starts_work);
+    assert_eq!(phones[0].claim, Claim::Phone(key.fingerprint()));
     assert_eq!(
         scene.keys.phone_generation(&key.fingerprint()).unwrap(),
         Some(generation)
@@ -209,6 +218,61 @@ fn a_phone_paired_before_start_work_is_paired_again_in_place() {
         scene.keys.read().unwrap(),
         "ssh-ed25519 AAAA laptop\n# after\n"
     );
+}
+
+#[test]
+fn only_a_phone_still_paired_is_renewed() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let key = phone_key();
+    let cli = Path::new("/x/cagents");
+    assert!(keys.renew_phone(&key, cli).is_err());
+    assert_eq!(keys.phones().unwrap(), []);
+    // It keeps the cagents its line runs, such as a wrapper, while it's there.
+    let own = home.path().join("cagents");
+    fs::write(&own, "").unwrap();
+    for (runs, renewed) in [
+        (own.as_path(), own.as_path()),
+        (Path::new("/gone/cagents"), cli),
+    ] {
+        let older = format!("{} daemon bridge --mobile", runs.display());
+        keys.add_phone(&key, "Pixel 9", &older).unwrap();
+        keys.renew_phone(&key, cli).unwrap();
+        let phones = keys.phones().unwrap();
+        assert_eq!(phones.len(), 1);
+        assert_eq!(phones[0].name, "Pixel 9");
+        assert_eq!(phones[0].claim, Claim::Phone(key.fingerprint()));
+        assert!(
+            keys.read()
+                .unwrap()
+                .contains(&bridge_command(renewed, &key).unwrap())
+        );
+        keys.remove_phone(&key).unwrap();
+    }
+}
+
+#[test]
+fn a_line_that_already_names_its_phone_needs_no_change_to_a_linked_file() {
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let key = phone_key();
+    let cli = home.path().join("cagents");
+    fs::write(&cli, "").unwrap();
+    let managed = home.path().join("managed_keys");
+    let manage = || {
+        fs::rename(keys.path(), &managed).unwrap();
+        std::os::unix::fs::symlink(&managed, keys.path()).unwrap();
+    };
+    keys.add_phone(&key, "Pixel 9", &bridge_command(&cli, &key).unwrap())
+        .unwrap();
+    manage();
+    keys.renew_phone(&key, &cli).unwrap();
+    // One that needs a change says so.
+    fs::remove_file(keys.path()).unwrap();
+    let older = format!("{} daemon bridge --mobile", cli.display());
+    keys.add_phone(&key, "Pixel 9", &older).unwrap();
+    manage();
+    assert!(keys.renew_phone(&key, &cli).is_err());
 }
 
 #[test]
@@ -359,7 +423,7 @@ fn bridge(
 
 fn wait_for_request(scene: &Scene) -> Request {
     for _ in 0..500 {
-        if let Progress::Requested(request) = scene.pairing.progress(scene.now) {
+        if let Progress::Requested(request) = scene.pairing.progress(scene.now).unwrap() {
             return request;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -467,7 +531,10 @@ fn allowing_a_phone_swaps_the_one_time_key_for_the_phones_own() {
 
 fn assert_restricted_pairing(key: PublicKey) {
     let scene = scene();
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Waiting);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Waiting
+    );
     let (_input, bridge) = bridge(&scene, Some(request_line_for(&key)));
     let request = wait_for_request(&scene);
     assert_eq!(request.key, key);
@@ -552,7 +619,10 @@ fn p256_requires_the_right_curve_a_complete_point_and_no_trailing_data() {
             Err(INVALID_PHONE_KEY.into())
         );
     }
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Waiting);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Waiting
+    );
     assert_eq!(scene.keys.read().unwrap(), contents);
 }
 
@@ -583,7 +653,10 @@ fn a_phone_that_hangs_up_withdraws_its_request() {
     drop(input);
     let (reply, _) = bridge.join().unwrap();
     assert!(matches!(reply, api::PairServerLine::PairError(_)));
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Withdrawn);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Withdrawn
+    );
     scene.pairing.finish(Outcome::Cancelled).unwrap();
     assert_eq!(scene.keys.read().unwrap(), "");
     assert!(!scene.pairing.directory.exists());
@@ -594,9 +667,15 @@ fn a_request_nobody_answered_in_time_is_told_apart_from_a_phone_that_hung_up() {
     let scene = scene();
     // As the bridge leaves it when its decision window runs out.
     fs::write(scene.pairing.directory.join(WITHDRAWN), UNANSWERED).unwrap();
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Unanswered);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Unanswered
+    );
     fs::write(scene.pairing.directory.join(WITHDRAWN), "").unwrap();
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Withdrawn);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Withdrawn
+    );
 }
 
 #[test]
@@ -626,7 +705,7 @@ fn a_code_works_once_and_only_until_it_expires() {
         &mut Vec::new(),
     );
     assert_eq!(reply, pair_error(EXPIRED));
-    assert_eq!(expiring.pairing.progress(later), Progress::Expired);
+    assert_eq!(expiring.pairing.progress(later).unwrap(), Progress::Expired);
 }
 
 #[test]
@@ -646,7 +725,10 @@ fn unsupported_keys_and_malformed_requests_are_refused() {
         );
         assert!(matches!(reply, api::PairServerLine::PairError(_)));
     }
-    assert_eq!(scene.pairing.progress(scene.now), Progress::Waiting);
+    assert_eq!(
+        scene.pairing.progress(scene.now).unwrap(),
+        Progress::Waiting
+    );
 }
 
 #[test]

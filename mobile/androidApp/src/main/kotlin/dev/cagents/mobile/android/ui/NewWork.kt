@@ -1,25 +1,36 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
+import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,21 +58,40 @@ import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.cagents.mobile.android.data.Draft
+import dev.cagents.mobile.android.data.DraftKeeper
+import dev.cagents.mobile.android.data.KeptStart
+import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.client.Checkout
 import dev.cagents.mobile.client.CheckoutChoice
+import dev.cagents.mobile.client.ModelPick
+import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
 import dev.cagents.mobile.client.StartFailed
 import dev.cagents.mobile.client.StartMemory
@@ -72,14 +102,25 @@ import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.choice
-import dev.cagents.mobile.client.kinds
+import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.automaticAccountDetail
+import dev.cagents.mobile.client.automaticAccountLabel
+import dev.cagents.mobile.client.automaticAccountProblem
+import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.fixedTo
-import dev.cagents.mobile.client.modelLabel
+import dev.cagents.mobile.client.kinds
+import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.offersCheckouts
 import dev.cagents.mobile.client.promptProblem
+import dev.cagents.mobile.client.reasoningLabel
+import dev.cagents.mobile.client.standing
+import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.Project
+import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import dev.cagents.mobile.protocol.WorkOptions
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -88,31 +129,41 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.UUID
 
 /**
- * A New channel or New tab sheet to show: in [project], a new channel, or
- * with [channel] a new agent in that channel, preset to [kind] when the
- * person asked for one. [sheet] tells one opening of the sheet from the
- * next, so its retries keep their IDs and a new opening starts afresh.
+ * A New chat sheet to show: a new channel in [project], which the sheet asks
+ * for where nothing says which, or with [channel] a new agent in that
+ * channel, preset to [kind] when the person asked for one. [sheet] tells one
+ * opening of the sheet from the next, so its retries keep their IDs and a
+ * new opening starts afresh.
  */
 internal data class NewWorkTarget(
     val sheet: String,
-    val project: String,
+    val project: String?,
     val channel: String? = null,
     val kind: SessionSurface? = null,
 ) {
+    /**
+     * What its first message is kept as while it isn't sent, beside the
+     * conversations' own drafts: one for a new channel, whichever project it
+     * ends up in, and one for each channel an agent is added to.
+     */
+    val draft: String get() = if (channel == null) "new-chat" else "new-chat/$channel"
+
     companion object {
-        fun of(project: String, channel: String? = null, kind: SessionSurface? = null) =
+        fun of(project: String?, channel: String? = null, kind: SessionSurface? = null) =
             NewWorkTarget(UUID.randomUUID().toString(), project, channel, kind)
 
         val Saver: Saver<NewWorkTarget?, Any> = listSaver(
-            save = { target -> target?.let { listOf(it.sheet, it.project, it.channel.orEmpty(), it.kind?.wire.orEmpty()) }.orEmpty() },
+            save = { target -> target?.let { listOf(it.sheet, it.project.orEmpty(), it.channel.orEmpty(), it.kind?.wire.orEmpty()) }.orEmpty() },
             restore = { saved ->
                 if (saved.size < 4) {
                     null
                 } else {
-                    NewWorkTarget(saved[0], saved[1], saved[2].ifEmpty { null }, SessionSurface.entries.firstOrNull { it.wire == saved[3] && it != SessionSurface.Unknown })
+                    NewWorkTarget(
+                        saved[0], saved[1].ifEmpty { null }, saved[2].ifEmpty { null },
+                        SessionSurface.entries.firstOrNull { it.wire == saved[3] && it != SessionSurface.Unknown },
+                    )
                 }
             },
         )
@@ -133,8 +184,70 @@ internal data class PendingStart(
     fun isOf(session: Session): Boolean = session.id == this.session || session.agent?.id == agent
 }
 
-/** What the computer offers the sheet: what last loaded, whether more is loading, and why it couldn't. */
-internal data class OptionsState(val options: WorkOptions? = null, val loading: Boolean = false, val error: String? = null)
+/**
+ * Where a chat not asked for in any one project starts: the project the
+ * phone [last] started one in, or the only one of [projects]. Otherwise
+ * null, for the person to choose.
+ */
+internal fun projectToStartIn(last: String?, projects: List<String>): String? = last?.takeIf { it in projects } ?: projects.singleOrNull()
+
+/** Where an agent would work, whose options were asked for: a project's main checkout, or its [worktree]. */
+internal data class OptionsPlace(val project: String, val worktree: String?)
+
+/**
+ * What the computer offers the sheet: what last loaded for [place]'s
+ * project, whether more is loading, and why it couldn't.
+ */
+internal data class OptionsState(
+    val place: OptionsPlace? = null,
+    val options: WorkOptions? = null,
+    val loading: Boolean = false,
+    val error: String? = null,
+) {
+    /** Whether [options] are what can start in [project], or its [worktree], itself. */
+    fun answers(project: String?, worktree: String?): Boolean =
+        options != null && !loading && error == null && place?.project == project && place?.worktree == worktree
+}
+
+/** What an agent can start with where it will work, loaded as a sheet asks. */
+internal class StartOptions(
+    private val scope: CoroutineScope,
+    private val loadOptions: suspend (project: String, worktree: String?) -> WorkOptions,
+    private val describe: (Exception) -> String,
+) {
+    private val _state = MutableStateFlow(OptionsState())
+    val state: StateFlow<OptionsState> = _state.asStateFlow()
+
+    private var loading: Job? = null
+
+    /**
+     * Loads what can start in [project], or its [worktree], unless that is
+     * loaded or loading already; [again] asks afresh, as after a failure.
+     * Meanwhile what another of the project's checkouts offers stays, but
+     * never another project's.
+     */
+    fun load(project: String, worktree: String?, again: Boolean = false) {
+        val place = OptionsPlace(project, worktree)
+        if (!again && place == _state.value.place && _state.value.error == null) return
+        loading?.cancel()
+        _state.update { OptionsState(place, it.options.takeIf { _ -> it.place?.project == project }, loading = true) }
+        loading = scope.launch {
+            val loaded = try {
+                loadOptions(project, worktree)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(loading = false, error = describe(e)) }
+                return@launch
+            }
+            _state.value = OptionsState(place, loaded)
+        }
+    }
+
+    fun close() {
+        loading?.cancel()
+    }
+}
 
 /**
  * Where a start stands: under way, why it failed, what it holds between
@@ -149,34 +262,37 @@ internal data class StartProgress(
 )
 
 /**
- * One opening of the sheet, held by the ViewModel so rotation keeps it:
+ * One opening of the sheet, held by [NewWorkRuns] so rotation keeps it:
  * what can start there, and the start under way with the IDs its retries
  * reuse; see [WorkStarter].
  */
 internal class NewWorkRun(
     val sheet: String,
+    /** Keeps the first message until it is sent, as a conversation's draft is kept. */
+    private val keeper: DraftKeeper,
     private val scope: CoroutineScope,
     private val starter: WorkStarter,
     /** Why the last start failed, as it was kept while the app was ended. */
     restoredError: String?,
-    /** The first message, as the sheet kept it while the app was ended. */
-    restoredPrompt: String,
-    private val loadOptions: suspend (project: String, worktree: String?) -> WorkOptions,
+    /** A start that went through as the app was ended, so its message may still be kept as the draft. */
+    finished: StartMemory? = null,
+    /** What can start there. */
+    val options: StartOptions,
     private val describe: (StartFailed) -> String,
-    private val describeLoad: (Exception) -> String,
     private val onStarted: (Started, label: String) -> Unit,
     /** Keeps what the start holds, and the error showing, where it outlives the app; see [StartsUnderWay]. */
     private val keep: suspend (StartMemory, error: String?) -> Unit,
 ) {
-    /**
-     * The first message being written. Held here rather than only in the
-     * sheet's saved state, which a long message would overflow: a rotation
-     * keeps it whatever its length; see [SmallText].
-     */
-    var prompt by mutableStateOf(restoredPrompt)
+    /** The first message being written. */
+    var input by mutableStateOf(TextFieldValue())
+    val prompt: String get() = input.text
 
-    private val _options = MutableStateFlow(OptionsState())
-    val options: StateFlow<OptionsState> = _options.asStateFlow()
+    /** Whether the message kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
+    var restored by mutableStateOf(false)
+        private set
+
+    /** The choice whose list is open in the sheet's place: across a rotation, but not the app being ended. */
+    var picking by mutableStateOf<Picking?>(null)
 
     private val _progress = MutableStateFlow(
         StartProgress(
@@ -206,31 +322,21 @@ internal class NewWorkRun(
         }
     }
 
-    private var asked: Pair<String, String?>? = null
-    private var loading: Job? = null
-
-    /**
-     * Loads what can start in [project], or its [worktree], unless that is
-     * loaded or loading already; [again] asks afresh, as after a failure.
-     */
-    fun load(project: String, worktree: String?, again: Boolean = false) {
-        val ask = project to worktree
-        if (!again && ask == asked && _options.value.error == null) return
-        asked = ask
-        loading?.cancel()
-        _options.update { it.copy(loading = true, error = null) }
-        loading = scope.launch {
-            val loaded = try {
-                loadOptions(project, worktree)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _options.update { it.copy(loading = false, error = describeLoad(e)) }
-                return@launch
-            }
-            _options.value = OptionsState(loaded)
-        }
+    private val drafting = scope.launch {
+        val kept = keeper.restore()
+        if (_progress.value.started != null) return@launch sent()
+        if (finished?.sent(kept.text) == true) sent() else input = TextFieldValue(kept.text, TextRange(kept.text.length))
+        restored = true
+        snapshotFlow { Draft(prompt) }.collect(keeper::edited)
     }
+
+    /** Writes the message now rather than once typing pauses, unless it has been sent. */
+    fun keepDraft() {
+        if (restored && _progress.value.started == null) keeper.keep(Draft(prompt))
+    }
+
+    /** The message went with the agent it started: it is no draft any more. */
+    private fun sent() = keeper.keep(Draft())
 
     /** Starts [request], once at a time; [label] names what starts while it does. */
     fun start(request: StartRequest, label: String) {
@@ -241,6 +347,7 @@ internal class NewWorkRun(
                 val started = starter.start(request)
                 onStarted(started, label)
                 _progress.value = StartProgress(memory = starter.memory, started = started)
+                sent()
             } catch (e: StartFailed) {
                 // Refused now, an agent asked for before may still have started.
                 val stillUnsure = !e.uncertain && e.step == StartStep.Agent && starter.memory.agentFixed
@@ -255,8 +362,9 @@ internal class NewWorkRun(
     }
 
     private suspend fun failed(error: String) {
-        _progress.value = StartProgress(error = error, memory = starter.memory)
+        // Kept first: once the sheet can close, nothing of it is written after it is forgotten.
         keep(starter.memory, error)
+        _progress.value = StartProgress(error = error, memory = starter.memory)
     }
 
     /** Forgets the start under way, so the next is a new one; see [WorkStarter.startOver]. */
@@ -269,24 +377,73 @@ internal class NewWorkRun(
         }
     }
 
+    /** The sheet closed: a message not sent stays for the next one. */
     fun close() {
-        loading?.cancel()
+        keepDraft()
+        drafting.cancel()
+        options.close()
     }
 }
 
 /**
- * Text kept in a sheet's saved state only while it is short: all of an app's
- * saved state shares Binder's limit of about a megabyte. A longer first
- * message is kept by its [NewWorkRun] across rotation, and lost only if the
- * system ends the app.
+ * The New chat sheets' runs. A first message not sent yet has one, whichever
+ * sheets show it: a start under way that a notification took the person away
+ * from shows in the next sheet with that message, rather than a second being
+ * asked for.
  */
-internal val SmallText: Saver<String, String> = Saver(
-    save = { text -> text.takeIf { it.length <= MAX_SAVED_CHARS && it.encodeToByteArray().size <= MAX_SAVED_BYTES } },
-    restore = { it },
-)
+internal class NewWorkRuns(
+    private val starts: StartsUnderWay,
+    /**
+     * Makes a sheet's run from what a start kept before the app was ended,
+     * or from one that went through then; it keeps what it holds with the
+     * last argument.
+     */
+    private val make: (NewWorkTarget, KeptStart?, finished: StartMemory?, keep: suspend (StartMemory, String?) -> Unit) -> NewWorkRun,
+) {
+    private class Held(val run: NewWorkRun, val draft: String, val sheets: MutableSet<String>)
 
-private const val MAX_SAVED_BYTES = 32 * 1024
-private const val MAX_SAVED_CHARS = MAX_SAVED_BYTES
+    private val held = mutableListOf<Held>()
+
+    /**
+     * What [target]'s sheet has loaded and started on [computer]; the same
+     * run while the sheet stays open. A sheet back after the app was ended
+     * carries on from what its start kept, as does a new one showing the
+     * message of a start the app was ended in the middle of.
+     */
+    fun open(target: NewWorkTarget, computer: String): NewWorkRun {
+        val sheet = target.sheet
+        val draft = "$computer ${target.draft}"
+        // One that went through waits for its own sheet to come back and open it.
+        val shown = held.firstOrNull { sheet in it.sheets }
+            ?: held.firstOrNull { it.draft == draft && it.run.progress.value.started == null }?.also {
+                it.sheets += sheet
+                it.run.picking = null
+            }
+        // The rest go once nothing of theirs is only in memory.
+        held.filter { it !== shown && it.run.progress.value.run { !busy && started == null } }.forEach {
+            held -= it
+            it.run.close()
+        }
+        if (shown != null) return shown.run
+        val own = starts.read(sheet)
+        val left = if (own == null) starts.takeOver(draft, sheet, held.mapTo(mutableSetOf()) { it.run.sheet }) else null
+        // One that went through is among the chats already; there is only its message to let go.
+        val finished = left?.memory?.takeIf { it.started != null }
+        if (finished != null) starts.forget(sheet)
+        val run = make(target, own ?: left?.takeIf { finished == null }, finished) { memory, error -> starts.write(sheet, draft, memory, error) }
+        held += Held(run, draft, mutableSetOf(sheet))
+        return run
+    }
+
+    /** [sheet] closed: what it loaded is let go. A start under way still finishes. */
+    fun close(sheet: String) {
+        starts.forget(sheet)
+        val closed = held.firstOrNull { sheet in it.sheets } ?: return
+        held -= closed
+        closed.sheets.forEach(starts::forget)
+        closed.run.close()
+    }
+}
 
 private const val STOPPED_MID_START =
     "The app was closed before it heard back, so the agent may have started. Try again to find out; it won't start a second."
@@ -311,6 +468,11 @@ internal val ChoicesSaver: Saver<StartChoices, Any> = listSaver(
                 CheckoutChoice.New -> "new"
                 is CheckoutChoice.Worktree -> "worktree:${checkout.name}"
             },
+            choices.account.orEmpty(),
+            // Whether a model was chosen, since the provider's own default is a choice too.
+            if (choices.model != null) "chosen" else "",
+            choices.model?.model.orEmpty(),
+            choices.model?.reasoning.orEmpty(),
         )
     },
     restore = { saved ->
@@ -323,52 +485,72 @@ internal val ChoicesSaver: Saver<StartChoices, Any> = listSaver(
                 saved[3].startsWith("worktree:") -> CheckoutChoice.Worktree(saved[3].removePrefix("worktree:"))
                 else -> CheckoutChoice.Main
             },
+            account = saved[4].ifEmpty { null },
+            model = if (saved[5].isEmpty()) null else ModelPick(saved[6].ifEmpty { null }, saved[7].ifEmpty { null }),
         )
     },
 )
+
+/** A choice of the sheet's whose list is open in its place. */
+internal enum class Picking { Project, Checkout, Agent, Account, Model, Effort, Permissions }
+
+/** A field of the sheet's that shows only once it is asked for. */
+private enum class Revealed { Branch, Name }
 
 /** What a kind of agent is called in the sheet. */
 private fun kindLabel(kind: SessionSurface): String = if (kind == SessionSurface.Terminal) "Terminal agent" else "Chat"
 
 /**
- * Starting work, as the desktop's New channel and New tab do: the channel's
- * name and checkout when it is new, what kind of agent on which provider
- * and in which permission mode, and its first message, which Start sends.
- * What the computer offers loads as the sheet opens, and again for the
- * checkout chosen, since what may run can differ between them. Everything
- * typed stays across rotation and a failed attempt; a retry carries on with
- * the same IDs, so nothing is made twice.
+ * Starting an agent, as the desktop's new chat does: where it works above
+ * the composer, the first message in it, which Send starts the agent with,
+ * and beneath it which agent, on which model, effort and account, and with
+ * what permissions. The message is written in the same field as a
+ * conversation's, dictation included. What the computer offers loads as the
+ * sheet opens, and again for each project and checkout chosen, since what
+ * may run can differ between them; the message can be written meanwhile.
+ * Everything typed stays across rotation and a failed attempt; a retry
+ * carries on with the same IDs, so nothing is made twice.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun NewWorkSheet(
     vm: MainViewModel,
     target: NewWorkTarget,
-    projectName: String,
-    /** The channel's title, for a new tab in it. */
-    channelTitle: String?,
-    /** The worktree the channel works in, for a new tab in it. */
-    channelWorktree: String?,
-    computer: String,
-    live: Boolean,
+    /** The channel's title, for a new agent in it. */
+    channelTitle: String? = null,
+    /** The worktree the channel works in, for a new agent in it. */
+    channelWorktree: String? = null,
     onStarted: (Started) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    // What the start holds between presses is kept by the run, outliving the app; the message here.
-    var savedPrompt by rememberSaveable(target.sheet, stateSaver = SmallText) { mutableStateOf("") }
-    val run = remember(target.sheet) { vm.newWork(target.sheet, savedPrompt) }
-    val optionsState by run.options.collectAsStateWithLifecycle()
+    val link by vm.link.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val where = computerName(settings.name, link.host, settings.host).ifBlank { "the computer" }
+    val live = link.live
+    // The message, and what the start holds between presses, are kept by the run, outliving the app.
+    val run = remember(target.sheet) { vm.newWork(target) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { run.keepDraft() }
+    val optionsState by run.options.state.collectAsStateWithLifecycle()
     val progress by run.progress.collectAsStateWithLifecycle()
     val newChannel = target.channel == null
 
+    var chosenProject by rememberSaveable(target.sheet) { mutableStateOf(target.project) }
     var title by rememberSaveable(target.sheet) { mutableStateOf("") }
+    var naming by rememberSaveable(target.sheet) { mutableStateOf(false) }
     var branch by rememberSaveable(target.sheet) { mutableStateOf("") }
     val prompt = run.prompt
     var choices by rememberSaveable(target.sheet, stateSaver = ChoicesSaver) { mutableStateOf(StartChoices(kind = target.kind)) }
+    val remote by vm.remote.collectAsStateWithLifecycle()
 
-    val options = optionsState.options
     // While the channel or agent may have been made, the sheet shows what a retry asks for again.
     val fixedPlace = progress.memory.place
+    val projects = link.projects.orEmpty()
+    // One closed on the computer since can't take a new channel: another is chosen.
+    val project = fixedPlace?.project
+        ?: chosenProject?.takeIf { id -> !newChannel || link.projects == null || projects.any { it.id == id } }
+    // Until the computer has named its projects, back after the app was ended, there is none to show.
+    val projectName = if (link.projects == null) "Project" else project?.let { id -> projects.firstOrNull { it.id == id }?.name?.ifBlank { null } ?: "Untitled project" }
+    val options = optionsState.options.takeIf { optionsState.place?.project == project }
     val shownTitle = fixedPlace?.title ?: title
     val shownBranch = (fixedPlace?.checkout as? Checkout.NewWorktree)?.branch ?: branch
     val resolved = options?.let { choices.resolve(it) }
@@ -380,18 +562,21 @@ internal fun NewWorkSheet(
             CheckoutChoice.Main -> null
             is CheckoutChoice.Worktree -> checkout.name
             // Once made, the new worktree's own.
-            CheckoutChoice.New -> progress.memory.worktrees.firstOrNull { it.project == target.project && it.branch == shownBranch }?.name
+            CheckoutChoice.New -> progress.memory.worktrees.firstOrNull { it.project == project && it.branch == shownBranch }?.name
         }
     } else {
         channelWorktree
     }
-    LaunchedEffect(run, live, worktree) { if (live) run.load(target.project, worktree) }
+    LaunchedEffect(run, live, project, worktree) { if (live && project != null) run.options.load(project, worktree) }
 
     val started = progress.started
+    // A field just asked for, which takes the keyboard as it shows, but not again after each list.
+    var revealed by remember { mutableStateOf<Revealed?>(null) }
     val latestStarted by rememberUpdatedState(onStarted)
     val latestDismiss by rememberUpdatedState(onDismiss)
     LaunchedEffect(started) {
         if (started != null) {
+            project?.let(vm::startedIn)
             latestStarted(started)
             vm.closeNewWork(target.sheet)
             latestDismiss()
@@ -412,6 +597,11 @@ internal fun NewWorkSheet(
             when {
                 value != SheetValue.Hidden -> true
                 latestBusy -> false
+                // A tap or swipe away from a list goes to the sheet, not out of it.
+                run.picking != null -> {
+                    run.picking = null
+                    false
+                }
                 latestMayHaveMade -> {
                     confirmLeave = true
                     false
@@ -428,16 +618,26 @@ internal fun NewWorkSheet(
     val channelFixed = progress.memory.madeChannel != null
     val placeFixed = busy || progress.memory.placeFixed
     val agentFixed = busy || progress.memory.agentFixed
-    val request = resolved?.request(target.project, target.channel, shownTitle, shownBranch, prompt)
-    // Ended mid-start, a first message too long to keep is lost; a retry needs it again.
-    val lacksPrompt = progress.memory.lacksPrompt(prompt)
-    // Options that failed to load again may be another checkout's.
-    val canStart = request != null && live && !busy && !optionsState.loading && optionsState.error == null && started == null
+    val request = { project?.let { resolved?.request(it, target.channel, shownTitle, shownBranch, run.prompt) } }
+    // Ended mid-start before the message could be kept, a retry needs it again.
+    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt)
+    val canStart = live && !busy && started == null && optionsState.answers(project, worktree) && request() != null
     val focus = LocalFocusManager.current
+    val scroll = rememberScrollState()
+    val field = remember { FocusRequester() }
+    // Ready to write at once, as the desktop's is, once there is a project to work in.
+    var opened by rememberSaveable(target.sheet) { mutableStateOf(false) }
+    val dictating = rememberDictating(run, { run.input }) { run.input = it }
+    val pick = { what: Picking ->
+        dictating.stop()
+        focus.clearFocus()
+        run.picking = what
+    }
     val start = {
-        if (request != null && canStart) {
+        if (canStart) {
+            dictating.stop()
             focus.clearFocus()
-            run.start(request, resolved.provider?.label ?: "the agent")
+            request()?.let { run.start(it, resolved?.provider?.label ?: "the agent") }
         }
     }
 
@@ -452,250 +652,229 @@ internal fun NewWorkSheet(
         sheetState = sheetState,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
-        Column(
-            Modifier
-                // The keyboard and navigation bar, which the sheet's own insets leave to its content.
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-                .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
-                .padding(bottom = 16.dp),
-        ) {
-            // The choices scroll; how the start went and Start stay in view below them.
-            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)) {
-                    Text(
-                        if (newChannel) "New channel in $projectName" else "New tab in ${channelTitle?.ifBlank { null } ?: "New channel"}",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            listOfNotNull(projectName.takeIf { !newChannel }, "on ${computer.ifBlank { "the computer" }}").joinToString(" "),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (!newChannel) channelWorktree?.let { WorktreeChip(it) }
-                    }
-                }
-                if (optionsState.loading && options != null) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
-                }
-
-                if (newChannel) {
-                    OutlinedTextField(
-                        value = shownTitle,
-                        onValueChange = { title = channelTitleInput(it) },
-                        label = { Text("Name") },
-                        placeholder = { Text("Named by its first message") },
-                        supportingText = when {
-                            channelFixed -> ({ Text("The channel is made; the agent starts in it.") })
-                            progress.memory.placeFixed -> ({ Text("Kept as it was, in case the computer made it.") })
-                            else -> null
-                        },
-                        singleLine = true,
-                        enabled = !placeFixed,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Next),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).escapeLeavesField(focus),
-                    )
-                }
-
-                when {
-                    options == null && optionsState.error != null -> LoadProblem(optionsState.error!!) { run.load(target.project, worktree, again = true) }
-                    options == null -> Row(
-                        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (live) {
-                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(12.dp))
-                            Text("Finding what can start on ${computer.ifBlank { "the computer" }}…", style = MaterialTheme.typography.bodyMedium)
-                        } else {
-                            Text("Waiting for ${computer.ifBlank { "the computer" }} to connect…", style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                    else -> {
-                        optionsState.error?.let { LoadProblem(it) { run.load(target.project, worktree, again = true) } }
-                        val shown = resolved!!
-                        if (newChannel && (options.offersCheckouts() || shown.checkout != CheckoutChoice.Main)) {
-                            SheetSection("Checkout")
-                            Column(Modifier.selectableGroup()) {
-                                val enabled = !placeFixed
-                                SheetChoice("Main checkout", null, shown.checkout == CheckoutChoice.Main, enabled) {
-                                    choices = choices.copy(checkout = CheckoutChoice.Main)
-                                }
-                                val fixedWorktree = (shown.checkout as? CheckoutChoice.Worktree)?.name
-                                (options.worktrees + listOfNotNull(fixedWorktree)).distinct().forEach { name ->
-                                    SheetChoice(name, "Worktree", shown.checkout == CheckoutChoice.Worktree(name), enabled) {
-                                        choices = choices.copy(checkout = CheckoutChoice.Worktree(name))
-                                    }
-                                }
-                                if (options.canCreateWorktrees || shown.checkout == CheckoutChoice.New) {
-                                    SheetChoice(
-                                        "New worktree", "On a new branch", shown.checkout == CheckoutChoice.New, enabled,
-                                        mark = { Icon(DesktopMark.WorktreeAdd, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) },
-                                    ) { choices = choices.copy(checkout = CheckoutChoice.New) }
-                                }
-                            }
-                            if (shown.checkout == CheckoutChoice.New) {
-                                val problem = branchProblem(branch)
-                                OutlinedTextField(
-                                    value = shownBranch,
-                                    onValueChange = { branch = it.filterNot(Char::isISOControl) },
-                                    label = { Text("Branch") },
-                                    placeholder = { Text("fix/totals") },
-                                    isError = problem != null,
-                                    supportingText = { Text(problem ?: "Made in the project's .worktrees folder") },
-                                    singleLine = true,
-                                    enabled = !placeFixed,
-                                    keyboardOptions = KeyboardOptions(
-                                        capitalization = KeyboardCapitalization.None,
-                                        autoCorrectEnabled = false,
-                                        keyboardType = KeyboardType.Ascii,
-                                        imeAction = ImeAction.Next,
-                                    ),
-                                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).escapeLeavesField(focus),
-                                )
-                            }
-                        }
-
-                        if (shown.providers.isEmpty()) {
-                            SheetSection("Agent")
-                            SheetHint("No agent can start here. Install one, or turn one on in cagents' settings on ${computer.ifBlank { "the computer" }}.")
-                        } else {
-                            SheetSection("Kind")
-                            Row(
-                                Modifier.padding(horizontal = 16.dp).selectableGroup(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                listOf(SessionSurface.Chat, SessionSurface.Terminal).forEach { kind ->
-                                    FilterChip(
-                                        selected = shown.kind == kind,
-                                        onClick = { choices = choices.withKind(kind, options) },
-                                        enabled = !agentFixed && kind in shown.kinds,
-                                        label = { Text(kindLabel(kind)) },
-                                        leadingIcon = {
-                                            Icon(if (kind == SessionSurface.Terminal) DesktopMark.Terminal else DesktopMark.Chat, null, Modifier.size(18.dp))
-                                        },
-                                    )
-                                }
-                            }
-
-                            SheetSection("Agent")
-                            Column(Modifier.selectableGroup()) {
-                                shown.providers.forEach { provider ->
-                                    val note = provider.surfaces.takeIf { shown.kind != null && shown.kind !in it }
-                                        ?.let { "${kindLabel(provider.kinds.first())} only" }
-                                    SheetChoice(
-                                        provider.label, note, shown.provider == provider, !agentFixed,
-                                        mark = if (hasProviderMark(provider.id)) ({ ProviderMark(provider.id, 20.dp) }) else null,
-                                    ) { choices = choices.withProvider(provider, options) }
-                                }
-                            }
-                            // What the agent starts on, as the desktop would; sent as shown.
-                            shown.provider?.let { provider -> SheetHint("Model: ${provider.modelLabel ?: "${provider.label}'s default"}") }
-                            if (progress.memory.agentFixed && !busy) {
-                                SheetHint("Kept as it was, in case it started. Trying again finds out without starting a second.")
-                            }
-
-                            val modes = shown.provider?.permissionModes.orEmpty()
-                            if (modes.isNotEmpty()) {
-                                SheetSection("Permissions")
-                                Column(Modifier.selectableGroup()) {
-                                    // With no mode remembered on the computer, the agent
-                                    // starts in the one its own settings choose, as the
-                                    // desktop's would; say so rather than select nothing.
-                                    val provider = shown.provider
-                                    if (provider != null && (shown.permissionMode == null || modes.none { it.id == provider.defaultPermissionMode })) {
-                                        SheetChoice(
-                                            "${provider.label}'s default",
-                                            "As its own settings on ${computer.ifBlank { "the computer" }} choose",
-                                            shown.permissionMode == null, !agentFixed,
-                                        ) { choices = choices.copy(permissionMode = null) }
-                                    }
-                                    modes.forEach { mode ->
-                                        SheetChoice(mode.label, mode.description.ifEmpty { null }, shown.permissionMode == mode, !agentFixed) {
-                                            choices = choices.copy(permissionMode = mode.id)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                SheetSection("First message")
-                val promptProblem = promptProblem(prompt)
-                OutlinedTextField(
-                    value = prompt,
-                    onValueChange = {
-                        run.prompt = it
-                        savedPrompt = it
-                    },
-                    placeholder = { Text("What should it do?") },
-                    isError = promptProblem != null,
-                    supportingText = (
-                        promptProblem
-                            ?: "The app was closed and couldn't keep a message this long. Paste the same one to find out whether the agent started, or start over."
-                                .takeIf { lacksPrompt && !busy }
-                        )?.let { { Text(it) } },
-                    minLines = 3,
-                    maxLines = 8,
-                    // Fixed only once the agent may have been asked for with it.
-                enabled = !busy && (!progress.memory.agentUnsure || lacksPrompt),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).escapeLeavesField(focus),
-                )
+        // The keyboard and navigation bar, which the sheet's own insets leave to its content.
+        val content = Modifier
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
+            .padding(bottom = 16.dp)
+        // A list that no longer applies, as once a start is under way, gives way to the sheet.
+        // Added after the sheet's own, this is asked first, so Back out of a list goes to the sheet.
+        BackHandler(enabled = run.picking != null) { run.picking = null }
+        val open = run.picking?.takeIf { if (it == Picking.Project || it == Picking.Checkout) !placeFixed else !agentFixed }
+        LaunchedEffect(open) { run.picking = open }
+        if (open == Picking.Project) {
+            ProjectPicker(
+                projects, project,
+                onChoose = {
+                    // A checkout is one project's own.
+                    if (it != chosenProject) choices = choices.copy(checkout = CheckoutChoice.Main)
+                    chosenProject = it
+                },
+                onBack = { run.picking = null },
+                content,
+            )
+            return@ModalBottomSheet
+        }
+        if (open != null && options != null && resolved != null) {
+            StartPicker(open, options, resolved, choices, where, onChoose = {
+                if (it.checkout == CheckoutChoice.New && choices.checkout != it.checkout) revealed = Revealed.Branch
+                choices = it
+            }, onBack = { run.picking = null }, content)
+            return@ModalBottomSheet
+        }
+        LaunchedEffect(run.restored) {
+            if (!opened && run.restored && project != null) {
+                opened = true
+                runCatching { field.requestFocus() }
             }
-
-            progress.error?.let { message ->
-                // Capped, so a long message leaves room for the field being edited above.
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp).heightIn(max = 120.dp),
-                ) {
-                    Text(
-                        message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.verticalScroll(rememberScrollState()).padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                }
-            }
-
-            Button(
-                onClick = start,
-                enabled = canStart,
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp).heightIn(min = 48.dp),
-            ) {
-                if (busy || started != null) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
-                    Spacer(Modifier.width(12.dp))
-                    Text("Starting…")
-                } else {
-                    Text(if (progress.error != null) "Try again" else "Start")
-                }
-            }
-            // What may have been made can be left behind, when it can't be found or finished.
-            if (progress.error != null && mayHaveMade && !busy && started == null) {
-                TextButton(
-                    onClick = { confirmStartOver = true },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 48.dp),
-                ) { Text("Start over") }
-            }
-            // Under way, the request answers or fails by itself; "once connected" would contradict "Starting…".
-            if (!live && !busy && started == null) {
+        }
+        Column(content.verticalScroll(scroll)) {
+            val kind = resolved?.kind ?: choices.kind
+            Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 4.dp)) {
                 Text(
-                    "You can start once ${computer.ifBlank { "the computer" }} is connected.",
-                    style = MaterialTheme.typography.bodySmall,
+                    if (kind == SessionSurface.Terminal) "New terminal agent" else "New chat",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    if (newChannel) "On $where" else "In ${channelTitle?.ifBlank { null } ?: "New channel"}, on $where",
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
+            if (resolved != null && resolved.kinds.size > 1) {
+                Row(
+                    Modifier.padding(horizontal = 16.dp).selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    resolved.kinds.forEach { each ->
+                        FilterChip(
+                            selected = resolved.kind == each,
+                            onClick = { choices = choices.withKind(each, options) },
+                            enabled = !agentFixed,
+                            label = { Text(kindLabel(each)) },
+                            leadingIcon = {
+                                Icon(if (each == SessionSurface.Terminal) DesktopMark.Terminal else DesktopMark.Chat, null, Modifier.size(18.dp))
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Where it works, above the composer, as on the desktop.
+            FlowRow(Modifier.padding(horizontal = 8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                if (newChannel) {
+                    Scope(DesktopMark.Folder, "Project", projectName ?: "Choose a project", !placeFixed) { pick(Picking.Project) }
+                    if (resolved != null && (options.offersCheckouts() || resolved.checkout != CheckoutChoice.Main)) {
+                        Scope(CheckoutMark, "Checkout", checkoutTitle(resolved.checkout), !placeFixed) { pick(Picking.Checkout) }
+                    }
+                    if (project != null && !naming && shownTitle.isBlank()) {
+                        Scope(DesktopMark.Channel, "Channel", "Name the channel", !placeFixed, opens = false) {
+                            naming = true
+                            revealed = Revealed.Name
+                        }
+                    }
+                } else {
+                    Scope(DesktopMark.Folder, "Project", projectName ?: "Untitled project", enabled = null) {}
+                    channelWorktree?.let { Scope(CheckoutMark, "Checkout", it, enabled = null) {} }
+                }
+            }
+            if (newChannel && resolved?.checkout == CheckoutChoice.New) {
+                val problem = branchProblem(branch)
+                val name = remember { FocusRequester() }
+                LaunchedEffect(revealed) {
+                    if (revealed == Revealed.Branch) {
+                        revealed = null
+                        runCatching { name.requestFocus() }
+                    }
+                }
+                OutlinedTextField(
+                    value = shownBranch,
+                    onValueChange = { branch = it.filterNot(Char::isISOControl) },
+                    label = { Text("Branch") },
+                    placeholder = { Text("fix/totals") },
+                    isError = problem != null,
+                    supportingText = { Text(
+                            problem ?: "Name its branch to start.".takeIf { shownBranch.isEmpty() } ?: "Made in the project's .worktrees folder",
+                        ) },
+                    singleLine = true,
+                    enabled = !placeFixed,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Next,
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).focusRequester(name).escapeLeavesField(focus),
+                )
+            }
+            if (newChannel && (naming || shownTitle.isNotBlank())) {
+                val name = remember { FocusRequester() }
+                LaunchedEffect(revealed) {
+                    if (revealed == Revealed.Name) {
+                        revealed = null
+                        runCatching { name.requestFocus() }
+                    }
+                }
+                OutlinedTextField(
+                    value = shownTitle,
+                    onValueChange = { title = channelTitleInput(it) },
+                    label = { Text("Channel name") },
+                    placeholder = { Text("Named by its first message") },
+                    singleLine = true,
+                    enabled = !placeFixed,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp).focusRequester(name).escapeLeavesField(focus),
+                )
+            }
+            if (newChannel && placeFixed && !busy) {
+                Hint(if (channelFixed) "The channel is made; the agent starts in it." else "Kept as it was, in case the computer made it.")
+            }
+
+            // By the composer, so it is in view with what to do about it.
+            progress.error?.let { message ->
+                SheetProblem(message)
+                // What may have been made can be left behind, when it can't be found or finished.
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+                    if (mayHaveMade && !busy && started == null) {
+                        TextButton(onClick = { confirmStartOver = true }) { Text("Start over") }
+                    }
+                    TextButton(onClick = start, enabled = canStart) { Text("Try again") }
+                }
+            }
+            DictationStatus(dictating)
+            val starting = busy || started != null
+            val promptProblem = promptProblem(prompt)
+            Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.Bottom) {
+                MessageField(
+                    value = run.input,
+                    onValueChange = { run.input = it },
+                    placeholder = "What should it do?",
+                    dictating = dictating,
+                    readOnly = !run.restored,
+                    // Fixed only once the agent may have been asked for with it.
+                    enabled = !busy && (!progress.memory.agentUnsure || lacksPrompt),
+                    isError = promptProblem != null,
+                    minLines = 2,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    modifier = Modifier.weight(1f).focusRequester(field),
+                )
+                Spacer(Modifier.width(6.dp))
+                if (starting) {
+                    Box(Modifier.size(48.dp).semantics {
+                        contentDescription = "Starting"
+                        liveRegion = LiveRegionMode.Polite
+                    }, Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    }
+                } else {
+                    SendButton(SendMode.Send, enabled = canStart, others = emptyList(), onStop = null) { start() }
+                }
+            }
+            (
+                promptProblem
+                    ?: "The app was closed before it could keep the first message. Write the same one to find out whether the agent started, or start over."
+                        .takeIf { lacksPrompt && !busy }
+                )?.let { Note(it, error = promptProblem != null) }
+
+            Spacer(Modifier.height(4.dp))
+            val reload = { project?.let { run.options.load(it, worktree, again = true) } }
+            // The checkout may be why, such as a worktree removed since.
+            val fromMain = { choices = choices.copy(checkout = CheckoutChoice.Main) }.takeIf { newChannel && !placeFixed && worktree != null }
+            when {
+                project == null -> Hint("Choose a project for this chat, then send.")
+                options == null && optionsState.error != null -> LoadProblem(optionsState.error!!, fromMain) { reload() }
+                options == null -> Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (live) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Finding what can start on $where…", style = MaterialTheme.typography.bodyMedium)
+                    } else {
+                        Text("Waiting for $where to connect…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                resolved == null || resolved.providers.isEmpty() ->
+                    Hint("No agent can start here. Install one, or turn one on in cagents' settings on $where.")
+                else -> {
+                    // A computer that can't take a choice still says what would start.
+                    AgentControls(resolved, where, enabled = !agentFixed, choosesModel = !remote.lacks(Feature.StartChoices), pick)
+                    if (progress.memory.agentFixed && !busy) {
+                        Hint("Kept as it was, in case it started. Trying again finds out without starting a second.")
+                    }
+                }
+            }
+            if (options != null) {
+                optionsState.error?.let { LoadProblem(it, fromMain) { reload() } }
+                if (optionsState.loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+            }
+            // Under way, the request answers or fails by itself; "once connected" would contradict "Starting".
+            if (!live && options != null && !starting) Hint("You can start once $where is connected.")
         }
     }
 
-    val where = computer.ifBlank { "the computer" }
     val (leaveText, startOverText) = when {
         progress.memory.agentFixed -> Pair(
             "On $where, the agent may have started. If you leave, look for it in the project before starting again, or you may start a second.",
@@ -740,21 +919,275 @@ internal fun NewWorkSheet(
     }
 }
 
-/** Why what can start couldn't be found out, with a way to ask again. */
+/** What stands before a place the agent works in. */
+private val CheckoutMark: ImageVector get() = Icons.AutoMirrored.Outlined.CallSplit
+
+/**
+ * One part of where an agent works, as the desktop's row above its composer
+ * has it: a mark, a name and an arrow, with nothing around them. [enabled]
+ * is null for one that says where without being a choice; [opens] is false
+ * for one that acts rather than lists.
+ */
 @Composable
-private fun LoadProblem(message: String, onRetry: () -> Unit) {
+private fun Scope(mark: ImageVector, label: String, value: String, enabled: Boolean?, opens: Boolean = true, onClick: () -> Unit) {
+    val color = MaterialTheme.colorScheme.onSurfaceVariant.let { if (enabled == false) it.copy(alpha = 0.38f) else it }
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .then(if (enabled == null) Modifier else Modifier.clickable(enabled = enabled, role = if (opens) Role.DropdownList else Role.Button, onClick = onClick))
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 8.dp)
+            .clearAndSetSemantics { contentDescription = "$label: $value".takeIf { opens } ?: value },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(mark, null, Modifier.size(18.dp), tint = color)
+        Spacer(Modifier.width(6.dp))
+        Text(
+            value,
+            style = MaterialTheme.typography.labelLarge,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (enabled != null && opens) Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp), tint = color)
+    }
+}
+
+/**
+ * Who does it and how, under the message, each opening what else it can be
+ * with [pick]. An account that can't run now says so, since the message
+ * would wait on it.
+ */
+@Composable
+internal fun AgentControls(shown: ResolvedStart, computer: String, enabled: Boolean, choosesModel: Boolean, pick: (Picking) -> Unit) {
+    val provider = shown.provider
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Control(
+            "Agent", provider?.label ?: "Choose an agent", enabled,
+            mark = provider?.id?.takeIf(::hasProviderMark)?.let { id -> { ProviderMark(id, 18.dp) } },
+        ) { pick(Picking.Agent) }
+        if (provider != null) {
+            Control("Model", shown.modelRow.label, choosesModel && enabled) { pick(Picking.Model) }
+            if (shown.modelRow.reasoning.isNotEmpty() || shown.reasoning != null) {
+                val effort = shown.reasoning?.let(::reasoningLabel) ?: shown.modelRow.defaultReasoningLabel
+                Control("Effort", effort, choosesModel && enabled, text = "Effort: $effort") { pick(Picking.Effort) }
+            }
+            if (provider.accounts.isNotEmpty() || shown.account != null) {
+                Control("Account", shown.account?.label ?: shown.automaticAccountLabel, enabled, mark = { ControlIcon(Icons.Outlined.AccountCircle) }) { pick(Picking.Account) }
+            }
+            if (shown.offer.permissionModes.isNotEmpty()) {
+                Control(
+                    "Permissions", shown.permissionMode?.label ?: "${provider.label}'s default", enabled,
+                    mark = { ControlIcon(DesktopMark.Permission) },
+                ) { pick(Picking.Permissions) }
+            }
+        }
+    }
+    shown.account?.takeIf { it.signedOut || it.limited }?.let { account ->
+        Hint("${account.label}: ${account.standing(rememberNow()).orEmpty()}")
+    }
+    shown.automaticAccountProblem?.let { Hint("$it.") }
+    if (provider != null && !choosesModel) Hint("Update cagents on ${computer.ifBlank { "the computer" }} to choose the model and account from here.")
+}
+
+@Composable
+private fun ControlIcon(icon: ImageVector) = Icon(icon, null, Modifier.size(18.dp))
+
+/** A choice under the message: what [label] is now, opening the list of what else it can be. */
+@Composable
+private fun Control(
+    label: String,
+    value: String,
+    enabled: Boolean,
+    mark: (@Composable () -> Unit)? = null,
+    text: String = value,
+    onOpen: () -> Unit,
+) {
+    AssistChip(
+        onClick = onOpen,
+        enabled = enabled,
+        label = { Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 220.dp).clearAndSetSemantics {}) },
+        leadingIcon = mark,
+        trailingIcon = if (enabled) ({ ControlIcon(Icons.Outlined.KeyboardArrowDown) }) else null,
+        modifier = Modifier.semantics {
+            contentDescription = "$label: $value"
+            role = Role.DropdownList
+        },
+    )
+}
+
+/** The projects a new channel can be in. */
+@Composable
+private fun ProjectPicker(projects: List<Project>, chosen: String?, onChoose: (String) -> Unit, onBack: () -> Unit, modifier: Modifier) {
+    val names = projects.groupingBy { it.name }.eachCount()
+    PickerPage(
+        "Project",
+        projects.map { project ->
+            // Its folder only where the name doesn't tell it from another.
+            val folder = project.id.removeSuffix("/.git").takeIf { project.name.isBlank() || names.getValue(project.name) > 1 }
+            PickerOption(project.id, project.name.ifBlank { "Untitled project" }, folder, project.id == chosen) { onChoose(project.id) }
+        },
+        PickerSearch("Search projects", "No project matches that."), onBack, modifier,
+    )
+}
+
+private fun checkoutTitle(checkout: CheckoutChoice): String = when (checkout) {
+    CheckoutChoice.Main -> "Main checkout"
+    is CheckoutChoice.Worktree -> checkout.name
+    CheckoutChoice.New -> "New worktree"
+}
+
+private fun checkoutDetail(checkout: CheckoutChoice): String? = when (checkout) {
+    CheckoutChoice.Main -> null
+    is CheckoutChoice.Worktree -> "Worktree"
+    CheckoutChoice.New -> "On a new branch"
+}
+
+/** The list of what [picking] can be, by [options] and what [shown] says is chosen of them. */
+@Composable
+internal fun StartPicker(
+    picking: Picking,
+    options: WorkOptions,
+    shown: ResolvedStart,
+    choices: StartChoices,
+    computer: String,
+    onChoose: (StartChoices) -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier,
+) {
+    val where = computer.ifBlank { "the computer" }
+    val provider = shown.provider
+    when (picking) {
+        // Listed by the sheet itself, before the computer has said what can start there.
+        Picking.Project -> Unit
+        Picking.Checkout -> {
+            val checkouts = listOf(CheckoutChoice.Main) + listOfNotNull(CheckoutChoice.New.takeIf { options.canCreateWorktrees }) +
+                options.worktrees.distinct().map(CheckoutChoice::Worktree)
+            PickerPage(
+                "Checkout",
+                checkouts.map { checkout ->
+                    val new = checkout == CheckoutChoice.New
+                    PickerOption(
+                        if (checkout is CheckoutChoice.Worktree) "worktree:${checkout.name}" else "$checkout",
+                        checkoutTitle(checkout), checkoutDetail(checkout), shown.checkout == checkout,
+                        mark = if (new) ({ Icon(DesktopMark.WorktreeAdd, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) }) else null,
+                    ) { onChoose(choices.copy(checkout = checkout)) }
+                },
+                PickerSearch("Search worktrees", "No worktree matches that."), onBack, modifier,
+            )
+        }
+        Picking.Agent -> PickerPage(
+            "Agent",
+            shown.providers.map { each ->
+                val note = each.surfaces.takeIf { shown.kind != null && shown.kind !in it }?.let { "${kindLabel(each.kinds.first())} only" }
+                PickerOption(
+                    each.id, each.label, note, provider?.id == each.id,
+                    mark = if (hasProviderMark(each.id)) ({ ProviderMark(each.id, 20.dp) }) else null,
+                ) { onChoose(choices.withProvider(each, options)) }
+            },
+            search = null, onBack, modifier,
+        )
+        Picking.Account -> {
+            val now = rememberNow()
+            val unnamed = choices.copy(account = null).resolve(options)
+            // Where the computer keeps to one account, that account is listed as the one chosen.
+            val automatic = PickerOption("automatic", unnamed.automaticAccountLabel, unnamed.automaticAccountDetail, shown.account == null) {
+                onChoose(choices.copy(account = null))
+            }.takeIf { provider?.defaultAccount == null }
+            PickerPage(
+                "Account",
+                listOfNotNull(automatic) + provider?.accounts.orEmpty().map { account ->
+                    PickerOption(account.id, account.label, account.standing(now), shown.account?.id == account.id) {
+                        onChoose(choices.copy(account = account.id))
+                    }
+                },
+                PickerSearch("Search accounts", "No account matches that."), onBack, modifier,
+            )
+        }
+        Picking.Model -> PickerPage(
+            "Model",
+            shown.offer.modelRows(shown.model).map { row ->
+                val note = when {
+                    row.id != null || row.label != "Default model" -> null
+                    shown.offer.models.isEmpty() -> "Its models are listed once it has run on $where"
+                    else -> "Whichever its settings choose"
+                }
+                PickerOption(row.id ?: "", row.label, note, row == shown.modelRow) { onChoose(choices.withModel(row, shown)) }
+            },
+            PickerSearch("Search models", "No model matches that."), onBack, modifier,
+        )
+        Picking.Effort -> {
+            val row = shown.modelRow
+            PickerPage(
+                "Effort",
+                listOf(PickerOption("", row.defaultReasoningLabel, null, shown.reasoning == null) { onChoose(choices.withReasoning(null, shown)) }) +
+                    row.reasoning.map { level ->
+                        PickerOption(level, reasoningLabel(level), null, shown.reasoning == level) { onChoose(choices.withReasoning(level, shown)) }
+                    },
+                search = null, onBack, modifier,
+            )
+        }
+        Picking.Permissions -> {
+            val modes = shown.offer.permissionModes
+            // With no mode remembered on the computer, the agent starts in
+            // the one its own settings choose, as the desktop's would; say
+            // so rather than select nothing.
+            val own = PickerOption(
+                "", "${provider?.label ?: "The agent"}'s default", "As its own settings on $where choose", shown.permissionMode == null,
+            ) { onChoose(choices.copy(permissionMode = null)) }
+                .takeIf { shown.permissionMode == null || modes.none { it.id == shown.offer.defaultPermissionMode } }
+            PickerPage(
+                "Permissions",
+                listOfNotNull(own) + modes.map { mode ->
+                    PickerOption(mode.id, mode.label, mode.description.ifEmpty { null }, shown.permissionMode == mode) {
+                        onChoose(choices.copy(permissionMode = mode.id))
+                    }
+                },
+                search = null, onBack, modifier,
+            )
+        }
+    }
+}
+
+/** Why what the sheet asked for didn't happen. */
+@Composable
+internal fun SheetProblem(message: String) {
+    // Capped, so a long message leaves room for the field being edited.
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp).heightIn(max = 120.dp),
+    ) {
+        Text(
+            message,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+}
+
+/** Why what can start couldn't be found out, with a way to ask again, or [onMain] in the main checkout instead. */
+@Composable
+internal fun LoadProblem(message: String, onMain: (() -> Unit)? = null, onRetry: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.errorContainer,
         contentColor = MaterialTheme.colorScheme.onErrorContainer,
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(
+            Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.End,
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 message,
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f).padding(vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
             )
+            onMain?.let { TextButton(onClick = it) { Text("Use the main checkout", color = LocalContentColor.current) } }
             TextButton(onClick = onRetry) { Text("Try again", color = LocalContentColor.current) }
         }
     }
@@ -762,7 +1195,7 @@ private fun LoadProblem(message: String, onRetry: () -> Unit) {
 
 /**
  * An empty channel's way to start something in it: a chat, or an agent in
- * a terminal, each opening the New tab sheet preset to that kind.
+ * a terminal, each opening the New chat sheet preset to that kind.
  */
 @Composable
 internal fun StartInChannel(onStart: (SessionSurface) -> Unit) {
