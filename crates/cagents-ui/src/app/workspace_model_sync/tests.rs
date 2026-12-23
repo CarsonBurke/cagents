@@ -6190,7 +6190,7 @@ fn unloaded_spawn_label_reaches_the_sidebar_attention_row_without_a_model_change
     app.chrome_ui.agent_labels.remove(&agent.id);
     app.card_state_mut(pane.id).unwrap().title = pane.title.clone();
     app.refresh_attention_card_rows();
-    assert_eq!(row_title(&app), pane.title);
+    assert_eq!(row_title(&app), crate::workspace_model::NEW_CHAT);
     let sequence = app.workspace_model.sequence;
     drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::AgentLabels(vec![(agent.id, label.clone())]),
@@ -10785,7 +10785,8 @@ fn window_holding_a_channel_name() -> (Cagents, ChannelId, ModelUpdate) {
                 working_directory: PathBuf::from("/tmp"),
                 environment: Default::default(),
             },
-            session_id: None,
+            // Begun, so the name its channel took from it is its own.
+            session_id: Some("0197a1f2-0000-7000-8000-000000000001".into()),
             draft_model: None,
         },
         proof: None,

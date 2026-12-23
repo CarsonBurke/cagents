@@ -1862,7 +1862,7 @@ impl Cagents {
                     let accessible_name = (given.is_some() || !held)
                         .then(|| {
                             crate::workspace::normalize_card_name(given.unwrap_or_else(|| {
-                                browser_host::presentation_title(&pane.kind, &pane.title)
+                                browser_host::presentation_title(&pane.kind, pane.shown_title())
                             }))
                         })
                         .flatten()
@@ -1889,7 +1889,7 @@ impl Cagents {
                             .or(pane.agent_title.as_deref())
                             .or(held)
                             .unwrap_or_else(|| {
-                                browser_host::presentation_title(&pane.kind, &pane.title)
+                                browser_host::presentation_title(&pane.kind, pane.shown_title())
                             }),
                         CardWidth::Fraction(pane.width_fraction),
                     )

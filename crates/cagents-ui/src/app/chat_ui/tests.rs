@@ -2174,7 +2174,7 @@ fn chats_titled_alike_are_numbered_in_their_tabs_and_rows() {
     let (mut app, first, _) = live_app(None);
     let second = live_chat(&mut app, None);
     for card in [first, second] {
-        app.card_state_mut(card).unwrap().title = Provider::Claude.chat_title().into();
+        app.card_state_mut(card).unwrap().title = Provider::Codex.chat_title().into();
     }
     Arc::make_mut(&mut app.durable).channels = vec![crate::model::ProjectChannel {
         id: crate::model::ChannelId::new(),

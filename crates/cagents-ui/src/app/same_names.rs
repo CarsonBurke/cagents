@@ -92,8 +92,9 @@ impl<S: Eq + Hash, K: Copy + Eq + Hash> SameNames<S, K> {
                 );
             }
         }
-        // What is left was numbered and is no longer like another.
-        changed |= !self.numbered.is_empty();
+        // What is left was numbered and is no longer like another. A row that
+        // is gone changes nothing for those that stay.
+        changed |= self.numbered.keys().any(|id| self.names.contains_key(id));
         self.numbered = numbered;
         changed
     }
