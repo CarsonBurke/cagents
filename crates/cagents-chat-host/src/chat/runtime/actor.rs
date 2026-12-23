@@ -126,21 +126,31 @@ impl Actor {
         Ok(complete)
     }
 
-    pub(super) fn metadata_poll(&self, timeout: i32) -> ([libc::pollfd; 2], i32) {
+    /// How long to wait for activity, at most `timeout`, before the metadata
+    /// is due again, and how much longer will do.
+    pub(super) fn metadata_wait(&self, timeout: i32) -> (i32, Duration) {
         let now = Instant::now();
-        let wake = self.adapter.metadata_wake().unwrap_or_default();
-        let watches = wake.watches.map(|watch| libc::pollfd {
-            fd: watch.map_or(-1, |fd| fd.as_raw_fd()),
-            events: libc::POLLIN,
-            revents: 0,
-        });
         let timeout = self.receipt_retries.poll_timeout(timeout, now);
-        (watches, Self::poll_timeout_at(timeout, wake.retry_at, now))
+        match self.adapter.metadata_wake() {
+            Some(wake) if timeout < 0 => (
+                Self::poll_timeout_at(timeout, Some(wake.at), now),
+                wake.slack,
+            ),
+            wake => (
+                Self::poll_timeout_at(timeout, wake.map(|wake| wake.at), now),
+                Duration::ZERO,
+            ),
+        }
     }
 
-    pub(super) fn refresh_metadata(&mut self, changed: bool) -> Result<(), String> {
+    pub(super) fn refresh_metadata(&mut self) -> Result<(), String> {
+        let visible = self.visible.load(Ordering::Acquire);
+        if self.adapter_visible != visible {
+            self.adapter_visible = visible;
+            self.adapter.set_visible(visible);
+        }
         if let Some(wake) = self.adapter.metadata_wake()
-            && (changed || wake.retry_at.is_some_and(|at| at <= Instant::now()))
+            && wake.at <= Instant::now()
             && let Some(step) = self.adapter.refresh_metadata()
         {
             self.step(step)?;
@@ -172,26 +182,20 @@ impl Actor {
             if idle_close_granted || !self.incoming.is_empty() {
                 continue;
             }
-            let ([first, second], timeout) = self.metadata_poll(-1);
-            let mut fds = [
-                libc::pollfd {
-                    fd: self.wake.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                first,
-                second,
-            ];
-            // SAFETY: poll receives initialized entries held by this actor.
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error.to_string());
-                }
+            let (timeout, slack) = self.metadata_wait(-1);
+            let mut fds = [libc::pollfd {
+                fd: self.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            if let Err(error) = crate::descriptor::poll_with_slack(&mut fds, timeout, slack)
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(error.to_string());
             }
             let mut buffer = [0; 64];
             while self.wake.read(&mut buffer).is_ok_and(|n| n != 0) {}
-            self.refresh_metadata(fds[1..].iter().any(|fd| fd.revents != 0))?;
+            self.refresh_metadata()?;
         }
         Ok(())
     }
@@ -213,6 +217,7 @@ impl Actor {
         // The new adapter holds the conversation's queue from here, so a
         // failure below leaves it for the exited actor's recovery.
         self.adapter = adapter;
+        self.adapter_visible = false;
         applied?;
         // The old process stops before a new one opens the same
         // conversation: its input has closed, so it may finish writing the
@@ -272,7 +277,7 @@ impl Actor {
             .stderr
             .take()
             .ok_or("Provider stderr unavailable")?;
-        // Every read and write of the provider's pipes below pokes the scope.
+        // Every frame and write of the provider's pipes below reaches the scope.
         if let Some(scope) = self.child.as_ref().and_then(|c| c.scope.as_ref()) {
             scope.reports_activity();
         }
@@ -299,7 +304,6 @@ impl Actor {
         let mut garbage_total = 0u64;
         let mut last_ignored = None;
         let mut startup_progress = None;
-        let mut metadata_changed = false;
         loop {
             if !provider_exited && self.stop.load(Ordering::Acquire) {
                 if closing.is_none() {
@@ -432,10 +436,17 @@ impl Actor {
                 partial_started = None;
                 parsed += 1;
                 let Some(frame) = frame else {
+                    self.poke_scope();
                     continue;
                 };
                 self.first_frame = true;
                 let step = self.adapter.receive(frame)?;
+                // Output often announces a command: move it soon.
+                if step.only_text() {
+                    self.streamed_to_scope();
+                } else {
+                    self.poke_scope();
+                }
                 self.provider_step(step)?;
                 startup_progress = Some(Instant::now());
             }
@@ -479,9 +490,9 @@ impl Actor {
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }
             // A command or provider frame from the same poll can start a
-            // turn or carry the very record the metadata watch discovered.
+            // turn or carry the very record a metadata check would find.
             if !frames_ready {
-                self.refresh_metadata(std::mem::take(&mut metadata_changed))?;
+                self.refresh_metadata()?;
             }
             // A permission mode the process can only take at launch restarts
             // it, once nothing is in flight to it or from it.
@@ -649,7 +660,7 @@ impl Actor {
             } else {
                 -1
             };
-            let ([first, second], poll_timeout) = self.metadata_poll(timeout);
+            let (poll_timeout, slack) = self.metadata_wait(timeout);
             let deadline = [
                 self.adapter.outcome_deadline(),
                 self.adapter.observation_deadline(),
@@ -657,6 +668,7 @@ impl Actor {
             .into_iter()
             .flatten()
             .min();
+            let slack = deadline.map_or(slack, |_| Duration::ZERO);
             let poll_timeout = Self::poll_timeout_at(poll_timeout, deadline, Instant::now());
             let mut fds = [
                 libc::pollfd {
@@ -691,8 +703,6 @@ impl Actor {
                     events: libc::POLLOUT,
                     revents: 0,
                 },
-                first,
-                second,
                 libc::pollfd {
                     fd: if provider_exited { -1 } else { exit_fd },
                     events: libc::POLLIN,
@@ -715,15 +725,14 @@ impl Actor {
             if timeout == -1 {
                 self.reclaim_idle_frame_buffer();
             }
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, poll_timeout) } < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error.to_string());
-                }
+            if let Err(error) = crate::descriptor::poll_with_slack(&mut fds, poll_timeout, slack)
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(error.to_string());
             }
             let mut buffer = [0u8; 8192];
             #[cfg(target_os = "macos")]
-            if fds[7].revents != 0
+            if fds[5].revents != 0
                 && let Some(tracker) = self
                     .child
                     .as_mut()
@@ -733,7 +742,7 @@ impl Actor {
                 // transport can continue, with teardown proof unavailable.
                 let _ = tracker.observe();
             }
-            if fds[6].revents != 0 {
+            if fds[4].revents != 0 {
                 provider_exited = true;
                 // The bounded drain replaces the late read used for a
                 // provider we close ourselves. An inherited writer can stay
@@ -796,8 +805,6 @@ impl Actor {
                     Ok(n) => {
                         reserve_frame(&mut self.output, n)?;
                         self.output.extend_from_slice(&buffer[..n]);
-                        // Output often announces a command: move it soon.
-                        self.poke_scope();
                     }
                     Err(e) if !provider_exited && e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(format!("Provider stdout: {e}")),
@@ -819,7 +826,6 @@ impl Actor {
                     Err(e) => return Err(format!("Provider stderr: {e}")),
                 }
             }
-            metadata_changed |= fds[4..6].iter().any(|fd| fd.revents != 0);
         }
     }
     /// Forgets the queued writes the provider can no longer read and nobody
@@ -843,11 +849,18 @@ impl Actor {
             self.write_started = None;
         }
     }
-    /// The provider read input or wrote output, so it may be about to start
-    /// a command: move it to a leaf of its own soon.
+    /// The provider read input or wrote more than text, so it may be about
+    /// to start a command: move it to a leaf of its own soon.
     pub(super) fn poke_scope(&self) {
         if let Some(scope) = self.child.as_ref().and_then(|c| c.scope.as_ref()) {
             scope.poke();
+        }
+    }
+    /// The provider wrote only text: it is at work, but is not announcing a
+    /// command. An agent streams text most of the time it works.
+    fn streamed_to_scope(&self) {
+        if let Some(scope) = self.child.as_ref().and_then(|c| c.scope.as_ref()) {
+            scope.streamed();
         }
     }
 
@@ -2003,6 +2016,7 @@ impl Actor {
             history_append: None,
             compaction: None,
             suppress_current_notification: false,
+            thinking_progress: false,
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,

@@ -1091,6 +1091,8 @@ struct Actor {
     receipt_retries: ReceiptRetries,
     store: Arc<Mutex<Store>>,
     visible: Arc<AtomicBool>,
+    /// What the adapter was last told of `visible`.
+    adapter_visible: bool,
     observe_next: Arc<AtomicBool>,
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
