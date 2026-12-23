@@ -121,17 +121,17 @@ internal class UnconfirmedMessages(
             val asking = _left.value.filter { it.askable }
             if (asking.isEmpty()) return
             var again = false
-            for ((message) in asking) {
+            for ((asked) in asking) {
                 val outcome = try {
-                    ask(message.key, message.handed?.service ?: continue)
+                    ask(asked.key, asked.handed?.service ?: continue)
                 } catch (_: ConnectionLost) {
                     return
                 } catch (e: RequestFailed) {
                     // Busy or restarting; anything else won't get better.
                     if (e.code == ErrorCode.Unavailable) MessageOutcome.Pending else MessageOutcome.Unknown
                 }
-                // Sent again or dismissed meanwhile.
-                if (find(message.key) == null) continue
+                // Sent again or dismissed meanwhile; its chat may have moved too.
+                val message = find(asked.key) ?: continue
                 when (outcome) {
                     MessageOutcome.Sent -> {
                         takeOff(message)
