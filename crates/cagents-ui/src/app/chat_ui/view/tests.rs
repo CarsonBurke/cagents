@@ -10738,6 +10738,69 @@ fn an_opened_quote_redraws_its_message() {
     }
 }
 
+/// The mark of a match in a question is drawn, and goes with the search.
+#[test]
+fn a_match_in_a_quoted_question_redraws_its_message() {
+    let asked = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\nWhy one?";
+    let sent = message("sent", chat::Role::User, asked, false, 1_000);
+    let (runtime, _handle) = prepared_runtime_for_test(&[sent]);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    let mut drawn = Vec::new();
+    for query in ["", "why", "one", "let a"] {
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            query.into(),
+        ));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let now = fingerprints(runtime, true);
+        assert!(!drawn.contains(&now), "{query}");
+        drawn.push(now);
+    }
+}
+
+/// The lines of an opened quote are selected like the text around them, and
+/// copy as just the lines. What Copy message gives is the text as it was sent.
+#[test]
+fn an_opened_quote_is_part_of_what_a_selection_copies() {
+    let question = format!("{}Why both?", "One line of a long question.\n".repeat(20));
+    let long = " let c = 3;\n".repeat(400);
+    for code in ["+let a = 1;\n-let b = 2;", long.trim_end()] {
+        let asked = format!(
+            "About src/a.rs:3-4, in the staged changes:\n\n```diff\n{code}\n```\n\n{question}"
+        );
+        let sent = message("sent", chat::Role::User, &asked, false, 1_000);
+        let answer = message("answer", chat::Role::Assistant, "Because.", false, 2_000);
+        let (mut runtime, _handle) = prepared_runtime_for_test(&[sent, answer]);
+        let item = runtime.snapshot.items[0].clone();
+        let copied = |runtime: &Runtime| {
+            let (catalog, _) = runtime.selection_document();
+            let (start, end) = catalog.endpoints().unwrap();
+            catalog.copy(start, end).unwrap()
+        };
+        let short = prompt::preview(&question).0;
+        assert_eq!(copied(&runtime), format!("{short}\n\nBecause."));
+
+        runtime.toggle_quote(&item, 0);
+        assert_eq!(copied(&runtime), format!("{code}\n\n{short}\n\nBecause."));
+        runtime.expanded.edit().insert("sent".into());
+        assert_eq!(
+            copied(&runtime),
+            format!("{code}\n\n{question}\n\nBecause.")
+        );
+        let (catalog, _) = runtime.selection_document();
+        let quoted = selection::logical_identity("sent", &prompt::quote_path(0));
+        assert_eq!(catalog.text(quoted).as_deref(), Some(code));
+        assert_eq!(item.logical_copy_body(), Some(asked.as_str()));
+
+        runtime.toggle_quote(&item, 0);
+        assert_eq!(copied(&runtime), format!("{question}\n\nBecause."));
+    }
+}
+
 #[test]
 fn reasoning_own_end_changes_invalidate_parent_and_mounted_child_rows() {
     use iced::advanced::{Layout, layout, widget::Tree};

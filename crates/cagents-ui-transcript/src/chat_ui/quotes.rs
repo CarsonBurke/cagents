@@ -5,10 +5,11 @@
 //! queued and sent, so an agent reads it whole and a phone or an older window
 //! shows it. Only the message box and the message as shown take it apart, and
 //! [`Composer::text`] gives back exactly what [`split`] took.
-use super::attachment_draft;
+use super::{attachment_draft, syntax_fences::Highlight};
+use cosmic::iced::Color;
 use cosmic::widget::text_editor::{Action, Content, Cursor, Edit};
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// One quote, with the text it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,12 +19,28 @@ pub struct Quote {
     lines: Range<usize>,
     old: bool,
     comparison: Range<usize>,
-    code: Range<usize>,
+    /// The quoted lines, without a line break after the last.
+    code: Arc<str>,
+    tones: Tones,
     /// The lines carry their `+` and `-`.
     signs: bool,
     /// `(The first 200 of 340 lines.)`, where not all were quoted.
     note: Range<usize>,
 }
+
+/// How a quote's lines were last coloured, and by which colours. Drawing them
+/// with the same highlighting spares shaping them again.
+#[derive(Debug, Clone, Default)]
+struct Tones(Arc<Mutex<Option<([Option<Color>; 2], Highlight)>>>);
+
+/// What a quote was last drawn in is no part of what it says.
+impl PartialEq for Tones {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Tones {}
 
 impl Quote {
     /// The quote `text` begins with, up to what is written after it.
@@ -61,7 +78,8 @@ impl Quote {
                 return None;
             }
         };
-        let code = code..at;
+        let code = &text[code..at];
+        let code = code.strip_suffix('\n').unwrap_or(code).into();
 
         let mut note = end..end;
         if let Some(after) = text[end..].strip_prefix("\n(The first ") {
@@ -88,6 +106,7 @@ impl Quote {
             old: old.is_some(),
             comparison,
             code,
+            tones: Tones::default(),
             signs: language == "diff",
             note,
         })
@@ -121,14 +140,32 @@ impl Quote {
     }
 
     /// The quoted lines, without a line break after the last.
-    pub fn code(&self) -> &str {
-        let code = &self.raw[self.code.clone()];
-        code.strip_suffix('\n').unwrap_or(code)
+    pub fn code(&self) -> &Arc<str> {
+        &self.code
     }
 
-    /// Whether the lines carry their `+` and `-`.
-    pub fn signs(&self) -> bool {
-        self.signs
+    /// The lines in the colours their comparison gives them, `added` and
+    /// `removed`.
+    pub fn highlight(&self, added: Option<Color>, removed: Option<Color>) -> Highlight {
+        let mut tones = self.tones.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let colors = [added, removed];
+        if let Some((_, highlight)) = tones.as_ref().filter(|(drawn, _)| *drawn == colors) {
+            return highlight.clone();
+        }
+        let highlight = Highlight::lines(&self.code, |line| {
+            match line.as_bytes().first().filter(|_| self.signs) {
+                Some(b'+') => added,
+                Some(b'-') => removed,
+                _ => None,
+            }
+        });
+        *tones = Some((colors, highlight.clone()));
+        highlight
+    }
+
+    /// Exposed text, not allocator or renderer totals.
+    pub fn retained_bytes(&self) -> usize {
+        self.raw.len() + self.code.len()
     }
 
     /// How many lines there were, when these are only the first of them.
@@ -432,12 +469,22 @@ mod tests {
         assert_eq!(words, "Why?");
         assert_eq!(quotes[0].path(), "src/retry.rs");
         assert_eq!(quotes[0].place(), "lines 5–10, unstaged");
-        assert_eq!(quotes[0].code(), "+a\n-b");
-        assert!(quotes[0].signs());
+        assert_eq!(&**quotes[0].code(), "+a\n-b");
+        let [added, removed] = [Color::WHITE, Color::BLACK].map(Some);
+        let coloured = quotes[0].highlight(added, removed);
+        let colours = coloured
+            .all(quotes[0].code())
+            .iter()
+            .filter(|span| span.text != "\n")
+            .map(|span| span.color)
+            .collect::<Vec<_>>();
+        assert_eq!(colours, [added, removed]);
+        assert!(coloured.ptr_eq(&quotes[0].clone().highlight(added, removed)));
+        assert!(!coloured.ptr_eq(&quotes[0].highlight(removed, added)));
         assert_eq!(quotes[0].note(), None);
         assert_eq!(quotes[1].path(), "a, in b.rs");
         assert_eq!(quotes[1].place(), "old line 7, commit 12ab");
-        assert_eq!(quotes[1].code(), "```");
+        assert_eq!(&**quotes[1].code(), "```");
         assert_eq!(quotes[1].note(), Some("The first 1 of 3 lines."));
         assert_eq!(quotes[1].name(), "a, in b.rs, old line 7, commit 12ab");
     }

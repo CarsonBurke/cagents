@@ -1519,6 +1519,17 @@ impl Runtime {
             queued: self
                 .local_prompt()
                 .map(|local| (local.source.id, local.presentation.revision)),
+            unfolded: match &self.selected_subagent {
+                Some(child) => self.child_unfolded.get(child).map(Revised::stamp),
+                None => Some(self.unfolded.stamp()),
+            },
+            rows: [
+                self.row_expansions.stamp(),
+                self.row_unfolded.stamp(),
+                self.find_expanded_rows.stamp(),
+                self.find_unfolded_rows.stamp(),
+            ],
+            open_local_quote: self.open_local_quote,
         }
     }
 
@@ -1814,8 +1825,10 @@ impl Runtime {
             if let Some(local) = self.local_prompt()
                 && let Some(prepared) = &local.presentation.prepared
             {
-                let text = prepared.words();
-                builder.indexed("queued-prompt", &[2], text.plain(), text.plain_prefixes());
+                let open = self
+                    .open_local_quote
+                    .and_then(|(source, index)| (source == local.source.id).then_some(index));
+                select_prompt(&mut builder, "queued-prompt", prepared, open, true);
             }
         }
         builder
@@ -1853,8 +1866,8 @@ impl Runtime {
         if item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. }) {
             if matches!(item.content, ItemContent::Text { .. }) {
                 if let Some(prompt) = self.prepared_prompt(item) {
-                    let text = prompt.shown(self.row_expanded(item));
-                    builder.indexed(&item.id, &[2], text.plain(), text.plain_prefixes());
+                    let expanded = self.row_expanded(item);
+                    select_prompt(builder, &item.id, prompt, self.open_quote(item), expanded);
                 }
             } else if matches!(item.content, ItemContent::Image { .. }) {
                 if let Some(text) = self
@@ -4071,5 +4084,23 @@ impl Runtime {
             move |hovering| action(Action::DropHover(target, hovering)),
         )
         .map(move |message| capture_document_link(message, target, &document))
+    }
+}
+
+/// What a message of the reader's own shows, in the order it is drawn: the
+/// lines of the quote that is `open`, then its words.
+fn select_prompt(
+    builder: &mut selection::Source,
+    item: &str,
+    prompt: &prompt::Prepared,
+    open: Option<usize>,
+    expanded: bool,
+) {
+    if let Some((index, quote)) = open.and_then(|index| Some((index, prompt.quotes.get(index)?))) {
+        builder.plain(item, &prompt::quote_path(index), quote.code().clone());
+    }
+    if !prompt.only_quotes() {
+        let text = prompt.shown(expanded);
+        builder.indexed(item, &[2], text.plain(), text.plain_prefixes());
     }
 }

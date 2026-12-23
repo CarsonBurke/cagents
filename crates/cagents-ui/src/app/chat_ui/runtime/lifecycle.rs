@@ -14,19 +14,18 @@ impl Runtime {
 
     pub(in crate::app) fn restore_find_disclosures(&mut self) {
         self.restore_failure_find();
-        let mut collapsed = self.find_disclosure.restore(
-            &mut self.expanded,
-            self.unfolded.edit(),
-            &mut self.opened,
-        );
+        let mut collapsed =
+            self.find_disclosure
+                .restore(&mut self.expanded, &mut self.unfolded, &mut self.opened);
         // Restoring reads a child's disclosures before it writes them; an
         // absent child has nothing to restore, so give it no entry.
         let mut no_items = Revised::default();
+        let mut no_parts = Revised::default();
         let mut child_collapsed = Vec::new();
         for (child, mut disclosure) in self.child_find_disclosure.drain() {
             let restored = disclosure.restore(
                 self.child_expanded.get_mut(&child).unwrap_or(&mut no_items),
-                self.child_unfolded.entry(child.clone()).or_default(),
+                self.child_unfolded.get_mut(&child).unwrap_or(&mut no_parts),
                 &mut Revised::default(),
             );
             if self.selected_subagent.as_ref() == Some(&child) {
