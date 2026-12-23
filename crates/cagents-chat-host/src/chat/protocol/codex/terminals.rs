@@ -22,6 +22,8 @@ pub(super) struct Terminals {
     /// What Codex last said runs, by the item it started as.
     running: Vec<(String, Task)>,
     published: Tasks,
+    /// What [`Event::BackgroundCommands`] last said.
+    published_commands: Vec<String>,
 }
 
 impl Terminals {
@@ -185,12 +187,20 @@ impl Codex {
     }
 
     fn publish_terminals(&mut self, step: &mut Step) {
-        let tasks = Tasks::new(self.terminals.running.iter().map(|(_, task)| task.clone()));
-        if tasks == self.terminals.published {
-            return;
+        let running = &self.terminals.running;
+        let tasks = Tasks::new(running.iter().map(|(_, task)| task.clone()));
+        let commands = running
+            .iter()
+            .map(|(_, task)| task.label.clone())
+            .collect::<Vec<_>>();
+        if tasks != self.terminals.published {
+            self.terminals.published = tasks.clone();
+            step.events.push(Event::BackgroundTasks(tasks.len()));
+            step.events.push(Event::LeftRunning(tasks));
         }
-        step.events.push(Event::BackgroundTasks(tasks.len()));
-        step.events.push(Event::LeftRunning(tasks.clone()));
-        self.terminals.published = tasks;
+        if commands != self.terminals.published_commands {
+            self.terminals.published_commands.clone_from(&commands);
+            step.events.push(Event::BackgroundCommands(commands));
+        }
     }
 }

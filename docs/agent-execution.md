@@ -90,8 +90,9 @@ hint: `cagents agent status AGENT` shows its latest result
 ```
 
 From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
-subagents running; `--including-subagents` stops them with it. Before 2.1.323 it
-stops them too, even one waiting on its own background work. The daemon refuses
+subagents running; `--including-subagents` stops them with it, or stops those it
+left running once the turn has ended. Before 2.1.323 an interrupt stops them
+too, even one waiting on its own background work. The daemon refuses
 such an interrupt unless you pass `--including-subagents`, and names the
 subagents it would stop by their tasks. It checks the current tasks at provider
 dispatch, so a background task that starts after your status check remains
