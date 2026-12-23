@@ -337,6 +337,39 @@ fn revoking_or_pairing_the_phone_again_ends_its_registration() {
 }
 
 #[test]
+fn a_phone_past_the_limit_replaces_one_no_longer_paired_before_the_oldest() {
+    let home = Home::new();
+    let register = |seed: u8| {
+        let (phone, sign) = ed25519([seed; 32]);
+        home.keys
+            .add_phone(&phone, "Phone", "/x/cagents daemon bridge --mobile")
+            .unwrap();
+        let name = phone.fingerprint();
+        let signature = sign(&register_proof(&CHALLENGE, &name, ENDPOINT, P256DH, AUTH));
+        home.register_signed(&name, ENDPOINT, &signature).unwrap();
+        phone
+    };
+    let registered = || -> Vec<String> {
+        let saved = Enrolments::load(&home.path()).unwrap();
+        saved.phones.into_iter().map(|phone| phone.phone).collect()
+    };
+    let phones: Vec<_> = (1..=MAX_PHONES as u8).map(register).collect();
+    let mut expected: Vec<_> = phones.iter().map(PublicKey::fingerprint).collect();
+    assert_eq!(registered(), expected);
+
+    // Its registration couldn't be deleted when it was removed.
+    home.keys.remove_phone(&phones[3]).unwrap();
+    expected.remove(3);
+    expected.push(register(100).fingerprint());
+    assert_eq!(registered(), expected);
+
+    // All of these are paired.
+    expected.remove(0);
+    expected.push(register(101).fingerprint());
+    assert_eq!(registered(), expected);
+}
+
+#[test]
 fn endpoints_and_keys_are_checked() {
     for invalid in [
         "http://fcm.googleapis.com/fcm/send/x",
