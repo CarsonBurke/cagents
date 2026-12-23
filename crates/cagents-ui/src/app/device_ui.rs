@@ -209,6 +209,14 @@ impl State {
         self.saved_commits = saved;
     }
 
+    /// Drops the commit messages saved for folders of the worktree at `path`,
+    /// which was deleted from the device this window is on.
+    pub(super) fn forget_saved_commits(&mut self, path: &Path) {
+        let device = selected_device();
+        self.saved_commits
+            .retain(|saved| saved.device != device || !saved.directory.starts_with(path));
+    }
+
     /// Puts back the commit message saved for the open folder, unless another
     /// is being written.
     fn restore_commit_here(&mut self) {
