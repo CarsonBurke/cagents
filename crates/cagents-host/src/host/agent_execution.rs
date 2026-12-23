@@ -2510,6 +2510,7 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
         Err(error) => tracing::error!(%error, "cannot publish agent execution changes"),
     }
     drop(registry);
+    super::unfinished::runs_changed(host);
     super::automations::wake(host);
     // A run that ended may let the prompt waiting behind it start.
     mailbox::wake(host);

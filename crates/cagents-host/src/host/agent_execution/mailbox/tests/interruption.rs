@@ -85,28 +85,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
 
     // Use the live courier handle, but drive its scans explicitly so a
     // background scan cannot mask the immediate request's behavior.
-    let (seal, frames) = (
-        host.services().mailbox_seal().unwrap(),
-        host.services().delivered_frames(),
-    );
-    let courier = Handle(Arc::new(Inner {
-        claim_epoch: uuid::Uuid::new_v4(),
-        update_runtime: None,
-        host: Arc::downgrade(&host),
-        registry: registry.clone(),
-        seal,
-        frames,
-        state: Mutex::default(),
-        wait: wait::Wait::new(),
-        devices: Default::default(),
-        limits: Mutex::default(),
-        replanned: Mutex::default(),
-        yielding: Mutex::default(),
-        continuations: Default::default(),
-        scanned_generation: Mutex::default(),
-        scanned: Condvar::new(),
-        answering: Default::default(),
-    }));
+    let courier = undriven(&host);
     host.services().set_mailbox(Some(courier.clone()));
 
     let call = |operation| {
@@ -199,6 +178,129 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
     assert_eq!(stored().state, State::Delivered);
     assert_eq!(order(), "1\n2\n3\n");
     super::super::super::close(&host, &authority, agent).unwrap();
+}
+
+/// The courier of `host`, which makes no pass by itself.
+fn undriven(host: &SharedHost) -> Handle {
+    Handle(Arc::new(Inner {
+        claim_epoch: uuid::Uuid::new_v4(),
+        update_runtime: None,
+        host: Arc::downgrade(host),
+        registry: registry(host).unwrap(),
+        seal: host.services().mailbox_seal().unwrap(),
+        frames: host.services().delivered_frames(),
+        state: Mutex::default(),
+        wait: wait::Wait::new(),
+        devices: Default::default(),
+        limits: Mutex::default(),
+        replanned: Mutex::default(),
+        yielding: Mutex::default(),
+        continuations: Default::default(),
+        scanned_generation: Mutex::default(),
+        scanned: Condvar::new(),
+        answering: Default::default(),
+    }))
+}
+
+/// A person is told of an agent that was cut off unless it goes on by itself,
+/// and at once when it turns out that it can't.
+#[test]
+fn an_agent_cut_off_is_told_of_unless_it_goes_on_by_itself() {
+    use crate::{
+        agent::ActivityState,
+        agent_execution::Update,
+        chat::unfinished::{CUT_OFF, Request},
+        host::unfinished,
+        terminal_ipc::ServerMessage,
+    };
+    if isolated(libtest_name(concat!(
+        module_path!(),
+        "::an_agent_cut_off_is_told_of_unless_it_goes_on_by_itself"
+    )))
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let (chats, _writer) = unfinished::Handle::at(&path.with_file_name("chats.sqlite3")).unwrap();
+    host.services().set_unfinished(Some(chats.clone()));
+    let source = chat::Session {
+        id: TerminalId::new(),
+        proof: None,
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        launch: chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(path.with_file_name("project")).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+    };
+    let registry = registry(&host).unwrap();
+    let run = {
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry
+            .submit_agent(&Origin::User, &request, now())
+            .unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, HostedSession::Chat(source.clone()))
+            .unwrap();
+        registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                now(),
+            )
+            .unwrap();
+        accepted.run.id
+    };
+    unfinished::activity(&host, &source, ActivityState::Working);
+    // No process of it is left.
+    unfinished::restored(&host);
+    let told = || {
+        let chats = chats.serve(&host, Request::Read).chats;
+        chats
+            .into_iter()
+            .map(|chat| (chat.session, chat.fact.kind))
+            .collect::<Vec<_>>()
+    };
+    let shown = [(source.id, CUT_OFF.to_owned())];
+    assert_eq!(told(), shown);
+
+    registry.lock().unwrap().cut_off_agent_runs(now()).unwrap();
+    assert_eq!(told(), shown, "nothing would start it");
+    host.services().set_mailbox(Some(undriven(&host)));
+    assert_eq!(told(), []);
+
+    let window = host.lock().unwrap().register_client(1);
+    host.watchers().watch_notifications(
+        1,
+        crate::notifications::Presence {
+            application: crate::notifications::Application::Cagents,
+            window: crate::instance::PRIMARY_WINDOW.into(),
+            sessions: Vec::new(),
+            focused: None,
+            focused_target: None,
+        },
+        None,
+    );
+    crate::host::agent_execution::finish_failure(
+        &host,
+        run,
+        RunState::Failed,
+        "The folder is gone".into(),
+    );
+    window.close_after_drain();
+    let mut news = std::iter::from_fn(|| window.pop());
+    assert!(
+        news.any(|sent| matches!(sent.into_message(), ServerMessage::NotificationsChanged)),
+        "the window reads the list again"
+    );
+    assert_eq!(told(), shown);
 }
 
 fn await_condition(mut condition: impl FnMut() -> bool, failure: &str) {
