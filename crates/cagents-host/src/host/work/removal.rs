@@ -4,6 +4,7 @@
 //! content is still what the accepted plan judged.
 mod analysis;
 mod branch;
+mod clearing;
 pub(in crate::host) mod deletion;
 
 use std::path::{Path, PathBuf};

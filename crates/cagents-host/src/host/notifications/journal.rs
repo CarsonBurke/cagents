@@ -698,6 +698,20 @@ impl Journal {
             }
             return Ok(None);
         };
+        // The failure may be from an earlier batch, or from before a restart, so
+        // the queue alone can't keep it.
+        let acknowledged = acknowledged
+            || matches!(event.target, Target::Session(_))
+                && tx
+                    .query_row(
+                        "SELECT event FROM attention_notices WHERE session = ?1 AND NOT acknowledged",
+                        [&session],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|error| error.to_string())?
+                    .and_then(|unread| serde_json::from_str::<Event>(&unread).ok())
+                    .is_some_and(|unread| unread.evidence.kind.outlasts(event.evidence.kind));
         if admission.withdraw_previous
             && !acknowledged
             && let Some(previous) = tx

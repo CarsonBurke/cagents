@@ -7,6 +7,10 @@ local build. There it lists the harness, resolves the selection to exact names
 and replaces itself with the harness, so tests find the checkout that Cargo's
 CARGO_MANIFEST_DIR names. With --clippy, the lane's check follows the tests,
 in the same build host slot when there is one.
+
+A name or prefix that selects no test is an error. One the source shows to be
+empty is refused before the build. Any other is found empty once the harness is
+listed: the rest of the selection still runs, and then the command fails.
 """
 
 import argparse
@@ -25,6 +29,7 @@ SCRIPTS = str(Path(__file__).resolve().parent)
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 import lane_manifest
+import rust_modules
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -236,10 +241,14 @@ def main():
     args = parser.parse_intermixed_args()
     selection(parser, args)
     os.chdir(ROOT)
+    package, manifest, features = LANES[args.lane]
+    empty = rust_modules.without_tests(manifest.parent / "src/lib.rs", args.prefix, args.names)
+    if empty:
+        refuse(f"nothing was built, since {args.lane} has no such tests: "
+               + "; ".join(f"{value} ({why})" for value, why in empty.items()))
     outside_admission()
     if args.clippy:
         hold_for_both()
-    package, _manifest, features = LANES[args.lane]
     # Cargo resolves the runner's relative path from its working directory,
     # this checkout's root here and its copy's root on the build host, and
     # starts it with the package's root as the working directory and
@@ -470,22 +479,23 @@ def run_harness(arguments):
     if not ignored <= available:
         refuse("ignored listing disagrees with the complete test listing")
     selected = set(args.names)
-    missing = selected - available
-    if missing:
-        refuse("exact tests not found: " + ", ".join(sorted(missing)))
+    empty = sorted(selected - available)
+    selected -= set(empty)
     if selected & ignored:
         refuse("explicit ignored tests require a separate opt-in workflow: "
-               + ", ".join(sorted(selected & ignored)))
+               + ", ".join(sorted(selected & ignored))
+               + (f"; these select no tests: {', '.join(empty)}" if empty else ""))
     for prefix in args.prefix:
         matches = {name for name in available if name.startswith(prefix)}
         ordinary = matches - ignored
-        if not matches:
-            refuse(f"prefix {prefix!r} selects no tests")
+        if not matches and prefix not in empty:
+            empty.append(prefix)
         for name in sorted(matches & ignored):
             print(f"test-lib: skipping ignored {name}", file=sys.stderr)
         selected.update(ordinary)
+    selects_none = "these select no tests: " + ", ".join(empty)
     if not selected:
-        refuse("selection contains no ordinary tests")
+        refuse(selects_none if empty else "selection contains no ordinary tests")
     if identity(executable) != expected:
         refuse("test executable changed; keep this target frozen until tests finish")
     print(f"test-lib: running {len(selected)} exact {args.lane} tests", file=sys.stderr, flush=True)
@@ -503,6 +513,21 @@ def run_harness(arguments):
         os.environ.pop("CAGENTS_BUILD_METADATA", None)
         if args.build_metadata is not None:
             os.environ["CAGENTS_BUILD_METADATA"] = args.build_metadata
+    if empty:
+        # What the build was for still runs, and then the selection fails.
+        print(f"test-lib: {selects_none}; running the rest first", file=sys.stderr, flush=True)
+        starting = True
+        try:
+            child = subprocess.Popen(command)
+        finally:
+            starting = False
+        if cancellation:
+            child.send_signal(cancellation)
+        status = child.wait()
+        if status:
+            print(f"test-lib: {selects_none}", file=sys.stderr)
+            raise SystemExit(status if status > 0 else 128 - status)
+        refuse(f"the tests that ran passed, but {selects_none}")
     # Python ignores these by default; a direct harness launch should not.
     for number in SIGNALS:
         signal.signal(number, signal.SIG_DFL)
