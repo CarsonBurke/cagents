@@ -153,8 +153,8 @@ JOBS = (
     )),
     Job("build offload", suites=(
         Suite("build offload", "tests/cargo_offload.py",
-              sources=(*LANDING, *CARGO_GATE, "scripts/merge-train", "rust-toolchain.toml", "tests/cargo_fixture.py",
-                       "tests/fixture_custody.py")),
+              sources=(*LANDING, *CARGO_GATE, "scripts/merge-train", "scripts/rust-ci", "rust-toolchain.toml",
+                       "tests/cargo_fixture.py", "tests/fixture_custody.py")),
         Suite("shared compiled units", "tests/cargo_unit_store.py",
               sources=("scripts/cargo_unit_store.py", "scripts/cargo-incremental-retry.py",
                        "scripts/cargo_lease_timing.py", "scripts/cargo-gate-rustc-guard")),
