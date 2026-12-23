@@ -370,6 +370,68 @@ class Requests(unittest.TestCase):
             self.assertIn(f"- name: {step}\n", WORKFLOW)
 
 
+class Awaiting(unittest.TestCase):
+    """`await`, against a run whose job GitHub shows as it goes."""
+
+    def follow(self, *jobs, sha=SHA, lane="ui", files=None, lost=0):
+        """What `await` prints of a run whose jobs are JOBS at each look, and its status.
+        The first LOST downloads of its logs fail."""
+        looks, asked = iter(jobs), []
+
+        def gh(command, **_):
+            asked.append(command)
+            if command[1] == "api":
+                self.assertEqual(command[-1], "repos/CarsonBurke/cagents/actions/runs/9/jobs?per_page=100")
+                job = next(looks)
+                if isinstance(job, str):
+                    return subprocess.CompletedProcess(command, 1, f"HTTP/2.0 403 Forbidden\r\n{job}\r\n\r\n{{}}", "refused")
+                listed = [{"name": f"Rust {lane}", "run_attempt": 2, "html_url": "https://job", "conclusion": "x",
+                           **job}] if job else [{"name": "Rust cli"}]
+                return subprocess.CompletedProcess(command, 0, f"HTTP/2.0 200 OK\r\n\r\n{json.dumps({'jobs': listed})}", "")
+            if files is None or len(asked) - len(jobs) <= lost:
+                return subprocess.CompletedProcess(command, 1, "", "no artifact")
+            for name, text in files.items():
+                Path(command[command.index("-D") + 1], name).write_text(text)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(ci.subprocess, "run", gh), mock.patch.object(ci.time, "sleep") as slept, \
+                mock.patch.object(ci.time, "time", lambda: 1_800_000_000), \
+                contextlib.redirect_stdout(io.StringIO()) as shown, contextlib.redirect_stderr(io.StringIO()) as error:
+            status = ci.main(["await", "9", lane, "--sha", sha])
+        self.asked, self.slept = asked, [call.args[0] for call in slept.call_args_list]
+        return shown.getvalue() + error.getvalue(), status
+
+    def test_a_run_that_is_awaited_ends_as_its_lane_did(self):
+        done = {"status": "completed"}
+        said = {"sha": SHA, "lane": "ui", "step": None, "skipped_tests": []}
+        for result, step, exits, status, log in (
+                ("passed", None, {"build": 0, "test": 0}, 0, "tests"), ("failed", "build", {"build": 101}, 101, "built"),
+                ("failed", "tests", {"build": 0, "test": 101}, 101, "tests"), ("failed", "lint", {"build": 0, "test": 1}, 1, "tests"),
+                ("none", "build", {"build": 101}, 75, "built"), ("none", "setup", {}, 75, "")):
+            with self.subTest(result=result, step=step):
+                shown, ended = self.follow({"status": "queued"}, "retry-after: 600", {"status": "in_progress"}, done, files={
+                    "verdict.json": json.dumps({**said, "result": result, "step": step}), "build.log": "built\n",
+                    "test.log": "tests\n", **{f"{name}.exit": str(code) for name, code in exits.items()}})
+                self.assertEqual((ended, self.slept), (status, [ci.POLL, 600, ci.POLL]), shown)
+                self.assertIn(log, shown)
+                self.assertIn("rust-ui-2", self.asked[-1])
+
+    def test_a_run_that_says_nothing_of_the_commit_awaited_is_no_verdict(self):
+        passed = {"sha": SHA, "lane": "ui", "result": "passed", "step": None,
+                  "skipped_tests": [{"test": "a::b", "says": "skipped: no tool"}]}
+        shown, status = self.follow({"status": "completed"}, files={"verdict.json": json.dumps(passed)})
+        self.assertEqual(status, 0)
+        self.assertIn("rust-ci: skipped a::b: skipped: no tool\n", shown)
+        self.assertEqual(self.follow({"status": "completed"}, lost=2, files={"verdict.json": json.dumps(passed)})[1], 0)
+        for files in (None, {}, {"verdict.json": "{"}, {"verdict.json": json.dumps({**passed, "sha": "b" * 40})},
+                      {"verdict.json": json.dumps({**passed, "lane": "host"})}):
+            with self.subTest(files=files):
+                self.assertEqual(self.follow({"status": "completed"}, files=files)[1], ci.UNJUDGED)
+        for unread in ("etag: x", {}):
+            with self.subTest(unread=unread):
+                self.assertEqual(self.follow(*[unread] * ci.UNREAD)[1], 2)
+
+
 class Running(unittest.TestCase):
     def test_a_lane_runs_what_its_mise_task_runs(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())

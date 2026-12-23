@@ -12,11 +12,16 @@ it until it lands or leaves the queue. It lands, with `scripts/land-pr
 as soon as its CI is green. CI's own result counts for the lanes CI runs.
 
 For the rest, whoever follows also runs the train when nobody else is: it
-merges what is queued onto the current origin/main and runs `mise run
-test:LANE` once for every lane those changes need. Stopping it loses nothing:
-the queue, the union and each finished lane are recorded, the next follower
-carries on from there, and `add` again rejoins. `run` does the same until the
-queue is empty.
+merges what is queued onto the current origin/main and runs every lane those
+changes need once: `ui` and `host` on GitHub, which gets the union as a branch
+until they end, and the others with `mise run test:LANE`. Stopping it loses
+nothing: the queue, the union and each finished lane are recorded, the next
+follower carries on from there, and `add` again rejoins. `run` does the same
+until the queue is empty.
+
+A lane that doesn't compile stops the others. When the compiler's messages show
+that two changes may not compile together, the one queued later leaves, and the
+reason names the other.
 
 A failed lane's failing tests run again on the same union, then at points
 along the order its changes were merged in, until the first change they fail
@@ -44,10 +49,10 @@ the merge. The report gives the tested head and each lane's result; for a
 failure, the compiler errors and failing tests, and which of the changes edit
 those files. That is a place to look, not a verdict.
 
-The union is checked out in .worktrees/merge-train and never pushed. One train
-runs at a time per repository. A lane passing here counts as passing for each
-head listed, provided they all land; one may rely on another. It says nothing
-about a later head. Logs stay in .git/merge-train/UNION/.
+The union is checked out in .worktrees/merge-train. This form never pushes it.
+One train runs at a time per repository. A lane passing here counts as passing
+for each head listed, provided they all land; one may rely on another. It says
+nothing about a later head. Logs stay in .git/merge-train/UNION/.
 
 Exit status: 0 landed, or every lane passed; 1 unexpected error; 2 usage;
 3 every lane passed but a change was left out; 5 the pull request is closed,
@@ -98,7 +103,10 @@ PAGE = 100  # As many pull requests as GitHub lists at once.
 # Lanes and folders whose changes someone may see.
 VISIBLE, VISIBLE_FOLDERS = {"ui", "editor", "cef"}, ("mobile/", "website/")
 # The lanes GitHub CI runs on each pull request, as its check `Rust LANE`.
-CI_LANES = set(script_loader.load_sibling(__file__, "rust_ci", "rust-ci", register=False).PULL_REQUEST_LANES)
+rust_ci = script_loader.load_sibling(__file__, "rust_ci", "rust-ci", register=False)
+CI_LANES = set(rust_ci.PULL_REQUEST_LANES)
+# Those it runs only when asked for, where the train sends them.
+HOSTED_LANES = set(rust_ci.REQUESTED_LANES)
 # The steps of that check's job that judge the lane.
 CI_STEPS = ("Build and lint", "Test")
 MERGED = "it is merged already"
@@ -299,7 +307,8 @@ def stop_leftovers(directory):
 
 def run(worktree, logs, commands, ended=lambda name, status: None):
     """Every command at once, each to its own log. The exit status of each,
-    which ENDED is told as soon as it is known."""
+    which ENDED is told as soon as it is known. If it answers with True, the
+    others are stopped and have none."""
     environment = {"CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": BUILD_SECONDS, **os.environ}
     running = {}
     try:
@@ -316,7 +325,8 @@ def run(worktree, logs, commands, ended=lambda name, status: None):
                 if name not in statuses and process.poll() is not None:
                     statuses[name] = process.returncode
                     say(f"{name} {'passed' if statuses[name] == 0 else f'FAILED (exit {statuses[name]})'}")
-                    ended(name, statuses[name])
+                    if ended(name, statuses[name]):
+                        return statuses
             time.sleep(POLL)
         return statuses
     finally:
@@ -807,6 +817,7 @@ def attempt_landing(root, directory, entry, *options):
 
 def assemble(root, directory, unreadable=()):
     """Merges what still needs a lane into a new union, and records it."""
+    forget(root, directory)  # One whose changes have all left.
     base = fetch_change(root, directory)
     changes = []
     for entry in look(directory)["queue"]:
@@ -942,6 +953,11 @@ def first_failing(last, items, hints, probe):
             (bad if item in failing else good)[item] = point
 
 
+# What a line of Rust defines: an item, or a field or parameter of its own line.
+DEFINED = re.compile(r"\b(?:fn|struct|enum|union|trait|type|const|static|mod)\s+(?!fn\b|mut\b)(\w+)"
+                     r"|^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+):(?!:)", re.MULTILINE)
+
+
 class Trial:
     """One recorded union, tested here. What it needs of a place to run lanes
     is `run`: exit statuses and logs for commands at one commit."""
@@ -961,6 +977,10 @@ class Trial:
             raise Stop(1, f"{worktree} changed while it was tested, so what ended after that doesn't count. It is the "
                           "train's own: undo the changes there, then add your pull request again to go on")
         return statuses
+
+    def read(self, *args, **options):
+        """What git prints, whatever bytes the files it shows hold."""
+        return git(self.root, *args, text=False, **options).stdout.decode(errors="replace")
 
     def log(self, name):
         return (self.logs / f"{name}.log").read_text(errors="replace")
@@ -1034,19 +1054,138 @@ class Trial:
 
         return bool(self.once(f"{lane} build at {point}", [lane], find))
 
+    def suspects(self, log):
+        """The changes that what the compiler says in LOG points to, at most
+        two in the order they are queued, and what it says with why.
+
+        When two changes don't compile together, one wrote the line where the
+        compiler stops and the other changed something that line uses."""
+        changes, origins, since = self.union["changes"], {}, {}
+
+        def words(before, after):
+            """The words of the lines that differ, and those they define."""
+            lines = [line[1:] for line in self.read("diff", "--no-renames", "--unified=0", before, after).splitlines()
+                     if line[:1] in ("+", "-") and line[:3] not in ("+++", "---")]
+            return (set(re.findall(r"\w+", "\n".join(lines))),
+                    set(filter(None, (word for found in DEFINED.findall("\n".join(lines)) for word in found))))
+
+        edited, defined = zip(*map(words, self.points, self.points[1:]))
+
+        def in_main(at):
+            """The same for what main got since a change was made from it."""
+            if at not in since:
+                since[at] = words(git(self.root, "merge-base", self.points[0], changes[at]["head"]).stdout.strip(),
+                                  self.points[0])
+            return since[at]
+
+        def origin(path, line):
+            """Who wrote a line of the union, None if main did, and its text."""
+            if (path, line) not in origins:
+                found = self.read("blame", "--porcelain", "-L", f"{line},{line}", self.union["sha"], "--", path,
+                                  check=False)
+                first = next((at for at, point in enumerate(self.points) if found and git(
+                    self.root, "merge-base", "--is-ancestor", found.split()[0], point, check=False).returncode == 0), 0)
+                origins[path, line] = first - 1 if first else None, found.rpartition("\n\t")[2]
+            return origins[path, line]
+
+        writers, others, said, stale = [], {}, [], set()
+        found = list(DIAGNOSTIC.finditer(plain(log)))
+        # Warnings beside an error are not what stopped it.
+        found = [match for match in found if match[0].startswith("error")] or found
+        for message, path, line in list(dict.fromkeys(match.groups() for match in found))[:SHOWN]:
+            writer, source = origin(path, line)
+            why = [] if writer is None else [f"written by #{changes[writer]['number']}"]
+            writers += [] if writer is None else [writer]
+            # What the message names, or else what the line does.
+            texts = (" ".join(re.findall(r"`([^`]+)`", message)), edited), (source, defined)
+            for text, touched in texts:
+                sole = []
+                for word in dict.fromkeys(re.findall(r"\w+", text)):
+                    also = [at for at in range(len(changes)) if at != writer and word in touched[at]]
+                    for at in also:
+                        # What many of them change says little of any one.
+                        others[at] = others.get(at, 0) + 1 / len(also)
+                    if len(also) == 1:
+                        sole.append(f"`{word}` changed by #{changes[also[0]]['number']}")
+                if sole:
+                    why += sole
+                    break
+            else:
+                for (text, _), touched in zip(texts, in_main(writer) if writer is not None else ()):
+                    if by_main := [word for word in dict.fromkeys(re.findall(r"\w+", text)) if word in touched]:
+                        why += [f"`{word}` changed by {land.BASE} since" for word in by_main]
+                        stale.add(writer)
+                        break
+            said.append(f"{path}:{line}: {message}{f' ({', '.join(why)})' if why else ''}")
+        writer = max(writers, key=writers.count, default=None)
+        other = max((at for at in others if at != writer), key=lambda at: (others[at], at), default=None)
+        if other is None and writer in stale:
+            said.insert(0, f"by what the compiler says, {land.BASE} may have changed what it uses: merge {land.BASE} "
+                           "into it and see whether it still compiles")
+        return [changes[at] for at in sorted({writer, other} - {None})], said
+
+    def put_last(self, last):
+        """Has one change end the union's order, if it merges there, so that
+        the commit before it is the union that is tested next without it."""
+        point, changes = self.union["base"], []
+        for change in sorted(self.union["changes"], key=lambda change: change is last):
+            merged = git(self.root, "merge-tree", "--write-tree", "--no-messages", point, change["head"], check=False)
+            if merged.returncode:
+                return  # They only merge in the order they have.
+            point = git(self.root, "commit-tree", merged.stdout.strip(), "-p", point, "-p", change["head"],
+                        "-m", f"Merge #{change['number']} at {change['head']}").stdout.strip()
+            changes.append({**change, "at": point})
+        if git(self.root, "diff", "--quiet", self.union["sha"], point, check=False).returncode:
+            return
+        # What was found at the last point holds there still, as it is the same tree.
+        probes = {key: found for key, found in self.union["probes"].items() if key.endswith(f" at {self.last}")}
+        with recorded(self.directory) as state:
+            state["union"].update(changes=changes, probes=probes)
+        self.union.update(changes=changes, probes=probes)
+        self.points = [self.union["base"], *(change["at"] for change in changes)]
+
     def guess(self, paths):
         """The first point whose change edits one of the files, if any does."""
         for point in range(1, len(self.points)):
-            edited = git(self.root, "diff", "--no-renames", "--name-only", "-z", self.points[point - 1],
-                         self.points[point]).stdout.split("\0")
+            edited = self.read("diff", "--no-renames", "--name-only", "-z", self.points[point - 1],
+                               self.points[point]).split("\0")
             if paths & set(filter(None, edited)):
                 return point
         return None
 
     def sources(self, test):
-        found = git(self.root, "grep", "-lwF", "-e", f"fn {test.split('::')[-1]}", self.union["sha"], "--", "*.rs",
-                    check=False).stdout
+        found = self.read("grep", "-lwF", "-e", f"fn {test.split('::')[-1]}", self.union["sha"], "--", "*.rs",
+                          check=False)
         return {path.split(":", 1)[1] for path in found.splitlines()}
+
+    def host(self, lanes):
+        """The GitHub run that tests each of LANES on this union, asked for
+        now unless it was before. Those GitHub can't be asked for run here."""
+        runs = {lane: number for lane, number in self.union.get("hosted", {}).items() if lane in lanes}
+        if left := [lane for lane in lanes if lane not in runs]:
+            sha, branch = self.union["sha"], hosted_branch(self.union)
+            with recorded(self.directory) as state:
+                state["union"].setdefault("hosted", {})  # So that the branch is deleted whatever happens next.
+            try:
+                git(self.root, "push", "--quiet", "--force", "origin", f"{sha}:refs/heads/{branch}", timeout=FETCHING)
+                asked = subprocess.run([f"{SCRIPTS}/rust-ci", "request", branch, "--lanes", ",".join(left)],
+                                       cwd=self.root, capture_output=True, text=True, timeout=FETCHING)
+                # A line for each run, with what became of it if it isn't new.
+                named = re.findall(rf"^(\S+) at {sha} \(\S+\): \S+/actions/runs/(\d+)( ?)", asked.stdout, re.MULTILINE)
+                found = {lane: int(number) for names, number, _ in named for lane in names.split(",")}
+                if asked.returncode or not set(left) <= found.keys():
+                    raise Stop(1, (asked.stderr or asked.stdout).strip() or f"rust-ci exited {asked.returncode}")
+            except PASSING_ERRORS as error:
+                say(f"GitHub could not be asked to run {', '.join(left)}, so the build host does: {error}")
+                return runs
+            say(f"GitHub runs {', '.join(left)}:\n{asked.stdout.strip()}")
+            runs.update((lane, found[lane]) for lane in left)
+            hosted = {"hosted": {**self.union.get("hosted", {}), **runs},
+                      "requested": [*self.union.get("requested", ()), *(int(run) for _, run, old in named if not old)]}
+            with recorded(self.directory) as state:
+                state["union"].update(hosted)
+            self.union.update(hosted)
+        return runs
 
     def blame(self, lane):
         """The changes a failed lane is due to, each with why, and what is not
@@ -1057,7 +1196,7 @@ class Trial:
         base = f"{land.BASE} at {self.union['base'][:12]}"
         culprits, notes = {}, []
 
-        def accuse(good, bad, what):
+        def accuse(good, bad, what, said=()):
             suspects = self.union["changes"][max(good, 0):bad]
             names = " and ".join(f"#{change['number']}" for change in suspects)
             if good < 0:
@@ -1067,7 +1206,8 @@ class Trial:
             else:
                 why = f"{what} with it and not without it"
             for change in suspects:
-                culprits.setdefault((change["number"], change["head"]), []).append(f"{lane}: {why}")
+                culprits.setdefault((change["number"], change["head"]), []).append(
+                    "\n  ".join([f"{lane}: {why}", *said[:4]]))
 
         if tests:
             again = self.rerun(lane, self.last, targets, tests)
@@ -1083,16 +1223,47 @@ class Trial:
         # With a test's culprit found, the next union shows whether this is left.
         refusal = COMPILE_ERROR.search(plain(log)) or WARNED.search(plain(log))
         if not culprits and refusal and self.refused(lane, self.last):
-            paths = {path for _, path, _ in DIAGNOSTIC.findall(plain(log))}
-            good, bad = first_failing(self.last, [lane], {lane: self.guess(paths)}, lambda point, asked: set(
+            pair, said = self.suspects(log)
+            if pair:
+                if self.union["changes"][-1] is not pair[-1]:
+                    self.put_last(pair[-1])
+                hint = 1 + [change["number"] for change in self.union["changes"]].index(pair[-1]["number"])
+            else:
+                hint = self.guess({path for _, path, _ in DIAGNOSTIC.findall(plain(log))})
+            good, bad = first_failing(self.last, [lane], {lane: hint}, lambda point, asked: set(
                 asked if self.refused(lane, point) else ()))[lane]
             if bad == 0:
                 # Nothing says what the lane's tests would have done.
                 raise NoResult(f"{lane} doesn't compile without warnings on {base} either")
-            accuse(good, bad, "it doesn't compile without warnings")
+            if len(pair) == 2 and good + 1 == bad == hint:
+                said.insert(0, f"by what the compiler says, it may clash with #{pair[0]['number']}. If it compiles "
+                               f"without that, wait until that has landed, merge {land.BASE} into this one and fix it "
+                               "there")
+            accuse(good, bad, "it doesn't compile without warnings", said)
         elif not culprits and not tests and not notes:
             raise NoResult(f"{lane} failed once and compiled when built again; see {self.logs}/{lane}.log")
         return culprits, notes
+
+
+def hosted_branch(union):
+    return f"merge-train/queue-{union['sha'][:12]}"
+
+
+def cancel(union):
+    """Stops what this queue asked GitHub to run and nobody waits for any more."""
+    waited = {number for lane, number in union.get("hosted", {}).items() if union["lanes"].get(lane) is None}
+    for number in waited & set(union.get("requested", ())):
+        subprocess.run(["gh", "run", "cancel", str(number), "-R", rust_ci.REPOSITORY], capture_output=True)
+
+
+def forget(root, directory):
+    """Drops the recorded union, and what GitHub still has or does of it."""
+    with recorded(directory) as state:
+        union, state["union"] = state["union"], None
+    if union and "hosted" in union:
+        cancel(union)
+        with contextlib.suppress(*PASSING_ERRORS):
+            git(root, "push", "--quiet", "origin", "--delete", hosted_branch(union), check=False, timeout=FETCHING)
 
 
 def riding(state):
@@ -1132,23 +1303,40 @@ def test_union(root, directory):
                             other not in beside and queued(state, *other) for other in kept)):
                         entry["passed"][lane] = {"on": union["sha"], "with": beside, "reached": reached}
 
+    def ended(lane, status):
+        result, _, _ = verdict(status, log := trial.log(lane))
+        for skipped in re.findall(r"^rust-ci: skipped (.+)$", log, re.MULTILINE) if result == PASSED else ():
+            say(f"{lane} on GitHub did not check {skipped}")
+        settle(lane, result)
+        # The other lanes would test what doesn't compile.
+        return result == REFUSED
+
     # Passing with a change that has left meanwhile would count for nobody.
     pending = [lane for lane, result in union["lanes"].items()
                if result is None and any(lane in change["lanes"] for change in riding(state))
                and all(present(state, change["number"], change["head"])
                        for change in union["changes"] if lane in change["lanes"])]
+    if REFUSED in union["lanes"].values():
+        pending = []  # What stopped that lane comes first.
     if pending:
         say(f"{union['sha'][:12]} carries {', '.join(f"#{change['number']}" for change in union['changes'])} and "
             f"runs {', '.join(pending)}; logs in {trial.logs}")
+        # One that ended without a result there runs here instead.
+        hosted = trial.host([lane for lane in pending if lane in HOSTED_LANES and lane not in union["unclear"]])
         # Recorded as each ends, so a train that stops later doesn't repeat it.
-        trial.run(union["sha"], lambda _: {lane: ["mise", "run", f"test:{lane}"] for lane in pending},
-                  lambda lane, status: settle(lane, verdict(status, trial.log(lane))[0]))
+        trial.run(union["sha"], lambda _: {
+            lane: [f"{SCRIPTS}/rust-ci", "await", str(hosted[lane]), lane, "--sha", union["sha"]] if lane in hosted
+            else ["mise", "run", f"test:{lane}"] for lane in pending}, ended)
         lanes = look(directory)["union"]["lanes"]
-        if any(lanes[lane] is None for lane in pending):
+        if REFUSED not in lanes.values() and any(lanes[lane] is None for lane in pending):
             return
+    cancel(look(directory)["union"])  # Tracing can take longer than what nobody needs any more.
+    traced = False
     for lane, result in look(directory)["union"]["lanes"].items():
         if result in (PASSED, None) or not any(lane in change["lanes"] for change in riding(look(directory))):
             continue
+        if traced and result in (REFUSED, WARNS):
+            continue  # What stopped one lane usually stopped them all; the next union shows.
         try:
             if result == UNKNOWN:
                 raise NoResult(f"{lane} ended without a result; see {trial.logs}/{lane}.log")
@@ -1171,10 +1359,10 @@ def test_union(root, directory):
                         queued(state, change["number"])["notes"].append(note)
             for (number, head), reasons in culprits.items():
                 leave(state, number, head, FAILED, f"{'; '.join(reasons[:SHOWN])}. Logs are in {trial.logs}")
+        traced = traced or bool(culprits) and result in (REFUSED, WARNS)
         if not culprits:
             settle(lane, PASSED)
-    with recorded(directory) as state:
-        state["union"] = None
+    forget(root, directory)
 
 
 def drive(root, directory, decided, done=lambda state: False):

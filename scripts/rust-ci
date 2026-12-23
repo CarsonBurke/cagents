@@ -20,6 +20,10 @@
         branch's older heads that have not started are cancelled if this one has
         all their lanes. Nothing that lands a pull request looks at a requested run, so
         read its verdict
+  scripts/rust-ci await RUN LANE --sha SHA
+        wait for LANE of a requested run, print the log that decided it and exit
+        as its Cargo command did: 0 when it passed, 75 when it was not judged.
+        A verdict on a commit other than SHA is none
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
         checkout, which must be a throwaway one. A pull request that changes
@@ -65,6 +69,7 @@ import re
 import resource
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote, urlencode
 
@@ -105,6 +110,12 @@ HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
+
+
+POLL = 60  # Between looks at a run, each one request.
+UNREAD = 10  # How many looks in a row may fail.
+DOWNLOADS = 3  # How often to try for a job's logs.
+UNJUDGED = 75  # The exit status for a lane without a verdict.
 
 
 class Refused(Exception):
@@ -375,6 +386,53 @@ def request(root, target, names):
             print(f"could not cancel {what}, so it will run too: {error}")
 
 
+def follow(ask, run_id, lane, sha):
+    """How LANE of a requested run ended, printing the log that decided it."""
+    failed = 0
+    while True:
+        again = 0
+        try:
+            job = ask.jobs({"id": run_id}).get(lane)
+            if not job:  # As in a run just asked for, and in one that never started.
+                raise Unread(f"it has no job Rust {lane}")
+        except (Unread, KeyError, ValueError) as error:
+            failed, again = failed + 1, getattr(error, "retry_at", 0)
+            if failed == UNREAD:
+                raise Refused(f"could not read run {run_id}: {error}") from None
+        else:
+            failed = 0
+            if job["status"] == "completed":
+                break
+        time.sleep(max(POLL, again - time.time()))
+    with tempfile.TemporaryDirectory(prefix="rust-ci-", dir="/var/tmp") as directory:
+        out, why = Path(directory), "no verdict.json"
+        for tries in range(DOWNLOADS):
+            if tries:
+                time.sleep(max(POLL, again - time.time()))
+            try:
+                ask.github("run", "download", str(run_id), "-R", REPOSITORY, "-D", directory, "-n",
+                           f"rust-{lane}-{job['run_attempt']}")
+                break
+            except Unread as error:
+                why, again = str(error), error.retry_at
+        try:
+            found = json.loads((out / "verdict.json").read_text())
+        except (FileNotFoundError, ValueError):
+            print(f"rust-ci: {job['html_url']} ended ({job['conclusion']}) without a verdict: {why}")
+            return UNJUDGED
+        step = "build" if found["step"] == "build" else "test"
+        sys.stdout.write(read(out / f"{step}.log"))
+        for skipped in found["skipped_tests"]:
+            print(f"rust-ci: skipped {skipped['test']}: {skipped['says']}")
+        print(f"rust-ci: {lane} {found['result']} at {found['sha']}: {job['html_url']}")
+        if (found["sha"], found["lane"]) != (sha, lane):
+            print(f"rust-ci: that is not {lane} at {sha}")
+            return UNJUDGED
+        if found["result"] == "passed":
+            return 0
+        return (ended(out, step) or UNJUDGED) if found["result"] == "failed" else UNJUDGED
+
+
 def lane_command(root, lane, *options):
     if lane not in LANES:
         raise Refused(f"{lane} is not covered here; it needs the build host")
@@ -545,8 +603,14 @@ def main(arguments=None):
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
+    command = commands.add_parser("await")
+    command.add_argument("run", type=int)
+    command.add_argument("lane", choices=LANES)
+    command.add_argument("--sha", required=True)
     options = parser.parse_args(arguments)
     try:
+        if options.command == "await":
+            return follow(Requests(ROOT), options.run, options.lane, options.sha)
         if options.command == "request":
             request(ROOT, options.target, options.lanes)
             return 0

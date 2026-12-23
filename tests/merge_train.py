@@ -294,8 +294,8 @@ class MergeTrain(Fixture):
 
 # Judges each lane by the text of the tree it runs on, as a build would. In
 # the `ui` lane, `BREAK x` fails the test x and `TARGET` adds a harness whose
-# test fails; NOCOMPILE, or NEEDS without PROVIDES, is refused by the compiler;
-# WARN only fails the lane once its tests have run.
+# test fails; NOCOMPILE, NEEDS without PROVIDES, or `calls x` without `fn x` is
+# refused by the compiler; WARN only fails the lane once its tests have run.
 # Files in the fixture stand for what a tree can't: `flaky` fails a test in a
 # lane's own run only, after which `crash` kills a harness and `cut` the run,
 # and each line of `mute` ends one lane without a word.
@@ -306,6 +306,11 @@ compile() {
     if says NOCOMPILE || { says NEEDS && ! says PROVIDES; }; then
         printf 'error[E0061]: wrong arguments\n --> %s:1:1\n' "$(grep -rlwE 'NOCOMPILE|NEEDS' src | head -1)"; exit 101
     fi
+    while IFS=: read -r path line text; do
+        ! says "fn ${text##* }\b" || continue
+        printf 'error[E0425]: cannot find function `%s` in this scope\n --> %s:%s:1\n' "${text##* }" "$path" "$line"
+        exit 101
+    done < <(grep -rnE 'calls [a-z]+$' src)
 }
 failed=0
 report() {
@@ -334,10 +339,10 @@ if [ "$1" = exec ]; then
 fi
 lane=${2#*:} what=$2
 [[ " $* " != *" --no-run "* ]] || what=build:$lane
-echo "$what $(git rev-parse HEAD)" >>"$FIXTURE_ROOT/commands"
+echo "$ON$what $(git rev-parse HEAD)" >>"$FIXTURE_ROOT/commands"
 if [ -s "$FIXTURE_ROOT/mute" ]; then sed -i 1d "$FIXTURE_ROOT/mute"; exit 75; fi
+[ "$what" != "$(cat "$FIXTURE_ROOT/hang" 2>/dev/null)" ] || exec sleep 60
 [ "$lane" = ui ] || exit 0
-[ ! -e "$FIXTURE_ROOT/hang" ] || exec sleep 60
 compile
 [ "$what" = test:ui ] || finish
 lib=($(grep -rhosE 'BREAK [a-z]+' src | sort -u | sed 's/BREAK /a::tests::/'))
@@ -370,6 +375,25 @@ git fetch -q origin main && base=$(git rev-parse FETCH_HEAD) && tree=$(git merge
 echo "$1 $3" >>"$FIXTURE_ROOT/landed"
 echo "land-pr: landed #$1"
 """
+# GitHub's side of a lane: a run of its own for each request, which ends as the
+# lane would here.
+RUST_CI = r"""#!/bin/bash
+echo "$*" >>"$FIXTURE_ROOT/hosted"
+case $1 in
+    request) [ ! -e "$FIXTURE_ROOT/offline" ] || { echo "rust-ci: no such workflow" >&2; exit 2; }
+        sha=$(git ls-remote --exit-code origin "refs/heads/$2") || exit 3
+        run="($2): https://github.com/o/r/actions/runs/$(wc -l <"$FIXTURE_ROOT/hosted")"
+        # A lane that ran there before is named on a line of its own.
+        if [ -e "$FIXTURE_ROOT/known" ]; then
+            printf "%s at ${sha%%[[:space:]]*} $run is already running or queued, as requested\n" ${4//,/ }
+        else echo "$4 at ${sha%%[[:space:]]*} $run"; fi ;;
+    await) [ "$5" = "$(git rev-parse HEAD)" ] || exit 4
+        [ "$3" != "$(cat "$FIXTURE_ROOT/slow" 2>/dev/null)" ] || exec sleep 60
+        [ ! -s "$FIXTURE_ROOT/unjudged" ] || { rm "$FIXTURE_ROOT/unjudged"; exit 75; }
+        [ ! -e "$FIXTURE_ROOT/skips" ] || echo "rust-ci: skipped a::tests::speaks: skipped: no tool"
+        exec env ON=hosted- mise run "test:$3" ;;
+esac
+"""
 
 
 class Queue(Fixture):
@@ -382,8 +406,10 @@ class Queue(Fixture):
         (self.root / "bin/mise").write_text(JUDGING_MISE)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        (scripts / "land-pr").write_text(LAND)
-        (scripts / "land-pr").chmod(0o755)
+        for path, text in ((scripts / "land-pr", LAND), (scripts / "rust-ci", RUST_CI),
+                           (self.root / "bin/gh", '#!/bin/bash\necho "$*" >>"$FIXTURE_ROOT/gh"\n')):
+            path.write_text(text)
+            path.chmod(0o755)
         self.commit("mise.toml", '[tasks."test:ui"]\nrun = ["... --all-targets --features app/fixture ;; esac"]\n')
         self.git("push", "-q", "origin", "main")
         self.main = self.git("rev-parse", "main")
@@ -395,7 +421,7 @@ class Queue(Fixture):
                     if path.startswith("src/")}
 
         for name, value in (("SCRIPTS", str(scripts)), ("GATHER", 0), ("FOLLOW", 0.05), ("LAND_RETRY", 0.05),
-                            ("STOPPING", 5)):
+                            ("STOPPING", 5), ("HOSTED_LANES", set())):
             self.patch(train, name, value)
         self.patch(train.lane_manifest, "lane_arguments", lambda *_: {"ui": ["--locked", "-p", "app"]})
         self.patch(train.land, "touched_lanes", lanes)
@@ -490,6 +516,107 @@ class Queue(Fixture):
         self.assertEqual(self.left(number)["status"], status, self.output)
         self.assertIn(reason, self.left(number)["reason"])
         self.assertNotIn(number, self.landed())
+
+    # ---- Lanes on GitHub
+
+    def hosted(self):
+        self.patch(train, "HOSTED_LANES", {"ui", "host"})
+
+    def branches(self):
+        return self.git("for-each-ref", "--format=%(refname:short)", "refs/heads", where=self.origin).split()
+
+    def test_github_runs_its_lanes_on_the_union_and_keeps_no_branch(self):
+        self.hosted()
+        (self.root / "skips").touch()
+        self.pull(3, "src/a_three.rs", "three\n")
+        self.ride(1, 2, 3)
+        ran = [line.split() for line in self.lines("commands")]
+        self.assertEqual(sorted(name for name, _ in ran), ["hosted-test:host", "hosted-test:ui"])
+        union, = {commit for _, commit in ran}
+        self.assertTrue(self.holds(union, "src/c.rs") and self.holds(union, "src/a_three.rs"))
+        self.assertEqual(self.lines("hosted")[0], f"request merge-train/queue-{union[:12]} --lanes host,ui")
+        self.assertEqual(sorted(self.lines("hosted")[1:]),
+                         [f"await 1 {lane} --sha {union}" for lane in ("host", "ui")])
+        self.assertEqual((sorted(self.landed()), self.branches(), self.lines("gh")), ([1, 2, 3], ["main"], []))
+        self.assertIn("ui on GitHub did not check a::tests::speaks: skipped: no tool", self.output)
+
+    def test_a_failure_on_github_is_traced_here(self):
+        self.hosted()
+        self.pull(3, "src/a_break.rs", "BREAK far\n")
+        self.ride(1, 3)
+        self.assertLeft(3, train.FAILED, "a::tests::far fails with it and not without it")
+        self.assertEqual((self.landed(), self.commands()[0], self.commands()[-1]),
+                         ([1], "hosted-test:ui", "hosted-test:ui"))
+        self.assertEqual(set(self.commands()[1:-1]), {"rerun"})
+
+    def test_what_does_not_compile_on_github_stops_the_other_lanes_there(self):
+        self.hosted()
+        self.clash()
+        (self.root / "slow").write_text("host")
+        self.queue(3, 4, 2)
+        blame = train.Trial.blame
+
+        def traced(trial, lane):
+            self.assertEqual(self.lines("gh"), ["run cancel 1 -R CarsonBurke/cagents"])
+            (self.root / "slow").unlink()
+            return blame(trial, lane)
+
+        started = time.monotonic()
+        with patch.object(train.Trial, "blame", traced):
+            self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertLeft(4, train.FAILED, "may clash with #3")
+        self.assertEqual(self.commands()[:3], ["hosted-test:ui", "build:ui", "build:ui"])
+        self.assertEqual((sorted(self.landed()), self.branches()), ([2, 3], ["main"]))
+
+    def test_a_lane_github_did_not_judge_or_cannot_run_runs_here(self):
+        self.hosted()
+        (self.root / "unjudged").write_text("once\n")
+        self.ride(1)
+        self.assertEqual((self.commands(), self.landed()), (["test:ui"], [1]))
+        (self.root / "offline").touch()
+        self.ride(2)
+        self.assertEqual((self.commands()[1:], self.landed()), (["test:host"], [1, 2]))
+        self.assertIn("no such workflow", self.output)
+        self.assertEqual(self.branches(), ["main"])
+
+    def test_a_train_that_takes_over_waits_for_the_same_run(self):
+        self.hosted()
+        self.queue(1)
+        with patch.object(train, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_train("run")
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual([line.split()[0] for line in self.lines("hosted")], ["request", "await"])
+        self.assertEqual((self.landed(), self.branches()), ([1], ["main"]))
+
+    def test_a_run_the_queue_did_not_start_counts_and_is_not_cancelled(self):
+        self.hosted()
+        (self.root / "known").touch()
+        self.ride(1, 2)
+        self.assertEqual([line.rpartition(" --sha")[0] for line in sorted(self.lines("hosted")[1:])],
+                         ["await 1 host", "await 1 ui"])
+        self.assertEqual(sorted(self.landed()), [1, 2])
+        self.pull(3, "src/a_three.rs", "three\n")
+        self.queue(3)
+        with patch.object(train, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_train("run")
+        self.assertEqual(self.run_train("drop", "3"), 0, self.output)
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.pull(4, "src/a_four.rs", "four\n")
+        self.ride(4)
+        self.assertEqual((self.lines("gh"), self.branches()), ([], ["main"]))
+
+    def test_a_union_nobody_waits_for_is_stopped_on_github_too(self):
+        self.hosted()
+        self.queue(1)
+        with patch.object(train, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_train("run")
+        self.assertEqual(self.run_train("drop", "1"), 0, self.output)
+        self.pull(3, "docs/three.md", "three\n")
+        self.assertEqual(self.add(3), 0, self.output)
+        self.ride(2)
+        self.assertEqual(self.lines("gh"), ["run cancel 1 -R CarsonBurke/cagents"])
+        self.assertEqual(self.branches(), ["main"])
 
     # ---- What may land
 
@@ -963,6 +1090,8 @@ class Queue(Fixture):
         run = train.run
 
         def some(worktree, logs, commands, ended):
+            if any(name.endswith("-build") for name in commands):
+                return run(worktree, logs, commands, ended)
             run(worktree, logs, {lane: command for lane, command in commands.items() if lane in lanes}, ended)
             raise KeyboardInterrupt
 
@@ -1150,7 +1279,7 @@ class Queue(Fixture):
         self.assertLeft(3, train.FAILED, "ui: a::tests::adds fails with it and not without it")
         self.assertEqual(sorted(self.landed()), [1, 2, 4])
         # Host passed the first time, so only ui runs for what is left.
-        self.assertEqual(sorted(name for name in self.commands() if name != "rerun"),
+        self.assertEqual(sorted(name for name in self.commands() if name.startswith("test:")),
                          ["test:host", "test:ui", "test:ui"])
         # On the union, then without #3; the file it edits says where to look.
         reruns = [line for line in self.lines("commands") if line.startswith("rerun")]
@@ -1199,12 +1328,129 @@ class Queue(Fixture):
         self.assertEqual(self.landed(), [1])
         self.assertEqual(self.commands(), ["test:ui", "build:ui", "build:ui", "test:ui"])
 
+    def clash(self):
+        """#3 calls what #4 renames, in another file, and each compiles alone.
+        #2 reaches another lane."""
+        self.onto_main("src/a_api.rs", "fn charge() {}\nfn other() {}\n")
+        self.main = self.git("rev-parse", "main")
+        self.pull(3, "src/a_user.rs", "// The user.\ncalls charge\n")
+        self.pull(4, "src/a_api.rs", "fn bill() {}\nfn other() {}\n")
+
+    def assertClash(self, last, first, *order):
+        """Of two that don't compile together, LAST leaves and names FIRST."""
+        self.clash()
+        self.ride(*order)
+        reason = self.left(last)["reason"]
+        self.assertLeft(last, train.FAILED, f"may clash with #{first}. If it compiles without that, wait until")
+        self.assertIn("src/a_user.rs:2: cannot find function `charge` in this scope (written by #3, `charge` changed "
+                      "by #4)", reason)
+        self.assertEqual(sorted(self.landed()), [2, first])
+        # Built again as it is, and once without the one that leaves.
+        self.assertEqual([name for name in self.commands() if name.startswith("build:")], ["build:ui", "build:ui"])
+
+    def test_two_that_do_not_compile_together_stop_at_once_and_are_both_named(self):
+        self.assertClash(4, 3, 3, 4, 2)
+
+    def test_the_one_queued_later_leaves_whichever_wrote_what_does_not_compile(self):
+        self.assertClash(3, 4, 4, 3, 2)
+
+    def test_one_that_breaks_a_line_main_has_is_named_alone(self):
+        self.clash()
+        self.onto_main("src/a_main.rs", "calls charge\n")
+        self.ride(4, 1, 2)
+        self.assertLeft(4, train.FAILED, "src/a_main.rs:1: cannot find function `charge` in this scope (`charge` "
+                        "changed by #4)")
+        self.assertNotIn("clash with", self.left(4)["reason"])
+        self.assertEqual(sorted(self.landed()), [1, 2])
+
+    def test_one_that_clashes_with_main_is_told_so(self):
+        self.clash()
+        self.onto_main("src/a_api.rs", "fn bill() {}\nfn other() {}\n")
+        self.ride(3, 1, 2)
+        self.assertLeft(3, train.FAILED, "main may have changed what it uses: merge main into it")
+        self.assertIn("(written by #3, `charge` changed by main since)", self.left(3)["reason"])
+        self.assertEqual(sorted(self.landed()), [1, 2])
+
+    def test_a_train_that_takes_over_traces_what_does_not_compile_first(self):
+        self.clash()
+        self.queue(3, 4, 2)
+        (self.root / "hang").write_text("test:host")
+        with patch.object(train.Trial, "blame", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_train("run")
+        (self.root / "hang").unlink()
+        self.assertEqual(train.look(self.directory)["union"]["lanes"], {"host": None, "ui": train.REFUSED})
+        ran = len(self.commands())
+        self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertLeft(4, train.FAILED, "may clash with #3")
+        self.assertEqual(self.commands()[ran:ran + 2], ["build:ui", "build:ui"])
+        self.assertEqual(sorted(self.commands()[ran + 2:]), ["test:host", "test:ui"])
+        self.assertEqual(sorted(self.landed()), [2, 3])
+
+    def test_the_compiler_s_messages_show_which_two_clash(self):
+        self.clash()
+        for number in (5, 6, 7):  # What many of them edit says little.
+            self.pull(number, f"src/a_{number}.rs", "app and view\n")
+        self.queue(3, 4, 5, 6, 7)
+        train.assemble(self.repo, self.directory)
+        trial = train.Trial(self.repo, self.directory, train.look(self.directory)["union"])
+        for message in ("no method named `charge` found for `app::view`", "this takes 2 arguments but 1 was supplied"):
+            with self.subTest(message):
+                pair, said = trial.suspects(f"error[E0061]: {message}\n --> src/a_user.rs:2:1\n")
+                self.assertEqual([change["number"] for change in pair], [3, 4])
+                self.assertEqual(said, [f"src/a_user.rs:2: {message} (written by #3, `charge` changed by #4)"])
+        noise = "".join(f"warning: unused `{word}`\n --> src/a_5.rs:1:1\n" for word in "abcdefghijklmnop")
+        pair, said = trial.suspects(f"{noise}error[E0425]: no `charge`\n --> src/a_user.rs:2:1\n")
+        self.assertEqual(([change["number"] for change in pair], said[0]),
+                         ([3, 4], "src/a_user.rs:2: no `charge` (written by #3, `charge` changed by #4)"))
+
+    def test_what_was_built_counts_only_where_the_order_kept_it(self):
+        self.clash()
+        self.queue(3, 4, 2)
+        train.assemble(self.repo, self.directory)
+        trial = train.Trial(self.repo, self.directory, train.look(self.directory)["union"])
+        for point in (1, 3):
+            trial.once(f"ui build at {point}", ["ui"], set)
+        whole = trial.points[-1]
+        trial.put_last(trial.union["changes"][1])
+        union = train.look(self.directory)["union"]
+        self.assertEqual([change["number"] for change in union["changes"]], [3, 2, 4])
+        self.assertEqual(list(union["probes"]), ["ui build at 3"])
+        self.assertEqual(self.git("diff", "--name-only", trial.points[-1], whole), "")
+        self.assertFalse("bill" in self.git("show", f"{trial.points[2]}:src/a_api.rs"))
+
+    def test_what_stops_several_lanes_is_traced_in_one(self):
+        self.pull(3, "src/a_both.rs", "three\n", also="src/three.rs")
+        self.queue(1, 2, 3)
+        traced = []
+
+        def blame(trial, lane):
+            traced.append(lane)
+            return {(3, self.head(3)): [f"{lane}: why"]}, []
+
+        train.assemble(self.repo, self.directory)
+        with train.recorded(self.directory) as state:
+            state["union"]["lanes"] = {"host": train.REFUSED, "ui": train.REFUSED}
+        with patch.object(train.Trial, "blame", blame):
+            self.assertEqual(self.run_train("run"), 0, self.output)
+        self.assertEqual(traced, ["host"])
+        self.assertLeft(3, train.FAILED, "host: why")
+        self.assertEqual((sorted(self.landed()), sorted(self.commands())), ([1, 2], ["test:host", "test:ui"]))
+
+    def test_a_file_that_is_not_utf_8_holds_nothing_up(self):
+        self.clash()
+        self.git("switch", "-q", "--detach", self.head(4))
+        (self.repo / "src/latin.txt").write_bytes(b"\xe9\n")
+        self.git("push", "-q", "--force", "origin", f"{self.commit('docs/four.md', 'four')}:refs/pull/4/head")
+        self.ride(3, 4, 2)
+        self.assertLeft(4, train.FAILED, "may clash with #3")
+        self.assertEqual(sorted(self.landed()), [2, 3])
+
     def test_what_passed_with_a_change_that_leaves_runs_again_without_it(self):
-        # As when a branch only warned in ui, while the host lane it also
+        # As when a branch failed only in ui, while the host lane it also
         # reaches had passed for everyone.
-        self.pull(3, "src/a_warns.rs", "WARN\n", also="src/host.rs")
+        self.pull(3, "src/a_break.rs", "BREAK far\n", also="src/host.rs")
         self.ride(2, 3)
-        self.assertLeft(3, train.FAILED, "ui: it doesn't compile without warnings with it and not without it")
+        self.assertLeft(3, train.FAILED, "ui: a::tests::far fails with it and not without it")
         self.assertEqual(self.landed(), [2])
         hosts = [line.split()[1] for line in self.lines("commands") if line.startswith("test:host")]
         self.assertEqual([self.holds(union, "src/host.rs") for union in hosts], [True, False])
@@ -1360,7 +1606,7 @@ class Queue(Fixture):
     # ---- Trains that end
 
     def test_another_takes_over_a_killed_train_without_repeating_finished_lanes(self):
-        (self.root / "hang").touch()
+        (self.root / "hang").write_text("test:ui")
         self.queue(1, 2)
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import script_loader; from pathlib import Path\n"
                 "train = script_loader.load_repo_script(sys.argv[2], 'scripts/merge-train', name='merge_train')\n"

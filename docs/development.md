@@ -2695,9 +2695,11 @@ more than it needs:
   cancelled if none of their lanes had started and the new request names them all.
   One that can't be cancelled is named, and runs too.
 
-Read the result from the run. `scripts/gh-pr-status` and `scripts/land-pr` don't
-look at requested runs, so a pull request can show green and land while its
-requested `ui` or `host` lane is failing or still running.
+To wait for one lane of it, use `scripts/rust-ci await RUN LANE --sha SHA`. It
+prints the log that decided the lane and exits as Cargo did there, or with 75
+when the run says nothing about that commit. `scripts/gh-pr-status` and
+`scripts/land-pr` don't look at requested runs, so a pull request can show green
+and land while its requested `ui` or `host` lane is failing or still running.
 
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
@@ -3267,17 +3269,20 @@ is green, without waiting for the build host. `add` can take hours for the rest.
 Run it in the background with the longest timeout your tool allows, and run it
 again if that ends it.
 
-Full lanes run once for all the pull requests that are ready, not once for
-each. Whoever follows also runs the train when nobody else does, so there is
-nothing to start or keep running. The train merges what is queued onto the
-current `origin/main`, checks that union out in `.worktrees/merge-train` and
-runs `mise run test:LANE` once for every lane the changes need, as `land-pr`
-works those out. Those lanes go ahead of other builds that wait for a slot, up
-to [a limit](#building-on-another-host). The union is never pushed. A lane that
-GitHub CI runs on the pull request counts only from there, and a change that
-waits only for its CI waits for no union. If CI never ran a lane the change
-needs, the change leaves the queue: close and reopen the pull request to start
-it, then add the change again with `--retry`.
+Full lanes run once for all the pull requests that are ready, not once for each.
+Whoever follows also runs the train when nobody else does, so there is nothing
+to start or keep running. The train merges what is queued onto the current
+`origin/main`, checks that union out in `.worktrees/merge-train` and runs every
+lane the changes need once, as `land-pr` works those out. The `ui` and `host`
+lanes run [on GitHub](#rust-lanes-in-ci), which gets the union as a branch named
+`merge-train/queue-` and its commit, deleted once they end. `mise run test:LANE`
+runs the others, and also those two when GitHub can't be asked or gives no
+verdict. It goes ahead of other builds that wait for a slot, up to [a
+limit](#building-on-another-host). A lane that GitHub CI runs on the pull
+request counts only from there, and a change that waits only for its CI waits
+for no union. If CI never ran a lane the change needs, the change leaves the
+queue: close and reopen the pull request to start it, then add the change again
+with `--retry`.
 
 `--reviewed` is your claim, recorded with your worktree's name or `--by NAME`;
 it is refused when the pull request is at another commit. A change to an
@@ -3297,17 +3302,27 @@ part of it has landed, adding a landed one again names what is still queued, and
 `run` lands it. One train runs at a time. `scripts/merge-train run` runs it
 until the queue is empty, `list` shows it, and `drop PR` takes one out.
 
-When a lane fails, only its failing tests run again, on the same union. One that
-passes then is reported as flaky. For the rest, the train looks for the first
-merge they fail with, starting at the change that edits the test's file, and the
-change it finds leaves the queue. A compiler error or warning is traced by
-building what the lane builds. The tests that ran beside a warning say only
-which tests to trace: the lane still has to pass without that change. A test
-that fails on `main` too is nobody's fault here. The others ride the next union,
-which runs only what they still need. Only Cargo's complete account of a failure
-counts. A crashed test binary, a lost build host or a commit that doesn't
-compile says nothing about a test. A lane that ends without a verdict runs once
-more, then the changes that still need it leave without blame.
+A lane that doesn't compile stops the others, since they would test a union that
+can't land. When the compiler's messages show that two changes may not compile
+together, the one queued later leaves and its reason names the other: one wrote
+the line the compiler stops at, and the other changed what that line uses. If
+yours compiles without the other, wait until that has landed, then merge `main`
+into yours and fix it there. The reason also says so when it may be `main` that
+changed.
+
+When a lane fails, only its failing tests run again, on the build host and on
+the same union. One that passes then is reported as flaky. For the rest, the
+train looks for the first merge they fail with, starting at the change that
+edits the test's file, and the change it finds leaves the queue. A compiler
+error or warning is traced by building what the lane builds, starting with the
+union without the change that the compiler's messages point to. The tests that
+ran beside a warning say only which tests to trace: the lane still has to pass
+without that change. A test that fails on `main` too is nobody's fault here. The
+others ride the next union, which runs only what they still need. Only Cargo's
+complete account of a failure counts. A crashed test binary, a lost build host
+or a commit that doesn't compile says nothing about a test. A lane that ends
+without a verdict runs once more, then the changes that still need it leave
+without blame.
 
 A change that left stays out until its head moves and you add the new one, or
 `--retry` queues the same head again. One that conflicts with `main` leaves
