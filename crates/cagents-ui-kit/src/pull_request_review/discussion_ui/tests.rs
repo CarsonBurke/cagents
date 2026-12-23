@@ -635,19 +635,52 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
     // Waiting wouldn't save it, and neither would another try here, so the
     // reason stays in view and a refused press points at it.
     let blocked = state.restart_blocker().unwrap();
-    assert!(blocked.contains("The reason is above"), "{blocked}");
+    assert!(blocked.contains("The reason"), "{blocked}");
+    assert!(blocked.contains("press Show review files"), "{blocked}");
+    let said = |state: &State| {
+        super::super::tests::element_texts(state.notice(false))
+            .into_iter()
+            .filter(|text| text.contains("review draft"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        said(&state),
+        ["Your review draft couldn't be saved. Draft changed in another window"]
+    );
     drop(state.update(super::super::Action::Open(target(2))));
     assert_eq!(state.refused(2), Some(blocked));
     assert_eq!(
         state.unsaved_draft_reason(),
         Some("Draft changed in another window")
     );
+    assert_eq!(
+        said(&state),
+        [
+            "Your review draft couldn't be saved, so this review has to stay open. \
+             Draft changed in another window"
+        ],
+        "one row, not the refusal beside the reason"
+    );
     drop(state.update_inner(super::super::Action::RetryCacheSave));
+    assert!(said(&state).is_empty(), "while it is tried again");
     let blocked = state.restart_blocker().unwrap();
     assert!(blocked.contains("still being saved"), "{blocked}");
     assert!(state.cache_dirty);
     assert_eq!(state.unsaved_draft_reason(), None);
     assert!(!state.discussion.drafts_saved);
+
+    // Refused meanwhile; the refusal goes once the draft is saved.
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(state.refused(2), Some(blocked));
+    state.cache_order = 5;
+    drop(state.update_inner(super::super::Action::CacheSaved {
+        generation: state.generation,
+        order: 5,
+        draft_version: Some("newer-version".into()),
+        result: Ok(()),
+    }));
+    assert_eq!(state.refused(2), None);
+    assert!(said(&state).is_empty());
 }
 
 #[test]
