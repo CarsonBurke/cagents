@@ -8,10 +8,6 @@ mod lifecycle;
 mod snapshot_install;
 
 impl Runtime {
-    pub(in crate::app) fn usage(&self) -> &crate::chat::Usage {
-        &self.snapshot.usage
-    }
-
     pub(in crate::app) fn completion_token(&self) -> Option<completion::Token> {
         let caret = self.composer.cursor();
         // A selection is text the reader is about to act on, not a word they
@@ -930,6 +926,44 @@ impl Runtime {
         }
     }
 
+    /// Notes a turn that ended with `snapshot` because it was stopped
+    /// somewhere else: another window, a phone or the command line. What
+    /// this window was holding for the next turn then waits for the reader.
+    /// A Stop made here has already brought that back to the composer, so
+    /// whatever is held after it was written since, and goes.
+    ///
+    /// An update stops turns of its own accord, and what waits for it goes
+    /// once it is done.
+    pub(super) fn observe_stopped_followups(&mut self, snapshot: &Snapshot) {
+        if self.followups.is_empty() {
+            self.followups_stopped = false;
+        } else if !snapshot.busy
+            && (snapshot.unknown_turn_stopped_by_reader
+                || chat::turn_outcome::TurnOutcome::of(snapshot)
+                    == chat::turn_outcome::TurnOutcome::Stopped)
+            && self.followups_go != Some(snapshot.turn_generation)
+            && !self.update_holds
+            && !self
+                .followups
+                .iter()
+                .any(|followup| followup.restored.is_some() || followup.resumes_work)
+        {
+            self.followups_stopped = true;
+        }
+    }
+
+    /// Lets what this window holds go once `turn` has ended, however it does.
+    pub(super) fn release_followups(&mut self, turn: u64) {
+        self.followups_stopped = false;
+        self.followups_go = Some(turn);
+    }
+
+    /// Whether what this window holds waits for the reader, no turn running
+    /// that could carry it.
+    pub(super) fn followups_wait_for_reader(&self) -> bool {
+        self.followups_stopped && !self.followups.is_empty() && !self.snapshot.busy
+    }
+
     /// Holds `text` for the turn after the running one, as a message written
     /// in the composer and queued would be.
     #[cfg(test)]
@@ -1086,7 +1120,6 @@ impl Runtime {
     }
 
     /// Whether any waiting message can come back to the composer now.
-    #[cfg(test)]
     pub(in crate::app) fn can_take_back_all(&self) -> bool {
         self.followups
             .iter()
@@ -1653,6 +1686,7 @@ impl Runtime {
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
             unlisted_preference: None,
+            moved_with_model: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
@@ -1673,12 +1707,16 @@ impl Runtime {
             usage_limit: None,
             limit_refresh_pending: false,
             visible_limit_episode: None,
+            sign_in_check: None,
+            signed_in_turn: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
             update_holds: false,
+            followups_stopped: false,
+            followups_go: None,
             routed_chat: None,
             restored_wait: None,
             resume_guards: Vec::new(),
@@ -1789,6 +1827,7 @@ impl Runtime {
             child_unfolded: HashMap::new(),
             unfolded: Revised::default(),
             answers: HashMap::new(),
+            denial_notes: HashSet::new(),
             plans: HashMap::new(),
             commands: commands::Commands::default(),
             next_command: 0,
@@ -1819,6 +1858,8 @@ impl Runtime {
             permissions_form: permissions::Form::default(),
             account_picker: false,
             account_query: None,
+            scope_picker: None,
+            placing: None,
             picker_focus: 0,
             picker_keyboard: false,
             picker_opener: None,
@@ -1908,11 +1949,14 @@ impl Runtime {
         self.child_expanded.clear();
         self.child_unfolded.clear();
         self.answers.clear();
+        self.denial_notes.clear();
         self.failures.clear();
         self.unplaced_failures.clear();
         self.failure_ui = failure::State::default();
         self.visible_limit_episode = None;
         self.limit_refresh_pending = false;
+        self.sign_in_check = None;
+        self.signed_in_turn = None;
         self.agents_hold = None;
         self.finished_agents_shown = false;
         self.agents_limit = agents::PAGE;
@@ -2193,6 +2237,24 @@ impl Runtime {
     ) -> bool {
         crate::chat::plan_approval_mode(action).is_some()
             && view::plan_revised(request, &self.answers)
+    }
+
+    /// What the reader has written or chosen for each of `request`'s fields,
+    /// as `action` sends it: a note goes only with the refusal it explains.
+    pub(super) fn answers_with(&self, request: &chat::Request, action: &str) -> Vec<chat::Answer> {
+        request
+            .fields
+            .iter()
+            .map(|field| chat::Answer {
+                field: field.id.clone(),
+                values: self
+                    .answers
+                    .get(&(request.id.clone(), field.id.clone()))
+                    .filter(|_| field.id != chat::DENIAL_NOTE || action == chat::DENY)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -2966,14 +3028,6 @@ impl Runtime {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
         }
-    }
-    pub(in crate::app) fn automatic_account_enabled(&self) -> bool {
-        self.session
-            .launch
-            .recipe
-            .environment
-            .get(account::routing::AUTOMATIC_MARKER)
-            .is_some_and(|enabled| enabled == "1")
     }
 
     pub(in crate::app) fn reported_account_limit(&self) -> bool {

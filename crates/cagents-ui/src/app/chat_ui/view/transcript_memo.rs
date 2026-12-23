@@ -78,6 +78,7 @@ pub(super) enum RowBuild {
     },
     EmptyTurn,
     UnknownOutcome,
+    Unanswered,
     ClosingCaption {
         caption: String,
         full: String,
@@ -138,6 +139,9 @@ struct SuffixKey {
         Option<(String, String)>,
         Option<String>,
     )>,
+    /// What became of the last message, whether the composer leaves room to
+    /// send it on, and whether its sign-in was seen to work again.
+    unanswered: Option<(unanswered::Unanswered, bool, bool)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -369,6 +373,16 @@ fn hash_value<T: Hash + ?Sized>(value: &T) -> u64 {
     let mut hasher = crate::fingerprint::hasher();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+impl Runtime {
+    /// Nothing has been said here yet, and nothing has gone wrong.
+    pub(super) fn nothing_said(&self) -> bool {
+        self.turns.is_empty()
+            && self.local_prompt().is_none()
+            && !self.closed_elsewhere
+            && !self.failure_ui.incidents.iter().any(unanchored_incident)
+    }
 }
 
 fn unanchored_incident(incident: &failure::Incident) -> bool {
@@ -779,12 +793,7 @@ impl Runtime {
                 },
             });
         }
-        let has_unanchored = self.failure_ui.incidents.iter().any(unanchored_incident);
-        let empty_state = (self.turns.is_empty()
-            && self.local_prompt().is_none()
-            && !self.closed_elsewhere
-            && !has_unanchored)
-            .then(|| self.provider_coming_up());
+        let empty_state = self.nothing_said().then(|| self.provider_coming_up());
         if let Some(coming_up) = empty_state {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -843,6 +852,13 @@ impl Runtime {
         }
         let mut specs = Vec::new();
         let closing_caption_raw = self.closing();
+        let unanswered = self.unanswered().map(|unanswered| {
+            (
+                unanswered,
+                self.composer_is_untouched(),
+                self.signed_in_turn == Some(self.snapshot.turn_generation),
+            )
+        });
         let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
@@ -884,6 +900,16 @@ impl Runtime {
                 rhythm: Some(Rhythm::Opening),
                 footer: 0.0,
                 build: RowBuild::UnknownOutcome,
+            });
+        } else if unanswered.is_some() {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 60.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::Unanswered,
             });
         } else if let Some((_, caption, full, again, _)) = &closing_caption {
             specs.push(LogicalRowSpec {
@@ -1044,6 +1070,7 @@ impl Runtime {
         }
         let key = SuffixKey {
             unknown_outcome,
+            unanswered,
             closing_caption,
             unloaded_after_bits: unloaded.after.to_bits(),
             queued_hash,
@@ -1870,6 +1897,9 @@ impl Runtime {
             RowBuild::EmptyTurn => widget::Space::new().into(),
             RowBuild::UnknownOutcome => self
                 .unknown_outcome_notice()
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::Unanswered => self
+                .unanswered_notice()
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::ClosingCaption {
                 caption,
@@ -3298,7 +3328,6 @@ mod tests {
                 false,
                 None,
                 true,
-                None,
                 None,
                 vec![],
                 1.0,

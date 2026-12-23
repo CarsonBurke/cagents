@@ -736,7 +736,9 @@ impl<'a> View<'a> {
         } else if let Some(trouble) = entry.trouble().into_iter().next() {
             (trouble.into(), design::destructive_text)
         } else if let Some(unsent) = unsent {
-            let words = if unsent.has_drafts() {
+            let words = if unsent.is_sending() {
+                "Sending your feedback…"
+            } else if unsent.has_drafts() {
                 "You have review comments you haven’t sent"
             } else {
                 "You have feedback you haven’t sent"
@@ -865,11 +867,11 @@ impl<'a> View<'a> {
             None => name.push("local".to_owned()),
         }
         if row.worked_on
-            && let Some(AttentionState::Working) = entry
+            && let Some(state @ (AttentionState::Working | AttentionState::Background)) = entry
                 .agent()
                 .and_then(|session| AttentionState::of_activity(session.state))
         {
-            name.push("an agent is working".to_owned());
+            name.push(format!("an agent is {}", state.in_sentence()));
         }
         if let Some(words) = words {
             name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import unittest
@@ -33,6 +34,33 @@ class LaneManifestTests(unittest.TestCase):
         self.assertNotIn("ghostty-vt", sentinel.LANES["daemon"])
         self.assertNotIn("ghostty-vt-sys", sentinel.LANES["daemon"])
         self.assertIn("cagents-ui/browser-protocol-fixture", sentinel.TEST_LANES["ui"][-1])
+
+    def test_githubs_lanes_check_what_the_sentinel_leaves_to_them(self):
+        # The sentinel runs none of these lanes on main itself, so a lane, package
+        # or feature that GitHub's runs lack is checked nowhere.
+        ci = load_script("rust_ci_manifest", "scripts/rust-ci")
+        sentinel = load_script("main_build_sentinel_github", "scripts/main-build-sentinel")
+        self.assertEqual(sentinel.GITHUB_LANES, lane_manifest.GITHUB_LANES)
+        self.assertEqual(ci.LANES, lane_manifest.GITHUB_LANES)
+        workflow = (ROOT / ".github/workflows/rust.yml").read_text()
+        self.assertIn(f"        lane: [{', '.join(lane_manifest.GITHUB_LANES)}]\n", workflow)
+        lanes = lane_manifest.load_lanes(ROOT)
+        tested = lane_manifest.sentinel_test_lanes(ROOT)
+
+        def features(lane):
+            return {feature.rpartition("/")[2] for feature in lane.features}
+
+        for name in lane_manifest.GITHUB_LANES:
+            with self.subTest(lane=name):
+                command = ci.lane_command(ROOT, name)
+                github = lane_manifest.parse_lane(name, shlex.join(command))
+                here = lane_manifest.parse_lane(name, shlex.join(tested[name]))
+                self.assertLessEqual({*here.packages, *lanes[name].packages}, set(github.packages))
+                self.assertLessEqual(features(here), features(github))
+                self.assertIn("--all-targets", command)
+        # Test code behind an opt-in feature compiles in no other lane.
+        self.assertEqual(ci.FEATURES, {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture",
+                                       "host": "cagents-host/qualification"})
 
     def test_check_lane_isolation_and_test_lib_reference_known_manifest_lanes(self):
         lanes = lane_manifest.load_lanes(ROOT)

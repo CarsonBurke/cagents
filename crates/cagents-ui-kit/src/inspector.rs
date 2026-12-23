@@ -321,10 +321,18 @@ pub fn mount_for_width(
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InspectorAction {
+    /// Dragged the edge of `card`'s inspector, making it `width` wide.
     Resize {
+        card: CardId,
         width: f32,
     },
     ResizeFinished,
+    /// Dragged the edge of `card`'s inspector far enough in to close it, or
+    /// back out again.
+    SetOpen {
+        card: CardId,
+        open: bool,
+    },
     /// Copy the complete original protocol diagnostic on explicit request.
     CopyLspDiagnostic(LspDiagnostic),
     /// Move the caret of `card`'s open document. Self-contained: a language

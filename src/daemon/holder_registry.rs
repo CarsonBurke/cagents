@@ -117,6 +117,25 @@ impl Process {
             .is_none_or(|process| process.started_ticks() != self.start)
     }
 
+    /// Whether this exact process has exited or does so within `timeout`. The
+    /// kernel closes a dying process's sockets before the process counts as
+    /// exited, so whoever finds its peer hung up asks here whether it died.
+    #[cfg(feature = "host")]
+    pub fn exits_within(&self, timeout: std::time::Duration) -> bool {
+        use crate::pinned_process::PinnedProcess;
+        let exited = u32::try_from(self.pid)
+            .map_err(io::Error::other)
+            .and_then(PinnedProcess::open)
+            .and_then(|process| {
+                // Read once pinned: the pin then names this process, if any.
+                Ok(!self.is_current() || process.wait_for_exit(timeout)?)
+            });
+        match exited {
+            Ok(exited) => exited,
+            Err(error) => error.kind() == io::ErrorKind::NotFound || !self.is_current(),
+        }
+    }
+
     /// Whether this exact process is gone within 15 seconds. Exit proofs, such
     /// as a readable pidfd or a zombie state, come before the parent reaps the
     /// process, and until then its `/proc` entry still names this identity.

@@ -137,6 +137,48 @@ fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
 }
 
 #[test]
+fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
+    let report = chat::failure::claude_error_report(
+        "authentication_failed",
+        "Failed to authenticate: this login reached its time limit and cannot be renewed. Run \
+         `claude auth login` to sign in again.",
+    );
+    let shown = |provider, error: &str| {
+        let mut failed = snapshot(Vec::new());
+        failed.error = Some(error.into());
+        Mirror::new(provider, place())
+            .update("s", &failed, true)
+            .unwrap()
+            .state
+            .error
+            .unwrap()
+    };
+    assert_eq!(
+        shown(cagents::agent::Provider::Claude, &report),
+        "Claude sign-in expired. Sign in to the account on your computer to continue."
+    );
+    assert_eq!(
+        shown(cagents::agent::Provider::Claude, "The model is overloaded"),
+        "The model is overloaded"
+    );
+    assert_eq!(shown(cagents::agent::Provider::Codex, &report), report);
+
+    // The transcript has the same report, in the terminal's words.
+    let mut said = text("refused", chat::failure::reported_text(&report));
+    assert!(chat::failure::mark_provider_error(
+        cagents::agent::Provider::Claude,
+        &mut said
+    ));
+    let update = Mirror::new(cagents::agent::Provider::Claude, place())
+        .update("s", &snapshot(vec![said]), true)
+        .unwrap();
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, "Claude sign-in expired.");
+}
+
+#[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     let held = snapshot(vec![text("a", "Hello")]);
@@ -353,7 +395,7 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
 }
 
 #[test]
-fn delegated_sessions_show_their_owners_and_own_task_titles() {
+fn delegated_sessions_show_their_owners() {
     let id = TerminalId::new();
     let owner = Lineage(TerminalId::new());
     let agent = AgentId::new();
@@ -389,8 +431,9 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
-    let translated = session(&member, &HashMap::new(), &mut unnamed);
+    let translated = session(&member, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
     assert_eq!(translated.provider.as_deref(), Some("codex"));
     assert_eq!(translated.activity, api::Activity::Working);
@@ -404,30 +447,47 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
             run: Some(api::RunState::Running),
         })
     );
+    assert_eq!(translated.title.as_deref(), Some("Fix the build"));
+}
 
-    // The phone sees the agent's own accepted task even when the directory
-    // title was inherited from its parent or supplied by a provider.
-    let mut other = member.clone();
-    let other_agent = AgentId::new();
-    other.session.delegation.as_mut().unwrap().agent = other_agent;
-    let mut parent = member.clone();
-    parent.session.delegation = None;
-    let labels = HashMap::from([
-        (agent, "rust · check the host lane".into()),
-        (other_agent, "android · review the fake bridge".into()),
-    ]);
+/// The phone's few states stand, so an older app reads them: an agent whose
+/// work waits for its build works, one that finished and left a server up is
+/// idle. What goes on is said beside them.
+#[test]
+fn what_an_agent_left_running_is_said_beside_a_state_every_phone_knows() {
+    use cagents::agent::background::{Task, Tasks};
+    let mut snapshot = chat::Snapshot {
+        ready: true,
+        left_running: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    };
+    let says = |snapshot: &chat::Snapshot| {
+        let state = conversation_state(snapshot);
+        (state.activity, state.background)
+    };
     assert_eq!(
-        session(&member, &labels, &mut unnamed).title.as_deref(),
-        Some("rust · check the host lane")
+        says(&snapshot),
+        (
+            api::Activity::Idle,
+            Some("A background command is still running: npm run dev".into())
+        )
     );
+    snapshot.busy = true;
+    snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
     assert_eq!(
-        session(&other, &labels, &mut unnamed).title.as_deref(),
-        Some("android · review the fake bridge")
+        says(&snapshot),
+        (
+            api::Activity::Working,
+            Some("Waiting for a background command: npm run dev".into())
+        )
     );
-    assert_eq!(
-        session(&parent, &labels, &mut unnamed).title.as_deref(),
-        Some("Fix the build")
-    );
+    snapshot.detail = "Working".into();
+    assert_eq!(says(&snapshot), (api::Activity::Working, None));
+    snapshot = chat::Snapshot {
+        ready: true,
+        ..Default::default()
+    };
+    assert_eq!(says(&snapshot), (api::Activity::Idle, None));
 }
 
 #[test]
@@ -461,8 +521,9 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
-    let translated = session(&member, &HashMap::new(), &mut by_directory);
+    let translated = session(&member, &mut by_directory);
     assert_eq!(
         translated.project_id.as_deref(),
         Some("/home/person/project")
@@ -476,7 +537,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     // says only that it waits.
     member.session.worktree = Some("/home/person/project".into());
     member.session.state = ActivityState::Waiting;
-    let translated = session(&member, &HashMap::new(), &mut unnamed);
+    let translated = session(&member, &mut unnamed);
     assert_eq!(translated.worktree, None);
     assert_eq!(translated.activity, api::Activity::Waiting);
     assert_eq!(translated.waiting_for, None);
@@ -493,7 +554,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         quick: Vec::new(),
     });
     assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed).request,
+        session(&member, &mut unnamed).request,
         Some(api::RequestSummary {
             kind: api::RequestKind::Approval,
             summary: "Move invoices to the new ledger".into(),
@@ -521,7 +582,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         }],
     });
     assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed)
+        session(&member, &mut unnamed)
             .request
             .map(|request| request.quick),
         Some(vec![api::QuickAnswer {
@@ -537,16 +598,10 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     member.session.state = ActivityState::Plan;
     // Once it stops waiting, or exits, a summary left behind is not sent.
     member.session.state = ActivityState::Working;
-    assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed).request,
-        None
-    );
+    assert_eq!(session(&member, &mut unnamed).request, None);
     member.session.state = ActivityState::Plan;
     member.exited = true;
-    assert_eq!(
-        session(&member, &HashMap::new(), &mut unnamed).request,
-        None
-    );
+    assert_eq!(session(&member, &mut unnamed).request, None);
 }
 
 #[test]

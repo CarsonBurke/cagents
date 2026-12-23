@@ -1019,15 +1019,67 @@ fn watchers_keep_only_the_latest_pending_board_revision() {
     publication.watchers.insert(3, Arc::downgrade(&gone));
     drop(gone);
 
-    publication.offer(&host, &board(1, 7), None);
+    let now = Instant::now();
+    publication.offer(&host, &board(1, 7), None, now);
     assert!(!publication.watchers.contains_key(&3));
     // Only the clock moved: nothing to send.
-    publication.offer(&host, &board(2, 7), None);
+    publication.offer(&host, &board(2, 7), None, now);
     // A subscriber's own board is its answer, not a push.
-    publication.offer(&host, &board(3, 14), Some(1));
+    publication.offer(&host, &board(3, 14), Some(1), now);
     assert_eq!(publication.revision, 2);
     assert_eq!(received(&first), [(1, 7)]);
     assert_eq!(received(&second), [(2, 14)]);
+}
+
+/// Each poll reads the same facts again, which a window only needs to hear of
+/// now and then; what is new it hears at once.
+#[test]
+fn facts_only_read_again_are_sent_now_and_then() {
+    let host = super::super::service::test_host();
+    let board = |read_at, error: Option<&str>| Board {
+        generated_at_unix_ms: read_at,
+        stale_after_days: 7,
+        projects: vec![crate::work::Project {
+            repository: "/repo/.git".into(),
+            name: "repo".into(),
+            root: None,
+            base: None,
+            scanned_at_unix_ms: Some(read_at),
+            scan_error: None,
+            forge: Forge::Synced {
+                at_unix_ms: read_at,
+                error: error.map(str::to_owned),
+            },
+        }],
+        items: Vec::new(),
+        linear_unavailable: None,
+    };
+    let mut publication = Publication::default();
+    let start = Instant::now();
+    let after = |seconds| start + Duration::from_secs(seconds);
+    assert_eq!(publication.offer(&host, &board(1, None), None, start), None);
+    assert_eq!(publication.revision, 1);
+
+    let wait = publication.offer(&host, &board(2, None), None, after(20));
+    assert_eq!(wait, Some(CONFIRMED_AGAIN - Duration::from_secs(20)));
+    assert_eq!(publication.revision, 1);
+
+    let changed = board(3, Some("no network"));
+    assert_eq!(publication.offer(&host, &changed, None, after(30)), None);
+    assert_eq!(publication.revision, 2);
+
+    // The wait runs from the last board sent, whatever it was sent for, and
+    // the board that ends it carries the latest reads.
+    let read_again = board(4, Some("no network"));
+    let due = after(30) + CONFIRMED_AGAIN;
+    assert_eq!(
+        publication.offer(&host, &read_again, None, after(31)),
+        Some(CONFIRMED_AGAIN - Duration::from_secs(1))
+    );
+    assert_eq!(publication.offer(&host, &read_again, None, due), None);
+    assert_eq!(publication.revision, 3);
+    assert_eq!(publication.offer(&host, &read_again, None, due), None);
+    assert_eq!(publication.revision, 3, "nothing was read since");
 }
 
 #[test]
@@ -1052,7 +1104,9 @@ fn opposite_pin_writes_publish_a_new_revision_even_when_the_board_is_unchanged()
     let original = assemble();
     let item = &original.items[0];
     assert!(!item.pinned);
-    handle.publication().offer(&host, &original, None);
+    handle
+        .publication()
+        .offer(&host, &original, None, Instant::now());
 
     let first = Arc::new(DeliveryQueue::new(1, 16));
     let second = Arc::new(DeliveryQueue::new(2, 16));
@@ -1074,8 +1128,8 @@ fn opposite_pin_writes_publish_a_new_revision_even_when_the_board_is_unchanged()
     assert_eq!(final_board, original);
     {
         let mut publication = handle.publication();
-        publication.offer(&host, &final_board, None);
-        publication.offer(&host, &final_board, None);
+        publication.offer(&host, &final_board, None, Instant::now());
+        publication.offer(&host, &final_board, None, Instant::now());
         assert_eq!(publication.revision, 2);
     }
     for delivery in [first, second] {

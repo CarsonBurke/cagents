@@ -21,7 +21,7 @@ before opening a device window. It does not expose a TCP daemon listener or copy
 provider credential files to your desktop.
 
 Use the current-device control at the bottom right of the status bar. Its menu
-lists **This device** and your saved devices, with a check beside the one this
+lists **This computer** and your saved devices, with a check beside the one this
 window works on. Choose **Connect to a device…** below the list to
 enter an SSH host alias and remote executable (by default
 `~/.local/bin/cagents`, where the installer links it), then **Save and switch
@@ -76,7 +76,10 @@ keeping local and remote clients open together.
 
 Beside the control, the status bar shows the window's device's processor,
 memory and disk use, each as a ring and a percentage, read on that device by
-its daemon. A figure turns amber at 80% and red at 90%. Processor use is
+its daemon. A figure is grey until it is high: amber at 80% and red at 90%,
+where the disk reads **Disk 92% full**. In a window narrower than 1200 pixels
+the bar shows only the high ones; the device menu always shows all three.
+Processor use is
 smoothed over a few seconds, and disk use is the file system holding the
 device user's home directory. Hover for cores and load average, memory and swap
 in gigabytes, and disk use of its capacity. A device that isn't reporting shows
@@ -209,6 +212,27 @@ started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
 
+## Starting a chat on another device
+
+The device above a new chat's message is the one its window works on. Choose
+another there and the chat opens in that device's window, which opens if it
+isn't open yet. The message, agent, model and permission mode go with it, and
+the original closes once the other window has saved it. You can keep the chat
+where it is instead while it opens there; if that window already has it, it is in
+both. If that window can't take the chat, the original keeps the message and says
+why.
+
+The chat opens in the project of the same name on that device. When there is
+none, or several share the name, it asks for a project and can't be sent until
+you choose one. A device with no project open can't take the chat: open one in
+its window first. If the device doesn't have the agent, the chat uses one it
+does have, with that agent's own model and permission mode, and says so.
+Attached files stay on the device they were attached on, so remove them before
+changing device.
+
+**Connect to a device…** in the same list saves a device, then opens the chat
+on it.
+
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes
@@ -275,7 +299,7 @@ an open-in-a-new-window button for opening a device alongside your current windo
 
 A switched window stays on its device: `cagents ui`, the desktop icon and a
 reopen after a cagents update bring it back connected to that device, until you
-switch it back to **This device**. This computer records which device each of
+switch it back to **This computer**. This computer records which device each of
 its windows shows in `window-devices.json` in its data directory. When the
 device takes more than two seconds to answer, a notice says cagents is
 connecting to it. When the window cannot reconnect, a screen says why, offers

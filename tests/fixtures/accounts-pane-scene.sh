@@ -1,8 +1,8 @@
 #!/bin/bash
 # Native evidence for the Accounts pane: two offline Codex accounts (from
 # account-usage-scene.sh) with ten days of invented usage history behind their
-# figures (from account-history.py), shown in the status bar's account
-# switcher and in the Accounts pane, as cagents chooses the account new chats
+# figures (from account-history.py), shown in the status bar's accounts
+# menu and in the Accounts pane, as cagents chooses the account new chats
 # start on and as the reader does. Claude Code's own login, whose check fails,
 # shows a row without figures.
 #
@@ -11,7 +11,7 @@
 # For each theme in THEMES (default "light dark") it relaunches the app on
 # fresh figures and fresh history and takes its shots, named after WIDTH (the
 # session's --width, default 1500) and the theme, such as 1500-dark-pane:
-#   switcher  the status bar's Codex switcher while cagents chooses
+#   accounts  the status bar's accounts menu while cagents chooses
 #   pane      the pane while cagents chooses
 #   history   the pane after pressing Codex's usage history control, where
 #             the side has one: hidden where history shows by default, shown
@@ -93,16 +93,12 @@ relaunch() { # theme
     await Projects --timeout 60
 }
 open_pane() {
-    # The status bar's Codex chip opens the switcher. Its pop-out button is
-    # out of reach of the accessibility tree, so the pane opens from the
-    # workspace's Codex button instead.
-    "$ne" drive click 190,886 >/dev/null
+    # The status bar's account control, at its left end, opens the menu.
+    "$ne" drive click 40,886 >/dev/null
     await 'second@invalid' --timeout 10
     sleep 2
-    shot switcher keep-pointer
-    "$ne" drive key Escape >/dev/null
-    sleep 1
-    "$ne" drive click 'Codex · Account available · Manage accounts' >/dev/null || :
+    shot accounts keep-pointer
+    "$ne" drive click Manage >/dev/null
     await 'Add account' --timeout 15
     sleep 2
 }

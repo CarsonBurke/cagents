@@ -4,8 +4,7 @@
 mod hosted;
 
 use hosted::hosted_sessions;
-pub(super) use hosted::live_session;
-pub(in crate::host) use hosted::{Live, live_sessions};
+pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
 
 use super::{SharedHost, caller, registry};
 use crate::host::model::SessionDirectorySnapshot;
@@ -22,7 +21,7 @@ use crate::{
     },
     model::{ChannelId, TerminalId},
     project_location::{Placement, place_among},
-    workspace_model::ModelProject,
+    workspace_model::{ModelProject, NEW_CHAT, is_unnamed_chat},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -300,7 +299,7 @@ pub(super) fn list(
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
-    let (model, agents, scopes, delegations, lineages, succession, channel_history) = {
+    let (model, agents, scopes, delegations, lineages, succession, channel_history, names) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.with_session_directory(|model| {
@@ -385,6 +384,10 @@ pub(super) fn list(
                     }
                 }
             }
+            let names = live
+                .iter()
+                .map(|entry| Ok((entry.id, registry.saved_names(entry.id)?)))
+                .collect::<Result<HashMap<_, _>, String>>()?;
             Ok((
                 model,
                 agents,
@@ -393,9 +396,18 @@ pub(super) fn list(
                 lineages,
                 succession,
                 channel_history,
+                names,
             ))
         })?
     };
+    // A chat's saved title may be the name Muse picked for it.
+    for entry in &mut live {
+        if let (Some(launch), Some(title)) = (saved.get(&entry.id), &entry.title)
+            && let Some(title) = crate::agent::muse::instead_of_own_name(launch, title)
+        {
+            entry.title = Some(title).filter(|title| !is_unnamed_chat(title, launch.provider));
+        }
+    }
     let lineage = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
     // A plain shell is listed only where it matters: as the caller, or as the
     // session that owns a listed agent.
@@ -507,7 +519,8 @@ pub(super) fn list(
             placement.remove(&live.id);
             continue;
         }
-        let (sandbox_pending, sandbox_request) = host
+        // The live state already counts it as a wait for permission.
+        let (_, sandbox_request) = host
             .services()
             .sandbox_approvals()
             .directory_overlay(live.id, Some(&live.directory));
@@ -517,11 +530,6 @@ pub(super) fn list(
                 .filter(|_| !live.exited)
                 .and_then(|chat| chat.request_summary(Some(&live.directory)))
         });
-        let state = if sandbox_pending {
-            crate::agent::ActivityState::Approval
-        } else {
-            live.state
-        };
         let entry = Entry {
             id: live.id,
             surface: live.surface,
@@ -532,13 +540,14 @@ pub(super) fn list(
                 .then(|| lineage_channel.clone())
                 .flatten(),
             provider: live.provider,
-            // Channel metadata supplies a fallback when the provider has no
-            // title, except where it would name the caller's own channel, or
-            // every member of one alike. A terminal agent's own title comes
-            // last. The terminal pane prefers a meaningful title set by the
-            // terminal itself.
-            title: live
-                .title
+            // The name its tab has. A terminal agent without one is listed
+            // by its channel's, except where that would name the caller's own
+            // channel or every member of one alike, and last by its
+            // terminal's title.
+            title: names
+                .get(&live.id)
+                .and_then(|names| live.name(names))
+                .or_else(|| (live.surface == Surface::Chat).then(|| NEW_CHAT.to_owned()))
                 .or_else(|| {
                     channel
                         .filter(|channel| !members && Some(*channel) != caller_channel)
@@ -546,7 +555,7 @@ pub(super) fn list(
                         .map(|channel| channel.title.clone())
                 })
                 .or(live.terminal_title),
-            state,
+            state: live.state,
             directory: Some(live.directory),
             worktree,
             project_name: project
@@ -620,6 +629,7 @@ pub(super) fn list(
                 failure
             }),
             active_at: None,
+            background: live.background,
         };
         if relation == Relation::Myself {
             me = Some(member);
@@ -659,8 +669,11 @@ pub(super) fn list(
                 | ActivityState::Question
                 | ActivityState::Plan => 0,
                 ActivityState::Working => 1,
-                ActivityState::Idle => 2,
-                ActivityState::Unknown => 3,
+                ActivityState::Background
+                | ActivityState::LeftRunning
+                | ActivityState::Scheduled => 2,
+                ActivityState::Idle => 3,
+                ActivityState::Unknown => 4,
             },
             // Sessions outside every open project come after those in one.
             entry.project_name.is_none(),
@@ -749,9 +762,12 @@ fn saved_chats(
                 id: session.id,
                 surface: Surface::Chat,
                 provider: Some(session.launch.provider),
-                title: Some(pane.shown_title().to_owned()).filter(|title| !title.is_empty()),
+                title: Some(pane.title.clone()).filter(|title| {
+                    !title.trim().is_empty() && !is_unnamed_chat(title, session.launch.provider)
+                }),
                 terminal_title: None,
                 state: ActivityState::Idle,
+                background: None,
                 hook_work_expires_at: None,
                 directory: session.launch.recipe.working_directory.clone(),
                 exited: true,
@@ -1005,6 +1021,7 @@ mod tests {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         };
         let remaining = RemainingWindow::of(&usage, now);
         SessionAccount {

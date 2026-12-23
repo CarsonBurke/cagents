@@ -1,0 +1,257 @@
+//! What a query typed into the palette most likely means.
+//!
+//! How well a result answers the query comes first, then what kind of result
+//! it is: a command, a page of Settings, an open pane, and then a place to
+//! go. So typing what a command does and pressing Enter runs the command,
+//! rather than opening a channel whose title happens to hold the same word,
+//! while a title only one thing has still leads to it.
+use super::*;
+use crate::search_match::{PreparedQuery, starts_at_boundary};
+
+/// How well a result answers a query, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Quality {
+    /// The query is the result's whole name, or another name for it.
+    Named,
+    /// Every word typed begins a word of the result's.
+    Words,
+    /// As above, though some word typed only begins one of where the result
+    /// is, such as a pane's channel or project.
+    Placed,
+    /// Some word typed is only found inside one of the result's.
+    Inside,
+    /// The query runs together the beginnings of the result's words, as
+    /// "newterm" does New terminal's.
+    Abbreviated,
+}
+
+/// What kind of thing choosing a result does. Results that answer a query
+/// equally well are listed in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Kind {
+    Command,
+    /// A page of Settings.
+    Page,
+    /// An open pane: a chat, a terminal, a file.
+    Pane,
+    /// A channel, worktree or folder.
+    Place,
+    /// Moving the pane in front to a channel. It is named for the channel,
+    /// so it stands beneath the channel itself.
+    Move,
+}
+
+impl Kind {
+    pub(super) fn of(message: &Message) -> Self {
+        match message {
+            Message::Palette(Action::OpenSettingsPage(_)) => Self::Page,
+            Message::Palette(Action::FocusPane(_))
+            | Message::Slots(slots::Action::Choose { .. }) => Self::Pane,
+            Message::Sidebar(SidebarAction::ActivateRow(_)) => Self::Place,
+            Message::MovePaneToChannel { .. } => Self::Move,
+            _ => Self::Command,
+        }
+    }
+}
+
+/// How a result answers a query, and how prominently: 0 where the name
+/// begins with it.
+pub(super) type Rating = (Quality, u8);
+
+/// A lowercased query, compiled once to rate many results.
+pub(super) struct Query<'a> {
+    text: &'a str,
+    whole: PreparedQuery<'a>,
+    words: Vec<PreparedQuery<'a>>,
+    letters: Vec<char>,
+}
+
+impl<'a> Query<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            whole: PreparedQuery::new(text),
+            words: text.split_whitespace().map(PreparedQuery::new).collect(),
+            letters: text.chars().collect(),
+        }
+    }
+
+    /// How the result called `name`, or by any of `also`, answers the query,
+    /// if it does. All of them are lowercased; a pane's or channel's name
+    /// ends with where it is, after " · ".
+    pub(super) fn rate(&self, name: &str, also: &[&str]) -> Option<Rating> {
+        if self.text.is_empty() {
+            return Some((Quality::Named, 0));
+        }
+        let title = name.split_once(" · ").map_or(name, |(title, _place)| title);
+        if title == self.text {
+            return Some((Quality::Named, 0));
+        }
+        if also.contains(&self.text) {
+            return Some((Quality::Named, 1));
+        }
+        if title.starts_with(self.text) {
+            return Some((Quality::Words, 0));
+        }
+        let begins_word = |query: &PreparedQuery<'_>, text: &str| {
+            query
+                .contiguous_range(text)
+                .map(|range| starts_at_boundary(text, range.start))
+        };
+        if begins_word(&self.whole, title) == Some(true) {
+            return Some((Quality::Words, 1));
+        }
+        let mut quality = Quality::Words;
+        let found = self.words.iter().all(|word| {
+            if begins_word(word, title) == Some(true)
+                || also
+                    .iter()
+                    .any(|also| begins_word(word, also) == Some(true))
+            {
+                return true;
+            }
+            // Of the whole name, where it is most likely to begin a word.
+            let Some(begins) = begins_word(word, name) else {
+                return false;
+            };
+            quality = quality.max(if begins {
+                Quality::Placed
+            } else {
+                Quality::Inside
+            });
+            true
+        });
+        if found {
+            return Some((quality, 2));
+        }
+        self.abbreviates(name).then_some((Quality::Abbreviated, 0))
+    }
+
+    /// Whether the query is made of the beginnings of some of `name`'s
+    /// words, in order.
+    fn abbreviates(&self, name: &str) -> bool {
+        let length = self.letters.len();
+        if !(2..64).contains(&length) {
+            return false;
+        }
+        // Bit `n` of `reached` says the query's first `n` letters were found
+        // so far, and of `running` that the last of them is the letter just
+        // read, which the next may follow without beginning a word.
+        let (mut reached, mut running) = (1_u64, 0_u64);
+        let mut begins_word = true;
+        for letter in name.chars() {
+            let from = running | if begins_word { reached } else { 0 };
+            running = 0;
+            for (index, _) in self
+                .letters
+                .iter()
+                .enumerate()
+                .filter(|(_, expected)| **expected == letter)
+            {
+                running |= (from >> index & 1) << (index + 1);
+            }
+            reached |= running;
+            if reached >> length & 1 == 1 {
+                return true;
+            }
+            begins_word = !letter.is_alphanumeric();
+        }
+        false
+    }
+}
+
+/// Other words for what a result does, lowercased, besides its label's: what
+/// people call it who have not read the label.
+pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
+    match message {
+        Message::RunCommand(command) => command_names(*command),
+        Message::ContextSection(context_sections::Action::Commit(_)) => &[
+            "commit",
+            "git commit",
+            "git",
+            "stage",
+            "source control",
+            "save changes",
+        ],
+        Message::Palette(Action::OpenSettingsPage(page)) => page_names(*page),
+        Message::AccountUi(account_ui::Action::OpenPane) => {
+            &["accounts", "usage", "limits", "sign in", "log in", "login"]
+        }
+        Message::ResumeConversation(_) => &[
+            "resume",
+            "history",
+            "old chats",
+            "past chats",
+            "find a chat",
+            "saved chats",
+        ],
+        Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
+        Message::AgentsUi(_) => &["agents", "running agents"],
+        _ => &[],
+    }
+}
+
+fn command_names(command: Command) -> &'static [&'static str] {
+    match command {
+        Command::ChatPermissions => &["permissions", "permission mode", "approvals"],
+        Command::ChatModel => &["model", "change model", "switch model"],
+        Command::ChatAccount => &["account", "change account", "switch account"],
+        Command::Dictate => &["voice", "microphone", "speak"],
+        Command::ToggleProjects => &["sidebar", "show sidebar", "hide sidebar"],
+        Command::FilterAttention => &["attention", "unread", "waiting"],
+        Command::NextDecision => &["approve", "approvals", "questions", "waiting for me"],
+        Command::OpenProject => &["add project", "open project", "open folder"],
+        Command::RenamePane => &["rename", "change title"],
+        Command::NewThread => &[
+            "chat",
+            "new chat",
+            "agent",
+            "new agent",
+            "conversation",
+            "new conversation",
+        ],
+        Command::ToggleInspector => &["inspector", "details"],
+        Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
+        Command::OpenWorktrees => &["worktrees"],
+        Command::OpenCandidates => &["candidates"],
+        Command::ReopenPane => &["reopen", "undo close", "restore pane"],
+        Command::NewTerminal => &["terminal", "shell", "console", "command line"],
+        Command::NewEditor => &["editor", "open editor"],
+        Command::NewChannel => &["channel", "create channel"],
+        Command::ClonePane => &["clone", "duplicate", "copy pane"],
+        Command::CloseFocusedCard => &["close", "close pane", "close tab"],
+        Command::FocusProjectSearch => &["search", "find project"],
+        Command::FindInPane => &["find", "search in pane"],
+        Command::CyclePaneWidth => &["width", "resize pane"],
+        Command::FitPanes => &["fit", "resize panes"],
+        _ => &[],
+    }
+}
+
+/// Every page also answers to "settings", so "settings keyboard" finds the
+/// one it names.
+fn page_names(page: SettingsCategory) -> &'static [&'static str] {
+    match page {
+        SettingsCategory::General => &["settings", "preferences", "confirmations"],
+        SettingsCategory::Notifications => &["settings", "alerts", "sounds"],
+        SettingsCategory::Appearance => &[
+            "settings",
+            "theme",
+            "dark mode",
+            "light mode",
+            "status bar",
+            "zoom",
+        ],
+        SettingsCategory::Editor => &["settings", "code font"],
+        SettingsCategory::NativeChat => &["settings", "chat settings"],
+        SettingsCategory::Inspector => &["settings"],
+        SettingsCategory::Terminal => &["settings", "terminal font", "scrollback", "cursor"],
+        SettingsCategory::Links => &["settings", "web browser"],
+        SettingsCategory::Keyboard => {
+            &["settings", "shortcuts", "keyboard shortcuts", "keybindings"]
+        }
+        SettingsCategory::Accounts => &["settings", "default account"],
+        SettingsCategory::Experimental => &["settings", "experiments"],
+        SettingsCategory::About => &["settings", "version", "updates", "release notes"],
+    }
+}

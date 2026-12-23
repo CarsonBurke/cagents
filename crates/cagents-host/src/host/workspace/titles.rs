@@ -107,12 +107,21 @@ pub(in crate::host) fn install(host: &SharedHost) {
                     let Some(dormant) = dormant else {
                         return Ok(());
                     };
-                    let opening = openings
-                        .entry(dormant.key())
-                        .or_insert_with(|| {
-                            cagents_conversation_history::opening_name(&dormant.launch)
-                        })
-                        .clone();
+                    let opening = match &dormant.picked {
+                        Some(picked) => crate::agent::muse::instead_of_own_name(
+                            &dormant.launch,
+                            picked,
+                        )
+                        .map(|title| {
+                            stored_title(&title, dormant.launch.provider).unwrap_or_default()
+                        }),
+                        None => openings
+                            .entry(dormant.key())
+                            .or_insert_with(|| {
+                                cagents_conversation_history::opening_name(&dormant.launch)
+                            })
+                            .clone(),
+                    };
                     opening.map_or(Ok(()), |title| name_dormant(&host, &dormant, title))
                 });
                 if let Err(error) = outcome {
@@ -203,8 +212,12 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
     };
     let Some(naming) = naming else {
         // A dormant conversation names only a channel that shows no name:
-        // what it last said may be older than a title the channel has.
-        if !channel.title.is_empty() {
+        // what it last said may be older than a title the channel has. A
+        // name Muse picked at random is one the channel should not have.
+        let muse = expected.launch.provider == crate::agent::Provider::Muse;
+        let picked = (muse && channel.title_source == Provider && !channel.title.is_empty())
+            .then(|| channel.title.clone());
+        if !channel.title.is_empty() && picked.is_none() {
             return Ok(None);
         }
         // The pane's title is its conversation's only while the channel's
@@ -212,12 +225,21 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
         // left it. Replacing the primary conversation clears an inferred name
         // to an empty inferred one, and the pane keeps the previous
         // conversation's title until the new one is named. A managed agent's
-        // pane is titled after the agent, not its conversation.
+        // pane is titled after the agent, not its conversation, and what a
+        // Muse pane keeps may be the name Muse picked.
         if channel.title_source.is_given()
+            && !muse
             && !registry.is_agent_card(card).map_err(unavailable)?
             && let Some(title) = stored_title(&pane.title, expected.launch.provider)
         {
-            suggest_dormant(host, &mut registry, id, card, view.revision, title, None)?;
+            suggest_dormant(
+                host,
+                &mut registry,
+                (id, card, view.revision),
+                title,
+                None,
+                false,
+            )?;
             return Ok(None);
         }
         return Ok(expected
@@ -230,6 +252,7 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
                 card,
                 launch: expected.launch.clone(),
                 conversation,
+                picked,
             }));
     };
     let replacing_provider = channel.title_source == Provider && naming.provider_cleared;
@@ -273,6 +296,8 @@ pub(in crate::host) struct Dormant {
     card: CardId,
     launch: crate::chat::Launch,
     conversation: String,
+    /// The channel's name, where Muse may have picked it.
+    picked: Option<String>,
 }
 
 impl Dormant {
@@ -324,7 +349,10 @@ pub(super) fn name_dormant(
     if registry
         .channel(dormant.channel)
         .map_err(unavailable)?
-        .is_none_or(|channel| !channel.title.is_empty())
+        .is_none_or(|channel| match &dormant.picked {
+            Some(picked) => channel.title_source != Provider || channel.title != *picked,
+            None => !channel.title.is_empty(),
+        })
     {
         return Ok(());
     }
@@ -345,11 +373,10 @@ pub(super) fn name_dormant(
     suggest_dormant(
         host,
         &mut registry,
-        dormant.channel,
-        dormant.card,
-        view.revision,
+        (dormant.channel, dormant.card, view.revision),
         title,
         Some(&dormant.conversation),
+        dormant.picked.is_some(),
     )
 }
 
@@ -358,15 +385,16 @@ pub(super) fn name_dormant(
 /// the conversation's own naming replaces it once its chat is resident. The
 /// commit is refused if the view changed, the chat became resident, the pane
 /// now holds another conversation than `conversation`, or the daemon is
-/// shutting down.
+/// shutting down. Only with `replaces_provider`, for a name the provider's
+/// title should not have given, does it take the place of one, and may the
+/// title be empty.
 fn suggest_dormant(
     host: &SharedHost,
     registry: &mut super::Registry,
-    id: ChannelId,
-    card: CardId,
-    expected_revision: u64,
+    (id, card, expected_revision): (ChannelId, CardId, u64),
     title: String,
     conversation: Option<&str>,
+    replaces_provider: bool,
 ) -> Result<(), ProtocolError> {
     let edit = ModelEdit::SuggestConversationTitle {
         id,
@@ -392,7 +420,7 @@ fn suggest_dormant(
                     false,
                 )));
             }
-            Ok::<_, super::TitleAdmission>((state, false))
+            Ok::<_, super::TitleAdmission>((state, replaces_provider))
         })
         .map_err(|error| error.0)?;
     if applied.changed {

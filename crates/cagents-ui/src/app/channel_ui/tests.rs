@@ -1350,6 +1350,44 @@ fn channel_exists(app: &Cagents, id: ChannelId) -> bool {
     app.durable.channels.iter().any(|channel| channel.id == id)
 }
 
+/// Both confirmations say which agents a deletion stops, as of now.
+#[test]
+fn a_channel_deletion_names_the_agents_it_stops() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let (mut app, doomed, survivor, conversation) = channel_with_a_conversation();
+    drop(app.handle_channel_ui(Action::Delete(doomed)));
+    super::super::sidebar_selection_ui::tests::select(&mut app, &[doomed, survivor]);
+    drop(app.begin_sidebar_group_delete());
+    let card = app.card_state(conversation).unwrap();
+    // The confirmation names it as its pane is named.
+    let warning = format!(
+        "1 agent is still working and will be stopped: {}.",
+        app.card_display_title(card)
+    );
+    for (state, stopped) in [
+        (ActivityState::Working, true),
+        (ActivityState::Approval, true),
+        (ActivityState::Question, true),
+        (ActivityState::Background, true),
+        (ActivityState::LeftRunning, false),
+        (ActivityState::Idle, false),
+        (ActivityState::Unknown, false),
+    ] {
+        app.sidebar_state
+            .set_card_activity(conversation, Activity::new(Provider::Claude, state));
+        for (dialog, mut view) in [
+            ("one", app.channel_dialog_view().unwrap()),
+            ("several", app.sidebar_selection_dialog().unwrap()),
+        ] {
+            let texts = super::super::chat_ui::test_support::texts(
+                &mut view,
+                iced::Size::new(1200.0, 900.0),
+            );
+            assert_eq!(texts.contains(&warning), stopped, "{dialog}: {texts:?}");
+        }
+    }
+}
+
 /// Deleting a channel never silently takes an editor's unsaved or
 /// in-flight work with it: every route asks first or refuses, and the
 /// confirmation names the file and offers Save before anything closes.
