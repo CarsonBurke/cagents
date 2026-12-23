@@ -54,7 +54,7 @@ use std::{
 
 mod waits;
 use waits::{After, Begin, Followed};
-pub(in crate::host) use waits::{plan, settings_chosen};
+pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen};
 
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the
@@ -887,6 +887,13 @@ struct Choice {
     reservation: account_selection::ReservationGuard,
 }
 
+/// The permission mode a conversation is owed while it has no process.
+struct Owing {
+    /// What it was owed before.
+    before: Option<String>,
+    mode: Option<String>,
+}
+
 /// Where a conversation goes on now.
 enum Go {
     Elsewhere(Choice),
@@ -983,7 +990,12 @@ impl<'a> Attempt<'a> {
             let Some(snapshot) = handle.snapshot(None) else {
                 return Outcome::refused();
             };
-            self.wait.kept = Kept::of(&snapshot);
+            let shown = Kept::of(&snapshot);
+            if self.wait.mode_chosen && shown.permission_mode != self.wait.kept.permission_mode {
+                // Its provider is still to take the mode the person chose.
+                return Outcome::refused();
+            }
+            self.wait.kept = shown;
         }
         let mut kept = self.wait.kept.clone();
         // Decided before anything is opened, so that one that must wait on
@@ -1278,6 +1290,22 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// Whether the conversation in `handle` still has the settings this
+    /// attempt goes by. What the person chose meanwhile is never undone.
+    fn is_as_read(&self, handle: &runtime::Handle, kept: &Kept) -> Result<bool, String> {
+        Ok(self.is_current()?
+            && handle
+                .snapshot(None)
+                .is_some_and(|snapshot| Kept::of(&snapshot) == *kept))
+    }
+
+    /// Whether the person changed nothing about the wait since it was read.
+    fn is_current(&self) -> Result<bool, String> {
+        with_registry(self.host, |registry| {
+            registry.limit_wait_is_current(&self.wait)
+        })
+    }
+
     /// Asks the conversation to go on where it is.
     fn ask_here(&mut self, source: &chat::Session, kept: &Kept) -> Outcome {
         let chat = source.id;
@@ -1324,9 +1352,16 @@ impl<'a> Attempt<'a> {
             return Err(Outcome::refused().into());
         };
         let generation = snapshot.generation;
+        let current = self
+            .is_current()
+            .inspect_err(|error| {
+                tracing::warn!(%chat, %error, "cannot read whether a limited conversation still goes on");
+            })
+            .unwrap_or(false);
         if Turn::of(self.host, chat) != self.turn
             || !original.takes_courier()
             || Kept::of(&snapshot) != *kept
+            || !current
         {
             return Err(Outcome::after(After::Look).into());
         }
@@ -1341,14 +1376,14 @@ impl<'a> Attempt<'a> {
         // From before a process that starts in the launch's mode can be
         // reached, nothing begins a turn in that mode.
         let conversation = source.launch.session_id.as_deref().unwrap_or_default();
-        if let Err(error) =
-            owed_modes::owe(self.host, conversation, kept.permission_mode.as_deref())
-        {
-            // A daemon that takes over from this one wouldn't know of it.
-            tracing::warn!(%chat, %error, "a limited conversation stays where it is: its permission mode could not be saved");
-            self.not_owed(conversation);
-            return Err(Outcome::refused().into());
-        }
+        let owing = match self.owe(conversation, kept) {
+            Ok(owing) => owing,
+            Err(error) => {
+                // A daemon that takes over from this one wouldn't know of it.
+                tracing::warn!(%chat, %error, "a limited conversation stays where it is: its permission mode could not be saved");
+                return Err(Outcome::refused().into());
+            }
+        };
         let recovered = super::super::chat::recover_account(
             self.host,
             EXECUTION_CLIENT,
@@ -1374,7 +1409,7 @@ impl<'a> Attempt<'a> {
                 let ours = failure.code != ProtocolErrorCode::NotAdmitted;
                 if !ours || !original.is_completed() {
                     if !original.is_completed() {
-                        self.not_owed(conversation);
+                        self.owe_as_before(conversation, owing);
                     }
                     if withdrawn() {
                         return Err(Outcome::after(After::Over).into());
@@ -1451,23 +1486,48 @@ impl<'a> Attempt<'a> {
             })
             .ok_or("its provider did not confirm the settings the conversation had")?;
         }
-        if let Some(conversation) = &started.launch.session_id {
-            self.not_owed(conversation);
+        if kept.permission_mode.is_some()
+            && let Some(conversation) = &started.launch.session_id
+        {
+            self.note_owed(conversation, None);
         }
         Ok(())
     }
 
-    /// `conversation` has the permission mode it had. The courier's next pass
-    /// saves that where it can't be saved now.
-    fn not_owed(&self, conversation: &str) {
-        if let Err(error) = owed_modes::owe(self.host, conversation, None) {
-            tracing::warn!(chat = %self.chat, %error, "cannot save that a conversation has its permission mode back");
+    /// `conversation` is owed the mode in `kept` from here on. Returns what
+    /// that takes the place of. Where it can't be saved, that stands.
+    fn owe(&self, conversation: &str, kept: &Kept) -> Result<Owing, String> {
+        let before = self.host.services().owed_modes().get(conversation);
+        let mode = kept.permission_mode.clone().or_else(|| before.clone());
+        let owing = Owing { before, mode };
+        match owed_modes::owe(self.host, conversation, owing.mode.as_deref()) {
+            Ok(()) => Ok(owing),
+            Err(error) => {
+                self.owe_as_before(conversation, owing);
+                Err(error)
+            }
+        }
+    }
+
+    /// No process was opened for `conversation`, so what an earlier one was
+    /// owed still is, unless the person chose another mode since.
+    fn owe_as_before(&self, conversation: &str, owing: Owing) {
+        if self.host.services().owed_modes().get(conversation) == owing.mode {
+            self.note_owed(conversation, owing.before.as_deref());
+        }
+    }
+
+    /// The courier's next pass saves this where it can't be saved now.
+    fn note_owed(&self, conversation: &str, mode: Option<&str>) {
+        if let Err(error) = owed_modes::owe(self.host, conversation, mode) {
+            tracing::warn!(chat = %self.chat, %error, "cannot save which permission mode a conversation is owed");
         }
     }
 
     /// Sends `prompt` to the conversation once it has the settings it had,
     /// unless the person has ended it or written first. It is asked `here`,
-    /// under the account that had stopped it, or on another.
+    /// in the process this attempt found or opened with those settings, or in
+    /// one just started under another account.
     fn ask(
         &mut self,
         started: &chat::Session,
@@ -1477,13 +1537,20 @@ impl<'a> Attempt<'a> {
     ) -> Result<After, String> {
         let handle = self.handle(started)?;
         let turn = handle.turn_generation();
-        self.restore(started, &handle, kept)?;
+        if !here {
+            self.restore(started, &handle, kept)?;
+        } else if !self.is_as_read(&handle, kept)? {
+            return Ok(After::Look);
+        }
         // An update that began meanwhile waits for this move to end.
         mailbox::with_open_control(self.host, || {
             if self.ended() || self.wrote() || handle.turn_generation() != turn {
                 return Ok(After::Over);
             }
             if let Some(run) = self.wait.run {
+                if !self.is_current()? {
+                    return Ok(After::Look);
+                }
                 // The courier sends it, as it does any run in the queue.
                 self.continuations.asked(self.wait.lineage, here);
                 let sent = with_registry(self.host, |registry| {
@@ -1890,16 +1957,15 @@ pub(super) fn restored(
     Ok(())
 }
 
-/// The person chose the permission mode of `chat`, which takes the place of
-/// the one it had before it changed accounts. Its provider can refuse this one
-/// too, so it is owed until the process has it.
+/// The process of `chat` was sent the permission mode the person chose, which
+/// takes the place of the one it had before it changed accounts. Its provider
+/// can refuse this one too, so it is owed until the process has it.
 pub(in crate::host) fn mode_chosen(
     host: &SharedHost,
     chat: TerminalId,
     handle: &runtime::Handle,
     mode: String,
 ) {
-    settings_chosen(host, chat, |kept| kept.permission_mode = Some(mode.clone()));
     let modes = host.services().owed_modes();
     if !modes.any() {
         return;

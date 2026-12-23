@@ -27,6 +27,7 @@ use crate::{
         named::{LimitWaitChange, LimitWaitState, LimitWaits},
     },
     test_timing::eventually,
+    update::in_flight::ResumePoint,
 };
 use std::{
     path::{Path, PathBuf},
@@ -687,9 +688,13 @@ fn an_interrupt_leaves_a_limited_conversation_stopped() {
     chat.run_out();
     chat.scan();
     chat.command(chat.chat.id, Command::Interrupt);
+    let stopped = |chat: &Limited| chat.wait().map(|wait| wait.phase) == Some(WaitPhase::Ended);
+    assert!(stopped(&chat), "the next daemon knows it too");
     chat.hold(false);
     chat.settled();
     chat.assert_stays(1);
+    assert!(stopped(&chat));
+    assert_eq!(chat.plan(None), None, "it never said that it waits");
 }
 
 /// What the person writes next is the turn that would have been started.
@@ -863,6 +868,9 @@ fn a_conversation_that_may_have_been_asked_is_left_to_the_person() {
     chat.account_is_back();
     chat.assert_rests();
     assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
+    // Nor is one left without a word that never got to wait.
+    chat.change_wait(|wait| wait.waits_for = None);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
     chat.plan(Some(LimitWaitChange::Start));
     chat.assert_goes_on_where_it_is();
 }
@@ -1007,11 +1015,120 @@ fn a_conversation_whose_directory_is_gone_waits_no_more() {
     let chat = Limited::waiting_over_a_reboot(&[]);
     std::fs::rename(chat.root.join("project"), chat.root.join("deleted")).unwrap();
     chat.account_is_back();
+    chat.scan();
+    assert!(chat.wait().is_some(), "its drive may not be mounted yet");
+    chat.continuations()
+        .continuations()
+        .missing_for(Duration::from_secs(11 * 60));
     eventually("the wait ending", || {
         chat.scan();
         chat.wait().is_none()
     });
     assert_eq!(chat.running(), []);
+    assert_eq!(chat.prompts().len(), 1);
+}
+
+/// A drive can be mounted only after the daemon started.
+#[test]
+fn a_conversation_goes_on_once_its_directory_is_there_again() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_goes_on_once_its_directory_is_there_again").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let [project, away] = ["project", "away"].map(|name| chat.root.join(name));
+    std::fs::rename(&project, &away).unwrap();
+    chat.account_is_back();
+    chat.assert_rests();
+    assert_eq!(chat.running(), []);
+    std::fs::rename(&away, &project).unwrap();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// The daemon and the provider ended just after the conversation's pane was
+/// saved under the account it moved to, and before its wait was.
+#[test]
+fn a_move_cut_short_goes_on_from_what_its_pane_shows() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_move_cut_short_goes_on_from_what_its_pane_shows",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::new();
+    let refusal = refuse_modes(&chat.accounts.other);
+    chat.choose_mode(chat.chat.id, "plan");
+    chat.hold(true);
+    chat.run_out();
+    chat.keep_history(&[]);
+    let handle = chat.handle(chat.chat.id);
+    let snapshot = handle.snapshot(None).unwrap();
+    let point = ResumePoint::capture(Provider::Claude, &snapshot);
+    assert!(point.is_some());
+    let cut_short = LimitWait::new(
+        lineage_of(&chat.host, chat.chat.id).unwrap(),
+        chat.session(chat.chat.id),
+        Some(chat.accounts.default.id()),
+        handle.finished_at().unwrap(),
+        point,
+        Kept::of(&snapshot),
+        None,
+    );
+    chat.hold(false);
+    let successor = chat.assert_moved();
+    assert_eq!(chat.prompts().len(), 1);
+    chat.save_pane(chat.session(successor));
+    chat.courier = None;
+    with_registry(&chat.host, |registry| registry.follow_limit_stop(cut_short)).unwrap();
+    // Read since the limit stopped the conversation.
+    chat.accounts
+        .reported(&chat.accounts.other, UsageStatus::Ok, 0.05, 0.0, now() + 1);
+    std::fs::remove_file(refusal).unwrap();
+    chat.reboot();
+
+    eventually("the conversation being asked to go on", || {
+        chat.scan();
+        chat.prompts().len() == 2 && chat.wait().is_none()
+    });
+    let running = chat.running();
+    let [(opened, home)] = running.as_slice() else {
+        panic!("one process runs the conversation: {running:?}");
+    };
+    let other = chat.accounts.other.resolved_home().unwrap();
+    assert_eq!(home, other.to_str().unwrap());
+    let mode = chat.handle(*opened).permission_mode();
+    assert_eq!(mode.as_deref(), Some("plan"));
+}
+
+/// What an earlier daemon still owed a conversation is owed until a process
+/// has it, also where none could be opened.
+#[test]
+fn a_mode_owed_before_a_failed_opening_is_still_owed() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_owed_before_a_failed_opening_is_still_owed",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let session = chat.wait().unwrap().session;
+    let conversation = session.launch.session_id.unwrap();
+    owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+    let home = chat.accounts.default.resolved_home().unwrap();
+    std::fs::write(home.join("refuse-start"), "").unwrap();
+    let spawns = || {
+        let spawns = std::fs::read_to_string(chat.root.join("spawns")).unwrap();
+        spawns.lines().count()
+    };
+    let before = spawns();
+    chat.account_is_back();
+    eventually("the opening failing", || {
+        chat.scan();
+        spawns() > before && !chat.continuations().continuations().moving()
+    });
+    let owed = with_registry(&chat.host, |registry| registry.owed_modes()).unwrap();
+    assert_eq!(owed.get(&conversation).map(String::as_str), Some("plan"));
     assert_eq!(chat.prompts().len(), 1);
 }
 
@@ -1909,23 +2026,83 @@ fn settings_changed_while_an_account_is_chosen_come_along() {
     let exclusive = gate.exclusive();
     let courier = chat.release_while_nothing_is_admitted();
     eventually("the move beginning", || courier.continuations().moving());
-    let handle = chat.handle(chat.chat.id);
-    handle
-        .try_command(Command::SetPermissionMode {
-            mode: "plan".into(),
-        })
-        .map_err(String::from)
-        .unwrap();
+    // The window's own command would wait for admission.
+    chat.choose_mode_unadmitted("plan");
     let mode = |handle: &runtime::Handle| handle.snapshot(None).unwrap().permission_mode;
-    eventually("the mode changing", || {
-        mode(&handle).as_deref() == Some("plan")
-    });
     drop(exclusive);
     let successor = chat.assert_moved();
     eventually("the conversation being asked to go on", || {
         chat.prompts().len() == 2
     });
     assert_eq!(mode(&chat.handle(successor)).as_deref(), Some("plan"));
+}
+
+/// Nor is a mode chosen meanwhile undone where the conversation stays on its
+/// account.
+#[test]
+fn a_mode_chosen_while_no_account_has_room_holds() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_chosen_while_no_account_has_room_holds",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.run_out();
+    chat.settled();
+    chat.started_while_accounts_are_read(|| chat.choose_mode(chat.chat.id, "plan"));
+    chat.assert_goes_on_where_it_is();
+    let mode = chat.handle(chat.chat.id).permission_mode();
+    assert_eq!(mode.as_deref(), Some("plan"));
+}
+
+#[test]
+fn a_mode_chosen_while_an_agents_run_starts_holds() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_while_an_agents_run_starts_holds").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    let chat = &agent.chat;
+    // The window's own command would take the agent over.
+    chat.started_while_accounts_are_read(|| chat.choose_mode_unadmitted("plan"));
+    let ended = run_ended(&chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(chat.prompts().len(), 3);
+    let mode = chat.handle(chat.chat.id).permission_mode();
+    assert_eq!(mode.as_deref(), Some("plan"));
+}
+
+/// A mode its provider refused leaves the one the conversation had.
+#[test]
+fn a_refused_mode_leaves_the_one_that_was_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_refused_mode_leaves_the_one_that_was_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting();
+    let kept = || {
+        let wait = chat.wait().unwrap();
+        (wait.kept.permission_mode, wait.mode_chosen)
+    };
+    let before = kept();
+    let choosing = choosing_mode(&chat.host, chat.chat.id, "plan");
+    assert_eq!(kept(), (Some("plan".into()), true));
+    choosing.refused(&chat.host);
+    assert_eq!(kept(), before);
+
+    let refused = choosing_mode(&chat.host, chat.chat.id, "acceptEdits");
+    choosing_mode(&chat.host, chat.chat.id, "plan");
+    refused.refused(&chat.host);
+    assert_eq!(kept(), (Some("plan".into()), true), "a later choice holds");
 }
 
 /// An account that can't run the conversation leaves it where it was.
@@ -2066,6 +2243,33 @@ impl Limited {
         eventually("the mode changing", || {
             handle.permission_mode().as_deref() == Some(mode)
         });
+    }
+
+    /// The person chooses `mode`, past what admits a window's command.
+    fn choose_mode_unadmitted(&self, mode: &str) {
+        let handle = self.handle(self.chat.id);
+        choosing_mode(&self.host, self.chat.id, mode);
+        handle
+            .try_command(Command::SetPermissionMode { mode: mode.into() })
+            .map_err(String::from)
+            .unwrap();
+        eventually("the mode changing", || {
+            handle.permission_mode().as_deref() == Some(mode)
+        });
+    }
+
+    /// The person has the conversation start now, and does `meanwhile` while
+    /// the daemon looks for an account.
+    fn started_while_accounts_are_read(&self, meanwhile: impl FnOnce()) {
+        let reservations = Arc::clone(self.host.account_reservations());
+        let routing = account_selection::Routing::lock(&reservations);
+        let unused = Arc::strong_count(&reservations);
+        self.plan(Some(LimitWaitChange::Start));
+        eventually("an account being chosen", || {
+            Arc::strong_count(&reservations) > unused
+        });
+        meanwhile();
+        drop(routing);
     }
 
     fn scan_unless_moving(&self) {

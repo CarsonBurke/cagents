@@ -740,6 +740,16 @@ impl AccountSelection {
         self.of(provider).find(|account| account.id() == *id)
     }
 
+    /// The account whose home `launch` opens its provider in, also while no
+    /// process runs it.
+    pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
+        let recipe = &launch.recipe;
+        self.of(launch.provider).find(|account| {
+            let mut bound = recipe.clone();
+            account.bind_home(&mut bound).is_ok() && bound == *recipe
+        })
+    }
+
     /// The name the reader gave the account `id`, if any.
     pub(in crate::host) fn label_of(&self, provider: Provider, id: &AccountId) -> Option<&str> {
         self.registry.label(&self.account(provider, id)?)
