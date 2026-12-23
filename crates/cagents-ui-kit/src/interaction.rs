@@ -41,7 +41,8 @@ pub use list_navigation::{
     track_scroll_y_changes_with_user_scroll,
 };
 mod reveal_focus;
-pub use reveal_focus::{focus_group, reveal_focus};
+pub(crate) use reveal_focus::revealing_focused;
+pub use reveal_focus::{focus_group, reveal_focus, reveal_focused};
 mod row_focus;
 pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{RowKind, RowMark};
@@ -317,7 +318,6 @@ struct MoveListFocus {
     target: usize,
     index: usize,
     active: Option<usize>,
-    bounds: Rectangle,
     /// When the key moved focus to another row, if it did. The list takes
     /// the key, so the tooltips in it are told: they never see it, and the
     /// row it reached would not count the focus as a key's.
@@ -350,29 +350,6 @@ impl Operation for MoveListFocus {
             } else {
                 state.unfocus();
             }
-        }
-    }
-    fn scrollable(
-        &mut self,
-        _id: Option<&Id>,
-        bounds: Rectangle,
-        content: Rectangle,
-        _translation: Vector,
-        state: &mut dyn operation::Scrollable,
-    ) {
-        let delta = if self.bounds.y < bounds.y {
-            self.bounds.y - bounds.y
-        } else if self.bounds.y + self.bounds.height > bounds.y + bounds.height {
-            self.bounds.y + self.bounds.height - bounds.y - bounds.height
-        } else {
-            0.0
-        };
-        if delta != 0.0 {
-            state.scroll_by(
-                operation::scrollable::AbsoluteOffset { x: 0.0, y: delta },
-                bounds,
-                content,
-            );
         }
     }
 }
@@ -3408,7 +3385,6 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     target,
                     index: 0,
                     active: None,
-                    bounds: focus.rows[target],
                     keyed: (target != current).then(Instant::now),
                 };
                 self.content.as_widget_mut().operate(
@@ -3417,6 +3393,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     renderer,
                     &mut movement,
                 );
+                if reveal_focus::reveal_focused_in(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                ) {
+                    shell.invalidate_layout();
+                }
                 shell.capture_event();
                 shell.request_redraw();
                 return;
@@ -3714,6 +3698,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     renderer,
                     &mut FocusStop { target, index: 0 },
                 );
+                if reveal_focus::reveal_focused_in(
+                    &mut self.content,
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                ) {
+                    shell.invalidate_layout();
+                }
                 shell.request_redraw();
                 shell.capture_event();
             }

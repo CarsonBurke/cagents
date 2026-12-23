@@ -4254,6 +4254,7 @@ fn reveal_navigation_row<T: Send + 'static>(id: Id, focus: bool) -> cosmic::iced
         ) {
             match state.downcast_ref::<row_interaction::RevealInset>() {
                 Some(row_interaction::RevealInset::Enter(height)) => self.insets.push(*height),
+                Some(row_interaction::RevealInset::Pinned) => self.insets.push(0.0),
                 Some(row_interaction::RevealInset::Exit) => {
                     self.insets.pop();
                 }

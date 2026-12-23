@@ -522,7 +522,8 @@ pub enum FocusStep {
 /// application's surfaces: for a popover drawn as a surface of its own,
 /// whose controls the window's own traversal would run on from.
 ///
-/// With no stop inside `scope`, the focus stays where it is; from outside
+/// The stop comes into view, as [`crate::interaction::reveal_focused`] has
+/// it. With no stop inside `scope`, the focus stays where it is; from outside
 /// it, `Next` goes to its first stop and `Previous` to its last.
 pub fn focus_within<T: Send + 'static>(scope: widget::Id, step: FocusStep) -> iced::Task<T> {
     use iced::advanced::widget::{Operation, operation};
@@ -640,6 +641,10 @@ pub fn focus_within<T: Send + 'static>(scope: widget::Id, step: FocusStep) -> ic
             } else {
                 state.unfocus();
             }
+        }
+        // The stop may be in a list that is scrolled away from it.
+        fn finish(&self) -> operation::Outcome<T> {
+            operation::Outcome::Chain(Box::new(crate::interaction::revealing_focused::<T>()))
         }
     }
 

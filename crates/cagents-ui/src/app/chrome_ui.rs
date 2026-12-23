@@ -833,7 +833,8 @@ impl Cagents {
         };
         self.chrome_ui.focus_index = self.chrome_ui.focus_index.min(last);
         let id = ring[self.chrome_ui.focus_index].clone();
-        iced::widget::operation::focus(widget::Id::new(id)).map(cosmic::Action::App)
+        iced::widget::operation::focus(widget::Id::new(id))
+            .chain(crate::interaction::reveal_focused())
     }
 
     /// Gives an open popup sole ownership of Tab, and hands it back to the

@@ -187,6 +187,7 @@ impl Operation for Walk {
         } else if let Some(inset) = state.downcast_ref::<RevealInset>() {
             match inset {
                 RevealInset::Enter(height) => self.insets.push(*height),
+                RevealInset::Pinned => self.insets.push(0.0),
                 RevealInset::Exit => {
                     self.insets.pop();
                 }

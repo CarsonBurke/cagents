@@ -18,11 +18,33 @@ use cosmic::iced::{
 use cosmic::widget;
 use cosmic::{Element, Renderer, Theme};
 
-/// Widget-operation context around the members of a group whose header pins
-/// over them, with the header's height. The header does not inherit its own.
+/// Widget-operation context around the parts of a group whose header pins
+/// over its members, for bringing one of them into view.
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum RevealInset {
+    /// Around the members, with the header's height.
     Enter(f32),
+    /// Around a header while it is pinned: it is in view wherever its list is
+    /// scrolled.
+    Pinned,
     Exit,
+}
+
+impl RevealInset {
+    /// What to say around a part of `group` at `part`: its `header`, which is
+    /// `height` tall, or its members.
+    pub(crate) fn around(
+        header: bool,
+        height: f32,
+        part: Rectangle,
+        group: Rectangle,
+    ) -> Option<Self> {
+        if header {
+            (part.y > group.y).then_some(Self::Pinned)
+        } else {
+            Some(Self::Enter(height))
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -259,9 +281,11 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
                 .zip(child_layouts(&self.kind, state, layout))
                 .enumerate()
             {
-                let inset = header.filter(|_| index == 1);
-                if let Some(height) = inset {
-                    operation.custom(None, layout.bounds(), &mut RevealInset::Enter(height));
+                let mut inset = header.and_then(|height| {
+                    RevealInset::around(index == 0, height, child_layout.bounds(), layout.bounds())
+                });
+                if let Some(inset) = &mut inset {
+                    operation.custom(None, layout.bounds(), inset);
                 }
                 child
                     .as_widget_mut()

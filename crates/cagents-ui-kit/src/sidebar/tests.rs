@@ -9089,6 +9089,7 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
                 Some(row_interaction::RevealInset::Enter(height)) => {
                     self.member_insets.push(*height)
                 }
+                Some(row_interaction::RevealInset::Pinned) => self.member_insets.push(0.0),
                 Some(row_interaction::RevealInset::Exit) => {
                     self.member_insets.pop();
                 }

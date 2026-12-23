@@ -7,6 +7,8 @@ use cosmic::iced::time::{Duration, Instant};
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, keyboard, mouse, touch, window};
 use cosmic::{Element, Renderer, Theme};
 
+use crate::sticky_tree::RevealInset;
+
 /// How many frames after a key the reveal waits for focus to move: the app
 /// may answer the key by focusing a control a frame or two later.
 const SETTLE_FRAMES: u8 = 3;
@@ -23,11 +25,10 @@ const SETTLE_TIME: Duration = Duration::from_millis(250);
 /// the person is looking at what they clicked, and a person who scrolls the
 /// focused control away keeps the view they chose.
 ///
-/// `content` must be the scrollable itself, or wrap it without other
-/// scrollables in between, as for [`super::overflow_fade_y`]. Focus inside a
-/// scrollable nested in it, such as a list in a dialog, brings that list
-/// into view; a `reveal_focus` around the list as well then shows the
-/// control within it.
+/// Tab brings what it reaches into view wherever it is, through
+/// [`reveal_focused`], so only a scrollable whose focus other keys or the app
+/// move needs this. The scrollables nested in `content`, such as a list in a
+/// dialog, scroll with it.
 pub fn reveal_focus<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -91,92 +92,191 @@ impl State {
 }
 
 /// A region the walk is inside.
-#[derive(Clone, Copy, Debug)]
 enum Frame {
-    /// A scrollable's viewport.
-    Scrollable(Rectangle),
+    Scrollable(View),
     /// A [`focus_group`].
     Group(Rectangle),
 }
 
-/// The outermost scrollable inside, and what to show of the focused control.
+/// A scrollable the walk is inside.
+struct View {
+    /// Its place among the scrollables of the walk.
+    index: usize,
+    bounds: Rectangle,
+    content: Size,
+    offset: Vector,
+    /// Whether the walk has passed a control Tab stops at in it.
+    passed: bool,
+    /// The pinned headers around the scrollable itself, set aside while the
+    /// walk is inside it.
+    around: Vec<RevealInset>,
+}
+
+/// A scrollable to scroll, by its place in the walk, and the offset from its
+/// start to scroll it to.
+struct Move {
+    index: usize,
+    offset: Vector,
+}
+
+/// Finds what has the keyboard focus, and what every scrollable around it has
+/// to scroll to for it to be in view. As a whole operation, scrolls them so.
 #[derive(Default)]
 struct FindFocus {
-    /// The scrollable's viewport, its content height and its offset.
-    scrollable: Option<(Rectangle, f32, f32)>,
+    /// How many scrollables the walk has passed.
+    scrollables: usize,
     /// How many controls that can take focus the walk has passed.
     passed: usize,
-    /// The focused control's place among those, and the region of the outer
-    /// scrollable's content
-    /// to show for it, if any.
-    focused: Option<(usize, Option<Rectangle>)>,
+    /// The focused control's place among those.
+    focused: Option<usize>,
+    moves: Vec<Move>,
     /// The regions enclosing the widgets being visited, outermost first.
     frames: Vec<Frame>,
     /// A region was just visited; the next traversal enters it.
     entering: Option<Frame>,
+    /// The headers that pin over what is being visited, within the innermost
+    /// scrollable.
+    insets: Vec<RevealInset>,
 }
 
 impl FindFocus {
-    /// What to show for a control at `control`, in the outer content: the
-    /// nested scrollable it is in, else its innermost group, else itself. A
-    /// group taller than the view gives way to what it holds, so the control
-    /// still shows; a taller nested list shows its start.
-    fn target(&self, control: Rectangle) -> Option<Rectangle> {
-        let mut frames = self.frames.iter();
-        // The first scrollable is the outer one; regions are measured in its
-        // content from there.
-        let Some(Frame::Scrollable(view)) =
-            frames.find(|frame| matches!(frame, Frame::Scrollable(_)))
-        else {
-            return None;
-        };
-        let fits = |region: &Rectangle| region.height <= view.height;
-        let mut shown = None;
-        for frame in frames {
-            match *frame {
-                Frame::Group(bounds) => shown = Some(bounds).filter(fits).or(shown),
-                // A nested scrollable's content is laid out unscrolled
-                // within it, so only its own viewport places anything here:
-                // this view brings the list into view, and a `reveal_focus`
-                // of the list's own shows the control within it.
-                Frame::Scrollable(bounds) => {
-                    return Some(
-                        shown
-                            .filter(|group| group.contains_rect(bounds))
-                            .unwrap_or(bounds),
-                    );
+    /// What shows a control at `control`: each scrollable around it, from the
+    /// innermost out, scrolled to it by way of what is in view of the ones
+    /// inside. The innermost [`focus_group`] that fits a view shows with the
+    /// control, and so does a nested scrollable that fits.
+    fn reveal(&mut self, control: Rectangle) {
+        // Each scrollable lays its content out from its own corner, unscrolled,
+        // so what it shows of the control places it in the next one out.
+        let mut region = control;
+        let mut nested = None::<Rectangle>;
+        let mut groups = Vec::new();
+        let mut insets = &self.insets;
+        for frame in self.frames.iter().rev() {
+            let view = match frame {
+                Frame::Group(bounds) => {
+                    groups.push(*bounds);
+                    continue;
+                }
+                Frame::Scrollable(view) => view,
+            };
+            let shown = std::mem::take(&mut groups)
+                .into_iter()
+                .chain(nested)
+                .find(|bounds: &Rectangle| bounds.height <= view.bounds.height)
+                .unwrap_or(region);
+            let across = nested
+                .filter(|bounds| bounds.width <= view.bounds.width)
+                .unwrap_or(region);
+            let pinned = insets
+                .iter()
+                .any(|inset| matches!(inset, RevealInset::Pinned));
+            let inset = insets
+                .iter()
+                .map(|inset| match inset {
+                    RevealInset::Enter(height) => *height,
+                    RevealInset::Pinned | RevealInset::Exit => 0.0,
+                })
+                .sum();
+            let mut offset = view.offset;
+            if !pinned {
+                offset.y = reveal_offset(
+                    shown.y - view.bounds.y,
+                    shown.height,
+                    inset,
+                    view.bounds.height,
+                    view.content.height,
+                    view.offset.y,
+                );
+                // What leads up to the first control, such as a dialog's
+                // title, comes back with it.
+                let end = shown.y + shown.height - view.bounds.y;
+                if offset.y < view.offset.y
+                    && !view.passed
+                    && end + super::OVERFLOW_FADE <= view.bounds.height
+                {
+                    offset.y = 0.0;
                 }
             }
+            offset.x = reveal_offset(
+                across.x - view.bounds.x,
+                across.width,
+                0.0,
+                view.bounds.width,
+                view.content.width,
+                view.offset.x,
+            );
+            let by = offset - view.offset;
+            if by.x.abs() > 0.5 || by.y.abs() > 0.5 {
+                self.moves.push(Move {
+                    index: view.index,
+                    offset,
+                });
+            }
+            region = visible(region - offset, view.bounds);
+            nested = Some(view.bounds);
+            insets = &view.around;
         }
-        Some(shown.unwrap_or(control))
     }
 }
 
-trait ContainsRect {
-    fn contains_rect(&self, other: Rectangle) -> bool;
-}
-
-impl ContainsRect for Rectangle {
-    fn contains_rect(&self, other: Rectangle) -> bool {
-        other.x >= self.x
-            && other.y >= self.y
-            && other.x + other.width <= self.x + self.width
-            && other.y + other.height <= self.y + self.height
+/// The part of `region` inside `view`, or the edge of `view` it is nearest.
+fn visible(region: Rectangle, view: Rectangle) -> Rectangle {
+    let span = |start: f32, length: f32, from: f32, room: f32| {
+        let end = (start + length).clamp(from, from + room);
+        let start = start.clamp(from, from + room);
+        (start, end - start)
+    };
+    let (x, width) = span(region.x, region.width, view.x, view.width);
+    let (y, height) = span(region.y, region.height, view.y, view.height);
+    Rectangle {
+        x,
+        y,
+        width,
+        height,
     }
 }
 
-impl Operation for FindFocus {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        if self.focused.is_some() {
-            return;
-        }
+/// The scroll offset that brings `start..start + length` of `content` into
+/// view, clear of the edges' fades and of `inset` at the view's start, which
+/// something pinned there covers. What is longer than the view shows its
+/// start, unless it already fills the view.
+fn reveal_offset(
+    start: f32,
+    length: f32,
+    inset: f32,
+    view: f32,
+    content: f32,
+    current: f32,
+) -> f32 {
+    if content <= view {
+        return current;
+    }
+    let inset = inset.min((view - length).max(0.0));
+    if length >= view - inset && start <= current + inset && start + length >= current + view {
+        return current;
+    }
+    super::selection_offset(
+        start - inset,
+        length.min(view) + inset,
+        view,
+        content,
+        current,
+    )
+}
+
+impl<T: 'static> Operation<T> for FindFocus {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
         let entering = self.entering.take();
-        if let Some(frame) = entering {
+        let entered = entering.is_some();
+        if let Some(mut frame) = entering {
+            if let Frame::Scrollable(view) = &mut frame {
+                view.around = std::mem::take(&mut self.insets);
+            }
             self.frames.push(frame);
         }
         operate(self);
-        if entering.is_some() {
-            self.frames.pop();
+        if entered && let Some(Frame::Scrollable(view)) = self.frames.pop() {
+            self.insets = view.around;
         }
     }
 
@@ -188,15 +288,27 @@ impl Operation for FindFocus {
         translation: Vector,
         _state: &mut dyn operation::Scrollable,
     ) {
-        if self.scrollable.is_none() {
-            self.scrollable = Some((bounds, content.height, translation.y));
-        }
-        self.entering = Some(Frame::Scrollable(bounds));
+        self.entering = Some(Frame::Scrollable(View {
+            index: self.scrollables,
+            bounds,
+            content: content.size(),
+            offset: translation,
+            passed: false,
+            around: Vec::new(),
+        }));
+        self.scrollables += 1;
     }
 
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
         if let Some(Role::Group) = state.downcast_ref::<Role>() {
             self.entering = Some(Frame::Group(bounds));
+        } else if let Some(inset) = state.downcast_ref::<RevealInset>() {
+            match inset {
+                RevealInset::Exit => {
+                    self.insets.pop();
+                }
+                inset => self.insets.push(*inset),
+            }
         }
     }
 
@@ -206,42 +318,159 @@ impl Operation for FindFocus {
         bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        if self.scrollable.is_none() {
-            return;
-        }
         if state.is_focused() {
-            self.focused = Some((self.passed, self.target(bounds)));
+            self.focused.get_or_insert(self.passed);
+            self.reveal(bounds);
         }
         self.passed += 1;
+        if state.is_focus_stop() {
+            for frame in &mut self.frames {
+                if let Frame::Scrollable(view) = frame {
+                    view.passed = true;
+                }
+            }
+        }
+    }
+
+    fn finish(&self) -> operation::Outcome<T> {
+        ScrollTo::new(&self.moves).map_or(operation::Outcome::None, |scroll| {
+            operation::Outcome::Chain(Box::new(scroll))
+        })
     }
 }
 
-/// Scrolls the outermost scrollable inside to `offset`.
-struct ScrollTo(f32, bool);
+/// Makes each of its moves.
+struct ScrollTo {
+    moves: Vec<(usize, Vector)>,
+    /// How many scrollables the walk has passed.
+    scrollables: usize,
+    /// A scrollable was half-way, where its offset reads the same from either
+    /// end, so it may have been scrolled the wrong way. A second walk sees.
+    unsure: bool,
+}
 
-impl Operation for ScrollTo {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        if !self.1 {
-            operate(self);
-        }
+impl ScrollTo {
+    fn new(moves: &[Move]) -> Option<Self> {
+        (!moves.is_empty()).then(|| Self {
+            moves: moves.iter().map(|step| (step.index, step.offset)).collect(),
+            scrollables: 0,
+            unsure: false,
+        })
+    }
+
+    /// The walk to follow this one, if it has to be.
+    fn again(&self) -> Option<Self> {
+        self.unsure.then(|| Self {
+            moves: self.moves.clone(),
+            scrollables: 0,
+            unsure: false,
+        })
+    }
+}
+
+impl<T: 'static> Operation<T> for ScrollTo {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
     }
 
     fn scrollable(
         &mut self,
         _id: Option<&Id>,
-        _bounds: Rectangle,
-        _content: Rectangle,
-        _translation: Vector,
+        bounds: Rectangle,
+        content: Rectangle,
+        translation: Vector,
         state: &mut dyn operation::Scrollable,
     ) {
-        if !self.1 {
-            self.1 = true;
-            state.scroll_to(operation::scrollable::AbsoluteOffset {
-                x: None,
-                y: Some(self.0),
-            });
+        let index = self.scrollables;
+        self.scrollables += 1;
+        let Some((_, target)) = self.moves.iter().find(|(at, _)| *at == index) else {
+            return;
+        };
+        let by = *target - translation;
+        let Some(anchored) = state.absolute_offset(bounds, content) else {
+            return;
+        };
+        // An offset counts from the end the scrollable is anchored to.
+        let mut axis = |by: f32, anchored: f32, start: f32, travel: f32| {
+            if by.abs() <= 0.5 {
+                return 0.0;
+            }
+            let from_start = (anchored - start).abs() <= 1.0;
+            self.unsure |= from_start && (travel - anchored - start).abs() <= 1.0;
+            if from_start { by } else { -by }
+        };
+        let by = operation::scrollable::AbsoluteOffset {
+            x: axis(
+                by.x,
+                anchored.x,
+                translation.x,
+                content.width - bounds.width,
+            ),
+            y: axis(
+                by.y,
+                anchored.y,
+                translation.y,
+                content.height - bounds.height,
+            ),
+        };
+        if by.x != 0.0 || by.y != 0.0 {
+            state.scroll_by(by, bounds, content);
         }
     }
+
+    fn finish(&self) -> operation::Outcome<T> {
+        self.again().map_or(operation::Outcome::None, |scroll| {
+            operation::Outcome::Chain(Box::new(scroll))
+        })
+    }
+}
+
+/// Scrolls whatever has to scroll, in any of the application's surfaces, for
+/// the control with the keyboard focus to be in view: after the application
+/// has moved the focus for a key. Every scrollable around the control takes
+/// part, so one list in another needs nothing of its own.
+pub fn reveal_focused<T: Send + 'static>() -> cosmic::iced::Task<T> {
+    cosmic::iced::advanced::widget::operate(revealing_focused::<T>())
+}
+
+/// [`reveal_focused`] as an operation, for one that moved the focus to end
+/// in.
+pub(crate) fn revealing_focused<T: 'static>() -> impl Operation<T> {
+    FindFocus::default()
+}
+
+/// Scrolls what is inside `content` as [`reveal_focused`] does, for a widget
+/// that has moved the focus itself. Whether anything scrolled, which leaves
+/// the layout to be done again.
+pub(super) fn reveal_focused_in<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+) -> bool {
+    let mut find = FindFocus::default();
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut find);
+    scroll_to(content, tree, layout, renderer, &find.moves)
+}
+
+fn scroll_to<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+    moves: &[Move],
+) -> bool {
+    let mut scroll = ScrollTo::new(moves);
+    let scrolls = scroll.is_some();
+    while let Some(mut walk) = scroll {
+        content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, &mut walk);
+        scroll = walk.again();
+    }
+    scrolls
 }
 
 impl<Message> Marked<'_, Message> {
@@ -264,26 +493,17 @@ impl<Message> Marked<'_, Message> {
     ) -> bool {
         let find = self.find(tree, layout, renderer);
         let state = tree.state.downcast_mut::<State>();
-        let focused = find.focused.as_ref().map(|(place, _)| *place);
-        if state.before == focused {
+        if state.before == find.focused {
             return false;
         }
-        state.before = focused;
-        let (Some((viewport, content, current)), Some((_, Some(region)))) =
-            (find.scrollable, find.focused)
-        else {
-            return true;
-        };
-        let top = region.y - viewport.y;
-        let height = region.height.min(viewport.height);
-        let offset = super::selection_offset(top, height, viewport.height, content, current);
-        if (offset - current).abs() > 0.5 {
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut ScrollTo(offset, false),
-            );
+        state.before = find.focused;
+        if scroll_to(
+            &mut self.content,
+            &mut tree.children[0],
+            layout,
+            renderer,
+            &find.moves,
+        ) {
             shell.invalidate_layout();
             shell.request_redraw();
         }
@@ -389,10 +609,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Marked<'_, Message> {
             tree.state.downcast_mut::<State>().settle();
         }
         if key && !tree.state.downcast_ref::<State>().settling(now) {
-            let before = self
-                .find(tree, layout, renderer)
-                .focused
-                .map(|(place, _)| place);
+            let before = self.find(tree, layout, renderer).focused;
             tree.state.downcast_mut::<State>().before = before;
         }
         self.content.as_widget_mut().update(
@@ -552,19 +769,10 @@ mod tests {
         }
 
         fn build(rows: &[(usize, Row)], unique: bool) -> Self {
-            let mut element = Self::view(rows, unique);
-            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let mut tree = Tree::new(&element);
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits());
             Self {
                 rows: rows.to_vec(),
                 unique,
-                element,
-                tree,
-                node,
-                renderer,
+                ..Self::of(Self::view(rows, unique))
             }
         }
 
@@ -694,9 +902,61 @@ mod tests {
 
         /// The outer scrollable's offset.
         fn scrolled(&mut self) -> f32 {
-            let mut find = FindFocus::default();
-            self.operate(&mut find);
-            find.scrollable.expect("a scrollable").2
+            self.offsets()[0].y
+        }
+
+        /// How far each scrollable is scrolled from its start.
+        fn offsets(&mut self) -> Vec<Vector> {
+            struct Offsets(Vec<Vector>);
+            impl Operation for Offsets {
+                fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                    operate(self);
+                }
+                fn scrollable(
+                    &mut self,
+                    _id: Option<&Id>,
+                    _bounds: Rectangle,
+                    _content: Rectangle,
+                    translation: Vector,
+                    _state: &mut dyn operation::Scrollable,
+                ) {
+                    self.0.push(translation);
+                }
+            }
+            let mut offsets = Offsets(Vec::new());
+            self.operate(&mut offsets);
+            offsets.0
+        }
+
+        /// Focuses `row` as Tab does: with an operation, which
+        /// [`reveal_focused`] follows.
+        fn step_to(&mut self, row: usize) -> Vec<Vector> {
+            self.focus(row);
+            let mut operation: Box<dyn Operation> = Box::new(revealing_focused::<()>());
+            loop {
+                self.operate(operation.as_mut());
+                match operation.finish() {
+                    operation::Outcome::Chain(next) => operation = next,
+                    _ => break self.offsets(),
+                }
+            }
+        }
+
+        /// `element` in a [`VIEW`] tall window.
+        fn of(mut element: Element<'static, ()>) -> Self {
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut tree = Tree::new(&element);
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits());
+            Self {
+                rows: Vec::new(),
+                unique: false,
+                element,
+                tree,
+                node,
+                renderer,
+            }
         }
     }
 
@@ -746,8 +1006,7 @@ mod tests {
     #[test]
     fn focus_inside_a_nested_list_below_the_fold_brings_the_list_into_view() {
         let mut harness = Harness::new(&[(12, Row::Nested)]);
-        // The list's viewport is at 360..390; its own content, laid out
-        // unscrolled, doesn't place the control in the page.
+        // The list's viewport is at 360..390.
         assert_eq!(harness.tab_to(105), 390.0 + 24.0 - VIEW);
     }
 
@@ -786,11 +1045,7 @@ mod tests {
         harness.frame();
         let mut find = FindFocus::default();
         harness.operate(&mut find);
-        assert_eq!(
-            find.focused.map(|(place, _)| place),
-            Some(4),
-            "the rebuilt row keeps focus"
-        );
+        assert_eq!(find.focused, Some(4), "the rebuilt row keeps focus");
         assert_eq!(harness.scrolled(), 0.0);
     }
 
@@ -824,5 +1079,140 @@ mod tests {
         harness.focus(10);
         harness.frame_at(Instant::now() + SETTLE_TIME);
         assert_eq!(harness.scrolled(), 0.0);
+    }
+
+    /// `count` buttons, 30 px tall, from `first` on.
+    fn buttons(first: usize, count: usize) -> Vec<Element<'static, ()>> {
+        (first..first + count)
+            .map(|row| {
+                widget::button::text(format!("Row {row}"))
+                    .id(id(row))
+                    .height(30)
+                    .on_press(())
+                    .into()
+            })
+            .collect()
+    }
+
+    fn space(width: f32, height: f32) -> Element<'static, ()> {
+        cosmic::iced::widget::Space::new()
+            .width(width)
+            .height(height)
+            .into()
+    }
+
+    /// Tab moves the focus with an operation, which no list hears of, so
+    /// what follows it scrolls the list, whatever that is.
+    #[test]
+    fn a_step_past_the_view_scrolls_a_list_with_no_wrapper() {
+        let list = widget::scrollable(widget::column::with_children(buttons(0, 20))).height(VIEW);
+        let mut harness = Harness::of(list.into());
+        assert_eq!(harness.step_to(4)[0].y, 150.0 + 24.0 - VIEW);
+        assert_eq!(harness.step_to(19)[0].y, 600.0 - VIEW, "flush at the end");
+        assert_eq!(harness.step_to(18)[0].y, 600.0 - VIEW, "it is in view");
+        assert_eq!(harness.step_to(0)[0].y, 0.0);
+    }
+
+    /// A list taller than the page around it: the page shows the row, not
+    /// the list's start.
+    #[test]
+    fn a_row_of_a_nested_list_taller_than_the_view_shows() {
+        let list = widget::scrollable(widget::column::with_children(buttons(0, 20))).height(200);
+        let page = widget::scrollable(widget::column::with_children(vec![
+            space(200.0, 100.0),
+            list.into(),
+            space(200.0, 300.0),
+        ]))
+        .height(VIEW);
+        let mut harness = Harness::of(page.into());
+        // The row is at 270..300 of the list, which scrolls it to the
+        // bottom of its view less the fade: 146..176 there, 246..276 of the
+        // page.
+        let [page, list] = harness.step_to(9)[..] else {
+            panic!("a list in a page");
+        };
+        assert_eq!(list.y, 300.0 + 24.0 - 200.0);
+        assert_eq!(page.y, 276.0 + 24.0 - VIEW);
+        // The next row along needs only the list to move.
+        let [next_page, next_list] = harness.step_to(10)[..] else {
+            panic!("a list in a page");
+        };
+        assert_eq!((next_page.y, next_list.y), (page.y, list.y + 30.0));
+    }
+
+    #[test]
+    fn a_tab_past_a_strip_s_edge_scrolls_it_across() {
+        let tab = |index| {
+            widget::button::text(format!("Tab {index}"))
+                .id(id(index))
+                .width(100)
+                .on_press(())
+                .into()
+        };
+        let strip = widget::scrollable(widget::row::with_children(
+            (0..10).map(tab).collect::<Vec<_>>(),
+        ))
+        .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
+            cosmic::iced::widget::scrollable::Scrollbar::hidden(),
+        ))
+        .width(300);
+        let mut harness = Harness::of(strip.into());
+        assert_eq!(harness.step_to(1)[0], Vector::ZERO);
+        assert_eq!(
+            harness.step_to(5)[0],
+            Vector::new(600.0 + 24.0 - 300.0, 0.0)
+        );
+        assert_eq!(harness.step_to(3)[0], Vector::new(300.0 - 24.0, 0.0));
+    }
+
+    /// A list that keeps to its end counts its offset from there, and at
+    /// half-way the offset doesn't say which end it is.
+    #[test]
+    fn a_list_anchored_to_its_end_scrolls_the_way_it_has_to() {
+        let list = widget::scrollable(widget::column::with_children(buttons(0, 20)))
+            .height(VIEW)
+            .anchor_bottom();
+        let mut harness = Harness::of(list.into());
+        assert_eq!(harness.offsets()[0].y, 450.0);
+        // Half-way, at 225: rows 201..231 clear of the top fade.
+        assert_eq!(harness.step_to(8)[0].y, 240.0 - 24.0);
+        harness.operate(&mut ScrollTo {
+            moves: vec![(0, Vector::new(0.0, 225.0))],
+            scrollables: 0,
+            unsure: false,
+        });
+        assert_eq!(harness.offsets()[0].y, 225.0);
+        assert_eq!(harness.step_to(14)[0].y, 450.0 + 24.0 - VIEW);
+        assert_eq!(harness.step_to(2)[0].y, 60.0 - 24.0);
+    }
+
+    #[test]
+    fn coming_back_to_the_first_control_shows_what_leads_up_to_it() {
+        let mut rows = vec![space(200.0, 60.0)];
+        rows.extend(buttons(0, 10));
+        let page = widget::scrollable(widget::column::with_children(rows)).height(VIEW);
+        let mut harness = Harness::of(page.into());
+        harness.step_to(9);
+        assert_eq!(harness.step_to(1)[0].y, 90.0 - 24.0);
+        assert_eq!(harness.step_to(0)[0].y, 0.0, "the title over it shows");
+    }
+
+    /// A text area taller than the view stays as the person has scrolled it.
+    #[test]
+    fn a_control_that_fills_the_view_does_not_scroll() {
+        let tall = widget::button::custom(space(100.0, 400.0))
+            .id(id(1))
+            .on_press(());
+        let mut rows = buttons(0, 1);
+        rows.push(tall.into());
+        rows.extend(buttons(2, 1));
+        let page = widget::scrollable(widget::column::with_children(rows)).height(VIEW);
+        let mut harness = Harness::of(page.into());
+        harness.operate(&mut ScrollTo {
+            moves: vec![(0, Vector::new(0.0, 100.0))],
+            scrollables: 0,
+            unsure: false,
+        });
+        assert_eq!(harness.step_to(1)[0].y, 100.0);
     }
 }
