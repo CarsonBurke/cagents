@@ -307,8 +307,9 @@ An inspector takes about 30% of its pane, and less of a wide one. In a pane
 too narrow to show both, it floats over the side instead. Drag its edge to
 change its width: panes of about that size keep what you chose. Drag it well
 past its narrowest to close it, and back out in the same movement to bring it
-back; double-click the edge for the default width. The sidebar's edge works the
-same way, and closes to its rail.
+back; double-click the edge for the default width. While the edge has focus, the
+left and right arrow keys move it. The sidebar's edge works the same way, and
+closes to its rail.
 
 - **Environment** always heads the inspector. Its header names the device the
   pane works on, or shows only its icon in a narrow inspector, and ends with
