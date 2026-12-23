@@ -60,7 +60,6 @@ pub enum Capability {
     PhoneAccess,
     WorkHolders,
     WorkShow,
-    CandidateItems,
     CandidateRun,
 }
 
@@ -113,7 +112,6 @@ impl Capability {
         Self::PhoneAccess,
         Self::WorkHolders,
         Self::WorkShow,
-        Self::CandidateItems,
         Self::CandidateRun,
     ];
 
@@ -166,7 +164,6 @@ impl Capability {
             Self::PhoneAccess => "mobile.phone_access.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
-            Self::CandidateItems => "candidate.items.v1",
             Self::CandidateRun => "candidate.run.v1",
         }
     }

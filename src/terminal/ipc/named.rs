@@ -1663,44 +1663,6 @@ mod tests {
         assert_eq!(current, recorded);
     }
 
-    /// Compares the frames of `request` and `reply` with those recorded for
-    /// their capability, or records them with CAGENTS_RECORD_WIRE_FORMAT=1.
-    fn match_recording<R>(request: R, reply: R::Reply)
-    where
-        R: Operation + PartialEq + std::fmt::Debug,
-        R::Reply: PartialEq + std::fmt::Debug,
-    {
-        let feature = R::CAPABILITY;
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities")
-            .join(format!("{}.json", feature.name()));
-        let proof = HostSessionProof {
-            host_session_id: "session".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        };
-        let framed = NamedEnvelope::new(318, 41, proof.clone(), feature, &request).unwrap();
-        assert_eq!(framed.decode_payload::<R>().unwrap(), request);
-        let response = NamedEnvelope::new(318, 41, proof, feature, &reply).unwrap();
-        assert_eq!(response.decode_payload::<R::Reply>().unwrap(), reply);
-        let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
-        for (name, envelope) in [("request", framed), ("response", response)] {
-            let mut bytes = Vec::new();
-            write_frame(&mut bytes, &envelope.wire()).unwrap();
-            frames.insert(name.into(), hex(&bytes).into());
-        }
-        let current = serde_json::Value::Object(frames);
-        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
-            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
-            std::fs::write(&path, &text).unwrap();
-            return;
-        }
-        let recorded: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(current, recorded);
-    }
-
     /// A session with everything there is to say of one that worked on a
     /// card. A field added later needs a default, so that either side may be
     /// the older one.
@@ -1748,11 +1710,12 @@ mod tests {
             ItemKey, Scope,
             holders::{Held, Holders},
         };
-        match_recording(
-            WorkHolders {
+        exchange_matches_its_recording(
+            318,
+            &WorkHolders {
                 scope: Scope::Project("/work/project/.git".into()),
             },
-            WorkHoldersReply(Holders {
+            &WorkHoldersReply(Holders {
                 cards: vec![Held {
                     project: "/work/project/.git".into(),
                     key: ItemKey::Branch("fix/login".into()),
@@ -1775,8 +1738,9 @@ mod tests {
             },
         };
         let holder = contributor();
-        match_recording(
-            WorkShow {
+        exchange_matches_its_recording(
+            318,
+            &WorkShow {
                 authority: Authority::session("token".into()),
                 asked: Asked {
                     scope: Scope::All,
@@ -1788,7 +1752,7 @@ mod tests {
                     },
                 },
             },
-            WorkShowReply(Shown {
+            &WorkShowReply(Shown {
                 project: Some(Place {
                     repository: "/work/project/.git".into(),
                     name: "project".into(),
