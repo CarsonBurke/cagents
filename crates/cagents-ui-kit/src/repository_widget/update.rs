@@ -1119,6 +1119,7 @@ impl RepositoryRuntime {
                     }
                 }
             }
+            RepositoryAction::DiffText { card, command } => self.diff_text_command(card, command),
             RepositoryAction::ContextMenuAt { at, .. } => {
                 self.language.context_menu_at = at;
                 Task::none()

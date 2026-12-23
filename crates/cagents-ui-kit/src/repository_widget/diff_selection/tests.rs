@@ -342,3 +342,36 @@ fn the_text_is_where_the_keyboard_goes() {
         Some(diff_focus_id(pane.card))
     );
 }
+
+/// The menu's commands act on whole lines, and a command that can do nothing
+/// for them is off.
+#[test]
+fn the_menus_commands_take_the_selected_lines() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let (from, to) = (pane.at(UNIFIED, 1, 4.0), pane.at(UNIFIED, 4, 3.0));
+    pane.drag(from, to);
+    let runtime = &pane.runtime;
+    assert_eq!(
+        runtime.text_without_removed().as_deref(),
+        Some("    let new = 2;\n   ")
+    );
+    assert!(runtime.diff_reference().unwrap().ends_with(":2-3"));
+    let patch = runtime.diff_patch().unwrap();
+    assert!(patch.ends_with(
+        "@@ -1,4 +1,4 @@\n fn main() {\n-    let old = 1;\n-    print(old);\n+    let new = 2;\n+    print(new);\n }\n"
+    ));
+
+    // A right-click elsewhere takes the line it is on.
+    let point = pane.at(UNIFIED, 0, 2.0);
+    pane.move_to(point);
+    pane.send(Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Right,
+    )));
+    assert_eq!(pane.copied(), None, "the keyboard isn't here");
+    assert_eq!(
+        pane.runtime.selected_text_or_line().as_deref(),
+        Some("fn main() {")
+    );
+    assert_eq!(pane.runtime.diff_patch(), None);
+    assert!(pane.runtime.diff_reference().unwrap().ends_with(":1"));
+}

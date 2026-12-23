@@ -3,6 +3,7 @@
 //! The selection names rows of the model, so scrolling, folding and unfolding
 //! leave it alone, and it is held with the texts it was made in: one made in
 //! another comparison never shows in this one.
+use super::diff_quote::Lines;
 use super::*;
 use crate::diff_view::{DiffLineText, InlineDiffRow, SplitDiffRow};
 use crate::text_selection::document::{At, Column, Document, Selection, Side};
@@ -199,6 +200,170 @@ impl RepositoryRuntime {
 
     /// Puts the caret on the change the reader stepped to, for the keys that
     /// follow, when the diff's text has the keyboard.
+    /// The whole lines the selection takes, and the side it is on. A line
+    /// whose first character isn't reached is left out.
+    fn selected_diff_lines(&self) -> Option<(Lines<'_>, Side)> {
+        let model = self.diff_model()?;
+        let selection = self.selection()?;
+        let (start, end) = selection.ends();
+        let past = usize::from(end.byte > 0 || end.row == start.row);
+        Some((
+            Lines::new(model, self.diff_mode, start.row..end.row + past),
+            selection.side,
+        ))
+    }
+
+    fn diff_patch(&self) -> Option<String> {
+        let (lines, _) = self.selected_diff_lines()?;
+        let path = self.diff_pathspec()?;
+        let old = self.comparison_old_path();
+        lines.patch(old.as_deref().unwrap_or(&path), &path)
+    }
+
+    fn diff_reference(&self) -> Option<String> {
+        let (lines, side) = self.selected_diff_lines()?;
+        let path = self.diff_pathspec()?;
+        let old = self.comparison_old_path();
+        lines.reference(old.as_deref().unwrap_or(&path), &path, side == OLD)
+    }
+
+    /// The selected text without its removed lines, when it has both kinds.
+    fn text_without_removed(&self) -> Option<String> {
+        let model = self.diff_model()?;
+        let selection = self
+            .selection()
+            .filter(|selection| selection.side == UNIFIED)?;
+        let (start, end) = selection.ends();
+        let rows = model.inline_rows.get(start.row..=end.row)?;
+        let has = |removed: bool| {
+            rows.iter()
+                .any(|row| (row.kind == DiffRowKind::Deletion) == removed)
+        };
+        if !has(true) || !has(false) {
+            return None;
+        }
+        let kept: Vec<&str> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind != DiffRowKind::Deletion)
+            .filter_map(|(index, row)| {
+                let text = source(model, &row.text);
+                let from = if index == 0 { start.byte } else { 0 };
+                let to = if index + 1 == rows.len() {
+                    end.byte
+                } else {
+                    text.len()
+                };
+                text.get(from.min(text.len())..to.min(text.len()))
+            })
+            .collect();
+        Some(kept.join("\n"))
+    }
+
+    /// The line of the file to open the editor at, where the pane has one.
+    fn editor_line(&self) -> Option<usize> {
+        if !self.can_apply_markdown_mode(false) || self.current_disk_comparison().is_some() {
+            return None;
+        }
+        let row = self.selection()?.ends().0.row;
+        let line = self.diff_model()?.new_line_at_row(self.diff_mode, row)?;
+        Some(self.editor_line_for_source(line) + 1)
+    }
+
+    pub(super) fn diff_text_command(
+        &mut self,
+        card: CardId,
+        command: DiffTextCommand,
+    ) -> Task<RepositoryAction> {
+        let text = match command {
+            // A right-click on a line without text still copies the line.
+            DiffTextCommand::Copy => self.selected_text_or_line(),
+            DiffTextCommand::CopyWithoutRemoved => self.text_without_removed(),
+            DiffTextCommand::CopyPatch => self.diff_patch(),
+            DiffTextCommand::CopyReference => self.diff_reference(),
+            DiffTextCommand::OpenInEditor => {
+                return self
+                    .editor_line()
+                    .and_then(|line| self.go_to_line(card, line, None))
+                    .unwrap_or_else(Task::none);
+            }
+            DiffTextCommand::SelectAll => {
+                let side = self.selection().map_or(
+                    if self.diff_mode == DiffMode::Split {
+                        NEW
+                    } else {
+                        UNIFIED
+                    },
+                    |selection| selection.side,
+                );
+                let all = crate::text_selection::document::everything(self, side);
+                self.select(all);
+                return crate::ui_controls::focus_control(diff_focus_id(card));
+            }
+        };
+        text.map_or_else(Task::none, iced::clipboard::write)
+    }
+
+    fn selected_text_or_line(&self) -> Option<String> {
+        Document::selected_text(self).or_else(|| {
+            let selection = self.selection()?;
+            self.line(selection.side, selection.head.row)
+                .map(str::to_owned)
+        })
+    }
+
+    /// The comparison's menu, for the lines selected as it opens.
+    pub(super) fn diff_text_menu(&self, card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>> {
+        use widget::menu::{Item, KeyBind, key_bind::Modifier};
+        let entry = |label, command, enabled| {
+            let command = DiffTextMenuCommand(card, command);
+            if enabled {
+                Item::Button(label, None, command)
+            } else {
+                Item::ButtonDisabled(label, None, command)
+            }
+        };
+        let lines = self.selected_diff_lines();
+        let mut items = vec![entry("Copy", DiffTextCommand::Copy, lines.is_some())];
+        if self.text_without_removed().is_some() {
+            items.push(entry(
+                "Copy without removed lines",
+                DiffTextCommand::CopyWithoutRemoved,
+                true,
+            ));
+        }
+        let changes = lines.is_some_and(|(lines, _)| lines.has_change());
+        items.extend([
+            // Unchanged lines make no patch.
+            entry("Copy as patch", DiffTextCommand::CopyPatch, changes),
+            entry(
+                "Copy line reference",
+                DiffTextCommand::CopyReference,
+                self.selection().is_some(),
+            ),
+            Item::Divider,
+            entry(
+                "Open in editor",
+                DiffTextCommand::OpenInEditor,
+                self.editor_line().is_some(),
+            ),
+            Item::Divider,
+            entry("Select all", DiffTextCommand::SelectAll, true),
+        ]);
+        let chord = |key: &str| KeyBind {
+            modifiers: vec![Modifier::Ctrl],
+            key: iced::keyboard::Key::Character(key.into()),
+        };
+        let keys = HashMap::from([
+            (chord("c"), DiffTextMenuCommand(card, DiffTextCommand::Copy)),
+            (
+                chord("a"),
+                DiffTextMenuCommand(card, DiffTextCommand::SelectAll),
+            ),
+        ]);
+        widget::menu::items(&keys, items)
+    }
+
     pub(super) fn bring_diff_caret(&self, row: usize) {
         if !self.has_keyboard() {
             return;
@@ -308,6 +473,20 @@ impl Document for RepositoryRuntime {
 
     fn set_keyboard(&self, held: bool) {
         self.diff_text.borrow_mut().keyboard = held;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiffTextMenuCommand(CardId, DiffTextCommand);
+
+impl widget::menu::Action for DiffTextMenuCommand {
+    type Message = RepositoryAction;
+
+    fn message(&self) -> RepositoryAction {
+        RepositoryAction::DiffText {
+            card: self.0,
+            command: self.1,
+        }
     }
 }
 

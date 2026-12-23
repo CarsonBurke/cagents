@@ -14,6 +14,7 @@ pub mod text_editor;
 
 mod device_host;
 mod diff_layout;
+mod diff_quote;
 mod diff_selection;
 mod diff_viewport;
 mod document;
@@ -829,6 +830,11 @@ pub enum RepositoryAction {
         card: CardId,
         action: EditorLspAction,
     },
+    /// A command of the comparison's own menu, on the text selected in it.
+    DiffText {
+        card: CardId,
+        command: DiffTextCommand,
+    },
     /// Records the buffer position where the editor context menu opened.
     ContextMenuAt {
         card: CardId,
@@ -1123,6 +1129,18 @@ pub enum RepositoryAction {
     },
 }
 
+/// What the comparison's menu does with the lines selected in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffTextCommand {
+    Copy,
+    /// The new version alone, of a selection that has both.
+    CopyWithoutRemoved,
+    CopyPatch,
+    CopyReference,
+    OpenInEditor,
+    SelectAll,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardOp {
     Cut,
@@ -1163,6 +1181,7 @@ impl RepositoryAction {
             | Self::EditorAction { card, .. }
             | Self::Language { card, .. }
             | Self::ContextMenuAt { card, .. }
+            | Self::DiffText { card, .. }
             | Self::Clipboard { card, .. }
             | Self::Save { card, .. }
             | Self::RetryDocumentWatch { card }

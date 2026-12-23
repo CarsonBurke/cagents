@@ -162,7 +162,7 @@ fn next_line<D: Document + ?Sized>(
 }
 
 /// Every line of `side`.
-fn everything<D: Document + ?Sized>(document: &D, side: Side) -> Option<Selection> {
+pub fn everything<D: Document + ?Sized>(document: &D, side: Side) -> Option<Selection> {
     let last = document.rows().checked_sub(1)?;
     let first = (0..=last).find(|row| document.line(side, *row).is_some())?;
     let last = (first..=last)
@@ -1093,6 +1093,36 @@ impl<'a, Message: 'a> Body<'a, Message> {
                         anchor,
                         head,
                     }));
+                }
+            }
+            // The menu this opens is for the selection, or for the line it was
+            // opened on when that isn't in it.
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                let Some(point) = cursor.position().filter(|point| visible.contains(*point)) else {
+                    return;
+                };
+                let Some(place) = self
+                    .locate(tree, layout, renderer, point, None)
+                    .filter(|place| place.level)
+                else {
+                    return;
+                };
+                let at = At {
+                    row: place.row,
+                    byte: place.byte,
+                };
+                let inside = self.document.selection().is_some_and(|selection| {
+                    let (start, end) = selection.ends();
+                    selection.side == place.side && start != end && start <= at && at <= end
+                });
+                if !inside {
+                    let (anchor, head) = self.around(&place, Unit::Line);
+                    self.document.select(Some(Selection {
+                        side: place.side,
+                        anchor,
+                        head,
+                    }));
+                    shell.request_redraw();
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {

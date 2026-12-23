@@ -2946,7 +2946,7 @@ pub(super) fn diff_model_view<'a>(
                     }),
                 )),
             });
-            crate::text_selection::document::document(
+            let body = crate::text_selection::document::document(
                 observed,
                 runtime,
                 diff_focus_id(card),
@@ -2957,7 +2957,8 @@ pub(super) fn diff_model_view<'a>(
                     gutter,
                     geometry.code_viewport,
                 ),
-            )
+            );
+            crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
         })
         .into()
     };
