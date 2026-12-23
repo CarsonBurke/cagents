@@ -1214,9 +1214,13 @@ mod tests {
     /// Answers branch lookups from merged pull request 1 on `merged-*`
     /// branches and an open pull request on each `open-*`, with what its
     /// checks come to, and a read by number with each check, unless it asks
-    /// about 90, naming each request.
+    /// about 90, naming each request. Every open one merges as `mergeable`
+    /// has it.
     #[derive(Default)]
-    struct Others(Mutex<Vec<String>>);
+    struct Others {
+        requests: Mutex<Vec<String>>,
+        mergeable: Mutex<Option<&'static str>>,
+    }
 
     impl ProcessExecutor for Others {
         fn execute(
@@ -1233,9 +1237,11 @@ mod tests {
                 serde_json::json!({
                     "number": number, "title": "t", "state": state, "isDraft": false,
                     "headRefName": branch, "headRefOid": "a", "baseRefName": "main",
+                    "createdAt": "2026-09-30T00:00:00Z",
                     "updatedAt": "2026-10-01T00:00:00Z",
                     "url": format!("https://github.com/me/repo/pull/{number}"),
                     "headRepository": {"name": "repo", "owner": {"login": "me"}},
+                    "mergeable": *self.mergeable.lock().unwrap(),
                 })
             };
             let checks = arguments
@@ -1269,7 +1275,7 @@ mod tests {
                 };
                 repository.insert(name.into(), answer);
             }
-            self.0.lock().unwrap().push(format!(
+            self.requests.lock().unwrap().push(format!(
                 "{} {}",
                 if checks { "checks" } else { "lookup" },
                 repository.len()
@@ -1332,7 +1338,10 @@ mod tests {
                 |_, _| Some(key("me")),
                 &cancellation,
             );
-            (std::mem::take(&mut *executor.0.lock().unwrap()), snapshot)
+            (
+                std::mem::take(&mut *executor.requests.lock().unwrap()),
+                snapshot,
+            )
         };
         // A batch per poll, where each branch was a lookup of its own and
         // four were asked a poll.
@@ -1405,7 +1414,10 @@ mod tests {
                     .check_summaries()
                     .len()
             });
-            (std::mem::take(&mut *executor.0.lock().unwrap()), counts)
+            (
+                std::mem::take(&mut *executor.requests.lock().unwrap()),
+                counts,
+            )
         };
         // Each still shows what its checks come to.
         assert_eq!(
@@ -1417,6 +1429,82 @@ mod tests {
         assert_eq!(poll(true), (vec!["checks 1".into()], [2, 2, 1]));
         assert_eq!(poll(true), (vec!["checks 1".into()], [2, 2, 1]));
         assert_eq!(poll(false), (vec![], [2, 2, 1]));
+    }
+
+    /// Reading someone else's pull request is what sets GitHub to work out
+    /// whether it conflicts, so the next poll asks once more rather than
+    /// leaving that unsaid for as long as the lookup stands.
+    #[test]
+    fn a_merge_of_someone_elses_is_asked_about_once_more() {
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let mut memory = Memory::default();
+        let poll = |memory: &mut Memory, head: &str| {
+            let mut snapshot = Snapshot {
+                repository: key("me"),
+                remotes: vec![key("me")],
+                pull_requests: vec![],
+                others: BTreeMap::new(),
+                read: None,
+                others_read: BTreeMap::new(),
+                validator: None,
+            };
+            look_up_others(
+                &gh,
+                &[("/w/open-2".into(), "open-2".into(), head.into())],
+                memory,
+                &mut snapshot,
+                |_, _| Some(key("me")),
+                &CancellationToken::new(),
+            );
+            let shown = snapshot.others["open-2"].to_work(true);
+            (
+                std::mem::take(&mut *executor.requests.lock().unwrap()),
+                shown.mergeable,
+                shown.awaits_merge_answer(),
+            )
+        };
+        let says = |mergeable| *executor.mergeable.lock().unwrap() = Some(mergeable);
+        let expire = |memory: &mut Memory| {
+            for (at, ..) in memory.others.values_mut() {
+                *at = at.checked_sub(OTHERS_FOUND_FOR).unwrap();
+            }
+        };
+        let both = || vec!["lookup 1".to_owned(), "checks 1".into()];
+        let once = || vec!["checks 1".to_owned()];
+
+        says("UNKNOWN");
+        assert_eq!(poll(&mut memory, "a"), (both(), None, true));
+        says("CONFLICTING");
+        assert_eq!(poll(&mut memory, "a"), (once(), Some(false), false));
+        assert_eq!(poll(&mut memory, "a"), (vec![], Some(false), false));
+
+        // Its last answer stands while GitHub works it out again, which it
+        // does once the base moves.
+        says("UNKNOWN");
+        expire(&mut memory);
+        assert_eq!(poll(&mut memory, "a"), (both(), Some(false), false));
+        says("MERGEABLE");
+        assert_eq!(poll(&mut memory, "a"), (once(), Some(true), false));
+
+        // One that never comes costs one request for as long as the lookup
+        // stands, and says that it is awaited.
+        memory = Memory::default();
+        says("UNKNOWN");
+        let asked = (0..30)
+            .flat_map(|_| {
+                let (requests, merges, awaited) = poll(&mut memory, "a");
+                assert_eq!((merges, awaited), (None, true));
+                requests
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(asked, [both(), once()].concat());
+
+        // One GitHub answers at once is asked about no more.
+        says("MERGEABLE");
+        expire(&mut memory);
+        assert_eq!(poll(&mut memory, "a"), (both(), Some(true), false));
+        assert_eq!(poll(&mut memory, "a"), (vec![], Some(true), false));
     }
 
     #[test]

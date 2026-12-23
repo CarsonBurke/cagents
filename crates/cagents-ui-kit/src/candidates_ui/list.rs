@@ -1071,10 +1071,21 @@ impl<'a> Entry<'a> {
             .filter(|paths| *paths > 0)
     }
 
-    /// All its status mark stands for: what keeps the work from landing, how
-    /// its checks went, and changes nobody committed.
+    /// Whether GitHub is still working out if it conflicts.
+    fn awaits_merge_answer(&self) -> bool {
+        self.pull_request
+            .as_ref()
+            .is_some_and(|known| known.confirmed && known.pull_request.awaits_merge_answer())
+    }
+
+    /// All its status mark stands for: what keeps the work from landing, or
+    /// may yet, how its checks went, and changes nobody committed.
     fn said(&self) -> Vec<String> {
         let mut said = self.blocked();
+        said.extend(
+            self.awaits_merge_answer()
+                .then(|| "Checking for merge conflicts".to_owned()),
+        );
         said.extend(self.checks_summary().map(|checks| checks.name()));
         said.extend(
             self.uncommitted()
@@ -1085,22 +1096,24 @@ impl<'a> Entry<'a> {
 
     /// The one mark that most needs a look, saying all there is on hover:
     /// what keeps the work from landing, checks still running, changes nobody
-    /// committed, or that its checks passed.
+    /// committed, that GitHub is still checking for conflicts, or that its
+    /// checks passed.
     fn status(&self) -> Element<'a, Action> {
         let look = if !self.blocked().is_empty() {
             Some((Icon::Warning, design::destructive_color as Toned))
         } else {
-            let uncommitted = self.uncommitted();
-            match (&self.checks_summary(), uncommitted) {
-                (Some(checks), Some(_))
-                    if !matches!(checks.worst, CheckState::Failed | CheckState::Pending) =>
-                {
-                    None
+            match self.checks_summary().map(|checks| checks.worst) {
+                Some(worst @ (CheckState::Failed | CheckState::Pending)) => {
+                    Some(ui_controls::check_state_look(worst))
                 }
-                (Some(checks), _) => Some(ui_controls::check_state_look(checks.worst)),
-                (None, _) => None,
+                _ if self.uncommitted().is_some() => {
+                    Some((Icon::Changes, design::muted_icon_color as Toned))
+                }
+                _ if self.awaits_merge_answer() => {
+                    Some(ui_controls::check_state_look(CheckState::Pending))
+                }
+                worst => worst.map(ui_controls::check_state_look),
             }
-            .or(uncommitted.map(|_| (Icon::Changes, design::muted_icon_color as Toned)))
         };
         let slot = widget::container(match look {
             Some((icon, tone)) => tooltip(

@@ -709,8 +709,9 @@ and removes, how many files it changes and how its checks went. When an agent
 there waits for you, or something keeps the work from landing, such as a
 failing check or a merge conflict, that takes the description's place. A branch
 counts its commits since it left the default branch; hover its marks to see how
-much is not committed yet. Work nobody touched for as long as makes a card
-**Stale** waits behind one line at the end of the list.
+much is not committed yet, or that GitHub is still checking for merge
+conflicts. Work nobody touched for as long as makes a card **Stale** waits
+behind one line at the end of the list.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects
