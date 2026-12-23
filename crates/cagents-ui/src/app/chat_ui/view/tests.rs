@@ -8307,6 +8307,7 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
                 narrow_width: Some(width),
                 medium_width: Some(width),
                 wide_width: Some(width),
+                wider_width: Some(width),
                 floating_width: None,
             };
             assert_eq!(app.pane_inspector_width(card), width);
