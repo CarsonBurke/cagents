@@ -97,6 +97,8 @@ pub enum Action {
     /// none when they couldn't be found, which keeps those already listed.
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, DraftPermissionReading),
+    /// The model a draft's provider settings name for this launch.
+    DraftModelConfigured(Target, chat::Launch, Option<String>),
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
     AccountPicker(Target, bool),
@@ -860,6 +862,7 @@ impl Action {
             | Self::MarkdownPrepared(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
+            | Self::DraftModelConfigured(target, ..)
             | Self::ThumbnailLoaded(target, ..)
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
@@ -942,6 +945,7 @@ impl Action {
             Self::AccountRestored(..) => "AccountRestored",
             Self::DraftSkills(..) => "DraftSkills",
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
+            Self::DraftModelConfigured(..) => "DraftModelConfigured",
             Self::RefreshDraftPermissions => "RefreshDraftPermissions",
             Self::AccountPicker(..) => "AccountPicker",
             Self::ScopePicker(..) => "ScopePicker",
@@ -1265,6 +1269,7 @@ impl Action {
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
                 | Self::DraftPermissionResolved(..)
+                | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
                 | Self::FindGroups(..)

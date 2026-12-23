@@ -24819,6 +24819,112 @@ fn draft_permission_preview_resolves_once_and_discards_superseded_reads() {
     assert_eq!(app.load_draft_permission(target).units(), 0);
 }
 
+/// An untouched Claude draft names the model its settings start it on, and
+/// still sends none. Claude's Default is a choice of its own beside it.
+#[test]
+fn an_untouched_claude_draft_names_the_model_its_settings_start_it_on() {
+    use iced::futures::StreamExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let account = home.path().join(".claude");
+    std::fs::create_dir_all(&account).unwrap();
+    let settings = account.join("settings.json");
+    std::fs::write(&settings, r#"{"model":"haiku"}"#).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat_in(&mut app, Provider::Claude, home.path());
+    let target = chat_runtime(&app, card).target;
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: home.path().join("project"),
+        environment: [
+            ("HOME", home.path().to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", account.to_str().unwrap()),
+            // Whatever the tests' own environment names.
+            ("ANTHROPIC_MODEL", ""),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into(),
+    };
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.session.launch.recipe = recipe.clone();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.selected_model = None;
+    snapshot.reasoning = None;
+    snapshot.models = [
+        ("default", "Default (Opus 5.6)"),
+        ("opus", "Opus 5.6"),
+        ("haiku", "Haiku 5.5"),
+    ]
+    .map(|(id, label)| chat::Model {
+        id: id.into(),
+        label: label.into(),
+        reasoning: Vec::new(),
+    })
+    .into();
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let read = |task| {
+        executor.block_on(async move {
+            let mut outputs = iced::runtime::task::into_stream(task).unwrap();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                outputs.next().await
+            else {
+                panic!("the worker must answer");
+            };
+            message
+        })
+    };
+    let shown = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let model = runtime.shown_model();
+        model
+            .model(&runtime.snapshot)
+            .map(|model| model.label.clone())
+            .or(model.id.map(str::to_owned))
+    };
+    let first = app.load_configured_model(target);
+    assert_eq!(shown(&app).as_deref(), Some("Default (Opus 5.6)"));
+    assert_eq!(app.load_configured_model(target).units(), 0, "asked once");
+    let first = read(first);
+    let _ = app.update(first.clone());
+    assert_eq!(shown(&app).as_deref(), Some("Haiku 5.5"));
+    assert_eq!(
+        chat_runtime(&app, card).chosen_model().id,
+        None,
+        "nothing is chosen for the person"
+    );
+
+    // Another launch reads its own settings, and an answer about the one
+    // before no longer counts.
+    std::fs::write(&settings, r#"{"model":"opusplan"}"#).unwrap();
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.session.launch.recipe.working_directory = home.path().join("other");
+    let second = read(app.load_configured_model(target));
+    let _ = app.update(second);
+    assert_eq!(
+        shown(&app).as_deref(),
+        Some("opusplan"),
+        "a model that isn't listed is named as the settings do"
+    );
+    let _ = app.update(first);
+    assert_eq!(shown(&app).as_deref(), Some("opusplan"));
+
+    // The Default row is a choice, and runs what it says.
+    drop(app.handle_chat_ui(Action::DraftModel(
+        target,
+        Provider::Claude,
+        Some("default".into()),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).shown_model().id,
+        Some("default"),
+        "the settings no longer decide"
+    );
+}
+
 #[test]
 fn a_returned_draft_can_restart_a_preview_in_flight_during_first_send() {
     let home = tempfile::tempdir().unwrap();

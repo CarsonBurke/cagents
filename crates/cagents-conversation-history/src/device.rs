@@ -127,6 +127,10 @@ pub fn execute<Admitted>(
                 None => Reply::DraftPermission(draft(&launch.recipe, launch.provider)),
             }
         }
+        Request::DraftModel { launch } => Reply::DraftModel(crate::chat::draft_model::configured(
+            &launch.recipe,
+            launch.provider,
+        )),
         Request::TranscriptMissing { path } => {
             Reply::TranscriptMissing(crate::transcript_missing(&path))
         }

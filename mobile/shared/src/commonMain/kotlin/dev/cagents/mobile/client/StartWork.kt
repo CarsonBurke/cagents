@@ -837,6 +837,10 @@ data class ModelRow(
  * isn't listed twice, unless it is the one [chosen]. One chosen that the
  * list doesn't have, as while it is unknown, is listed by its ID. The
  * effort the computer remembers is one its model has, listed or not.
+ *
+ * Claude's settings can start it on another model than the default it lists,
+ * which stays a choice of its own. Where they name one the list doesn't have,
+ * [StartOffer.defaultModel] is absent and a row of its own stands for it.
  */
 fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
     val alias = models.firstOrNull { it.id == DEFAULT_ALIAS }
@@ -849,6 +853,7 @@ fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
     fun row(model: ModelChoice) = ModelRow(model.id, model.label, reasoning = model.reasoning, defaultReasoning = model.defaultReasoning)
     return buildList {
         add(ModelRow(alias?.id, label, isDefault = true, default?.reasoning.orEmpty(), default?.defaultReasoning))
+        if (alias != null && defaultModel == null) add(ModelRow(null, "Set in Claude's settings"))
         models.filter { it != alias && (it.id == chosen || "Default (${it.label})" != label) }.mapTo(this, ::row)
         if (chosen != null && none { it.id == chosen }) add(ModelRow(chosen, chosen))
     }.distinctBy { it.id }.map { row ->
@@ -857,8 +862,10 @@ fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
     }
 }
 
-/** The row of [StartOffer.modelRows] for the model [id], or the default's for null. */
-fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows -> rows.firstOrNull { it.id == id } ?: rows.first() }
+/** The row of [StartOffer.modelRows] for the model [id], or for null that of the one that runs when a start names none. */
+fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows ->
+    rows.firstOrNull { it.id == id } ?: rows.firstOrNull { it.id == defaultModel } ?: rows.first()
+}
 
 /** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
 val ModelRow.defaultReasoningLabel: String

@@ -1905,6 +1905,24 @@ impl Runtime {
         }
     }
 
+    /// [`Self::chosen_model`], or for a draft nobody chose one for, the
+    /// model its provider's settings start it on: what the composer shows.
+    /// What is sent still names only a choice.
+    pub(super) fn shown_model(&self) -> ChosenModel<'_> {
+        let chosen = self.chosen_model();
+        if chosen.id.is_some() || !self.is_draft() {
+            return chosen;
+        }
+        let configured = self.configured_model.of(self.session.launch.provider);
+        ChosenModel {
+            id: configured.map(|configured| {
+                chat::draft_model::listed(&self.snapshot.models, configured)
+                    .map_or(configured, |model| model.id.as_str())
+            }),
+            ..chosen
+        }
+    }
+
     /// The permission mode the reader last chose, as [`Self::chosen_model`].
     pub(super) fn chosen_permission_mode(&self) -> Option<&str> {
         self.commands

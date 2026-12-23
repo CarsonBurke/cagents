@@ -799,6 +799,11 @@ impl Cagents {
                     }
                 }
             }
+            Action::DraftModelConfigured(target, launch, model) => {
+                if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.configured_model.answer(&launch, model);
+                }
+            }
             Action::RefreshDraftPermissions => return self.refresh_draft_permissions(),
             Action::DraftSkills(target, launch, skills) => {
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
@@ -4234,7 +4239,7 @@ impl Cagents {
                 // The effort is a setting beside the model list, as fast mode
                 // is, so the picker stays open showing the level now chosen.
                 let Some(model) = runtime
-                    .chosen_model()
+                    .shown_model()
                     .model(&runtime.snapshot)
                     .filter(|model| model.id == model_id)
                 else {

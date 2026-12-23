@@ -1909,6 +1909,8 @@ impl Runtime {
                 // target. The old target's worker cannot answer it.
                 self.draft_permission = DraftPermissionPreview::default();
             }
+            // The same goes for the model its settings name.
+            self.configured_model.retarget();
             self.target = target;
         }
     }
@@ -1949,6 +1951,7 @@ impl Runtime {
         let mut runtime = Self {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
+            configured_model: ConfiguredModel::default(),
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,

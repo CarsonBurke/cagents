@@ -2210,6 +2210,60 @@ fn two_claude_accounts(
     (registry, id)
 }
 
+/// A start that names no model runs the one the project's settings name, or
+/// else its account's.
+#[test]
+fn the_default_model_is_the_one_claudes_settings_name() {
+    let mut computer = Computer::new();
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (mut registry, _) = two_claude_accounts(own.path(), work.path());
+    let system = cagents::account::Account::system(Provider::Claude);
+    registry.set_project_default(&computer.checkout.repository, &system);
+    computer.accounts = claude_accounts(
+        &registry,
+        own.path(),
+        json!([
+            {"id": "default", "label": "Default (Opus)", "reasoning": []},
+            {"id": "opus", "label": "Opus", "reasoning": []},
+            {"id": "haiku", "label": "Haiku", "reasoning": []},
+        ]),
+    );
+    let defaults = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        let claude = options.providers.into_iter().next().unwrap();
+        let other = claude.accounts[1].offer.clone();
+        (
+            claude.offer.default_model,
+            other.map(|offer| offer.default_model),
+        )
+    };
+    let name = |path: &Path, model: &str| {
+        std::fs::write(path, json!({"env": {"ANTHROPIC_MODEL": model}}).to_string()).unwrap();
+    };
+    name(&own.path().join("settings.json"), "haiku");
+    name(&work.path().join("settings.json"), "opus");
+    assert_eq!(
+        defaults(&computer),
+        (Some("haiku".into()), Some(Some("opus".into()))),
+        "each account's own settings"
+    );
+    // One the list doesn't have isn't passed off as the provider's default.
+    name(&own.path().join("settings.json"), "opusplan");
+    assert_eq!(defaults(&computer).0, None);
+    let project = computer.checkout.main.join(".claude");
+    std::fs::create_dir_all(&project).unwrap();
+    name(&project.join("settings.json"), "haiku");
+    assert_eq!(
+        defaults(&computer),
+        (Some("haiku".into()), None),
+        "the project's settings outrank both accounts'"
+    );
+}
+
 #[test]
 fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
     let mut computer = Computer::new();
