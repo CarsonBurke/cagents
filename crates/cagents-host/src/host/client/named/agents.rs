@@ -1,6 +1,7 @@
 //! Agents' sessions, names, schedules and settings.
 
 use super::*;
+use crate::host::agent_execution::{Started, Unnamed};
 
 pub(super) fn remove_name(
     host: &SharedHost,

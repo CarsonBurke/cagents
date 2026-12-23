@@ -362,18 +362,27 @@ class WorkStarter(
             try {
                 return start(files.map { it.id })
             } catch (e: StartFailed) {
-                val lacksFiles = e.step == StartStep.Agent && (e.cause as? RequestFailed)?.code == ErrorCode.NotFound
-                if (!lacksFiles) throw e
+                if (!e.lacksFiles) throw e
             }
         }
         return try {
-            remote.staged(files, onFiles, start)
+            try {
+                remote.staged(files, onFiles, start)
+            } catch (e: StartFailed) {
+                // Connected anew while the channel was made, the computer no longer holds them: they go once more.
+                if (!e.lacksFiles) throw e
+                remote.staged(files, onFiles, start)
+            }
         } catch (e: RequestFailed) {
             throw StartFailed(StartStep.Files, e)
         } catch (e: ConnectionLost) {
             throw StartFailed(StartStep.Files, e)
         }
     }
+
+    /** Whether the computer started nothing, as when it doesn't hold the files. */
+    private val StartFailed.lacksFiles: Boolean
+        get() = step == StartStep.Agent && (cause as? RequestFailed)?.code == ErrorCode.NotFound
 
     /**
      * Forgets what may have been made and the agent's key, so the next start

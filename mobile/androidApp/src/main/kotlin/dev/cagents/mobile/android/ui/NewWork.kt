@@ -440,6 +440,14 @@ internal class NewWorkRun(
         }
     }
 
+    /** Does [then] once no photo or file is still being read into the message. */
+    fun onceRead(then: () -> Unit) {
+        scope.launch {
+            snapshotFlow { attached.reading }.first { !it }
+            then()
+        }
+    }
+
     /** The sheet closed: a message not sent stays for the next one. */
     fun close() {
         keepDraft()
@@ -463,7 +471,10 @@ internal class NewWorkRuns(
      */
     private val make: (NewWorkTarget, KeptStart?, finished: StartMemory?, keep: suspend (StartMemory, String?) -> Unit) -> NewWorkRun,
 ) {
-    private class Held(val run: NewWorkRun, val draft: String, val sheets: MutableSet<String>)
+    private class Held(val run: NewWorkRun, val draft: String, val sheets: MutableSet<String>) {
+        /** No sheet shows it any more: it goes once what was added to its message has been read. */
+        var leaving = false
+    }
 
     private val held = mutableListOf<Held>()
 
@@ -484,10 +495,12 @@ internal class NewWorkRuns(
             }
         // The rest go once nothing of theirs is only in memory.
         held.filter { it !== shown && it.run.progress.value.run { !busy && started == null } }.forEach {
-            held -= it
-            it.run.close()
+            letGo(it)
         }
-        if (shown != null) return shown.run
+        if (shown != null) {
+            shown.leaving = false
+            return shown.run
+        }
         val own = starts.read(sheet)
         val left = if (own == null) starts.takeOver(draft, sheet, held.mapTo(mutableSetOf()) { it.run.sheet }) else null
         // One that went through is among the chats already; there is only its message to let go.
@@ -502,9 +515,23 @@ internal class NewWorkRuns(
     fun close(sheet: String) {
         starts.forget(sheet)
         val closed = held.firstOrNull { sheet in it.sheets } ?: return
-        held -= closed
         closed.sheets.forEach(starts::forget)
-        closed.run.close()
+        letGo(closed)
+    }
+
+    /**
+     * Closes [gone]'s run, once the photos and files being read into its
+     * message are in the draft it keeps: a camera's photo is nowhere else.
+     * A sheet opened on that message meanwhile takes the run over.
+     */
+    private fun letGo(gone: Held) {
+        if (!gone.run.attached.reading) {
+            held -= gone
+            gone.run.close()
+        } else if (!gone.leaving) {
+            gone.leaving = true
+            gone.run.onceRead { if (gone.leaving && gone in held) letGo(gone) }
+        }
     }
 }
 

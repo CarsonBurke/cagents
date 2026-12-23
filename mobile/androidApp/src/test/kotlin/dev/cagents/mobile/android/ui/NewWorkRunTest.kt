@@ -238,6 +238,56 @@ class NewWorkRunTest {
         app.cancel()
     }
 
+    /** Adds a photo to [run]'s message that is read once the answer is completed. */
+    private fun TestScope.reading(run: NewWorkRun): CompletableDeferred<ImageAttachment> {
+        val read = CompletableDeferred<ImageAttachment>()
+        run.attached.addPhotos(listOf("camera"), limit = 5, done = {}) { read.await() }
+        advanceUntilIdle()
+        assertTrue(run.attached.reading)
+        return read
+    }
+
+    private suspend fun TestScope.finish(run: NewWorkRun, read: CompletableDeferred<ImageAttachment>) {
+        read.complete(photo)
+        while (run.attached.reading) settle()
+        Snapshot.sendApplyNotifications()
+        settle()
+    }
+
+    @Test
+    fun aPhotoStillBeingReadAsTheSheetClosesIsKept() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        type(run, PROMPT)
+        val read = reading(run)
+        app.runs.close("a")
+        advanceUntilIdle()
+        finish(run, read)
+        assertEquals(listOf(photo), kept()?.images)
+        val next = app.sheet("b")
+        assertNotSame(run, next)
+        assertEquals(listOf(photo), next.attached.images)
+        assertEquals(PROMPT, next.prompt)
+        app.cancel()
+    }
+
+    @Test
+    fun aSheetOpenedAgainMeanwhileGetsThePhotoBeingRead() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        val read = reading(run)
+        app.runs.close("a")
+        assertSame(run, app.sheet("b"))
+        finish(run, read)
+        assertEquals(listOf(photo), run.attached.images)
+        // It is still this sheet's: what is typed next is kept.
+        type(run, "Look at this")
+        app.runs.close("b")
+        settle()
+        assertEquals("Look at this", kept()?.text)
+        app.cancel()
+    }
+
     @Test
     fun whatWasAddedGoesOnToAnotherSheetWholeOrStays() = runTest {
         withFiles("Look")

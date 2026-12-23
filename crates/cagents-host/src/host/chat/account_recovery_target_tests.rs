@@ -15,7 +15,7 @@ use crate::{
         Command, Event,
         protocol::{Adapter, ProcessSpec, Step},
     },
-    host::agent_execution::registry,
+    host::{agent_execution::registry, model::Selection},
     model::{AgentId, LaunchRecipe, ProjectKind},
     repository::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     workspace_model::ModelEdit,

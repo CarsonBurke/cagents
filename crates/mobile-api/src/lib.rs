@@ -706,6 +706,7 @@ impl Call {
         "worktree.create",
         "channel.create",
         "session.start",
+        "session.start_attached",
         "work.watch",
         "work.unwatch",
         "work.pull_request",

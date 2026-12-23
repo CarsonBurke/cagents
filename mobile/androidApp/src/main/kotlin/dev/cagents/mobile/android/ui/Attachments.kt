@@ -99,8 +99,13 @@ internal class Attachments(private val drafts: Drafts, private val scope: Corout
      * for each once it has been read, as to delete a photo the camera wrote.
      */
     fun addPhotos(context: Context, uris: List<Uri>, limit: Int, done: (Uri) -> Unit = {}) {
-        if (uris.isEmpty()) return
         val app = context.applicationContext
+        addPhotos(uris, limit, done) { prepareImage(app, it) }
+    }
+
+    /** Adds the photos at [uris] as [read] makes each ready; see the other [addPhotos]. */
+    internal fun <T> addPhotos(uris: List<T>, limit: Int, done: (T) -> Unit, read: suspend (T) -> ImageAttachment) {
+        if (uris.isEmpty()) return
         error = null
         // Held as being made ready until the kept draft is back, which a photo
         // from a camera that outlived the app can arrive before.
@@ -116,7 +121,7 @@ internal class Attachments(private val drafts: Drafts, private val scope: Corout
             // One at a time: each decodes a photo of up to 24 MB.
             for (uri in taken) {
                 try {
-                    val image = prepareImage(app, uri)
+                    val image = read(uri)
                     images = if (replacing) listOf(image) else images + image
                 } catch (e: CancellationException) {
                     throw e

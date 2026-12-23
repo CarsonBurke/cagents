@@ -540,6 +540,27 @@ class StartWorkTest {
     }
 
     @Test
+    fun filesLostWhileTheChannelWasMadeGoOnceMore() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val start = async { runCatching { starter.start(withFiles) } }
+        connection.takesTheLog()
+        connection.makesTheChannel()
+        val first = connection.expect("session.start_attached")
+        connection.error(first, "not_found", "The files are no longer there")
+        connection.ok(connection.expect("file.discard"))
+        connection.takesTheLog()
+        // The channel is there already, and the agent is the same one.
+        val again = connection.expect("session.start_attached")
+        assertEquals(first["params"], again["params"])
+        // Not again and again: this may be about something else.
+        connection.error(again, "not_found", "The channel is no longer there")
+        val failed = start.await().exceptionOrNull() as StartFailed
+        assertEquals(StartStep.Agent, failed.step)
+        assertFalse(failed.uncertain)
+    }
+
+    @Test
     fun onlyAChatTakesPhotosAndFilesWithOrWithoutWords() {
         val options = WorkOptions(listOf(StartProvider("claude", surfaces = listOf(Surface.Chat, Surface.Terminal))))
         fun request(kind: Surface, text: String, images: List<ImageAttachment> = listOf(screenshot)) =

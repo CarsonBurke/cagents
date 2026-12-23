@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -164,6 +165,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return all.saving(kept, known = old, show = computer == null)
     }
 
+    /** A message on its way from the sheet's [from] to another computer's. */
+    private class Handover(val from: NewWorkRun, val job: Job)
+
+    private var handovers = emptyList<Handover>()
+
     /**
      * [target]'s sheet goes on with on [computer], with what was written in
      * it, which stays here until it is kept there. Null when that computer is
@@ -175,7 +181,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = NewWorkTarget.of(to.projectToStartIn(), kind = target.kind, computer = computer)
         val left = from?.newWork(target)
         val run = to.newWork(next)
-        viewModelScope.launch {
+        // Back where a message hasn't left yet, it stays there.
+        handovers.filter { it.from === run }.forEach { it.job.cancel() }
+        val before = handovers.map { it.job }
+        val job = viewModelScope.launch {
+            // What is still on its way to the sheet left goes along too.
+            before.joinAll()
             if (left != null) {
                 // A photo or file just chosen goes along.
                 snapshotFlow { left.attached.reading }.first { !it }
@@ -184,6 +195,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             from?.closeNewWork(target.sheet)
         }
+        handovers = handovers.filter { it.job.isActive } + listOfNotNull(left?.let { Handover(it, job) })
         return next
     }
 
@@ -215,7 +227,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
         val run = vm.newWork(target)
         if (!run.take(shared.text)) return null
-        run.attached.addFiles(getApplication(), shared.files.map(Uri::parse), MAX_UPLOAD_IMAGES)
+        run.attached.addFiles(getApplication(), shared.files.map(Uri::parse), MAX_UPLOAD_IMAGES) { rest ->
+            // The app went first: the person says again where these go.
+            if (graph.sharedIn.offered.value == null) graph.sharedIn.offer(Shared(files = rest.map(Uri::toString)))
+        }
         graph.sharedIn.opens(target.sheet)
         graph.sharedIn.settled(shared)
         return target
