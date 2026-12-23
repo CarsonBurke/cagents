@@ -74,37 +74,44 @@ pub(super) fn hold(
     runs: Option<Vec<crate::model::RunId>>,
     reason: &str,
 ) {
-    let agent = super::super::agent_execution::registry(host)
-        .and_then(|registry| {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(agent) = registry.agent_for_session(id)? else {
-                return Ok(None);
-            };
-            match registry.restore_held_console_pane(&agent) {
-                // Announced under the writer, so windows see edits in order.
-                Ok(Some((edit, applied))) if applied.changed => host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(session = %id, %error, "a held agent's pane still names the console that could not reconnect");
-                }
-            }
-            Ok(Some(agent.id))
-        })
-        .ok()
-        .flatten();
+    let registry = super::super::agent_execution::registry(host).ok();
+    let bound = |registry: &super::super::agent_execution::SharedRegistry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(id)
+            .ok()
+            .flatten()
+    };
+    let agent = registry.as_ref().and_then(bound);
     tracing::warn!(session = %id, %reason, "an agent's console could not reconnect; only that agent is held");
     host.lock().unwrap_or_else(|p| p.into_inner()).hold_agent(
         id,
         super::super::state::HeldAgent {
-            agent,
+            agent: agent.as_ref().map(|agent| agent.id),
             reason: reason.to_owned(),
             sources,
             runs,
         },
     );
+    // Only once the console has left the terminal list, or a window that still
+    // saw it there could save it to the pane again.
+    if let (Some(registry), Some(agent)) = (registry, agent) {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match registry.restore_held_console_pane(&agent) {
+            // Announced under the writer, so windows see edits in order.
+            Ok(Some((edit, applied))) if applied.changed => host.announce_model_edit(
+                0,
+                applied.receipt.sequence,
+                &edit,
+                &applied.receipt.effects,
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(session = %id, %error, "a held agent's pane still names the console that could not reconnect");
+            }
+        }
+    }
 }
 
 /// A closed console whose record stays until its conversation is settled, so a
