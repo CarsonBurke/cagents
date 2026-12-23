@@ -178,7 +178,7 @@ impl Change for Desk {
             first(self.root());
         }
         let reply = match request {
-            // The daemon's own of these two isn't part of this lane.
+            // The daemon's own of these three isn't part of this lane.
             RepositoryRequest::Stage(request) => {
                 let paths: Vec<_> = request
                     .selection
@@ -196,6 +196,28 @@ impl Change for Desk {
                 );
                 assert!(service.run(&stage, &never).unwrap().success);
                 RepositoryReply::Mutation(MutationOutcome::Applied { paths })
+            }
+            RepositoryRequest::Unstage(request) => {
+                let paths: Vec<_> = request
+                    .selection
+                    .into_iter()
+                    .map(|selected| selected.path)
+                    .collect();
+                let unstage = ["reset", "--quiet", "--"].map(std::ffi::OsString::from);
+                let unstage = service.git_literal_mutation(
+                    &request.worktree,
+                    unstage
+                        .into_iter()
+                        .chain(paths.iter().map(|path| path.as_path().into())),
+                );
+                let output = service.run(&unstage, &never).unwrap();
+                RepositoryReply::Mutation(if output.success {
+                    MutationOutcome::Applied { paths }
+                } else {
+                    MutationOutcome::NotApplied {
+                        failure: git_failure(&unstage, output).into(),
+                    }
+                })
             }
             RepositoryRequest::Commit {
                 request,
@@ -320,6 +342,8 @@ fn a_commit_of_other_than_what_was_shown_is_refused() {
     let refused = desk.commit(&offer.seen, false).unwrap_err();
     assert!(refused.message.contains("changed since you looked"));
     assert_eq!(desk.computer.oid("HEAD"), before);
+    let staged = git(desk.root(), &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "late", "only what the agent staged stays so");
 }
 
 #[cfg(unix)]
@@ -365,6 +389,76 @@ fn a_hook_that_refuses_a_commit_is_heard() {
     assert!(refused.message.starts_with("Nothing was committed: "));
     assert!(refused.message.ends_with("\n2000\ncount is not sorted"));
     assert!(refused.message.chars().count() < 1_100);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_that_is_refused_leaves_staged_what_was() {
+    let mut desk = Desk::new();
+    before_commits(desk.root(), "echo Unsorted >&2; exit 1");
+    let root = desk.root().to_owned();
+    // Staged by the person, as a deletion and a file.
+    git(&root, &["rm", "--quiet", "new name"]);
+    desk.computer.write("theirs", "Mine\n");
+    git(&root, &["add", "theirs"]);
+    desk.computer.write("count", "3\n2\n1\n");
+    desk.computer.write("notes.md", "Digits\n");
+    let before = git(&root, &["status", "--porcelain"]);
+
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(refused.message, "Nothing was committed: Unsorted");
+    assert_eq!(git(&root, &["status", "--porcelain"]), before);
+    assert_eq!(desk.next().commit.unwrap(), offer);
+
+    // What was staged of a file is lost to the whole of it, which is said.
+    git(&root, &["add", "count"]);
+    desk.computer.write("count", "3\n2\n1\n0\n");
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\n1 file staged in part before is staged whole now."
+    );
+    assert_eq!(
+        git(&root, &["diff", "--cached", "--name-only"]),
+        "count\nnew name\ntheirs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn files_that_stay_staged_after_a_refused_commit_are_said_to() {
+    let mut desk = Desk::new();
+    before_commits(
+        desk.root(),
+        "touch .git/index.lock; echo Unsorted >&2; exit 1",
+    );
+    desk.computer.write("count", "3\n2\n1\n");
+
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\nIts files may still be staged."
+    );
+}
+
+#[test]
+fn a_commit_whose_answer_is_lost_has_nothing_unstaged() {
+    let mut desk = Desk::new();
+    desk.computer.write("count", "1\n2\n3\n");
+    let offer = desk.next().commit.unwrap();
+    // The first change stages the files.
+    desk.lost = true;
+
+    let lost = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(lost.code, api::ErrorCode::OutcomeUnknown);
+    let staged = git(desk.root(), &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "count");
 }
 
 #[test]

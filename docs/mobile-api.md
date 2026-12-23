@@ -1163,7 +1163,8 @@ when there is nothing to do or it can't be done yet:
 - `push` has the `commits` the remote lacks, and where they go: the `remote`'s
   name, the `address` Git sends them to, without credentials, and the
   `remote_branch`, which `creates` says isn't there yet. A branch that Git is
-  configured to push elsewhere than it follows, as to a fork, goes there. `more_commits` says older ones go too.
+  configured to push elsewhere than it follows, as to a fork, goes there.
+  `more_commits` says older ones go too.
 - `pull_request` is offered once the branch is pushed and has no open one. It
   has the `repository` it is opened in, its `base` and `head`, and a `title`
   and `body` to begin with from the commits.
@@ -1177,8 +1178,8 @@ Show the person all of an offer before sending its op, with the offer's
 `bad_request`, when it would do other than what was shown, as when an agent
 has changed another file. So a repeated op does nothing twice. Nothing is
 ever forced, and no hook is skipped. `unavailable` means it wasn't done, with
-what Git, a hook or GitHub said; a commit a hook refused leaves its files
-staged. `outcome_unknown` means it may have been: read `work.next` again.
+what Git, a hook or GitHub said; what was staged for a commit a hook refused is
+unstaged again, or the message says what stays staged. `outcome_unknown` means it may have been: read `work.next` again.
 `done` has a `text` for the person and the `url` of a new pull request. The
 `work` event follows by itself. One step runs at a time on a connection.
 

@@ -27,7 +27,8 @@ use cagents::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
         MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
         RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
-        StageRequest, UNREADABLE_REQUEST, ValidatedBranchName, ValidatedRefName, WorkRange,
+        StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName, ValidatedRefName,
+        WorkRange,
     },
     work::{Forge, PullRequestState},
 };
@@ -50,6 +51,10 @@ const MAX_REASON: usize = 1_000;
 
 /// How much of it is read for that.
 const MAX_READ_REASON: usize = 64 * 1024;
+
+/// Said after why nothing was committed, when what was staged for it couldn't
+/// be unstaged.
+const STILL_STAGED: &str = "\nIts files may still be staged.";
 
 /// A step of a listed item, or what its steps are.
 #[derive(Debug, PartialEq, Eq)]
@@ -699,17 +704,30 @@ impl<R: Repository + Change> Steps<'_, R> {
         let Some(offer) = commit_offer(&standing).filter(|offer| offer.seen == seen) else {
             return Err(changed_since("committed"));
         };
-        let entries = &standing.snapshot.status.entries;
-        let shown: Vec<_> = if staged_only {
+        let status = &standing.snapshot.status;
+        if staged_only {
             if offer.staged.is_empty() {
                 return Err(bad_request("Nothing is staged apart from the rest."));
             }
-            let status = &standing.snapshot.status;
-            status.area(ChangeArea::Staged).cloned().collect()
-        } else {
-            self.stage(&standing, entries)?;
-            entries.clone()
-        };
+            let shown: Vec<_> = status.area(ChangeArea::Staged).cloned().collect();
+            return self.commit_staged(&standing, message, &shown);
+        }
+        self.stage(&standing, &status.entries)
+            .and_then(|()| self.commit_staged(&standing, message, &status.entries))
+            .map_err(|error| match error.code {
+                // It may be under way still, with what is staged.
+                api::ErrorCode::OutcomeUnknown => error,
+                _ => self.put_back(&standing, error),
+            })
+    }
+
+    /// Commits what is staged, which the person was `shown`.
+    fn commit_staged(
+        &mut self,
+        standing: &Standing,
+        message: String,
+        shown: &[ChangedPath],
+    ) -> Result<api::WorkDone, api::Error> {
         let commit = RepositoryRequest::Commit {
             request: CommitRequest {
                 worktree: standing.worktree.clone(),
@@ -726,7 +744,7 @@ impl<R: Repository + Change> Steps<'_, R> {
             .map_err(|error| unsure("committed it", &error))?;
         match outcome {
             CommitOutcome::Created { oid, warnings } => {
-                let mut text = self.committed(&standing, oid, &shown);
+                let mut text = self.committed(standing, oid, shown);
                 for warning in &warnings {
                     text.push_str(" Afterwards: ");
                     text.push_str(&reason(warning));
@@ -741,6 +759,65 @@ impl<R: Repository + Change> Steps<'_, R> {
                 Err(unsure("committed it", &reason(&failure)))
             }
         }
+    }
+
+    /// Takes back out of the index what [`Self::stage`] put there for a
+    /// commit that wasn't made, for the reason `error` gives, which also says
+    /// what is staged otherwise than before. The files themselves stay as
+    /// they are.
+    fn put_back(&mut self, standing: &Standing, mut error: api::Error) -> api::Error {
+        let before = &standing.snapshot.status;
+        let had: Vec<_> = before.area(ChangeArea::Staged).cloned().collect();
+        let (had, shown) = (paths(&had), paths(&before.entries));
+        let Ok(now) = self.reader.snapshot().map(|snapshot| snapshot.status) else {
+            error.message.push_str(STILL_STAGED);
+            return error;
+        };
+        let (staged, rest): (Vec<_>, Vec<_>) = now
+            .entries
+            .into_iter()
+            .partition(|entry| entry.area == ChangeArea::Staged);
+        let staged = paths(&staged);
+        let selection: Vec<_> = staged
+            .iter()
+            .filter(|path| shown.contains(*path) && !had.contains(*path))
+            .map(|path| PathSelection::new((*path).clone()))
+            .collect();
+        if !selection.is_empty() {
+            let unstage = RepositoryRequest::Unstage(UnstageRequest {
+                worktree: standing.worktree.clone(),
+                selection,
+            });
+            let unstaged = self
+                .reader
+                .repository
+                .change(unstage, "unstaged the files")
+                .is_ok_and(|reply| {
+                    matches!(reply.into_mutation(), Ok(MutationOutcome::Applied { .. }))
+                });
+            if !unstaged {
+                error.message.push_str(STILL_STAGED);
+                return error;
+            }
+        }
+        // What was staged of a file that had changed since is gone from the
+        // index, so only the whole of it can stay there.
+        let rest = paths(&rest);
+        let whole = before
+            .entries
+            .iter()
+            .filter(|entry| entry.area != ChangeArea::Staged)
+            .map(|entry| &entry.path)
+            .filter(|path| had.contains(path) && staged.contains(path) && !rest.contains(path))
+            .count();
+        if whole > 0 {
+            error.message.push_str(&format!(
+                "\n{} staged in part before {} staged whole now.",
+                count(whole, "file"),
+                if whole == 1 { "is" } else { "are" }
+            ));
+        }
+        error
     }
 
     /// What the commit `oid` has, from the commit itself: Git commits what is
