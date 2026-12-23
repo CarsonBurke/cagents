@@ -865,7 +865,7 @@ impl Cagents {
         target: DictationTarget,
     ) -> Option<attachment_draft::Bookmark> {
         let editor = match target {
-            DictationTarget::Chat(target) => &self.chat_runtime(target)?.composer,
+            DictationTarget::Chat(target) => &*self.chat_runtime(target)?.composer,
             DictationTarget::PullRequestBody => &self.dialogs.pull_request.as_ref()?.body.0,
         };
         let here = attachment_draft::Bookmark::capture(editor);

@@ -4,7 +4,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
@@ -142,8 +141,7 @@ internal fun FindField(
 @Composable
 internal fun StateChips(counts: Map<AgentState, Int>, chosen: AgentState?, onChoose: (AgentState?) -> Unit) {
     Row(
-        // The same height without chips, so what matches doesn't move up and down as the person types.
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).clearOfSides().padding(horizontal = 16.dp).heightIn(min = 48.dp),
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).clearOfSides().padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -195,7 +193,7 @@ internal fun LazyListScope.savedConversations(
     val other = results.answers == null || results.answersAnother(HistoryQuery(words))
     if (!live && other) {
         // What was found for other words would pass for what these find.
-        item(key = "saved-note", contentType = "note") { FindNote("Saved conversations are searched once $computer is connected again.") }
+        item(key = "saved-note", contentType = "note") { FindNote("Saved chats are searched once $computer is connected again.") }
         return
     }
     results.failure?.takeUnless { results.failedMore }?.let { failure ->
@@ -208,8 +206,8 @@ internal fun LazyListScope.savedConversations(
         item(key = "saved-note", contentType = "note") {
             FindNote(
                 when {
-                    other || results.searching || results.reading -> "Looking through saved conversations…"
-                    results.conversations.isEmpty() -> "No saved conversations match."
+                    other || results.searching || results.reading -> "Looking through saved chats…"
+                    results.conversations.isEmpty() -> "No saved chats match."
                     else -> "No others match."
                 },
             )

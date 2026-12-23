@@ -213,7 +213,7 @@ fn a_settled_update_presents_clean_completion_notice() {
     assert_eq!(completed.phase, UpdatePhase::Complete);
     assert_eq!(
         completed.message,
-        "Update installed; cagents 0.2.16 verified its terminal service"
+        "Update installed; cagents 0.2.16 verified its background service"
     );
     assert!(completed.refusal.is_none());
 }

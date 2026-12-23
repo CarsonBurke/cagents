@@ -593,7 +593,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     // together see each other's reservations. Even an explicit account is
     // reserved: its work counts against the account's other launches.
     let reservations = Arc::clone(host.account_reservations());
-    let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
+    let accounts = account_selection::AccountSelection::current(host).map_err(invalid)?;
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
     let routed = accounts.select_scored(&selected).map_err(invalid)?;
@@ -630,7 +630,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         {
             return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
         }
-        let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
+        let installation = account_selection::AccountSelection::current(host).map_err(invalid)?;
         let mut routing = account_selection::Routing::lock(&reservations);
         let routed = installation
             .with_load(host, &mut routing)
@@ -1887,7 +1887,7 @@ fn dispatch(
             })?
     } else {
         let spec = &accepted.agent.spec;
-        let accounts = account_selection::AccountSelection::installation().map_err(before)?;
+        let accounts = account_selection::AccountSelection::current(host).map_err(before)?;
         let account = accounts.select(spec).map_err(before)?;
         let mut session = chat::fresh_session(
             spec.provider,
@@ -3862,10 +3862,13 @@ fn hide_secrets(requests: &mut [chat::Request]) {
 
 /// The background subagents of a conversation whose turn has ended, where its
 /// provider can stop each on its own. One that waits for a decision keeps the
-/// conversation busy with no turn under way.
+/// conversation busy with no turn under way; a turn that is under way needs
+/// an interrupt of its own.
 fn subagents_left_running(handle: &chat::runtime::Handle) -> Vec<String> {
     let stops = handle.background_stops();
-    if stops.separately && (!stops.turn || !handle.requests().is_empty()) {
+    let waits_on_subagent =
+        || !handle.requests().is_empty() && handle.parent_turn_active() != Some(true);
+    if stops.separately && (!stops.turn || waits_on_subagent()) {
         stops.subagents
     } else {
         Vec::new()
@@ -3881,6 +3884,56 @@ fn stop_subagents(handle: &chat::runtime::Handle, subagents: Vec<String>) -> Res
         stopped = stopped.and(stop);
     }
     stopped
+}
+
+/// Stops the background subagents that an interrupt asked to include them
+/// left running, or says that they go on. Claude Code's interrupt takes them
+/// with the turn; another provider's may end the turn alone.
+fn stop_included_subagents(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+) -> Result<(), String> {
+    if provider == crate::agent::Provider::Claude || handle.background_stops().with_turn {
+        return Ok(());
+    }
+    stop_remaining_subagents(provider, handle, "The turn was interrupted")
+}
+
+/// Stops the background subagents still at work where no interrupt took them,
+/// or says that they go on although `done` was.
+fn stop_remaining_subagents(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+    done: &str,
+) -> Result<(), String> {
+    let stops = handle.background_stops();
+    if stops.subagents.is_empty() {
+        return Ok(());
+    }
+    if stops.separately {
+        return stop_subagents(handle, stops.subagents)
+            .map_err(|error| format!("{done}, but not every subagent was stopped: {error}"));
+    }
+    Err(format!(
+        "{done}, but {} can't stop its background subagents. {}",
+        provider.label(),
+        handle.work_hold().subagents().detail()
+    ))
+}
+
+/// What an interrupt did where the provider had no turn of the agent's to end.
+const PROMPT_WITHDRAWN: &str = "The prompt was withdrawn unsent";
+const WAITING_CANCELLED: &str = "What was waiting was cancelled";
+
+/// `error`, with the prompts that were withdrawn although it failed.
+fn noting_withdrawn(error: String, withdrawn: usize) -> String {
+    if withdrawn == 0 {
+        return error;
+    }
+    format!(
+        "{}. The {withdrawn} prompt(s) waiting behind it were withdrawn unsent",
+        error.trim_end_matches('.')
+    )
 }
 
 /// Interrupts or answers an owned agent's provider without a console. The
@@ -4008,19 +4061,21 @@ fn control(
                 announce(host, &registry);
             }
             // The queue is already withdrawn, so a failure says so too.
-            let stopped = |error: String| match withdrawn {
-                0 => error,
-                count => format!(
-                    "{error}. The {count} prompt(s) waiting behind it were withdrawn unsent"
-                ),
-            };
+            let stopped = |error: String| noting_withdrawn(error, withdrawn);
             let chat = match &agent.session {
                 Some(HostedSession::Chat(session)) => Some(session.id),
                 _ => None,
             };
             match (active, &handle) {
                 (Some(active), handle) => {
-                    if !withdraw_undelivered(host, &mut dispatch, Some(active))? {
+                    if withdraw_undelivered(host, &mut dispatch, Some(active))? {
+                        // The provider has no turn of this run to end, but an
+                        // earlier one may have left subagents running.
+                        if including_subagents && let Some(handle) = handle {
+                            stop_remaining_subagents(agent.spec.provider, handle, PROMPT_WITHDRAWN)
+                                .map_err(stopped)?;
+                        }
+                    } else {
                         let handle = handle
                             .as_ref()
                             .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
@@ -4028,7 +4083,7 @@ fn control(
                             handle.interrupt_owned(Some(active), including_subagents)
                         })
                         .map_err(String::from);
-                        match interrupted {
+                        let ended_turn = match interrupted {
                             // A dispatcher claimed the run to carry on an
                             // update's stopped turn, and has yet to send
                             // anything: it finds the turn forgone, and
@@ -4038,8 +4093,26 @@ fn control(
                                     && registry
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner())
-                                        .agent_run_continuation_forgone(active)? => {}
-                            interrupted => interrupted.map_err(stopped)?,
+                                        .agent_run_continuation_forgone(active)? =>
+                            {
+                                false
+                            }
+                            interrupted => {
+                                interrupted.map_err(stopped)?;
+                                true
+                            }
+                        };
+                        if including_subagents {
+                            if ended_turn {
+                                stop_included_subagents(agent.spec.provider, handle)
+                            } else {
+                                stop_remaining_subagents(
+                                    agent.spec.provider,
+                                    handle,
+                                    WAITING_CANCELLED,
+                                )
+                            }
+                            .map_err(stopped)?;
                         }
                     }
                 }
@@ -4052,6 +4125,13 @@ fn control(
                         handle.interrupt_owned(None, including_subagents)
                     })
                     .map_err(|error| stopped(error.into()))?;
+                    if including_subagents {
+                        stop_included_subagents(agent.spec.provider, handle).map_err(stopped)?;
+                    }
+                }
+                (None, Some(handle)) if including_subagents => {
+                    stop_remaining_subagents(agent.spec.provider, handle, WAITING_CANCELLED)
+                        .map_err(stopped)?;
                 }
                 (None, _) => {}
             }
@@ -4386,19 +4466,32 @@ fn console(
             if forgone.ended {
                 announce(host, &registry);
             }
-            // A run that waited to carry on ended with no turn to stop.
-            if !withdraw_undelivered(host, &mut dispatch, None)?
-                && !(forgone.any() && handle.is_idle())
-            {
+            let provider = agent.spec.provider;
+            // A prompt still on its way, or a run that waited to carry on,
+            // ended with no turn to stop.
+            let without_turn = if withdraw_undelivered(host, &mut dispatch, None)? {
+                Some(PROMPT_WITHDRAWN)
+            } else {
+                (forgone.any() && handle.is_idle()).then_some(WAITING_CANCELLED)
+            };
+            if without_turn.is_none() {
                 super::unfinished::stopping(host, Some(terminal.id), &handle, || {
                     handle.interrupt_owned(None, including_subagents)
                 })
                 .map_err(String::from)?;
             }
+            let included = match without_turn {
+                _ if !including_subagents => Ok(()),
+                Some(done) => stop_remaining_subagents(provider, &handle, done),
+                None => stop_included_subagents(provider, &handle),
+            };
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, None)?;
+            // What they stopped stays stopped, so the person has the agent
+            // either way.
+            included?;
             Ok(Reply::Console(None))
         }
         ConsoleCommand::Control(command) => {
@@ -4413,12 +4506,6 @@ fn console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-            if !answers_grant(&handle, agent.spec.provider, &command) {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .claim_agent_interaction(id, None)?;
-            }
             let mode = match &command {
                 Command::SetPermissionMode { mode } => Some(mode.clone()),
                 _ => None,
@@ -4432,6 +4519,19 @@ fn console(
                 .as_ref()
                 .map(|mode| continuation::choosing_mode(host, terminal.id, mode))
                 .transpose()?;
+            // Refused above, it changes nothing about whose agent this is.
+            if !answers_grant(&handle, agent.spec.provider, &command) {
+                let claimed = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .claim_agent_interaction(id, None);
+                if let Err(error) = claimed {
+                    if let Some(choosing) = choosing {
+                        choosing.refused(host);
+                    }
+                    return Err(error.into());
+                }
+            }
             if let Err(error) = handle.try_command(command) {
                 if let (chat::runtime::Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);

@@ -328,7 +328,7 @@ impl Cagents {
         true
     }
 
-    fn refuse_elsewhere(&mut self, device: DeviceKey) {
+    pub(super) fn refuse_elsewhere(&mut self, device: DeviceKey) {
         tracing::debug!(?device, "refused an action for another device's project");
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
@@ -378,7 +378,7 @@ pub(super) fn files_elsewhere_notice(device: DeviceKey) -> String {
 /// which is not its primary.
 pub(super) fn attachments_elsewhere_reason(device: DeviceKey) -> String {
     let on = place(device).name();
-    format!("This window can't send attachments to a conversation on {on} yet.")
+    format!("This window can't send attachments to a chat on {on} yet.")
 }
 
 /// What a refused send says when a composer off the primary holds

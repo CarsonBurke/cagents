@@ -418,7 +418,7 @@ impl SessionImpact {
         let input_wait = || {
             let terminal = match self.kind {
                 SessionKind::Terminal => "this terminal",
-                SessionKind::NativeChat => "this conversation's terminal",
+                SessionKind::NativeChat => "this chat's terminal",
             };
             format!(
                 "Input sent to {terminal} hasn't reached its program yet. The update waits so none of it is lost. Cancel the update if the program isn't reading input."
@@ -446,8 +446,8 @@ impl SessionImpact {
         let mut reason: String = match self.disposition {
             Disposition::Continues => match self.kind {
                 SessionKind::Terminal => "The terminal and its running processes stay alive.".into(),
-                SessionKind::NativeChat if warns_about_agent_run => "Its conversation keeps running.".into(),
-                SessionKind::NativeChat => "The conversation and its running work stay alive.".into(),
+                SessionKind::NativeChat if warns_about_agent_run => "The chat keeps running.".into(),
+                SessionKind::NativeChat => "The chat and its running work stay alive.".into(),
             },
             Disposition::Resumes => "Restarts on its recorded conversation.".into(),
             Disposition::WaitsForIdle => {
@@ -483,20 +483,20 @@ impl SessionImpact {
             Disposition::ResumePicker => "Its conversation cannot reopen automatically.".into(),
             Disposition::Blocked => match &self.reason {
                 SessionCause::BackgroundWork => BACKGROUND_WORK.into(),
-                SessionCause::UnsettledProvider => "Its provider stopped with unfinished work. Close this conversation before updating.".into(),
-                SessionCause::ReturningToTerminal => "Finish returning to the terminal or close this conversation before updating.".into(),
+                SessionCause::UnsettledProvider => "Its provider stopped with unfinished work. Close this chat before updating.".into(),
+                SessionCause::ReturningToTerminal => "Finish returning to the terminal or close this chat before updating.".into(),
                 SessionCause::ProviderStarting => "Its provider is still starting. Wait for it to finish, then try the update again.".into(),
-                SessionCause::UnrecordedConversation => "Its conversation has not been recorded yet. Send it a message or close it before updating.".into(),
+                SessionCause::UnrecordedConversation => "This chat has not been recorded yet. Send it a message or close it before updating.".into(),
                 SessionCause::TerminalCannotCarry => "Its running processes cannot be preserved through this update. Finish their work or close this terminal before updating.".into(),
                 SessionCause::PairedTerminalCannotCarry => "Its terminal cannot keep running through this update. Finish its work or close it before updating.".into(),
-                SessionCause::DetachedWorkCannotCarry => "This update can't keep running any commands its provider started in the background, so updating would stop this conversation and those commands.".into(),
+                SessionCause::DetachedWorkCannotCarry => "This update can't keep running any commands its provider started in the background, so updating would stop this chat and those commands.".into(),
                 SessionCause::IdleCannotCarry(_) => {
                     let detail = self.reason.idle_detail().unwrap_or_default();
                     match known_detail_reason(detail) {
                         Some(summary) => format!(
-                            "{summary} You can close or park this idle conversation to continue updating."
+                            "{summary} You can close or park this idle chat to continue updating."
                         ),
-                        None => "Its idle conversation could not be prepared for this update. You can close or park it to continue updating.".into(),
+                        None => "This idle chat could not be prepared for this update. You can close or park it to continue updating.".into(),
                     }
                 }
                 SessionCause::Detail(detail) => known_detail_reason(detail)
@@ -691,10 +691,10 @@ impl DaemonImpact {
                     "Scheduled work is still being checked. Wait for it to finish before updating."
                 }
                 UNRESOLVED_CHECKPOINT => {
-                    "An earlier update did not finish, and waiting will not clear it. Installing this update means stopping the terminal service and the work running in it."
+                    "An earlier update did not finish, and waiting will not clear it. Installing this update means stopping the background service and the work running in it."
                 }
                 PRESERVATION_UNAVAILABLE => {
-                    "Running work cannot be kept through this update, and waiting will not change that. Installing it means stopping the terminal service and the work running in it."
+                    "Running work cannot be kept through this update, and waiting will not change that. Installing it means stopping the background service and the work running in it."
                 }
                 _ => {
                     "The update could not confirm that running work can be preserved. Let pending work finish, check that conversations and terminals respond, then try the update again."
@@ -708,7 +708,7 @@ impl DaemonImpact {
     }
 
     /// Whether something holds the update back that waiting never clears,
-    /// so it installs only by stopping the terminal service.
+    /// so it installs only by stopping the background service.
     pub fn needs_service_stop_to_install(&self) -> bool {
         self.blockers
             .iter()
@@ -1086,14 +1086,14 @@ pub struct Waiting {
     pub terminal: bool,
 }
 
-/// "1 conversation still finishing", "2 terminals still delivering input", or
+/// "1 chat still finishing", "2 terminals still delivering input", or
 /// both, joined: what a confirmed update waits for, counted. `None` when it
 /// waits for nothing.
 pub fn waiting_label(conversations: usize, terminals: usize) -> Option<String> {
     let conversations = match conversations {
         0 => None,
-        1 => Some("1 conversation still finishing".to_owned()),
-        count => Some(format!("{count} conversations still finishing")),
+        1 => Some("1 chat still finishing".to_owned()),
+        count => Some(format!("{count} chats still finishing")),
     };
     let terminals = match terminals {
         0 => None,
@@ -1106,7 +1106,7 @@ pub fn waiting_label(conversations: usize, terminals: usize) -> Option<String> {
     }
 }
 
-/// "1 conversation still finishing: Fix login", "4 conversations still finishing: A, B, C
+/// "1 chat still finishing: Fix login", "4 chats still finishing: A, B, C
 /// and 1 more", for what a confirmed update waits for, in order, counted as
 /// [`waiting_label`] counts it. `None` when there is nothing.
 pub fn finishing_summary<'a>(waiting: impl IntoIterator<Item = &'a Waiting>) -> Option<String> {
@@ -1406,7 +1406,7 @@ pub(super) mod tests {
             SessionCause::idle_cannot_carry("Native chat has no exact resumable provider identity");
         assert_eq!(
             session.review().reason,
-            "Its conversation has no recorded resume ID yet. You can close or park this idle conversation to continue updating."
+            "Its conversation has no recorded resume ID yet. You can close or park this idle chat to continue updating."
         );
 
         // Unknown IdleCannotCarry fallback must use idle-appropriate wording
@@ -1719,7 +1719,7 @@ pub(super) mod tests {
         assert_eq!(finishing_summary(&[]), None);
         assert_eq!(
             finishing_summary(&[item("Fix login", false)]).unwrap(),
-            "1 conversation still finishing: Fix login"
+            "1 chat still finishing: Fix login"
         );
         assert_eq!(
             finishing_summary(&[item("zsh", true)]).unwrap(),
@@ -1733,7 +1733,7 @@ pub(super) mod tests {
                 item("C", false)
             ])
             .unwrap(),
-            "3 conversations still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
+            "3 chats still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
         );
         assert_eq!(
             waiting_label(0, 2).unwrap(),
@@ -2224,7 +2224,7 @@ pub(super) mod tests {
                 .iter()
                 .all(|notice| notice.contains("waiting will not")
                     && notice.ends_with(
-                        "means stopping the terminal service and the work running in it."
+                        "means stopping the background service and the work running in it."
                     )),
             "{notices:?}"
         );
@@ -2282,7 +2282,9 @@ pub(super) mod tests {
             refusal.sessions,
             vec![RefusedSession {
                 title: "Claude".into(),
-                reason: "Its provider stopped with unfinished work. Close this conversation before updating.".into(),
+                reason:
+                    "Its provider stopped with unfinished work. Close this chat before updating."
+                        .into(),
             }]
         );
         assert_eq!(
@@ -2297,7 +2299,7 @@ pub(super) mod tests {
             refusal.message(),
             "Update not installed: 1 session needs attention and other work must finish first. \
              Details: Claude: Its provider stopped with unfinished work. \
-             Close this conversation before updating; \
+             Close this chat before updating; \
              Agents are still starting. Wait for them to finish opening before updating."
         );
 
@@ -2540,7 +2542,7 @@ impl Preview {
             });
         }
         if self.replaces_daemon != observed.replaces_daemon {
-            return Some("whether the update replaces the terminal service changed".into());
+            return Some("whether the update replaces the background service changed".into());
         }
         match (&self.daemon, &observed.daemon) {
             (None, None) => {}
@@ -2550,9 +2552,9 @@ impl Preview {
                 }
             }
             (None, Some(_)) => {
-                return Some("the terminal service became active since review".into());
+                return Some("the background service became active since review".into());
             }
-            (Some(_), None) => return Some("the terminal service stopped since review".into()),
+            (Some(_), None) => return Some("the background service stopped since review".into()),
         }
 
         let mut settled = self.clone();

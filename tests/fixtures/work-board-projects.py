@@ -7,7 +7,7 @@ Run it in a session's fixture, then open the projects it prints:
 It makes fourteen projects under projects/, each with a github.com remote
 under octo-org and a worktree on a pushed branch, and seeds the offline forge
 with an open pull request, the viewer's, for every other one. The board then
-has fourteen projects, the In progress and In review columns filled, as a
+has fourteen projects, the Started and In review columns filled, as a
 long-lived installation has them.
 
     scripts/native-evidence env python3 tests/fixtures/work-board-projects.py rate-limit
@@ -58,7 +58,7 @@ def fail(message):
 
 
 # Yesterday, so the cards are a day old wherever the fixture runs and stay in
-# In progress and In review rather than ageing into Stale.
+# Started and In review rather than ageing into Stale.
 DAY = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).date().isoformat()
 
 

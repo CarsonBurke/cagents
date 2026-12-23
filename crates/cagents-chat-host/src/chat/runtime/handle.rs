@@ -758,6 +758,17 @@ impl Handle {
         };
         reply.ok_or_else(|| ReadFailure::from("Expected a changed files query".to_string()))
     }
+    /// Finds text in the cached conversation. `None` from a helper that
+    /// predates the search.
+    pub fn find(
+        &self,
+        request: &chat::find::Request,
+    ) -> Result<Option<chat::find::Found>, ReadFailure> {
+        match &self.0 {
+            Owner::Local(local) => Ok(Some(local.find(request)?)),
+            Owner::Remote(remote) => remote.find(request),
+        }
+    }
     /// Copy is served by the same Store which published the immutable source.
     pub fn text_copy(
         &self,
@@ -837,6 +848,15 @@ impl Handle {
                     .generation
             }
             Owner::Remote(remote) => remote.state().generation,
+        }
+    }
+    /// [`Self::resident_generation`], or that of a newer snapshot already
+    /// handed out. A window drops what is announced at an older generation
+    /// than the snapshot it opened with.
+    pub fn seen_generation(&self) -> u64 {
+        match &self.0 {
+            Owner::Local(_) => self.resident_generation(),
+            Owner::Remote(remote) => remote.seen_generation(),
         }
     }
     pub fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
@@ -1488,6 +1508,18 @@ impl Handle {
                     turn: state.busy,
                 }
             }
+        }
+    }
+    /// Whether the conversation's own turn is under way, as opposed to a
+    /// subagent of it waiting for a decision. `None` from a helper that
+    /// predates reporting it.
+    pub fn parent_turn_active(&self) -> Option<bool> {
+        match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                Some(super::active_parent_turn(&state).is_some())
+            }
+            Owner::Remote(remote) => remote.state().parent_turn,
         }
     }
     pub fn interrupt_subagents(&self) -> Vec<String> {

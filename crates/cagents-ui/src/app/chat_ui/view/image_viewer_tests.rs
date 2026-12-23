@@ -729,7 +729,7 @@ fn the_viewer_holds_the_transcript_area_and_keeps_the_composer_in_place() {
     let roles = ["chat-composer", "image-viewer"];
     let (mut runtime, _handle) = super::tests::furnished_runtime();
     let images = show_images(&mut runtime, 2);
-    runtime.composer = text_editor::Content::with_text("What does this chart show?");
+    runtime.composer = text_editor::Content::with_text("What does this chart show?").into();
     for width in [360.0_f32, 900.0] {
         runtime.image_viewer = None;
         let closed = super::tests::lay_out(&runtime, width, None, &roles);
@@ -1616,7 +1616,8 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.settings.chat_enter_sends = true;
     let (card, target) = viewing_one(&mut app);
-    app.chat_runtime_mut(target).unwrap().composer = text_editor::Content::with_text("Ship it");
+    app.chat_runtime_mut(target).unwrap().composer =
+        text_editor::Content::with_text("Ship it").into();
     let enter =
         || crate::app::tests::KeyPress::named(Named::Enter).code(keyboard::key::Code::Enter);
     let release = keyboard::Event::KeyReleased {

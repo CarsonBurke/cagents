@@ -276,6 +276,7 @@ impl Runtime {
             .is_some_and(|id| !snapshot.subagents.iter().any(|agent| &agent.id == id))
         {
             self.restore_find_disclosures();
+            self.find_navigation.whole.clear();
             self.selected_subagent = None;
             self.row_owners.clear();
             self.dirty_transcript_items.borrow_mut().mark_all();
@@ -613,6 +614,7 @@ impl Runtime {
         {
             let provider = self.session.launch.provider;
             self.signed_in_turn = Some(snapshot.turn_generation);
+            self.signed_in_at = chat::now_ms();
             self.failures.retain(|note| {
                 !failure::same_prompt(provider, note.message.as_deref(), current_anchor)
                     || !chat::requires_sign_in(provider, &note.text)

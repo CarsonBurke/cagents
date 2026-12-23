@@ -935,7 +935,7 @@ pub(super) fn pane_inspection_gap(
         );
     }
     if confirmed.replaces_daemon != observed.replaces_daemon {
-        return Some("whether the update replaces the terminal service changed".into());
+        return Some("whether the update replaces the background service changed".into());
     }
     let label_for = |id: &crate::model::TerminalId| {
         observed
@@ -992,8 +992,8 @@ pub(super) fn pane_inspection_gap(
     }
     match (&confirmed.daemon, &observed.daemon) {
         (None, None) => None,
-        (None, Some(_)) => Some("the terminal service became active since review".into()),
-        (Some(_), None) => Some("the terminal service stopped since review".into()),
+        (None, Some(_)) => Some("the background service became active since review".into()),
+        (Some(_), None) => Some("the background service stopped since review".into()),
         (Some(prev), Some(cur)) => {
             if prev.policy != cur.policy || prev.capability.proof != cur.capability.proof {
                 return prev.uncovered(cur);
@@ -1276,7 +1276,7 @@ pub(super) fn observe_impact(
                 .map_err(|error| invalid(error.to_string()))?
             {
                 return Err(invalid(
-                    "The terminal service is starting or stopping; retry the update preview shortly",
+                    "The background service is starting or stopping; retry the update preview shortly",
                 ));
             }
             None
@@ -1558,7 +1558,9 @@ pub(super) fn finish_handoff(
         if let Err(error) = &settled
             && error.kind() != io::ErrorKind::Interrupted
         {
-            eprintln!("Restarting the terminal service, but windows could not be checked: {error}");
+            eprintln!(
+                "Restarting the background service, but windows could not be checked: {error}"
+            );
         }
         let recorded = record_handoff_failure(
             state,
@@ -1624,7 +1626,7 @@ pub(super) fn finish_handoff(
         }
         require_successor(job, result, survivors, &verified);
         job.message.push_str(
-            " The terminal service is ready and its original terminal inventory was verified.",
+            " The background service is ready and its original terminal inventory was verified.",
         );
         recording_errors.extend(write_job(state, job).err().map(|e| e.to_string()));
         finish_recording_recovery(&verified, recording_errors)

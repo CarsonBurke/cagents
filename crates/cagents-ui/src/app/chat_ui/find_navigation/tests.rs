@@ -4,15 +4,21 @@ use super::*;
 /// provider sent: the command's quotes match, their escapes don't.
 #[test]
 fn a_tool_input_is_found_as_its_detail_reads() {
-    let tool = ItemContent::Tool {
-        name: "cagents".into(),
-        input: r#"{"command":"reply 67218a1b \"lead: noted\""}"#.into(),
-        output: String::new(),
-        status: chat::ToolStatus::Failed,
+    let tool = chat::Item {
+        id: "tool".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: "cagents".into(),
+            input: r#"{"command":"reply 67218a1b \"lead: noted\""}"#.into(),
+            output: String::new(),
+            status: chat::ToolStatus::Failed,
+        },
+        at: None,
+        started_at: None,
     };
     let found = |query: &str| {
         let pattern = find::Pattern::prepare(query, &|| true).unwrap();
-        contains_checked(&tool, std::path::Path::new("/"), &pattern, &|| true).unwrap()
+        chat::find::item_holds(&tool, std::path::Path::new("/"), None, &pattern, &|| true).unwrap()
     };
     assert!(found(r#"67218a1b "lead"#));
     assert!(!found(r#"\"lead"#));
@@ -141,7 +147,7 @@ fn typed_failure_find_uses_its_real_anchor_and_keeps_child_context_guard() {
     let group = live.find_matches[0].clone();
     let incident = live.failure_ui.incidents[0].key.clone();
     assert_eq!(
-        live.find_plan_anchor(&group),
+        live.find_plan_anchor(&group, "diagnostic-same-id")[0],
         live.find_anchor(&format!("failure:{incident}"))
     );
     assert!(live.failure_ui.expanded.contains(&incident));
@@ -188,7 +194,7 @@ fn typed_failure_find_uses_its_real_anchor_and_keeps_child_context_guard() {
     let live = app.chat_runtime_mut(target).unwrap();
     let group = live.find_matches[0].clone();
     assert_eq!(
-        live.find_plan_anchor(&group),
+        live.find_plan_anchor(&group, "diagnostic-same-id")[0],
         live.find_anchor("diagnostic-same-id")
     );
     let (incident, _) = live
@@ -215,7 +221,7 @@ fn typed_failure_find_uses_its_real_anchor_and_keeps_child_context_guard() {
 fn catalog_attempt_survives_queued_ready_and_rejects_old_none_and_duplicate_some_after_rewrite() {
     preparation::retirement_barrier();
     let (mut app, target, handle) = runtime("original needle body");
-    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
+    drop(find_for_test(&mut app, target, "needle".into()));
     let intent = app
         .chat_runtime_mut(target)
         .unwrap()
@@ -546,6 +552,7 @@ fn find_opens_the_compact_cli_spawn_before_revealing_its_prompt() {
         provider: Provider::Claude,
         labels: Arc::default(),
         directory: std::path::PathBuf::new(),
+        home: None,
         metadata: metadata_capacity(),
         groups: vec![(
             "group".into(),
@@ -595,6 +602,7 @@ fn a_match_in_a_multi_step_card_opens_its_own_step_or_the_call() {
             provider: Provider::Claude,
             labels: Arc::default(),
             directory: std::path::PathBuf::new(),
+            home: None,
             metadata: metadata_capacity(),
             groups: vec![(
                 "group".into(),
@@ -798,6 +806,7 @@ fn find_reveal_on_multistep_card_avoids_item_drift_and_prepares_colliding_rows()
         provider: Provider::Claude,
         labels: Arc::default(),
         directory: std::path::PathBuf::new(),
+        home: None,
         metadata: metadata_capacity(),
         groups: vec![(
             "group".into(),
@@ -834,6 +843,7 @@ fn a_one_row_step_opens_on_a_match_in_what_it_said_or_its_tool_call() {
             provider: Provider::Claude,
             labels: Arc::default(),
             directory: std::path::PathBuf::new(),
+            home: None,
             metadata: metadata_capacity(),
             groups: vec![(
                 "group".into(),
@@ -884,6 +894,7 @@ fn find_reaches_a_message_through_the_labels_of_its_pull_request_links() {
             provider: Provider::Claude,
             labels,
             directory: std::path::PathBuf::new(),
+            home: None,
             metadata: metadata_capacity(),
             groups: vec![(
                 "group".into(),
@@ -937,6 +948,7 @@ fn find_opens_multiline_notice_detail_without_duplicating_faded_headings() {
             provider: Provider::Claude,
             labels: Arc::default(),
             directory: std::path::PathBuf::new(),
+            home: None,
             metadata: metadata_capacity(),
             groups: vec![(
                 "group".into(),
@@ -1552,8 +1564,9 @@ fn selected_group_survives_small_metadata_publication_and_next_advances() {
     handle.publish_snapshot_for_test(snapshot.clone());
     app.chat_runtime_mut(target).unwrap().refresh();
     drop(find_for_test(&mut app, target, "needle".into()));
-    let first = app.chat_runtime_mut(target).unwrap().find_matches[0].clone();
-    assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 0);
+    // The reader is at the end, so theirs is the last of the two.
+    let last = app.chat_runtime_mut(target).unwrap().find_matches[1].clone();
+    assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 1);
     snapshot.generation += 1;
     snapshot.items[0] = Arc::new(chat::Item {
         at: Some(123),
@@ -1562,15 +1575,14 @@ fn selected_group_survives_small_metadata_publication_and_next_advances() {
     handle.publish_snapshot_for_test(snapshot);
     app.chat_runtime_mut(target).unwrap().refresh();
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert_eq!(runtime.find_matches[runtime.find_index], first);
+    assert_eq!(runtime.find_matches[runtime.find_index], last);
     drop(app.handle_chat_ui(Action::FindNext(target, true)));
-    assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 1);
+    assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 0);
 }
 #[test]
 fn visible_failure_is_explicit_and_retry_starts_new_intent() {
     let (mut app, target, _) = runtime("needle");
-    drop(app.handle_chat_ui(Action::Find(target, "n".repeat(700_000))));
-    let reply = raw_reply(app.resume_current_find(target, false));
+    let reply = raw_reply(app.handle_chat_ui(Action::Find(target, "n".repeat(700_000))));
     drop(app.handle_chat_ui(reply));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let old = runtime.find_navigation.search.load(Ordering::Acquire);
@@ -1583,4 +1595,104 @@ fn visible_failure_is_explicit_and_retry_starts_new_intent() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.find_error().is_none());
     assert_ne!(runtime.find_navigation.search.load(Ordering::Acquire), old);
+}
+
+/// How often `task` resumes the navigation before its deadline.
+fn resumes(task: Task<Message>) -> usize {
+    use iced::futures::StreamExt;
+    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+        return 0;
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut resumes = 0;
+            while let Some(effect) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(action))) =
+                    effect
+                {
+                    match action {
+                        Action::FindResume(..) => resumes += 1,
+                        Action::FindExpired(..) => break,
+                        _ => {}
+                    }
+                }
+            }
+            resumes
+        })
+}
+/// Every chunk of an answer, and every row prepared for it, asks Find to go
+/// on. They share one resume rather than each starting its own.
+#[test]
+fn a_navigation_is_resumed_once_however_many_ask() {
+    let (mut app, target, _) = runtime("needle");
+    let begun = find_for_test(&mut app, target, "needle".into());
+    let asked = (0..8).map(|_| app.resume_current_find(target, true));
+    let tasks = Task::batch(std::iter::once(begun).chain(asked.collect::<Vec<_>>()));
+    assert_eq!(resumes(tasks), 1);
+
+    let intent = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .guard();
+    drop(app.handle_chat_ui(Action::FindResume(target, intent)));
+    let asked = (0..8).map(|_| app.resume_current_find(target, true));
+    let tasks = Task::batch(asked.collect::<Vec<_>>());
+    assert_eq!(
+        resumes(tasks),
+        1,
+        "one that has come lets the next be asked for"
+    );
+}
+/// A navigation refused the worker slot goes on when the slot is free, and
+/// asks for nothing until then.
+#[test]
+fn a_navigation_without_a_slot_waits_for_it() {
+    preparation::retirement_barrier();
+    let (mut app, target, _) = runtime("needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let navigation = |app: &mut Cagents| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        (
+            runtime.find_navigation.guard(),
+            runtime.find_navigation.waits_for_slot(),
+        )
+    };
+    let (intent, waits) = navigation(&mut app);
+    assert!(!waits);
+    // The catalog is prepared first; the slot is for searching it.
+    let mut task = app.handle_chat_ui(Action::FindResume(target, intent.clone()));
+    let held = admit().unwrap();
+    while let Some(mut stream) = iced::runtime::task::into_stream(task) {
+        use iced::futures::StreamExt;
+        let prepared = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                while let Some(effect) = stream.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        action @ (Action::SelectionPrepared(..) | Action::FindResume(..)),
+                    ))) = effect
+                    {
+                        return Some(action);
+                    }
+                }
+                None
+            });
+        let Some(prepared) = prepared else {
+            break;
+        };
+        task = app.handle_chat_ui(prepared);
+    }
+    assert!(navigation(&mut app).1);
+    drop(held);
+    let task = app.handle_chat_ui(Action::FindAvailable);
+    let reply = finish_indexing_for_test(&mut app, task);
+    assert!(matches!(reply, Action::FindIndexed(..)));
+    assert!(!navigation(&mut app).1);
 }

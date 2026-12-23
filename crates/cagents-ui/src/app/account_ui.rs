@@ -59,7 +59,7 @@ use cagents_ui_accounts::probe::{
 };
 
 use crate::account::login::{login_arguments, sign_in_provider};
-use crate::account::routing::Hold;
+use crate::account::routing::{Hold, Reach};
 use crate::account::{
     self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource,
     UsageStatus, UsageWindow,
@@ -377,6 +377,14 @@ impl State {
             },
             false,
         ))
+    }
+
+    /// As if the check that waits for account `id` had been made.
+    #[cfg(test)]
+    pub(in crate::app) fn check_made_for_test(&mut self, id: &AccountId) {
+        let state = self.account_mut(id).expect("fixture account");
+        state.queued = None;
+        state.limit_refresh_identity = None;
     }
 
     /// Whether a reading of account `id` is under way.
@@ -1056,7 +1064,7 @@ impl State {
     /// Whether work on `current` has another listed account it could go to,
     /// whatever that one has left.
     fn another_account(&self, current: &Account) -> bool {
-        self.alternate_accounts(current)
+        self.alternate_accounts(current, None)
             .any(|candidate| table::listed(self, candidate))
     }
 
@@ -1091,7 +1099,7 @@ impl State {
     /// successful quota evidence and a nonconflicting identity.
     fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
         self.routing_blocked(current, now)
-            .then(|| self.available_alternate(current, None, now))
+            .then(|| self.available_alternate(current, None, None, now))
             .flatten()
     }
 
@@ -1102,13 +1110,19 @@ impl State {
             .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
     }
 
+    /// The accounts work on `current` could go to: `only` that one, where its
+    /// project has it chosen.
     fn alternate_accounts<'a>(
         &'a self,
         current: &Account,
+        only: Option<&'a AccountId>,
     ) -> impl Iterator<Item = &'a AccountState> {
         let source = current.id();
         self.of(current.provider).filter(move |candidate| {
-            candidate.id != source && !candidate.account.is_brokered() && self.listed(candidate)
+            candidate.id != source
+                && only.is_none_or(|only| candidate.id == *only)
+                && !candidate.account.is_brokered()
+                && self.listed(candidate)
         })
     }
 
@@ -1118,10 +1132,11 @@ impl State {
     fn alternates_offering<'a>(
         &'a self,
         current: &Account,
+        only: Option<&'a AccountId>,
         model: Option<&str>,
         now: Millis,
     ) -> impl Iterator<Item = &'a AccountState> {
-        let alternates: Vec<_> = self.alternate_accounts(current).collect();
+        let alternates: Vec<_> = self.alternate_accounts(current, only).collect();
         let passed_over = model.map_or_else(Vec::new, |model| {
             let offers: Vec<_> =
                 std::iter::once(self.account_offers(current.provider, &current.id(), model, now))
@@ -1167,13 +1182,13 @@ impl State {
         };
         if self.routing_blocked(account, now) {
             let start = self
-                .available_alternate(account, Some(model), now)
+                .available_alternate(account, None, Some(model), now)
                 .map_or_else(|| first.clone(), |alternate| alternate.id());
             return lacks(&start).then_some(start);
         }
         let leaves = || {
             default.is_none()
-                && self.alternate_accounts(account).any(|alternate| {
+                && self.alternate_accounts(account, None).any(|alternate| {
                     self.account_offers(provider, &alternate.id, model, now) == Some(true)
                         && self.usage_available_for_routing(alternate, now)
                 })
@@ -1184,7 +1199,7 @@ impl State {
     /// Whether an account with usage available was passed over because its
     /// list leaves out `model`.
     fn passed_over_for_model(&self, current: &Account, model: &str, now: Millis) -> bool {
-        self.alternate_accounts(current).any(|alternate| {
+        self.alternate_accounts(current, None).any(|alternate| {
             self.usage_available_for_routing(alternate, now)
                 && self.account_offers(current.provider, &alternate.id, model, now) == Some(false)
         })
@@ -1236,10 +1251,11 @@ impl State {
     fn available_alternate(
         &self,
         current: &Account,
+        only: Option<&AccountId>,
         model: Option<&str>,
         now: Millis,
     ) -> Option<Account> {
-        self.alternates_offering(current, model, now)
+        self.alternates_offering(current, only, model, now)
             .filter(|candidate| self.usage_available_for_routing(candidate, now))
             .max_by(|left, right| {
                 let allowance = |candidate: &AccountState| {
@@ -3069,24 +3085,24 @@ impl StartsNewWork {
             // only a terminal is sure to start here.
             None => used.then_some((
                 "Automatic",
-                "cagents picks the account for each new conversation by what every account has left. Terminals start on this one until it runs out. Set an account as the default to start on it first.",
+                "cagents picks the account for each new chat by what every account has left. Terminals start on this one until it runs out. Set an account as the default to start on it first.",
             )),
             Some(default) if default == id => Some((
                 "Default",
                 if used {
-                    "New conversations start on this account. While it is out, they start on another."
+                    "New chats start on this account. While it is out, they start on another."
                 } else if self.default_signed_out {
-                    "This account isn't signed in, so new conversations start on another until it is."
+                    "This account isn't signed in, so new chats start on another until it is."
                 } else {
-                    "This account is out, so new conversations start on another until it has usage again."
+                    "This account is out, so new chats start on another until it has usage again."
                 },
             )),
             Some(_) => used.then_some((
                 USED,
                 if self.default_signed_out {
-                    "Your default account isn't signed in, so new conversations start here until it is."
+                    "Your default account isn't signed in, so new chats start here until it is."
                 } else {
-                    "Your default account is out, so new conversations start here until it has usage again."
+                    "Your default account is out, so new chats start here until it has usage again."
                 },
             )),
         }
@@ -3817,16 +3833,15 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
     }
 }
 
-/// Whose choice keeps a conversation on its account while that account is
-/// out.
+/// Whose choice says where a conversation goes while its account is out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HeldBy {
     /// Someone picked the account for the conversation.
     Conversation,
     /// Someone chose the account for the conversation's project.
     Project,
-    /// Someone chose another account for the conversation's project, which
-    /// keeps cagents from choosing one for its work.
+    /// Someone chose another account for the conversation's project, the
+    /// only one it can go to.
     ProjectElsewhere,
 }
 

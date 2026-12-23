@@ -42,7 +42,9 @@ sealed interface ServerLine {
      * what `work.options` offers ([start]), the worktree, channel and agent
      * made, and the agent's [session] once the computer has one, the
      * [history] of a terminal, for work in progress its [pullRequest] or its
-     * [changes], or the [saved] conversations found.
+     * [changes], its [next] steps or what one of them [done], the [saved]
+     * conversations found, the computer's [accounts], or the [limit] a
+     * conversation waits out.
      */
     data class Ok(
         val id: Long,
@@ -56,6 +58,12 @@ sealed interface ServerLine {
         val pullRequest: PullRequestPage? = null,
         val changes: WorkChanges? = null,
         val saved: SavedConversations? = null,
+        val next: WorkNext? = null,
+        val done: WorkDone? = null,
+        val accounts: Accounts? = null,
+        val limit: LimitWait? = null,
+        val received: Long? = null,
+        val message: MessageOutcome? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -104,6 +112,12 @@ fun decodeServerLine(line: String): ServerLine {
             pullRequest = obj["pull_request"]?.let { WireJson.decodeFromJsonElement<PullRequestPage>(it) },
             changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
             saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
+            next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
+            done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
+            accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
+            limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
+            received = obj.long("received"),
+            message = obj["message"]?.let { WireJson.decodeFromJsonElement<MessageOutcome>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -256,6 +270,46 @@ sealed class Call(val op: String) {
         }
     }
 
+    /** Reads what can be done next with the [WorkItem] [item]. */
+    data class ReadWorkNext(val item: String) : Call("work.next") {
+        override fun params() = buildJsonObject { put("item", item) }
+    }
+
+    /** Commits what the [CommitOffer] named [seen] listed: everything, or with [stagedOnly] its [CommitOffer.staged]. */
+    data class CommitWork(val item: String, val seen: String, val message: String, val stagedOnly: Boolean = false) : Call("work.commit") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            put("message", message)
+            if (stagedOnly) put("staged_only", true)
+        }
+    }
+
+    /** Pushes what the [BranchPush] named [seen] listed, where it said. */
+    data class PushWork(val item: String, val seen: String) : Call("work.push") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+        }
+    }
+
+    /** Opens the pull request the [PullRequestOffer] named [seen] described, in the person's words. */
+    data class OpenPullRequest(
+        val item: String,
+        val seen: String,
+        val title: String,
+        val body: String = "",
+        val draft: Boolean = false,
+    ) : Call("work.open_pull_request") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            put("title", title)
+            if (body.isNotEmpty()) put("body", body)
+            if (draft) put("draft", true)
+        }
+    }
+
     data class AcknowledgeNotification(val id: String) : Call("notification.acknowledge") {
         override fun params() = buildJsonObject { put("id", id) }
     }
@@ -381,6 +435,8 @@ sealed class Call(val op: String) {
         val text: String,
         val mode: SendMode,
         val image: ImageAttachment,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_image") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -388,6 +444,7 @@ sealed class Call(val op: String) {
             put("mode", mode.wire)
             put("name", image.name)
             put("png_base64", image.pngBase64)
+            key?.let { put("key", it) }
         }
     }
 
@@ -401,12 +458,15 @@ sealed class Call(val op: String) {
         val text: String,
         val mode: SendMode,
         val images: List<ImageAttachment>,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_images") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
             put("images", imageUploads(images))
+            key?.let { put("key", it) }
         }
     }
 
@@ -434,6 +494,20 @@ sealed class Call(val op: String) {
         }
     }
 
+    /**
+     * Asks how much of a file the computer has from an earlier connection,
+     * before its first part on this one, under [Feature.ResumeUploads]. The
+     * answer is [ServerLine.Ok.received]: the offset of the next part.
+     */
+    data class ResumeFile(val upload: String, val name: String, val total: Long, val sha256: String) : Call("file.resume") {
+        override fun params() = buildJsonObject {
+            put("upload", upload)
+            put("name", name)
+            put("total", total)
+            put("sha256", sha256)
+        }
+    }
+
     /** Has the computer drop files no message will carry. */
     data class DiscardFiles(val uploads: List<String>) : Call("file.discard") {
         override fun params() = buildJsonObject {
@@ -448,6 +522,8 @@ sealed class Call(val op: String) {
         val mode: SendMode,
         val images: List<ImageAttachment>,
         val files: List<String>,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_files") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -455,15 +531,30 @@ sealed class Call(val op: String) {
             put("mode", mode.wire)
             put("images", imageUploads(images))
             put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
+            key?.let { put("key", it) }
         }
     }
 
-    data class Send(override val session: String, val text: String, val mode: SendMode) :
-        OnSession("conversation.send") {
+    data class Send(
+        override val session: String,
+        val text: String,
+        val mode: SendMode,
+        /** A UUID the computer delivers the message at most once under, for [MessageOutcome], under [Feature.MessageKeys]. */
+        val key: String? = null,
+    ) : OnSession("conversation.send") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
+            key?.let { put("key", it) }
+        }
+    }
+
+    /** Asks what became of the message sent under [key] on a connection to [service], its [Welcome.service]. */
+    data class MessageOutcome(val key: String, val service: String) : Call("message.outcome") {
+        override fun params() = buildJsonObject {
+            put("key", key)
+            put("service", service)
         }
     }
 
@@ -538,6 +629,24 @@ sealed class Call(val op: String) {
         }
 
         override fun toString() = "ResumeConversation($idempotencyKey)"
+    }
+
+    /** Reads the computer's accounts and what each had left when it last read them. */
+    data object ReadAccounts : Call("accounts.read") {
+        override fun params() = JsonObject(emptyMap())
+    }
+
+    /** Reads how the conversation [session] has goes on after a usage limit; answered without one when none stops it. */
+    data class ReadLimitWait(val session: String) : Call("limit.read") {
+        override fun params() = buildJsonObject { put("session", session) }
+    }
+
+    /** Changes how it goes on, and answers with how it does since. */
+    data class ChangeLimitWait(val session: String, val change: LimitWaitChange) : Call("limit.change") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("change", change.wire)
+        }
     }
 
     /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */

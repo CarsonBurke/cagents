@@ -435,7 +435,7 @@ pub(super) fn indicator(
         },
         BrowserControl::Ended => Indicator {
             chip,
-            tip: format!("{name} opened this page. Its session has ended."),
+            tip: format!("{name} opened this page. Its chat has ended."),
             action: None,
             live: false,
         },
@@ -1248,7 +1248,7 @@ impl Cagents {
                 };
                 // The popup would run in the person's profile, under the
                 // person's logins, on a page's say alone; it is blocked.
-                tracing::info!(%opener, message = %failure.message, details = failure.details, "blocked an agent page's popup the daemon refused");
+                tracing::info!(%opener, message = %failure.message, details = failure.details, "blocked an agent page's popup the background service refused");
                 let notice = self.blocked_popup_notice(opener, failure.cause());
                 self.show_notice(opener, notice)
             }
@@ -1840,13 +1840,13 @@ impl Cagents {
                     // Connected, the daemon is a moment from answering; its
                     // workspace store being away is its own notice's.
                     design::title(if self.daemon_health_ui.health.unavailable() {
-                        "Waiting for the cagents daemon"
+                        "Waiting for the background service"
                     } else {
                         "Checking whose page this is"
                     })
                     .into(),
                     widget::text(
-                        "This page opens once the daemon says whether you or an agent opened it, so an agent's page never opens with your sign-ins. Open blank opens the pane empty with its address filled in, so you can load it yourself.",
+                        "This page opens once the background service says whether you or an agent opened it, so an agent's page never opens with your sign-ins. Open blank opens the pane empty with its address filled in, so you can load it yourself.",
                     )
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)

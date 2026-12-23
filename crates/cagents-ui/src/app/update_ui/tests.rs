@@ -521,7 +521,7 @@ fn an_update_that_lost_a_console_names_its_agent() {
         failure(3)
             .notice
             .message
-            .ends_with(" In all, 3 saved sessions couldn't be verified.")
+            .ends_with(" In all, 3 saved chats and terminals couldn't be verified.")
     );
 }
 
@@ -1048,7 +1048,7 @@ fn live_session_confirmation_is_modal_and_cancel_never_starts_an_update() {
 #[test]
 fn terminal_confirmation_failure_keeps_the_command_in_the_notice_summary() {
     let command = "Stopping live work needs confirmation in a terminal. Run `cagents daemon upgrade --version 9.8.7` from a system terminal outside cagents.";
-    let details = "The running terminal service (old) cannot hand these over.\nUpdating stops them:\n\n  build · Release Details: rollout · alpha\n      shell running `cargo test`\n";
+    let details = "The running background service (old) cannot hand these over.\nUpdating stops them:\n\n  build · Release Details: rollout · alpha\n      shell running `cargo test`\n";
     let failure = startup_gate::update_failure(&format!("{command} Details: {details}"));
     assert_eq!(failure.summary, command.trim_end_matches('.'));
     assert_eq!(failure.notice.message, command);
@@ -1172,13 +1172,13 @@ fn the_first_review_offers_either_update_decision() {
     assert_eq!(initial_interruptions(&mixed), None);
     assert_eq!(
         interruption_choice_summary(interruptions_available(&mixed).unwrap()),
-        "Updating now interrupts one running conversation and then reopens it. One background agent will stop. Messages already being delivered finish before the update starts."
+        "Updating now interrupts one running chat and then reopens it. One background agent will stop. Messages already being delivered finish before the update starts."
     );
     assert!(interruptions_available(&daemon_preview(vec![awaiting_delivery])).is_none());
     let confirmation = daemon_preview(vec![working]);
     assert_eq!(
         interruption_choice_summary(initial_interruptions(&confirmation).unwrap()),
-        "Updating now interrupts one running conversation and then reopens it. One background agent will stop."
+        "Updating now interrupts one running chat and then reopens it. One background agent will stop."
     );
 
     for (id, now) in [
@@ -1248,7 +1248,7 @@ fn paired_terminal_input_offers_no_interruption_choice() {
         "{details}"
     );
     assert!(
-        details.contains("Input sent to this conversation's terminal"),
+        details.contains("Input sent to this chat's terminal"),
         "{details}"
     );
 }
@@ -1270,7 +1270,7 @@ fn paired_terminal_input_keeps_the_active_turn_visible() {
         "{details}"
     );
     assert!(
-        details.contains("Input sent to this conversation's terminal"),
+        details.contains("Input sent to this chat's terminal"),
         "{details}"
     );
 }
@@ -1306,7 +1306,7 @@ fn the_waiting_review_shows_recovery_before_offering_interruption() {
     );
     assert_eq!(
         interruption_choice_summary(interruptions_available(wait.confirmation).unwrap()),
-        "Updating now interrupts 2 running conversations. See the list for any steps to reopen conversations."
+        "Updating now interrupts 2 running chats. See the list for any steps to reopen chats."
     );
 }
 
@@ -1347,15 +1347,15 @@ fn a_wait_for_terminal_input_says_so_and_offers_only_cancelling() {
     };
     assert_eq!(
         wait.label(),
-        "1 conversation still finishing and 1 terminal still delivering input"
+        "1 chat still finishing and 1 terminal still delivering input"
     );
     assert_eq!(
         waiting_summary(2, 1),
-        "It starts as soon as 1 conversation finishes its current work and the input sent to 1 terminal reaches its program. Nothing has been interrupted; new messages to the conversations wait and are sent after the update."
+        "It starts as soon as 1 chat finishes its current work and the input sent to 1 terminal reaches its program. Nothing has been interrupted; new messages to the chats wait and are sent after the update."
     );
     assert_eq!(
         waiting_summary(2, 0),
-        "It starts as soon as these 2 conversations finish their current work. Nothing has been interrupted; new messages to them wait and are sent after the update."
+        "It starts as soon as these 2 chats finish their current work. Nothing has been interrupted; new messages to them wait and are sent after the update."
     );
 }
 
@@ -1399,12 +1399,9 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
     assert!(!other.modal_is_open());
     assert_eq!(
         other.idle_wait().unwrap().label(),
-        "2 conversations still finishing"
+        "2 chats still finishing"
     );
-    assert_eq!(
-        app.idle_wait().unwrap().label(),
-        "2 conversations still finishing"
-    );
+    assert_eq!(app.idle_wait().unwrap().label(), "2 chats still finishing");
     let ids = custom_widget_ids(&mut app.view());
     assert_eq!(
         ids.iter()
@@ -1435,7 +1432,7 @@ fn a_confirmed_idle_wait_stays_visible_and_offers_a_way_out() {
     poll(&mut app, &job);
     assert!(app.update_popup_is_open());
     let wait = app.idle_wait().unwrap();
-    assert_eq!(wait.label(), "1 conversation still finishing");
+    assert_eq!(wait.label(), "1 chat still finishing");
     assert_eq!(
         wait.remaining()
             .into_iter()
@@ -1659,7 +1656,7 @@ fn the_preview_counts_what_blocks_it_and_copies_as_one_text() {
     let daemon = confirmation.preview.daemon.as_mut().unwrap();
     assert_eq!(
         attention_summary(daemon).unwrap(),
-        "1 session is holding this update back. The update becomes available as soon as this is resolved."
+        "1 chat or terminal is holding this update back. The update becomes available as soon as this is resolved."
     );
     assert!(policy_choice(daemon).is_none());
     daemon.sessions[1].disposition = Disposition::WaitsForIdle;
@@ -1671,28 +1668,27 @@ fn the_preview_counts_what_blocks_it_and_copies_as_one_text() {
     assert!(
         attention_summary(daemon)
             .unwrap()
-            .starts_with("The terminal service is")
+            .starts_with("The background service is")
     );
     daemon.sessions[1].disposition = Disposition::Blocked;
-    assert!(
-        attention_summary(daemon)
-            .unwrap()
-            .starts_with("1 session and the terminal service are holding this update back.")
-    );
+    assert!(attention_summary(daemon).unwrap().starts_with(
+        "1 chat or terminal and the background service are holding this update back."
+    ));
     daemon
         .blockers
         .push(crate::update::impact::UNRESOLVED_CHECKPOINT.into());
     assert_eq!(
         attention_summary(daemon).unwrap(),
-        "1 session and the terminal service are holding this update back, and waiting will not clear it."
+        "1 chat or terminal and the background service are holding this update back, and waiting will not clear it."
     );
     daemon.blockers.pop();
     daemon.sessions[1].disposition = Disposition::WaitsForIdle;
     let details = preview_details(&confirmation.preview);
     assert!(details.starts_with("Update to 9.8.7\n"));
-    assert!(details.contains(
-        "Shell · project — Continues\nThe conversation and its running work stay alive.\n"
-    ));
+    assert!(
+        details
+            .contains("Shell · project — Continues\nThe chat and its running work stay alive.\n")
+    );
     assert!(details.ends_with("Wait for starting sessions to finish opening.\n"));
 }
 
@@ -1727,7 +1723,7 @@ fn copied_review_keeps_diagnostics_out_and_preserves_recovery_actions() {
         STOPPED_WITH_UNSETTLED_WORK.into();
     let details = preview_details(&confirmation.preview);
     assert!(
-        details.contains("Close this conversation before updating."),
+        details.contains("Close this chat before updating."),
         "{details}"
     );
 }
@@ -1909,7 +1905,7 @@ fn park_idle_confirmation_offers_one_click_action_and_distinguishes_live_blocker
     );
     let summary = attention_summary(confirmation.preview.daemon.as_ref().unwrap()).unwrap();
     assert!(
-        summary.contains("2 idle conversations cannot be carried"),
+        summary.contains("2 idle chats cannot be carried"),
         "{summary}"
     );
 
@@ -1998,7 +1994,7 @@ fn census_and_lineage_dumps_render_as_concise_notices_with_on_demand_disclosure(
     assert!(
         notice
             .message
-            .contains("3 saved sessions couldn't be verified"),
+            .contains("3 saved chats and terminals couldn't be verified"),
         "{}",
         notice.message
     );
@@ -2098,7 +2094,10 @@ fn census_and_lineage_dumps_render_as_concise_notices_with_on_demand_disclosure(
         .into();
     let presentation = notice::present_update_failure(&trailing_digits_job);
     assert!(
-        !presentation.notice.message.contains("16 saved sessions"),
+        !presentation
+            .notice
+            .message
+            .contains("16 saved chats and terminals"),
         "trailing version digits must not be parsed as missing count: {}",
         presentation.notice.message
     );
@@ -2106,7 +2105,7 @@ fn census_and_lineage_dumps_render_as_concise_notices_with_on_demand_disclosure(
         presentation
             .notice
             .message
-            .contains("saved sessions couldn't be verified"),
+            .contains("saved chats and terminals couldn't be verified"),
         "{}",
         presentation.notice.message
     );

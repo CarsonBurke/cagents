@@ -2,13 +2,18 @@ use super::*;
 use std::time::Duration;
 
 /// A pairing that allows everything the bridge serves.
-const ALL: Scope = Scope { start_work: true };
+const ALL: Scope = Scope {
+    start_work: true,
+    publish: true,
+};
 
 /// A daemon of this version.
 const CURRENT: Daemon = Daemon {
     answers_pending: true,
     continues_saved: true,
+    limit_waits: true,
     stages_files: true,
+    tells_what_was_sent: true,
 };
 
 fn hello(api_min: u32, api_max: u32) -> api::Hello {
@@ -74,8 +79,14 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "terminal_history",
             "start_choices",
             "work",
+            "publish",
+            "usage",
             "answer_unwatched",
             "history",
+            "limit_waits",
+            "attach_files",
+            "resume_uploads",
+            "message_keys",
         ])
     );
 }
@@ -98,9 +109,14 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     // Nor does one that can't go on with a saved conversation offer to.
     assert!(welcome.features.contains(&api::Feature::History));
     assert!(!bare.features.contains(&api::Feature::History));
+    // Nor does one that can't say how a stopped conversation goes on.
+    assert!(welcome.features.contains(&api::Feature::LimitWaits));
+    assert!(!bare.features.contains(&api::Feature::LimitWaits));
     // Nor is a file offered to one that wouldn't store it.
     assert!(welcome.features.contains(&api::Feature::AttachFiles));
     assert!(!bare.features.contains(&api::Feature::AttachFiles));
+    assert!(!bare.features.contains(&api::Feature::ResumeUploads));
+    assert!(!bare.features.contains(&api::Feature::MessageKeys));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();
@@ -117,11 +133,36 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
 
 #[test]
 fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
-    let welcome = welcome(api::API_VERSION, Scope { start_work: false }, None, CURRENT);
+    let follow = Scope::from(Allowed::follow());
+    let welcome = welcome(api::API_VERSION, follow, None, CURRENT);
     assert!(!welcome.features.contains(&api::Feature::StartWork));
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::Publish]
+    );
     let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
-    assert_eq!(line["withheld"], serde_json::json!(["start_work"]));
+    assert_eq!(
+        line["withheld"],
+        serde_json::json!(["start_work", "publish"])
+    );
+    // One allowed when the question named only starting agents may still
+    // start them, and is refused the rest by name.
+    let earlier = Scope::from([Ability::StartWork].into_iter().collect::<Allowed>());
+    let served = super::welcome(api::API_VERSION, earlier, None, CURRENT);
+    assert!(served.features.contains(&api::Feature::StartWork));
+    assert_eq!(served.withheld, [api::Feature::Publish]);
+    let push = api::Call::PushWork {
+        item: "item".into(),
+        seen: "seen".into(),
+    };
+    let refused = earlier.admit(&push).unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+    assert!(
+        refused.message.contains("commit, push"),
+        "{}",
+        refused.message
+    );
+    assert!(ALL.admit(&push).is_ok());
     let allowed = super::welcome(api::API_VERSION, ALL, None, CURRENT);
     assert!(allowed.features.contains(&api::Feature::StartWork));
     let line = serde_json::to_value(api::ServerLine::Welcome(allowed)).unwrap();
@@ -179,6 +220,7 @@ fn a_request_parses_with_its_parameters_and_defaults() {
                 session: "s".into(),
                 text: "hi".into(),
                 mode: api::SendMode::Send,
+                key: None,
             },
         }
     );
@@ -1136,7 +1178,7 @@ fn try_answer_unwatched(
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
     {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         _ => panic!("expected a line for the phone"),
     };
     (asked, told)
@@ -1520,7 +1562,7 @@ fn send_images_is_refused_while_another_upload_holds_the_slot() {
 
     assert_eq!(bridge.handle(&request(2)), None);
     let refused = match lines.outgoing.recv_timeout(Duration::from_secs(5)).unwrap() {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         _ => panic!("expected an error line for the second upload"),
     };
     assert!(

@@ -5,6 +5,7 @@ use iced_accessibility::accesskit::Live;
 
 mod composer_view;
 mod default_footer;
+mod find_bar;
 mod model_picker;
 mod new_chat_row;
 mod request_plan;
@@ -115,15 +116,15 @@ impl From<bool> for ViewTransition<'_> {
 fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'static, Message> {
     let text = match transition {
         ViewTransition::CheckingAccountUsage => "Checking usage on other accounts…".into(),
-        ViewTransition::ChoosingAccount => "Choosing an account for this conversation…".into(),
-        ViewTransition::FirstStart => "Starting this conversation…".into(),
+        ViewTransition::ChoosingAccount => "Choosing an account for this chat…".into(),
+        ViewTransition::FirstStart => "Starting this chat…".into(),
         ViewTransition::PreparingAutomaticDraft => "Preparing to send on another account…".into(),
         ViewTransition::MovingAccount {
             send: Some(PendingSend::Cancelling),
             ..
         } => "Cancelling…".into(),
         ViewTransition::MovingAccount { account, send } => format!(
-            "Moving this conversation to {}{}…",
+            "Moving this chat to {}{}…",
             account.unwrap_or("another account"),
             if send.is_some() {
                 " before sending your message"
@@ -131,12 +132,12 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 ""
             },
         ),
-        ViewTransition::Connecting => "Connecting to this conversation…".into(),
-        ViewTransition::Resuming => "Resuming conversation…".into(),
-        ViewTransition::Returning => "Returning this conversation to its terminal…".into(),
-        ViewTransition::Closing => "Closing this conversation…".into(),
+        ViewTransition::Connecting => "Connecting to this chat…".into(),
+        ViewTransition::Resuming => "Resuming chat…".into(),
+        ViewTransition::Returning => "Returning this chat to its terminal…".into(),
+        ViewTransition::Closing => "Closing this chat…".into(),
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
-        _ => "Updating this conversation…".into(),
+        _ => "Updating this chat…".into(),
     };
     let send = match transition {
         ViewTransition::CheckingAccountUsage
@@ -244,6 +245,11 @@ pub(super) fn attachment_tile_id(card: CardId, index: usize) -> iced::widget::Id
     card_control_id(card, &format!("chat-attachment-{index}"))
 }
 
+/// The keyboard's stop on the draft's `index`th quote.
+pub(super) fn quote_tile_id(card: CardId, index: usize) -> iced::widget::Id {
+    card_control_id(card, &format!("chat-quote-{index}"))
+}
+
 /// The keyboard's stop on the `occurrence`th chip of the image whose
 /// reference is numbered `reference`, standing in the draft's text. It
 /// follows the image rather than its place among the attachments, so a chip
@@ -325,6 +331,73 @@ fn file_chip_face<'a>(name: &str, trailing: f32) -> widget::Container<'a, Messag
     .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
     .height(Length::Fixed(ATTACHMENT_CHIP))
     .align_y(iced::alignment::Vertical::Center)
+}
+
+/// Quoted lines, folded: a glyph, the file, which lines and of what, and
+/// whether they are shown. `trailing` is the room kept at its end, as for the
+/// composer's ×.
+fn quote_chip_face<'a>(
+    quote: &quotes::Quote,
+    open: bool,
+    trailing: f32,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    // A long path keeps its end, which names the file.
+    let path = quote.path();
+    let path = match path.char_indices().rev().nth(ATTACHMENT_NAME_LIMIT - 1) {
+        Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
+        _ => path.to_owned(),
+    };
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    widget::container(
+        widget::row::with_children(vec![
+            crate::ui_controls::passive_icon(Icon::Diff, design::ROW_ICON_SIZE),
+            design::caption(path)
+                .font(design::transcript_name_font())
+                .class(cosmic::theme::Text::Default)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            crate::ui_controls::FadeText::caption(quote.place())
+                .limit(ATTACHMENT_NAME_LIMIT)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+            crate::ui_controls::passive_icon(chevron, design::COMPACT_ICON_SIZE),
+        ])
+        .spacing(step::GAP_XS)
+        .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
+    .height(Length::Fixed(ATTACHMENT_CHIP))
+    .align_y(iced::alignment::Vertical::Center)
+}
+
+/// The quotes of a message that was written, each a chip that shows the
+/// message with all it quotes, or folds it again.
+fn sent_quotes(quotes: &[quotes::Quote], open: bool, toggle: &Action) -> Element<'static, Message> {
+    let chips = quotes.iter().map(|quote| {
+        crate::interaction::tooltip_above(
+            crate::interaction::a11y_target(
+                widget::button::custom(quote_chip_face(quote, open, step::GAP_S))
+                    .name(quote.name())
+                    .class(crate::ui_controls::sunken_control_style())
+                    .padding(0)
+                    .on_press(action(toggle.clone())),
+            ),
+            if open {
+                "Hide these lines"
+            } else {
+                "Show these lines"
+            },
+        )
+    });
+    widget::row::with_children(chips.collect::<Vec<_>>())
+        .spacing(step::GAP_S)
+        .wrap()
+        .vertical_spacing(step::GAP_S)
+        .into()
 }
 
 /// Where an image came from, under its reference: the file it was attached
@@ -1328,8 +1401,8 @@ fn composer_placeholder(mode: Option<PromptMode>, busy: bool) -> &'static str {
     match mode {
         // Until the turn a message just sent starts shows, there is no turn
         // in view to steer: what is written next joins it.
-        Some(PromptMode::Steer) if busy => "Steer this turn",
-        Some(PromptMode::Queue) => "Queue for the next turn",
+        Some(PromptMode::Steer) if busy => "Send while it works",
+        Some(PromptMode::Queue) => "Send when it's done",
         Some(PromptMode::Send | PromptMode::Steer) | None => "Message",
     }
 }
@@ -1378,16 +1451,16 @@ fn submit_control(
     let alternate_chord = format!("{command}+Shift+Enter");
     let verb = match mode {
         PromptMode::Send => "Send message",
-        PromptMode::Steer => "Steer the active turn",
-        PromptMode::Queue => "Queue for the next turn",
+        PromptMode::Steer => "Send while it works",
+        PromptMode::Queue => "Send when it's done",
     };
     let tip = crate::interaction::RichTip::new(verb);
     let tip = match refusal {
         Some(refusal) => tip.note(refusal),
         None => {
             let instead = match alternate {
-                Some(PromptMode::Queue) => Some("Queue for the next turn"),
-                Some(PromptMode::Steer) => Some("Steer the active turn"),
+                Some(PromptMode::Queue) => Some("Send when it's done"),
+                Some(PromptMode::Steer) => Some("Send while it works"),
                 Some(PromptMode::Send) | None => None,
             };
             let tip = tip.shortcut(primary);
@@ -1518,7 +1591,7 @@ impl QueueTiming {
             Self::NextStep => (Some(Icon::Send), "Goes in at the agent's next step"),
             Self::AfterCompaction => (
                 Some(Icon::Send),
-                "Waiting for the agent to finish compacting the conversation",
+                "Waiting for the agent to finish compacting the chat",
             ),
             Self::WithAgent => (
                 Some(Icon::Send),
@@ -1847,6 +1920,24 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     } else {
         said
     };
+    // So is one of quotes alone.
+    let (quotes, words) = quotes::parts(full);
+    let quotes = if words.trim().is_empty() {
+        Vec::new()
+    } else {
+        quotes
+    };
+    let quoted = quotes
+        .iter()
+        .map(quotes::Quote::name)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let said = if quotes.is_empty() {
+        said
+    } else {
+        let said = said.trim_end_matches('.');
+        format!("{said}. Quotes {quoted}").into()
+    };
     let glyph: Element<'_, Message> = match (ends.place, glyph) {
         (Some(place), Some(_)) => design::caption(place.to_string()).into(),
         (_, Some(glyph)) => crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE),
@@ -1858,16 +1949,22 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     let lead = crate::interaction::tooltip(crate::ui_controls::labelled(glyph, said), detail);
     debug_assert!(text.len() <= QUEUE_PREVIEW_BYTES);
     let mut marks: Vec<Element<'_, Message>> = Vec::new();
-    if marks_files {
-        marks.push(crate::interaction::tooltip(
+    let counted = |icon, count: usize, names| {
+        crate::interaction::tooltip(
             widget::row::with_children(vec![
-                crate::ui_controls::passive_icon(Icon::Attachment, design::COMPACT_ICON_SIZE),
-                design::caption(attachments.len().to_string()).into(),
+                crate::ui_controls::passive_icon(icon, design::COMPACT_ICON_SIZE),
+                design::caption(count.to_string()).into(),
             ])
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
-            files,
-        ));
+            names,
+        )
+    };
+    if !quotes.is_empty() {
+        marks.push(counted(Icon::Diff, quotes.len(), quoted));
+    }
+    if marks_files {
+        marks.push(counted(Icon::Attachment, attachments.len(), files));
     }
     let unconfirmed = matches!(
         timing,
@@ -3173,11 +3270,11 @@ impl Cagents {
                 "Checking usage on other accounts. Cancel to keep editing your message.".into()
             }
             ViewTransition::ChoosingAccount => {
-                "Choosing an account for this conversation. Cancel to keep editing your message."
+                "Choosing an account for this chat. Cancel to keep editing your message."
                     .into()
             }
             ViewTransition::WaitingForWorkspace => {
-                "This conversation is waiting for the shared workspace. Try sending in a moment; your message is kept."
+                "This chat is waiting for the shared workspace. Try sending in a moment; your message is kept."
                     .into()
             }
             // The composer still holds the message being sent.
@@ -3186,16 +3283,16 @@ impl Cagents {
             }
             ViewTransition::FirstStart if runtime.is_draft() => return None,
             ViewTransition::FirstStart => {
-                "Starting this conversation. Try sending in a moment; your message is kept.".into()
+                "Starting this chat. Try sending in a moment; your message is kept.".into()
             }
             ViewTransition::Resuming => format!(
-                "{provider} is starting again on this conversation. Try sending in a moment; your message is kept."
+                "{provider} is starting again on this chat. Try sending in a moment; your message is kept."
             ),
             ViewTransition::MovingAccount {
                 account,
                 send: Some(PendingSend::Waiting),
             } => format!(
-                "This message is sent once the conversation has moved to {}. To change it first, press Cancel.",
+                "This message is sent once the chat has moved to {}. To change it first, press Cancel.",
                 account.unwrap_or("another account")
             ),
             ViewTransition::MovingAccount {
@@ -3206,15 +3303,15 @@ impl Cagents {
                 account,
                 send: None,
             } => format!(
-                "This conversation is moving to {}. Try sending once it has moved; your message is kept.",
+                "This chat is moving to {}. Try sending once it has moved; your message is kept.",
                 account.unwrap_or("another account")
             ),
             ViewTransition::Connecting => {
-                "Connecting to this conversation. Try sending in a moment; your message is kept."
+                "Connecting to this chat. Try sending in a moment; your message is kept."
                     .into()
             }
             ViewTransition::Returning => {
-                "This conversation is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
+                "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
                     .into()
             }
             // Start a new conversation closes this one and takes the draft
@@ -3222,14 +3319,14 @@ impl Cagents {
             ViewTransition::Closing
                 if matches!(phase, Some(Phase::Closing { restart: Some(_), .. })) =>
             {
-                "A new conversation is starting with your message. Send it once it is ready."
+                "A new chat is starting with your message. Send it once it is ready."
                     .into()
             }
             ViewTransition::Closing => {
-                "This conversation is closing, so it can't take messages.".into()
+                "This chat is closing, so it can't take messages.".into()
             }
             ViewTransition::SessionChange => {
-                "This conversation is being updated. Try sending in a moment; your message is kept."
+                "This chat is being updated. Try sending in a moment; your message is kept."
                     .into()
             }
         };
@@ -3389,7 +3486,7 @@ impl Cagents {
                     f32::from(design::ROW_ICON_SIZE),
                     design::accent_color,
                 ),
-                design::body("Connecting to native chat…").into(),
+                design::body("Connecting to chat…").into(),
             ])
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
@@ -4161,9 +4258,10 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
         "Enable faster responses for subsequent turns. This can use more allowance or cost more."
             .into()
     } else if mode.state == crate::chat::FastModeState::Cooldown {
-        "Fast mode is temporarily cooling down. The provider will resume it when available; click to turn it off.".into()
+        "Fast mode is temporarily cooling down. The agent will resume it when available; click to turn it off.".into()
     } else {
-        "Use the provider's faster mode for subsequent turns. It can use more allowance or cost more.".into()
+        "Use the agent's faster mode for subsequent turns. It can use more allowance or cost more."
+            .into()
     }
 }
 
@@ -4281,7 +4379,7 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
     );
     let mut tooltip = "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked 2026-10-12. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.".to_owned();
     if estimate.partial {
-        tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete conversation total.");
+        tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
     }
     (label, tooltip)
 }

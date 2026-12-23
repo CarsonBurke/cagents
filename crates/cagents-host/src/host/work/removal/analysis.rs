@@ -5,7 +5,9 @@ use crate::{
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
-    worktree_content::{Blocker, IgnoredEntry, Inspection, Operation, Request, Snapshot, Verdict},
+    worktree_content::{
+        Blocker, IgnoredEntry, Inspection, Operation, Request, SNAPSHOT_REFS, Snapshot, Verdict,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -17,9 +19,6 @@ use std::time::{Duration, SystemTime};
 
 #[cfg(test)]
 mod tests;
-
-/// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
-pub(super) const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ContentError {

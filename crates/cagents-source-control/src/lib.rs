@@ -145,6 +145,9 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::Push(request) => {
             RepositoryReply::Push(service.push(&request, cancellation)?)
         }
+        RepositoryRequest::PushCommit { request, commit } => {
+            RepositoryReply::Push(service.push_commit(&request, &commit, cancellation)?)
+        }
         RepositoryRequest::Abort { worktree, kind } => {
             RepositoryReply::Mutation(history.abort_operation(&worktree, kind, cancellation)?)
         }

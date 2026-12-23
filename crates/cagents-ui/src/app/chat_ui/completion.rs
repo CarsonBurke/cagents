@@ -163,7 +163,7 @@ fn commands(snapshot: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
     .then_some((COMPACT_COMMAND, "Summarize earlier turns to free context"));
 
     provider_commands
-        .chain([(RESUME_COMMAND, "Return to a saved conversation")])
+        .chain([(RESUME_COMMAND, "Return to a saved chat")])
         .chain(compact)
         .chain(permissions.then_some((
             PERMISSIONS_COMMAND,
@@ -209,16 +209,13 @@ mod tests {
             commands(&snapshot).collect::<Vec<_>>(),
             [
                 ("review", "Review the diff"),
-                ("resume", "Return to a saved conversation"),
+                ("resume", "Return to a saved chat"),
                 ("compact", "Summarize earlier turns to free context"),
                 (
                     "permissions",
                     "Resolve blocked tools and manage permissions"
                 ),
-                (
-                    "btw",
-                    "Ask a quick question that stays out of the conversation"
-                ),
+                ("btw", "Ask a quick question that stays out of the chat"),
             ]
         );
     }
@@ -248,7 +245,7 @@ mod tests {
             [
                 ("permissions", "Provider's permissions"),
                 ("compact", "Provider's compaction"),
-                ("resume", "Return to a saved conversation"),
+                ("resume", "Return to a saved chat"),
             ]
         );
     }

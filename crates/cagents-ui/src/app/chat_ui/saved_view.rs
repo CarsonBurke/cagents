@@ -62,7 +62,7 @@ pub(super) enum EmptyPage {
     Unbegun,
     /// Its agent is coming up.
     Starting,
-    /// The saved conversation of a chat that isn't connected is opening.
+    /// Its saved conversation is opening.
     OpeningSaved,
     /// It has a saved conversation that only connecting can show.
     NeedsConnection,
@@ -71,11 +71,11 @@ pub(super) enum EmptyPage {
 impl EmptyPage {
     pub(super) fn says(self, provider: &str) -> Cow<'static, str> {
         match self {
-            Self::Unbegun => "Your conversation appears here. Send a message to begin.".into(),
-            Self::Starting => "This conversation is starting.".into(),
-            Self::OpeningSaved => "Opening the saved conversation.".into(),
+            Self::Unbegun => "Your chat appears here. Send a message to begin.".into(),
+            Self::Starting => "This chat is starting.".into(),
+            Self::OpeningSaved => "Opening the saved chat.".into(),
             Self::NeedsConnection => {
-                format!("Your conversation appears here once {provider} connects.").into()
+                format!("Your chat appears here once {provider} connects.").into()
             }
         }
     }
@@ -179,6 +179,14 @@ impl Runtime {
 
     /// What the page says while it has nothing to show.
     pub(super) fn empty_page(&self) -> EmptyPage {
+        // What was said before is on its way, so the page isn't one where
+        // nothing has been said.
+        if !self.disconnected
+            && self.session.launch.opens_saved_history()
+            && (self.snapshot.history_loading || matches!(self.connection, Connection::Connecting))
+        {
+            return EmptyPage::OpeningSaved;
+        }
         if self.provider_coming_up() {
             return EmptyPage::Starting;
         }
@@ -313,12 +321,12 @@ impl Cagents {
             Some(Ok(handle)) => {
                 runtime.saved_view = Some(SavedView::Open(view, handle));
                 if let Err(error) = runtime.present() {
-                    tracing::debug!(card = %view.card, %error, "could not follow a saved conversation");
+                    tracing::debug!(card = %view.card, %error, "could not follow a saved chat");
                 }
                 self.saved_view_changed(view)
             }
             Some(Err(failure)) => {
-                tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved conversation");
+                tracing::debug!(card = %view.card, error = %failure.message, "could not read an unconnected chat's saved chat");
                 runtime.saved_view = Some(SavedView::Unavailable);
                 Task::none()
             }
@@ -357,8 +365,8 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, fixture_handle, item,
-        live_app_for, text, texts, visible_text,
+        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, fixture_handle,
+        found_before_the_window, item, live_app_for, text, texts, visible_text,
     };
     use super::*;
     use crate::workspace_widget::WorkspaceViewportEvent;
@@ -490,6 +498,34 @@ mod tests {
         }
     }
 
+    /// One line says that a saved conversation is opening, and none invites
+    /// its first message.
+    #[test]
+    fn a_saved_chat_that_is_connecting_says_so_once() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(THREAD));
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert!(runtime.session.launch.opens_saved_history());
+        assert_eq!(runtime.empty_page(), EmptyPage::Unbegun);
+
+        // It is connected, and what was said is still being read.
+        Arc::make_mut(&mut runtime.snapshot).history_loading = true;
+        assert_eq!(runtime.empty_page(), EmptyPage::OpeningSaved);
+
+        Arc::make_mut(&mut runtime.snapshot).history_loading = false;
+        let session = runtime.session.clone();
+        drop(app.start_chat(card, session, chat::Intent::Restore, None, false));
+        chat_runtime_mut(&mut app, card).connection = Connection::Connecting;
+        let said = shown(&app, card);
+        assert!(!said.contains("Send a message to begin"), "{said}");
+        assert!(!said.contains("Connecting to this chat"), "{said}");
+        let opening = said.matches("Opening the saved chat").count();
+        assert_eq!(opening, 1, "{said}");
+    }
+
     /// A provider that keeps its own conversations can't show one until it
     /// connects, and an empty page says that rather than inviting a start.
     #[test]
@@ -550,6 +586,28 @@ mod tests {
         assert_eq!(runtime.target, target);
         assert_eq!(runtime.error, error);
         assert_eq!(runtime.snapshot.items.len(), 3);
+    }
+
+    /// Find goes through the saved conversation too, and brings in a match
+    /// that isn't loaded.
+    #[test]
+    fn find_steps_through_the_saved_conversation() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let mut loaded = page("The shed is tidy.");
+        loaded.history.before = 200;
+        let handle = saved(&app, card, loaded);
+        answer(&mut app, view, Ok(handle));
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "needle".into(),
+        ));
+        drop(found_before_the_window(&mut app, target));
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.find_count(), "1 of 1");
+        assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
     }
 
     /// Sending connects the chat once, then delivers the message once.

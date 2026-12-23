@@ -1649,11 +1649,6 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
         .clone()
         .unwrap();
     assert!(failure.reconfirm, "{failure:?}");
-    assert!(
-        failure
-            .described()
-            .ends_with("Retry delete asks you to confirm again.")
-    );
 
     drop(app.handle_project_action(Action::RetryDelete(linked.id)));
     assert!(!app.project_ui.is_deleting(linked.id));
@@ -1863,6 +1858,44 @@ fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
             Some(delete_cancel_id())
         );
     }
+}
+
+/// The list above the totals already says what each worktree loses, so they are
+/// for a list that scrolls.
+#[test]
+fn a_question_totals_only_a_list_too_long_to_show_whole() {
+    let (mut app, _directory, _, _) = two_worktrees();
+    let ids: Vec<_> = (0..=LISTED_WHOLE).map(|_| WorktreeId::new()).collect();
+    let mut landed = Answer::clean();
+    let Answer::Reviewed(review) = &mut landed else {
+        unreachable!()
+    };
+    let review = Arc::make_mut(review);
+    review.unpushed = Some(2);
+    if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+        inspection.branch = Some("feature".into());
+        inspection.verdict = crate::worktree_content::Verdict::Unsaved {
+            uncommitted: false,
+            unreachable: false,
+            beyond_snapshot: false,
+        };
+    }
+    for id in &ids {
+        app.project_ui.answer_deletion_check(*id, landed.clone());
+    }
+    let listed: Vec<_> = ids
+        .iter()
+        .map(|id| (*id, Path::new("/elsewhere")))
+        .collect();
+    assert!(
+        app.listed_worktree_deletion_rows(&listed[..LISTED_WHOLE], LISTED_WHOLE)
+            .is_empty()
+    );
+    assert_eq!(
+        app.listed_worktree_deletion_rows(&listed, listed.len())
+            .len(),
+        1
+    );
 }
 
 /// What blocked a deletion can end while its dialog is open, which then asks
@@ -2540,6 +2573,7 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
     let failed = Some(RowDeletion::Failed {
         reason: "fatal: cannot remove".into(),
         can_keep: true,
+        review: false,
     });
     assert_eq!(row(&app, id).unwrap().deletion, failed);
     assert!(!app.project_ui.deleting_directory(&linked.path));
@@ -2578,7 +2612,7 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
 }
 
 /// A refusal saying the worktree is no longer what was confirmed says so and
-/// that its row's Retry delete asks again, which it then does.
+/// that its row offers another look, not that anything failed.
 #[test]
 fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     let repository = PathBuf::from("/repo");
@@ -2605,19 +2639,25 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
         result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
     }));
 
-    let described = format!("{WORKTREE_CHANGED} Retry delete asks you to confirm again.");
     assert_eq!(
         row(&app, linked.id).unwrap().deletion,
         Some(RowDeletion::Failed {
-            reason: described.as_str().into(),
+            reason: WORKTREE_CHANGED.into(),
             can_keep: true,
+            review: true,
         })
     );
-    let notice = &app.status.as_ref().unwrap().message;
-    assert!(
-        notice.starts_with("Could not delete ") && notice.ends_with(&described),
-        "{notice}"
+    let notice = app.status.take().unwrap();
+    assert_eq!(
+        notice.severity,
+        crate::app::notices::NoticeSeverity::Warning
     );
+    assert_eq!(
+        notice.message,
+        format!("feature was kept. {WORKTREE_CHANGED}")
+    );
+    let key = NoticeKey::WorktreeDelete(linked.id);
+    app.notices.record_at(notice, Instant::now());
 
     drop(app.handle_project_action(Action::RetryDelete(linked.id)));
 
@@ -2627,8 +2667,34 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     assert!(!app.project_ui.is_deleting(linked.id));
     app.project_ui
         .answer_deletion_check(linked.id, Answer::clean());
+    let said = |app: &Cagents| {
+        app.notices
+            .recent()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key))
+    };
+    assert!(said(&app));
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(app.project_ui.is_deleting(linked.id));
+    assert!(!said(&app), "the refusal outlived the second try");
+}
+
+/// The refusal may be all that says where the unsaved work went, which another
+/// try doesn't change.
+#[test]
+fn a_refusal_that_names_saved_work_outlives_the_next_try() {
+    let target = Target {
+        project: ProjectId::new(),
+        worktree: Some(WorktreeId::new()),
+        repository: "/repo".into(),
+        path: "/repo/.worktrees/feature".into(),
+        label: "feature".into(),
+    };
+    let key = |reason: &str| deletion_notice(&target, &Failure::reconfirm(reason)).key;
+    assert!(key(WORKTREE_CHANGED).is_some());
+    assert_eq!(
+        key("It changed. The unsaved work from before is saved in refs/cagents/snapshots/1-ab."),
+        None
+    );
 }
 
 /// A failed deletion the user decides to live with is put away from its

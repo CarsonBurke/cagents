@@ -270,7 +270,7 @@ impl GlobalShortcut {
 pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     ShortcutDescriptor {
         action: GlobalShortcut::ChatPermissions,
-        label: "Choose chat permission mode",
+        label: "Choose chat permissions",
         repeatable: false,
         scope: ShortcutScope::Chat,
     },
@@ -306,7 +306,7 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::ToggleCheckouts,
-        label: "Show or hide checkouts",
+        label: "Show or hide worktrees",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -337,7 +337,7 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::NewThread,
-        label: "New thread",
+        label: "New chat",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },

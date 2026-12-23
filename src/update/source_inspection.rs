@@ -425,7 +425,7 @@ mod tests {
         inventory
             .details
             .notices
-            .push("The running terminal service could not be checked".into());
+            .push("The running background service could not be checked".into());
         let json = serde_json::to_value(&inventory).unwrap();
         let legacy: BTreeMap<TerminalId, String> =
             serde_json::from_value(json["labels"].clone()).unwrap();

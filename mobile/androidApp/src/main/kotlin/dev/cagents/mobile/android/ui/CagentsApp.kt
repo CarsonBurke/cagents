@@ -60,6 +60,11 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
         vm.messages.collectLatest { snackbar.showSnackbar(it) }
     }
 
+    // A chat that moves to another account goes on under another id: stay with it.
+    LaunchedEffect(vm, navigator) {
+        vm.moved.collect { moved -> moved.forEach { (from, to) -> navigator.follow(from, to) } }
+    }
+
     val pairingOffer by vm.pairingOffer.collectAsStateWithLifecycle()
     LaunchedEffect(pairingOffer) {
         val offer = pairingOffer ?: return@LaunchedEffect
@@ -102,7 +107,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     var computer by rememberSaveable { mutableStateOf(settings.computer) }
     LaunchedEffect(settings.computer) {
         if (settings.computer != computer) {
-            navigator.removeAll { it is ConversationRoute || it is ChannelRoute || it is WorkItemRoute || it is HistoryRoute }
+            navigator.removeAll { it is ConversationRoute || it is ChannelRoute || it is WorkItemRoute || it is HistoryRoute || it is UsageRoute }
             computer = settings.computer
         }
     }
@@ -115,17 +120,18 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     // and what an agent changed, which is read at length.
     val layout = when {
         !settings.isComplete || top is PairingRoute -> NavigationSuiteType.None
-        (top is ConversationRoute || top is ChannelRoute || top is WorkItemRoute || top is HistoryRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
+        (top is ConversationRoute || top is ChannelRoute || top is WorkItemRoute || top is HistoryRoute || top is UsageRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
         else -> suite
     }
 
     // Asked to search from beside or over Projects, whose field finds everything.
     var searchAsked by remember { mutableStateOf(false) }
 
+    val openUsage: () -> Unit = { if (navigator.top != UsageRoute) navigator.push(UsageRoute) }
     val listDetail = rememberListDetailSceneStrategy<NavKey>()
     val provider = entryProvider {
         entry<ProjectsRoute>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel or session to open it here.") },
+            metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel, chat or terminal to open it here.") },
         ) {
             PaneSides(ListDetailPaneScaffoldRole.List) {
                 ProjectsScreen(
@@ -207,6 +213,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     snackbar = snackbar,
                     onBack = if (besideList) null else navigator::back,
                     onSettings = { navigator.select(Destination.Settings) },
+                    onUsage = openUsage,
                 )
             }
         }
@@ -225,6 +232,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     snackbar = snackbar,
                     onBack = if (besideList) null else navigator::back,
                     onSettings = { navigator.select(Destination.Settings) },
+                    onUsage = openUsage,
                     onShown = { navigator.showTab(route.from, route.place, it) },
                     onOpenWork = navigator::openWork,
                     onOpenTab = { navigator.openChannel(route.place, it) },
@@ -259,10 +267,19 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                 canGoBack = false,
                 onBack = navigator::back,
                 onScan = { navigator.push(PairingRoute()) },
+                onUsage = openUsage,
                 onConnected = { firstRun ->
                     // From first-run setup, saving leads on to the projects.
                     if (firstRun) navigator.select(Destination.Projects)
                 },
+            )
+        }
+        entry<UsageRoute> {
+            UsageScreen(
+                vm = vm,
+                snackbar = snackbar,
+                onBack = navigator::back,
+                onSettings = { navigator.select(Destination.Settings) },
             )
         }
         entry<PairingRoute> { route ->
@@ -310,6 +327,9 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                 navigator.select(Destination.Settings)
                 if (navigator.top !is PairingRoute) navigator.push(PairingRoute())
             })
+        }
+        if (settings.isComplete && top !is PairingRoute) {
+            UnsentMessageDialog(vm, onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) })
         }
         NavigationSuiteScaffold(
             layoutType = layout,

@@ -956,7 +956,7 @@ fn installed_daemon_owner(layout: &InstallLayout) -> Result<Option<InstallLayout
     if owner.prefix != layout.prefix || executable.file_name().is_none_or(|name| name != "cagentsd")
     {
         return Err(invalid(
-            "The running terminal service belongs to another installation; finish its update from that installation.",
+            "The running background service belongs to another installation; finish its update from that installation.",
         ));
     }
     Ok(Some(owner))
@@ -1612,7 +1612,7 @@ fn finishing_presentation(mut job: UpdateJob) -> UpdateJob {
 fn completed_presentation(mut job: UpdateJob) -> UpdateJob {
     job.phase = UpdatePhase::Complete;
     job.message = format!(
-        "Update installed; cagents {} verified its terminal service",
+        "Update installed; cagents {} verified its background service",
         job.version
     );
     job.confirmation = None;

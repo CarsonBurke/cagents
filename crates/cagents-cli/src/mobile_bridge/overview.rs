@@ -76,7 +76,7 @@ impl Watch {
                     .map_err(daemon_lost)?;
                     if control.proof() != &proof {
                         return Err(Failure::DaemonLost(
-                            "The computer's cagents daemon was replaced.".into(),
+                            "The computer's cagents background service was replaced.".into(),
                         ));
                     }
                     let initial = topic.open(&mut control)?;
@@ -265,7 +265,7 @@ fn follow(
 }
 
 fn lost(error: &ControlError) -> String {
-    format!("Lost the connection to the computer's cagents daemon: {error}")
+    format!("Lost the connection to the computer's cagents background service: {error}")
 }
 
 #[cfg(test)]
@@ -312,7 +312,7 @@ mod tests {
         assert!(read_frame::<ClientEnvelope>(&mut socket).unwrap().is_none());
         assert!(matches!(
             lines.outgoing.recv_timeout(deadline).unwrap(),
-            Outgoing::Line(api::ServerLine::Error { id: Some(1), .. })
+            Outgoing::Line(line) if matches!(*line, api::ServerLine::Error { id: Some(1), .. })
         ));
         assert!(lines.outgoing.try_recv().is_err());
     }
@@ -413,7 +413,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("the watch opened"));
         change.recv_timeout(deadline).unwrap();
         let line = || match lines.outgoing.recv_timeout(deadline).unwrap() {
-            Outgoing::Line(line) => line,
+            Outgoing::Line(line) => *line,
             Outgoing::Exit => panic!("the bridge exited"),
             Outgoing::TerminalScreen(_) => panic!("unexpected terminal screen"),
         };
@@ -609,7 +609,7 @@ mod tests {
         let watch = Watch::start(&path, &proof, Overview::sessions(), 1, &outbox)
             .unwrap_or_else(|_| panic!("the watch opened"));
         let line = || match lines.outgoing.recv_timeout(deadline).unwrap() {
-            Outgoing::Line(line) => line,
+            Outgoing::Line(line) => *line,
             Outgoing::Exit => panic!("the bridge exited"),
             Outgoing::TerminalScreen(_) => panic!("unexpected terminal screen"),
         };

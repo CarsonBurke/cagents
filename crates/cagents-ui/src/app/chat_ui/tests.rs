@@ -159,7 +159,7 @@ fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_ac
         subject: None,
     }];
     runtime.resume_failed = true;
-    runtime.error = Some("Account recovery could not resume the conversation.".into());
+    runtime.error = Some("Account recovery could not resume the chat.".into());
     let before = runtime.next_command;
 
     drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
@@ -179,7 +179,7 @@ fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_ac
     assert_eq!(runtime.next_command, before);
     assert_eq!(
         runtime.error.as_deref(),
-        Some("Account recovery could not resume the conversation.")
+        Some("Account recovery could not resume the chat.")
     );
 
     app.chat_runtime_mut(target).unwrap().resume_failed = false;
@@ -1799,12 +1799,7 @@ fn a_provider_conversation_switch_records_the_refused_send() {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.composer.text(), draft);
-        assert!(
-            runtime
-                .composer_note()
-                .unwrap()
-                .contains("switched conversations")
-        );
+        assert!(runtime.composer_note().unwrap().contains("switched chats"));
         assert!(!runtime.history.recalling_recoverable());
     });
     assert!(!record.contains(draft));
@@ -4655,6 +4650,117 @@ fn publish_live_history(app: &mut Cagents, target: Target, handle: &ClientHandle
     });
 }
 
+/// Has the daemon find one match, a hundred items before the loaded part.
+pub(super) fn found_before_the_window(app: &mut Cagents, target: Target) -> Task<Message> {
+    use chat::find::{Earlier, Found, Match, Place, Start};
+
+    let runtime = app.chat_runtime(target).unwrap();
+    let epoch = find_navigation::query_epoch_for_test(runtime);
+    let ask = find_navigation::whole::Ask {
+        from: Start::Newest,
+        retry: false,
+        after: Duration::ZERO,
+    };
+    let found = Found {
+        matches: vec![Match {
+            item: "old-100".into(),
+            index: 100,
+            hidden: None,
+        }],
+        start: 328,
+        end: 0,
+        next: Place {
+            item: 0,
+            inside: None,
+        },
+        known: None,
+        newest: None,
+        since: None,
+        done: true,
+        earlier: Earlier::None,
+    };
+    app.handle_chat_ui(Action::FindWhole(target, epoch, ask, Some(Ok(Some(found)))))
+}
+
+#[test]
+fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    assert_eq!(chat_runtime(&app, card).find_count(), "No matches");
+
+    drop(found_before_the_window(&mut app, target));
+    assert_eq!(chat_runtime(&app, card).find_count(), "1 match");
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
+    assert_eq!(runtime.find_count(), "1 of 1");
+    assert_eq!(
+        runtime.snapshot.history.before, 200,
+        "what they read stays until the match is loaded"
+    );
+    // Stepping again on the way asks for nothing more.
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 36;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| {
+                presentation_text(
+                    &format!("old-{index}"),
+                    if index == 100 { "a needle" } else { "hay" },
+                )
+            })
+            .collect();
+    });
+    drop(find_navigation::settle_current_find_for_test(
+        &mut app, target,
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_matches.len(), 1);
+    assert_eq!(runtime.find_count(), "1 of 1");
+    assert!(
+        find_navigation::lands_on_for_test(runtime, "old-100"),
+        "the match is gone to once it is loaded"
+    );
+    assert!(runtime.commands.is_idle(), "and asked for only once");
+}
+
+#[test]
+fn closing_find_on_the_way_to_a_match_leaves_the_reader_where_they_are() {
+    for close in [Action::CloseFind as fn(Target) -> Action, |target| {
+        Action::Find(target, String::new())
+    }] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "needle".into(),
+        ));
+        drop(found_before_the_window(&mut app, target));
+        drop(find_navigation::step_for_test(&mut app, target, true));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.sought, Some(100));
+        assert_eq!(runtime.scroll_memory.landing(), Some(100));
+
+        drop(app.handle_chat_ui(close(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.sought, None);
+        assert_eq!(runtime.scroll_memory.landing(), None);
+        assert_eq!(runtime.deferred_page, None);
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+    }
+}
+
 #[test]
 fn a_deferred_hold_uses_the_current_window_after_queued_commands() {
     let (mut app, card, target, handle) = history_app();
@@ -6341,17 +6447,17 @@ fn find_actions_restore_automatic_disclosures_and_keep_explicit_choices() {
         runtime.find_matches.iter().collect::<Vec<_>>(),
         vec!["prompt"]
     );
-    assert!(
-        ["automatic", "manual", "changed"]
-            .iter()
-            .all(|id| runtime.expanded.contains(*id))
+    // The reader is at the end, so the last match opens, and only that one.
+    assert_eq!(
+        runtime.expanded,
+        HashSet::from(["manual".into(), "changed".into()])
     );
     assert_eq!(runtime.opened.get("prompt"), Some(&true));
     assert!(
         runtime.commands.is_idle(),
         "Find must not send provider commands"
     );
-    assert_eq!(output_count(runtime, &renderer, &mut rendered_tree), 3);
+    assert_eq!(output_count(runtime, &renderer, &mut rendered_tree), 2);
     // Explicitly close and reopen one automatic row: its final open choice
     // belongs to the user and survives a new query and search closure.
     drop(app.handle_chat_ui(Action::Toggle(target, "changed".into())));
@@ -7279,7 +7385,7 @@ fn a_message_whose_conversation_moved_during_the_usage_check_says_so() {
     assert!(
         visible_text(&app, card)
             .iter()
-            .any(|text| text.contains("The conversation changed while checking usage"))
+            .any(|text| text.contains("The chat changed while checking usage"))
     );
 }
 
@@ -7401,7 +7507,7 @@ fn automatic_usage_check_refuses_a_draft_permission_refresh_after_send() {
     assert!(
         runtime
             .composer_note()
-            .is_some_and(|note| note.contains("permission mode changed"))
+            .is_some_and(|note| note.contains("permissions changed"))
     );
 }
 
@@ -7581,7 +7687,7 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
         runtime
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("different permission mode"))
+            .is_some_and(|error| error.contains("different permissions"))
     );
 }
 
@@ -7642,7 +7748,7 @@ fn automatic_first_send_can_be_cancelled_on_either_side_of_the_checkpoint_reply(
                 Some(backup),
             );
             assert!(runtime.composer_note().is_some_and(|note| {
-                note.starts_with("Your message wasn’t sent. This conversation already moved to ")
+                note.starts_with("Your message wasn’t sent. This chat already moved to ")
             }));
         } else {
             assert_eq!(runtime.session, source);
@@ -8323,8 +8429,7 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
     app.choose_accounts_for_test(|registry| registry.set_project_default(project, &system));
     assert_eq!(state(&app), (false, Some(HeldBy::Project)));
     assert_eq!(new_draft(&app), None);
-    // It keeps cagents from moving one on another account too, whose account
-    // is then not the project's.
+    // One on another account can go to the project's, and to no other.
     let other = app
         .automation_account_choices()
         .into_iter()
@@ -8332,7 +8437,25 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
         .and_then(|choice| app.known_account(&choice.id))
         .expect("the other account");
     app.choose_accounts_for_test(|registry| registry.set_project_default(project, &other));
-    assert_eq!(state(&app), (false, Some(HeldBy::ProjectElsewhere)));
+    let elsewhere = Some(HeldBy::ProjectElsewhere);
+    assert_eq!(state(&app), (true, elsewhere));
+    let third = app.account_ui.add_managed_fixture(Provider::Codex, 106);
+    report_codex_quota(&mut app, &third, true);
+    assert_eq!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .map(|(account, ..)| account.id()),
+        Some(other.id())
+    );
+    report_codex_quota(&mut app, &other.id(), false);
+    assert_eq!(state(&app), (false, elsewhere));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(
+        runtime.composer_note(),
+        Some(account::routing::NO_PROJECT_ALTERNATE)
+    );
+    assert_eq!(runtime.composer.text().trim(), "Carry on");
+    report_codex_quota(&mut app, &other.id(), true);
     record(&mut app, Some(Hold::Pinned));
     assert_eq!(state(&app), picked);
     record(&mut app, Some(Hold::Preferred));
@@ -8428,13 +8551,13 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     let (_, generation, _) = app
         .automatic_chat_account(target, PromptMode::Send)
         .expect("the limited account would be replaced");
-    assert!(generation.is_some(), "the conversation is live");
+    assert!(generation.is_some(), "the chat is live");
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
         Some(
-            "Sending would move this conversation to another account, but it can't move while background work is still going. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from the inspector's Agents section, then send again."
+            "Sending would move this chat to another account, but it can't move while background work is still going. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from the inspector's Agents section, then send again."
         )
     );
     assert_eq!(runtime.composer.text().trim(), "Keep this message");
@@ -8709,7 +8832,7 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
     fail_start(
         &mut app,
         target,
-        "Resume the conversation on its original account.",
+        "Resume the chat on its original account.",
         chat::Recovery::AccountSwitchSourceClosed,
     );
     let resume = app.chat_ui.attempt(card).unwrap();
@@ -8876,7 +8999,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
         handle.disconnect_for_test();
         drop(app.update(Message::ChatUi(Action::Wake(
             target,
-            Wake::Disconnected("The daemon stopped".into()),
+            Wake::Disconnected("The background service stopped".into()),
         ))));
         assert!(app.chat_start_pending(card));
         assert!(
@@ -9054,7 +9177,7 @@ fn a_failed_automatic_switch_that_was_not_busy_still_offers_account_recovery() {
 #[test]
 fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_settings() {
     for (permissions, model, reasoning, notice) in [
-        ("yolo", "gpt-a", "high", "Review the permission mode"),
+        ("yolo", "gpt-a", "high", "Review the permissions"),
         (
             "readOnly",
             "gpt-b",
@@ -9229,7 +9352,7 @@ fn cancelling_a_send_before_its_switch_is_asked_keeps_the_conversation_as_it_was
     let text = visible_text(&app, card);
     assert!(
         text.iter()
-            .any(|text| text.starts_with("Moving this conversation to ")
+            .any(|text| text.starts_with("Moving this chat to ")
                 && text.ends_with(" before sending your message…")),
         "{text:?}"
     );
@@ -9344,7 +9467,7 @@ fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message()
         let text = visible_text(&app, card);
         assert!(
             text.contains(&format!(
-                "Moving this conversation to {moved_to} before sending your message…"
+                "Moving this chat to {moved_to} before sending your message…"
             )),
             "{text:?}"
         );
@@ -9387,7 +9510,7 @@ fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message()
         assert_eq!(
             runtime.composer_note(),
             Some(
-                format!("Your message wasn’t sent. This conversation already moved to {moved_to}.")
+                format!("Your message wasn’t sent. This chat already moved to {moved_to}.")
                     .as_str()
             )
         );
@@ -10290,11 +10413,10 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
         "Find ownership must follow the pruned child choice budget"
     );
     assert!(runtime.child_expanded["same-child"].contains(&last_item));
-    // A step drawn as one row opens its tool call for the match.
-    assert!(runtime.child_expanded["same-child"].contains(&last_part));
+    // Only the match the reader is at is open.
+    assert!(!runtime.child_expanded["same-child"].contains(&last_part));
     drop(app.handle_chat_ui(Action::Toggle(target, last_item.clone().into())));
     drop(app.handle_chat_ui(Action::Toggle(target, last_item.clone().into())));
-    drop(app.handle_chat_ui(Action::Toggle(target, last_part.clone().into())));
     drop(app.handle_chat_ui(Action::Toggle(target, last_part.clone().into())));
     drop(app.handle_chat_ui(Action::CloseFind(target)));
     let runtime = chat_runtime(&app, card);
@@ -10355,7 +10477,7 @@ fn selected_child_find_searches_visible_scope_and_preserves_explicit_disclosures
             .collect::<Vec<_>>(),
         vec!["same#opaque-id"]
     );
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(find_navigation::step_for_test(&mut app, target, true));
     assert!(chat_runtime(&app, card).child_expanded["two"].contains("same#opaque-id"));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("one".into()))));
     let runtime = chat_runtime(&app, card);
@@ -11674,7 +11796,7 @@ fn the_account_clock_ticks_only_for_a_ring_on_screen() {
     app.account_ui.set_session_usage_fixture(&system, None);
     assert!(
         !app.footer_shows_account_usage(),
-        "the conversation's account has no figure to draw"
+        "the chat's account has no figure to draw"
     );
 }
 
@@ -12370,13 +12492,13 @@ fn permission_settings_add_buttons_say_why_they_are_disabled() {
     for (page, name, empty, filled) in [
         (
             permissions::Page::Rules,
-            "Add rule for this conversation",
+            "Add rule for this chat",
             "Type a rule first",
             "Bash(npm test)",
         ),
         (
             permissions::Page::Environment,
-            "Add context for this conversation",
+            "Add context for this chat",
             "Describe the environment first",
             "Source control: github.com/example",
         ),
@@ -13531,10 +13653,7 @@ fn enter_and_send_say_why_a_message_cannot_go_and_keep_it() {
             assert_eq!(runtime.composer.text().trim(), draft, "{press} {said}");
             assert!(runtime.commands.is_idle(), "{press} {said}");
             assert!(runtime.side_question.is_none(), "{press} {said}");
-            assert_eq!(
-                runtime.error, error,
-                "{press} {said}: not the conversation's error"
-            );
+            assert_eq!(runtime.error, error, "{press} {said}: not the chat's error");
         }
     }
     // Enter in an empty composer has nothing to explain.
@@ -13593,28 +13712,25 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
     let cases: [(&dyn Fn(Target, &chat::Session) -> Phase, &str); 6] = [
         (
             &reopening,
-            "Starting this conversation. Try sending in a moment; your message is kept.",
+            "Starting this chat. Try sending in a moment; your message is kept.",
         ),
         (
             &returning,
-            "This conversation is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again.",
+            "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again.",
         ),
         (
             &starting_fresh,
-            "A new conversation is starting with your message. Send it once it is ready.",
+            "A new chat is starting with your message. Send it once it is ready.",
         ),
         (
             &resuming,
-            "Claude Code is starting again on this conversation. Try sending in a moment; your message is kept.",
+            "Claude Code is starting again on this chat. Try sending in a moment; your message is kept.",
         ),
         (
             &connecting,
-            "Connecting to this conversation. Try sending in a moment; your message is kept.",
+            "Connecting to this chat. Try sending in a moment; your message is kept.",
         ),
-        (
-            &closing,
-            "This conversation is closing, so it can't take messages.",
-        ),
+        (&closing, "This chat is closing, so it can't take messages."),
     ];
     for (phase, said) in cases {
         for press in ["Enter", "Send"] {
@@ -16044,19 +16160,19 @@ fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
             true,
             true,
             false,
-            "Steer your message into it or queue it for the next turn.",
+            "Send your message while it works, or when it's done.",
         ),
         (
             false,
             false,
             false,
-            "Queue your message for the next turn or send it when this one finishes.",
+            "Choose Send when it's done, or wait until it is.",
         ),
         (
             true,
             false,
             true,
-            "Queue your message for the next turn or send it when this one finishes.",
+            "Choose Send when it's done, or wait until it is.",
         ),
     ] {
         let (mut app, card, target) = live_app(Some("thread"));
@@ -16080,7 +16196,7 @@ fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
         assert!(runtime.followups.is_empty());
         assert_eq!(
             runtime.composer_note().unwrap(),
-            format!("A turn is under way. {guidance}"),
+            format!("The agent is working. {guidance}"),
         );
     }
 }
@@ -16103,7 +16219,7 @@ fn deferred_send_keeps_the_draft_when_the_source_stops_or_becomes_read_only() {
 
         republish(&handle, |snapshot| {
             snapshot.exited = exited;
-            snapshot.read_only_reason = (!exited).then(|| "Saved conversation".into());
+            snapshot.read_only_reason = (!exited).then(|| "Saved chat".into());
         });
         drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
         let runtime = chat_runtime(&app, card);
@@ -16625,7 +16741,7 @@ fn an_attachment_behind_another_pane_leaves_the_keyboard_where_it_is() {
         app.workspace
             .visibility(background)
             .is_some_and(VisibilityClass::is_mounted),
-        "the conversation is on screen, so only focus keeps the keyboard from it"
+        "the chat is on screen, so only focus keeps the keyboard from it"
     );
 
     let handle = fixture_handle(&app, background, Some("background"));
@@ -17810,7 +17926,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         (placeholder.as_ref(), caption, submit),
         (
             NAME,
-            "The channel takes its conversation's name.",
+            "The channel takes its chat's name.",
             Some("Use automatic name")
         )
     );
@@ -18007,7 +18123,7 @@ fn a_secondary_title_wake_is_used_when_it_becomes_primary_without_another_wake()
     Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
         id,
         project_id: ProjectId::new(),
-        title: "First conversation".into(),
+        title: "First chat".into(),
         title_source: ChannelTitleSource::Provider,
         ordinal: 0,
         shared: true,
@@ -18036,7 +18152,7 @@ fn a_secondary_title_wake_is_used_when_it_becomes_primary_without_another_wake()
         snapshot.title = Some("Secondary encryption review".into())
     });
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
-    assert_eq!(app.durable.channels[0].title, "First conversation");
+    assert_eq!(app.durable.channels[0].title, "First chat");
     assert_eq!(
         app.chat_ui.channel_names[&target]
             .title
@@ -19159,9 +19275,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         );
         assert_eq!(
             runtime.way_back("send", false).as_deref(),
-            Some(
-                "Restore the folder this conversation ran in, press Resume conversation above, then send."
-            )
+            Some("Restore the folder this chat ran in, press Resume chat above, then send.")
         );
         assert!(!app.chat_takes_resume(card));
     }
@@ -19172,7 +19286,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
 #[test]
 fn resume_says_when_its_folder_is_still_missing() {
     const STILL_MISSING: &str =
-        "That folder still isn't there. Restore it, then press Resume conversation again.";
+        "That folder still isn't there. Restore it, then press Resume chat again.";
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     let missing = lose_folder(
@@ -19706,7 +19820,7 @@ fn a_refused_close_stays_on_its_pane_and_ends_what_holds_it() {
     refused_once(&mut app, card);
     let _ = app.begin_chat_close(card);
     let close = app.chat_ui.phases[&card].target();
-    let reason = "Codex is still running for this conversation, but the Cagents helper that controlled it is gone, so the conversation was kept rather than leave Codex running unseen.";
+    let reason = "Codex is still running for this chat, but the Cagents helper that controlled it is gone, so the chat was kept rather than leave Codex running unseen.";
     let _ = app.update(Message::ChatUi(Action::HeldCloseFinished(
         close,
         Box::new(source.clone()),
@@ -20162,7 +20276,7 @@ fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
         at_rest
             .iter()
             .all(|text| !text.contains("paused while idle")
-                && text != "Resume conversation"
+                && text != "Resume chat"
                 && !text.contains("Starting Claude again")),
         "parked chat rendered stopped controls at rest: {at_rest:?}"
     );
@@ -20199,11 +20313,11 @@ fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let waking = visible_text(&app, card);
     assert!(
-        waking.iter().any(|text| text == "Resuming conversation…"),
+        waking.iter().any(|text| text == "Resuming chat…"),
         "expected subtle resuming status while waking: {waking:?}"
     );
     assert!(
-        waking.iter().all(|text| text != "Resume conversation"
+        waking.iter().all(|text| text != "Resume chat"
             && text != "Resuming…"
             && !text.contains("Starting Claude again")
             && !text.contains("paused while idle")),
@@ -20269,7 +20383,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
     assert!(
         visible_text(&app, card)
             .iter()
-            .any(|text| text == "Resume conversation")
+            .any(|text| text == "Resume chat")
     );
 
     // 2. Auth error on a parked chat surfaces auth recovery, not silent parking.
@@ -20327,7 +20441,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
     assert!(
         visible_text(&app, card)
             .iter()
-            .any(|text| text == "Resume conversation")
+            .any(|text| text == "Resume chat")
     );
 }
 
@@ -20394,7 +20508,7 @@ fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
         assert!(
             chat_runtime(&app, card)
                 .composer_note()
-                .is_none_or(|note| !note.contains("Resume conversation"))
+                .is_none_or(|note| !note.contains("Resume chat"))
         );
         let _live = finish_parked_resume(&mut app, card, true);
         let runtime = chat_runtime(&app, card);
@@ -20776,7 +20890,7 @@ fn late_muse_handoff_refusal_keeps_the_draft_until_explicit_resume() {
     assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
     assert_eq!(
         runtime.stopped(false, false).primary,
-        Some(("Resume conversation", stopped::Press::Reconnect, true))
+        Some(("Resume chat", stopped::Press::Reconnect, true))
     );
     assert!(app.chat_ui.attempt(card).is_none());
     drop(app.handle_chat_ui(Action::Reconnect(target)));
@@ -20910,7 +21024,7 @@ fn resuming_a_stopped_chat_keeps_its_transcript_and_draft_and_starts_once() {
     let offer = runtime.stopped(false, false);
     assert_eq!(
         offer.primary,
-        Some(("Resume conversation", stopped::Press::Reconnect, true)),
+        Some(("Resume chat", stopped::Press::Reconnect, true)),
         "{offer:?}"
     );
     assert_eq!(offer.secondary, None);
@@ -21063,7 +21177,7 @@ fn a_failed_resume_offers_to_try_again_and_resumes_when_pressed() {
     let offer = runtime.stopped(false, false);
     assert_eq!(
         offer.guidance,
-        "Claude Code did not start again. The conversation and your draft are kept."
+        "Claude Code did not start again. The chat and your draft are kept."
     );
     assert_eq!(
         offer.primary,
@@ -21256,7 +21370,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
             delivery: RecoveredDelivery::Uncertain,
         }
         .caption(),
-        "Back in your draft: a message that was still queued when this conversation stopped. It has not been resent; the agent may already have received it."
+        "Back in your draft: a message that was still queued when this chat stopped. It has not been resent; the agent may already have received it."
     );
     assert_eq!(
         RestoredWaiting {
@@ -21265,7 +21379,7 @@ fn the_restored_notice_says_nothing_was_resent_and_what_is_missing() {
             delivery: RecoveredDelivery::Uncertain,
         }
         .caption(),
-        "Back in your draft: 3 messages that were still queued when this conversation stopped. They have not been resent; the agent may already have received some of them. Only part of what was queued could be restored; check it before sending."
+        "Back in your draft: 3 messages that were still queued when this chat stopped. They have not been resent; the agent may already have received some of them. Only part of what was queued could be restored; check it before sending."
     );
     // An attachment listed without a file it can name is part missing.
     let mut message = provider_message("queued-1", "Look at this");
@@ -21684,7 +21798,7 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     assert!(!runtime.resumes_in_place());
     let offer = runtime.stopped(false, false);
     assert_eq!(offer.primary, None, "{offer:?}");
-    assert!(offer.guidance.contains("Resume conversation"), "{offer:?}");
+    assert!(offer.guidance.contains("Resume chat"), "{offer:?}");
     // A lost connection reconnects.
     runtime.disconnected = true;
     let offer = runtime.stopped(false, false);
@@ -21702,7 +21816,7 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     );
     assert_eq!(
         offer.secondary,
-        Some(("Start a new conversation", stopped::Press::StartFresh, true))
+        Some(("Start a new chat", stopped::Press::StartFresh, true))
     );
 }
 
@@ -22476,7 +22590,7 @@ fn a_shared_pane_admitted_while_its_stop_is_asked_again_waits_for_it() {
     drop(next.admit_shared_chat(&original));
     assert!(
         next.chat_ui.attempt(card).is_none(),
-        "nothing attaches to the conversation being stopped"
+        "nothing attaches to the chat being stopped"
     );
     assert!(next.holds_reopen(card));
 
@@ -22742,7 +22856,7 @@ fn a_chat_whose_start_failed_closes() {
     )));
     assert!(
         app.has_close_failure_notices(),
-        "a conversation that may still run is reported"
+        "a chat that may still run is reported"
     );
     assert!(!app.chat_ui.transition_pending());
     assert!(!app.chat_ui.closing_in_background());
@@ -24697,7 +24811,7 @@ fn a_draft_in_a_worktree_being_deleted_does_not_start() {
     // Said where Send was pressed, not in the status bar.
     assert_eq!(
         runtime.composer_note(),
-        Some("That worktree is being deleted. This conversation can't start there.")
+        Some("That worktree is being deleted. This chat can't start there.")
     );
     assert_ne!(
         app.notices
@@ -24797,10 +24911,7 @@ fn assert_replaced_by_terminal(app: &mut Cagents, card: CardId, launch: &LaunchR
         unreachable!()
     };
     assert_eq!(&session.launch, launch);
-    assert_ne!(
-        session.id, chat,
-        "a new terminal, not the conversation's identity"
-    );
+    assert_ne!(session.id, chat, "a new terminal, not the chat's identity");
     let order = app.workspace.order().collect::<Vec<_>>();
     assert!(!order.contains(&card));
     assert!(order.contains(&terminal));
@@ -25050,7 +25161,7 @@ fn a_chat_closed_during_its_return_closes_once_the_return_lands() {
         assert_eq!(
             app.chat_ui.retiring.is_empty(),
             confirmed,
-            "a conversation not confirmed stopped is given up again"
+            "a chat not confirmed stopped is given up again"
         );
         assert_eq!(
             app.workspace.pending_close(),
@@ -25153,7 +25264,7 @@ fn resume_command_opens_the_picker_for_this_conversation() {
             .pending_close()
             .map(|handoff| handoff.unmounting),
         Some(card),
-        "the draft gives its place to the conversation"
+        "the draft gives its place to the chat"
     );
 }
 
@@ -27464,11 +27575,8 @@ fn a_first_message_on_a_model_the_conversation_lacks_goes_to_its_default() {
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
     let runtime = chat_runtime(&app, card);
     assert!(
-        runtime
-            .failures
-            .iter()
-            .any(|note| note.text
-                == "This conversation does not offer gpt-b, so this message will use its default model."),
+        runtime.failures.iter().any(|note| note.text
+            == "This chat does not offer gpt-b, so this message will use its default model."),
         "{:?}",
         runtime.failures
     );
@@ -27831,7 +27939,7 @@ fn a_provider_that_cannot_start_returns_the_card_to_its_draft() {
     assert_eq!(
         runtime.error.as_deref(),
         Some(
-            "The conversation stopped before it took the first message. Its last report: fixture: no state"
+            "The chat stopped before it took the first message. Its last report: fixture: no state"
         )
     );
     retired(&mut app, card);
@@ -28413,7 +28521,7 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
             .environment
             .get("CODEX_HOME"),
         Some(&home.to_str().unwrap().to_owned()),
-        "the conversation starts again on its own account"
+        "the chat starts again on its own account"
     );
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
 }
@@ -28916,7 +29024,7 @@ fn automatic_switching_passes_over_an_account_without_the_model() {
     }
     let current = Account::system(provider);
     let chosen = |app: &Cagents, model| {
-        app.available_routing_account(&current, model)
+        app.available_routing_account(&current, None, model)
             .map(|account| account.id())
     };
     let [roomy, tight] = &alternates;
@@ -30177,7 +30285,7 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         assert_eq!(
             app.card_state(card).unwrap().kind,
             CardKind::Chat(session.clone()),
-            "the card still names the conversation the agent ran"
+            "the card still names the chat the agent ran"
         );
         let why = super::unnamed_agent_conversation(&session);
         // Starting over would retire the agent's pane, and reconnecting finds
@@ -30198,7 +30306,7 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         // its processes still run, the card claims nothing, and Close is only
         // Close.
         let stopped_copy = blocked_recovery::UnnamedAgentCopy {
-            body: "cagents lost track of this conversation when its background service stopped. Nothing new was started.",
+            body: "cagents lost track of this chat when its background service stopped. Nothing new was started.",
             close: "Close",
             close_name: "Close this tab",
         };
@@ -30224,7 +30332,7 @@ fn an_agents_never_named_conversation_stays_its_card_when_its_daemon_is_gone() {
         assert_eq!(
             app.unnamed_agent_copy(card),
             Some(blocked_recovery::UnnamedAgentCopy {
-                body: "cagents lost track of this conversation when its background service stopped. The agent is still running. Nothing new was started.",
+                body: "cagents lost track of this chat when its background service stopped. The agent is still running. Nothing new was started.",
                 close: "Close and end agent",
                 close_name: "Close this tab and end its agent",
             })
@@ -30690,7 +30798,7 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
         assert!(
             labels
                 .iter()
-                .all(|label| !label.contains("Retry") && !label.contains("Resume conversation")),
+                .all(|label| !label.contains("Retry") && !label.contains("Resume chat")),
             "{intent:?}: {labels:?}"
         );
         drop(app.update(Message::RetryCard(card)));
@@ -30725,7 +30833,7 @@ fn nonretryable_failed_resume_preserves_an_explicit_fresh_start_offer() {
     );
     assert_eq!(
         stopped.primary,
-        Some(("Start a new conversation", stopped::Press::StartFresh, true)),
+        Some(("Start a new chat", stopped::Press::StartFresh, true)),
     );
     assert_eq!(
         stopped.secondary,
@@ -31000,7 +31108,7 @@ fn nonretryable_resume_refusal_keeps_runtime_and_rejects_stale_retry_actions() {
     );
     assert_eq!(
         stopped.primary,
-        Some(("Start a new conversation", stopped::Press::StartFresh, true))
+        Some(("Start a new chat", stopped::Press::StartFresh, true))
     );
     assert_eq!(
         stopped.secondary,
@@ -31577,8 +31685,10 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
     let target = app.chat_ui.phases[&id].target();
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
     assert_eq!(app.chat_ui.phases[&id].target(), target);
-    assert!(app.notices.entries.iter().any(|entry| entry.notice.message
-        == "Connecting to native chat. Wait for the connection to finish."));
+    assert!(
+        app.notices.entries.iter().any(|entry| entry.notice.message
+            == "Connecting to chat. Wait for the connection to finish.")
+    );
     let before = app.card_state(id).unwrap().clone();
     let reason = "This Codex terminal does not expose its conversation for native attachment.";
     let task = app.update(Message::ChatUi(Action::Ready(
@@ -31608,7 +31718,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
         entry.notice.severity,
         crate::app::NoticeSeverity::Warning
     ) && entry.notice.message
-        == format!("“{tab}” can't switch to native chat yet.")));
+        == format!("“{tab}” can't switch to chat yet.")));
     assert_eq!(
         attach_failure_details(&app, id).as_deref(),
         Some(reason),
@@ -33277,7 +33387,7 @@ fn a_draft_whose_start_fails_otherwise_offers_no_sign_in() {
     assert_eq!(
         runtime.error.as_deref(),
         Some(
-            "The conversation stopped before it took the first message. Its last report: fixture: adapter crashed"
+            "The chat stopped before it took the first message. Its last report: fixture: adapter crashed"
         )
     );
     assert!(runtime.auth_error().is_none());
@@ -34086,10 +34196,7 @@ fn child_failure_copy_refuses_unavailable_original_instead_of_copying_preview() 
                 .unwrap()
                 .contains("Original diagnostic unavailable")
         );
-        assert!(
-            runtime.error.is_none(),
-            "a copy is not the conversation's failure"
-        );
+        assert!(runtime.error.is_none(), "a copy is not the chat's failure");
     }
 }
 
@@ -37411,9 +37518,7 @@ fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
     );
     assert_eq!(
         app.draft_provider_note(card).as_deref(),
-        Some(
-            "Codex isn't installed on this computer. Install it there to start this conversation."
-        )
+        Some("Codex isn't installed on this computer. Install it there to start this chat.")
     );
 }
 
@@ -38059,7 +38164,7 @@ fn a_closed_pane_a_view_brings_back_at_the_next_launch_goes_again() {
             let task = next.attach_shared_chat(card, source.clone());
             assert!(
                 !next.cards.contains_key(&card) && next.chat_ui.attempt(card).is_none(),
-                "before_answer={before_answer}: nothing attaches to the conversation being stopped"
+                "before_answer={before_answer}: nothing attaches to the chat being stopped"
             );
             task
         };
@@ -38926,7 +39031,7 @@ fn refused_queue_read_before_ready_keeps_the_exact_attachment_retryable() {
     for (early_refusal, dead_handle, expected) in [
         (true, true, Some(REFUSAL)),
         (false, false, None),
-        (false, true, Some("Conversation connection closed")),
+        (false, true, Some("Chat connection closed")),
     ] {
         let (mut app, card, _) = live_app_for(Provider::Antigravity, Some(KNOWN_THREAD));
         let existing = chat_runtime(&app, card);
@@ -39853,13 +39958,33 @@ fn held_prompts_the_conversation_lacks_are_sent_once() {
     );
 }
 
+/// The answer to the command `sending` sends.
+fn command_finished(sending: Task<Message>) -> Message {
+    use iced::futures::StreamExt as _;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut actions = iced::runtime::task::into_stream(sending).unwrap();
+            while let Some(action) = actions.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::CommandFinished(..)),
+                )) = action
+                {
+                    return message;
+                }
+            }
+            panic!("the send is answered")
+        })
+}
+
 /// Storage has the held prompts to send on their own until it has them down as
 /// on their way, so they go only after that: a window that stopped in between
 /// would send them again. Where it can't be saved, they come back instead.
 #[test]
 fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
-    use iced::futures::StreamExt as _;
-
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("window.sqlite3");
     let boot = crate::model::BootId::new("held-prompts");
@@ -39878,22 +40003,7 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
 
     let sending = app.dispatch_queued(target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
-    let finished = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut actions = iced::runtime::task::into_stream(sending).unwrap();
-            while let Some(action) = actions.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::CommandFinished(..)),
-                )) = action
-                {
-                    return message;
-                }
-            }
-            panic!("the send is answered")
-        });
+    let finished = command_finished(sending);
     assert!(
         matches!(
             &finished,
@@ -39910,6 +40020,49 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
     assert_eq!(runtime.composer.text().trim(), "first\nsecond");
     assert!(!app.durable.chat_update_held.contains_key(&card));
     assert_eq!(app.durable.chat_drafts[&card].trim(), "first\nsecond");
+
+    // The person was told, so what they send now doesn't wait for storage
+    // that may stay broken.
+    assert!(app.chat_ui.held_until_saved.is_empty());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    assert!(
+        app.chat_ui.held_until_saved.is_empty(),
+        "a second Send waits for no save"
+    );
+}
+
+/// A message sent while an earlier one's save is still waited for waits for
+/// its own, and is told of as what it is.
+#[test]
+fn a_message_that_waits_for_the_held_prompts_save_is_refused_once_as_itself() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("held-message");
+    let (writer, _) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.session = Some(writer);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    app.session.as_mut().unwrap().shutdown();
+    let mut earlier = target;
+    earlier.generation = earlier.generation.wrapping_add(1);
+    app.chat_ui.held_until_saved.insert(card, (earlier, 1));
+
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("hello"));
+    let sending = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    let finished = command_finished(sending);
+    assert!(
+        matches!(
+            &finished,
+            Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
+                if error == MESSAGE_NOT_SAVED
+        ),
+        "{finished:?}"
+    );
+    drop(app.update(finished));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "hello");
+    assert!(app.chat_ui.held_until_saved.is_empty());
 }
 
 /// Held prompts the provider already holds in its own queue were sent.
@@ -40248,7 +40401,7 @@ fn a_refused_permission_choice_says_why_and_changes_nothing() {
     assert!(
         runtime
             .composer_note()
-            .is_some_and(|note| note.ends_with("doesn't offer that permission mode here.")),
+            .is_some_and(|note| note.ends_with("doesn't offer those permissions here.")),
         "{:?}",
         runtime.composer_note()
     );
@@ -40342,17 +40495,14 @@ fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
     snapshot.capabilities.model_selection = false;
     snapshot.capabilities.permission_modes.clear();
     for (shortcut, said) in [
-        (
-            GlobalShortcut::ChatModel,
-            "can't change this conversation's model.",
-        ),
+        (GlobalShortcut::ChatModel, "can't change this chat's model."),
         (
             GlobalShortcut::ChatPermissions,
-            "offers no permission modes here.",
+            "offers no permissions here.",
         ),
         (
             GlobalShortcut::ChatAccount,
-            "This conversation's account can't be changed from here.",
+            "This chat's account can't be changed from here.",
         ),
     ] {
         drop(app.open_chat_control(shortcut));
@@ -40385,7 +40535,7 @@ fn a_settings_choice_racing_first_start_explains_the_wait_for_the_current_pane()
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
-        Some("This conversation's settings can change once it is ready. Try again then.")
+        Some("This chat's settings can change once it is ready. Try again then.")
     );
     assert_eq!(
         runtime.snapshot.selected_model.as_deref(),
@@ -40445,7 +40595,7 @@ fn a_delayed_draft_model_choice_cannot_replace_a_started_conversation() {
     assert_eq!(runtime.session, session);
     assert_eq!(
         runtime.composer_note(),
-        Some("This conversation has started. Choose from the models it offers now.")
+        Some("This chat has started. Choose from the models it offers now.")
     );
 }
 
@@ -40571,9 +40721,7 @@ fn files_and_images_off_the_primary_are_refused_and_keep_the_draft() {
     assert_eq!(runtime.composer.text(), "Compare https://example.com/spec ");
     assert_eq!(
         runtime.composer_note(),
-        Some(
-            "Left out elsewhere.png: this window can't attach files to a conversation on studio yet."
-        )
+        Some("Left out elsewhere.png: this window can't attach files to a chat on studio yet.")
     );
     assert_eq!(runtime.attachment_inserts.count(), 0);
     assert!(runtime.attachments.is_empty());
@@ -40607,7 +40755,7 @@ fn files_and_images_off_the_primary_are_refused_and_keep_the_draft() {
             .file_suggestions
             .failure_message(&runtime.session.launch.recipe.working_directory)
             .as_deref(),
-        Some("File suggestions aren't available yet in this window for a conversation on studio")
+        Some("File suggestions aren't available yet in this window for a chat on studio")
     );
 }
 
@@ -40630,7 +40778,7 @@ fn a_clipboard_image_off_the_primary_is_left_out_and_said_so() {
         (
             Some("Look at "),
             "Look at the chart",
-            "Pasted the text without its image: this window can't attach images to a conversation on another computer yet.",
+            "Pasted the text without its image: this window can't attach images to a chat on another computer yet.",
         ),
         (None, "Look at the chart", refused.as_str()),
     ] {
@@ -40793,7 +40941,7 @@ fn a_connected_device_other_than_the_primary_is_refused() {
             assert_eq!(
                 chat_runtime(&app, card).composer_note(),
                 Some(
-                    "Left out notes.txt: this window can't attach files to a conversation on this computer yet."
+                    "Left out notes.txt: this window can't attach files to a chat on this computer yet."
                 )
             );
             write(&mut app, card, "@src");
@@ -40802,7 +40950,7 @@ fn a_connected_device_other_than_the_primary_is_refused() {
                     .file_suggestion_failure()
                     .as_deref(),
                 Some(
-                    "File suggestions aren't available yet in this window for a conversation on this computer"
+                    "File suggestions aren't available yet in this window for a chat on this computer"
                 )
             );
             assert_eq!(
@@ -40830,7 +40978,7 @@ fn a_connected_device_other_than_the_primary_is_refused() {
             assert_eq!(
                 runtime.composer_note(),
                 Some(
-                    "This window can't send attachments to a conversation on this computer yet. Remove them to send. Your message is kept."
+                    "This window can't send attachments to a chat on this computer yet. Remove them to send. Your message is kept."
                 )
             );
         },
@@ -41130,7 +41278,7 @@ fn queued_followups_waiting_commands_and_unconfirmed_retries_off_primary_do_not_
         assert_eq!(
             runtime.composer_note(),
             Some(
-                "Your waiting message can't be sent. This window can't send attachments to a conversation on studio yet. Take it back to change it."
+                "Your waiting message can't be sent. This window can't send attachments to a chat on studio yet. Take it back to change it."
             )
         );
         // Reconciling back to the primary clears the stale device note even if

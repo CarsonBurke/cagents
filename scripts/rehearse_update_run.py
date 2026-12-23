@@ -29,6 +29,7 @@ from fixture_home import atomic_fixture_write, require_fixture_home
 import rehearse_update_carried as carried
 import rehearse_update_queued as queued
 import rehearse_update_reviewer as reviewer
+import rehearse_update_unfinished as unfinished
 
 
 def wait_native_lock(root, descriptors, parent_pid, queue=None):
@@ -1927,6 +1928,30 @@ class Rehearsal:
             self.errors.append(f'the reopened {slot} window shows "{phrase}"; see {output}')
         return failed, sorted(updated)
 
+    def close_everything(self, slots):
+        """Closes the windows and stops the daemon; returns which processes ended."""
+        windows = self.mapped()
+        closed = {slot: process_identity(windows[slot]['pid']) for slot in slots if slot in windows}
+        owner = daemon_owner(self.root)
+        for slot in slots:
+            if slot in windows:
+                self.call('wm','action','close-window','--id',windows[slot]['id'])
+        # An unmapped window's process may still run and take the relaunch
+        # over its activation socket, so wait for the processes themselves.
+        deadline = time.monotonic()+30
+        while set(slots) & self.mapped().keys() or any(
+                identity and process_identity(identity[0]) == identity for identity in closed.values()):
+            if time.monotonic() >= deadline:
+                raise RuntimeError('the windows did not close')
+            time.sleep(.2)
+        self.call('stop-daemon',timeout=45)
+        deadline = time.monotonic()+20
+        while owner and process_identity(owner[0]) == owner:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("the daemon did not exit after it was stopped")
+            time.sleep(.2)
+        return closed, owner
+
     def restart_after_update(self, version, slots, *, settle=12):
         """Closes every window, stops NEW's daemon and reopens the windows,
         as after a reboot, and requires the update to read Complete.
@@ -1940,26 +1965,7 @@ class Rehearsal:
         started = time.monotonic()
         errors = len(self.errors)
         before, _ = update_status(self.root)
-        windows = self.mapped()
-        closed = {slot: process_identity(windows[slot]['pid']) for slot in slots if slot in windows}
-        owner = daemon_owner(self.root)
-        for slot in slots:
-            if slot in windows:
-                self.call('wm','action','close-window','--id',windows[slot]['id'])
-        # An unmapped window's process may still run and take the relaunch
-        # over its activation socket, so wait for the processes themselves.
-        deadline = time.monotonic()+30
-        while set(slots) & self.mapped().keys() or any(
-                identity and process_identity(identity[0]) == identity for identity in closed.values()):
-            if time.monotonic() >= deadline:
-                raise RuntimeError('the windows did not close before the restart after the update')
-            time.sleep(.2)
-        self.call('stop-daemon',timeout=45)
-        deadline = time.monotonic()+20
-        while owner and process_identity(owner[0]) == owner:
-            if time.monotonic() >= deadline:
-                raise RuntimeError("NEW's daemon did not exit before the restart after the update")
-            time.sleep(.2)
+        closed, owner = self.close_everything(slots)
         self.open_windows(slots)
         reopened = self.wait_windows(slots,timeout=60,version=version)
         if any(process_identity(reopened[slot]['pid']) == identity for slot, identity in closed.items()):
@@ -2419,6 +2425,22 @@ class Rehearsal:
             (self.root/'records/after/carried.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\n')
             self.notes.append('carried work: '+json.dumps(evidence,sort_keys=True)[:1500])
 
+    def verify_unfinished(self, label):
+        """What the person had half done (rehearse_update_unfinished), after
+        the update and again after a restart."""
+        saved = unfinished.read(self.root)
+        if saved.get('unsent'):
+            saved[f'unsent_{label}'], errors = unfinished.verify_unsent(self, visible_phrase, label)
+            self.errors += errors
+        # A restart stops the agents, so only the update answers for them.
+        if saved.get('held') and label == 'updated':
+            saved['held_updated'], errors = unfinished.verify_approvals(self)
+            self.errors += errors
+            self.notes += [f'held approval of {row["name"]}: '
+                           + (f'still waiting, answered, {row["after"]["state"]}' if row['requests'] else f'gone, {row["after"]["state"]}')
+                           for row in saved['held_updated']]
+        unfinished.write(self.root, saved)
+
     def hold_modifier(self, *, tui=False):
         """Leave an idle terminal holding modifiers its view never released (#5564).
 
@@ -2770,6 +2792,10 @@ class Rehearsal:
             (self.root/reviewer.EVIDENCE).write_text(json.dumps(legacy,indent=2,sort_keys=True)+'\n')
             self.errors += legacy['errors']
             evidence.append({'state':'permission-reviewer','exit':int(bool(legacy['errors'])),'response':legacy})
+        if args.held_approval:
+            held, errors = unfinished.seed_approvals(self, seed, alpha, codex=not args.no_codex)
+            unfinished.write(self.root, {**unfinished.read(self.root), 'held': held})
+            self.errors += errors
         # After the Codex startup check: seeding takes minutes, longer than its turn.
         if args.scale_chats:
             self.seed_scale(args, seed)
@@ -2987,7 +3013,8 @@ class Rehearsal:
             # The in-app update downloads and installs NEW itself.
             if not args.fail_new_daemon and not args.feed:
                 self.call('stage',args.new_dir,args.new_version,args.new_installer,timeout=180)
-            self.call('desktop','start','--limit','900', timeout=None)
+            # Going back installs and opens the windows twice more.
+            self.call('desktop','start','--limit','1500' if args.go_back else '900', timeout=None)
             self.open_windows(['main','second'])
             code, _ = self.call('seed', *seed_flags(args), timeout=180+6*args.scale_chats, check=False)
             if code:
@@ -3005,6 +3032,8 @@ class Rehearsal:
                 self.wait_windows(['main','second','empty'])
             if args.hold_modifier:
                 self.hold_modifier(tui=args.held_tui)
+            if args.go_back:
+                unfinished.write(self.root, {**unfinished.read(self.root), 'old_schema': unfinished.store_schema(self.root)})
             baseline_chats = self.capture_chats('before',source_version=args.old_version)
             if args.successor_fault:
                 chat = next(view['selection'] for view in baseline_chats
@@ -3020,6 +3049,9 @@ class Rehearsal:
                 census = self.root/'logs/workspace-before.json'
                 self.cli('--no-start','daemon','capture-update-census','--output',census)
             self.capture_console('before')
+            if args.unsent_text:
+                typed = unfinished.type_unsent(self, visible_phrase, codex=not args.no_codex)
+                unfinished.write(self.root, {**unfinished.read(self.root), 'unsent': typed})
             code, _ = self.call('record','before',timeout=150,check=False)
             if code:
                 self.errors.append('before record has evidence gaps')
@@ -3193,6 +3225,7 @@ class Rehearsal:
             source_version = args.old_version if args.fail_new_daemon or args.expect_refusal else None
             restored_chats = self.capture_chats('after',source_version=source_version)
             self.capture_console('after')
+            self.verify_unfinished('updated')
             code, _ = self.call('record','after',timeout=150,check=False)
             if code:
                 self.errors.append('after record has evidence gaps')
@@ -3228,14 +3261,19 @@ class Rehearsal:
             code, _ = self.call('compare','before','after',timeout=30,check=False)
             if code:
                 self.errors.append('comparison found regressions or missing evidence; see comparison step')
-            if args.restart_after_update and not self.errors:
+            # A terminal the comparison misses says nothing of what a restart
+            # keeps, so only another failure skips it.
+            if args.restart_after_update and len(self.errors) == bool(code):
                 self.restart_after_update(args.new_version,reopened)
+                self.verify_unfinished('restarted')
             if args.reopen_existing_only and not self.errors:
                 self.reopen_existing_only(args.new_version)
             if args.new_terminal_after_restore and not self.errors:
                 self.new_terminal_after_restore(args.new_version,args.expect_terminal_restart_failure)
             if args.bundled_ceditor and not self.errors:
                 self.verify_bundled_ceditor(args.new_version)
+            if args.go_back:
+                unfinished.go_back(self, args, visible_phrase)
         except Exception as exc:
             failure = str(exc)
             self.errors.append(failure)
@@ -3347,6 +3385,8 @@ def seed_options(parser):
                         help=f'queue N prompts, and one message after the first, behind {queued.AGENT}\'s running turn; after the update each must run once, in order, on NEW')
     parser.add_argument('--background-agents',action='store_true',
                         help=f'also open {carried.SUBAGENT_CHAT}, a Claude chat whose busy first turn starts two background agents (#5571)')
+    parser.add_argument('--held-approval',action='store_true',
+                        help='also open a Claude and a Codex chat whose turns wait for the person to allow a command; after the update each must still take the answer, or say that it stopped')
     parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
                         help=f'each turn {queued.AGENT} starts, the first included, ends by itself after SECONDS unless interrupted')
 
@@ -3361,7 +3401,7 @@ def seed_flags(args):
         flags += ['--scale-chats',str(args.scale_chats),'--scale-entries',str(args.scale_entries),
                   '--scale-bytes',str(args.scale_bytes)]
     for flag in ('no_codex','no_console','no_child','ignore_term','no_init','exit_mid_turn','uncarryable','unreachable','ended_provider',
-                 'background_agents','permission_reviewer'):
+                 'background_agents','permission_reviewer','held_approval'):
         if getattr(args,flag):
             flags.append('--'+flag.replace('_','-'))
     return flags
@@ -3382,7 +3422,10 @@ def main():
                         help='after a successful update, launch the installed ceditor and verify the mapped editor and running daemon belong to NEW')
     run.add_argument('--feed',metavar='DIR',help="update in the app, as a person does, instead of through NEW's staged CLI: OLD's own `daemon upgrade --version NEW` finds NEW in this file feed (scripts/release feed), and OLD's update worker runs the update. The feed must serve the archive in --new-dir")
     run.add_argument('--empty-window',action='store_true',help="also open a window holding nothing, after seeding: reopened, it reports ready at once, so its first read of the update's status races OLD's worker still verifying NEW")
-    run.add_argument('--restart-after-update',action='store_true',help="with --feed, after the update close every window, stop NEW's daemon and reopen the windows, as after a reboot: they must still show no failure, and a Complete update must stay Complete")
+    run.add_argument('--restart-after-update',action='store_true',help="after the update close every window, stop NEW's daemon and reopen the windows, as after a reboot: they must still show no failure, and a Complete update must stay Complete")
+    run.add_argument('--unsent-text',action='store_true',help='type into a chat in each window before the update and send nothing; the text must still be there after it, and after --restart-after-update and --go-back')
+    run.add_argument('--go-back',choices=('converted','unconverted'),
+                     help="after the update, run OLD again: converted follows docs/daemon.md and converts the shared store first; unconverted only selects OLD, then selects NEW again")
     run.add_argument('--answer',default='yes')
     run.add_argument('--yes',action='store_true')
     run.add_argument('--working',default='',help='typed at the working-agents choice; empty waits for them')
@@ -3468,8 +3511,13 @@ def main():
     if args.command=='run' and args.stall_window_after_flush is None and (
             args.stall_suppress_flush or args.stall_under_lock or args.stall_resume_after is not None):
         parser.error('--stall-suppress-flush, --stall-under-lock and --stall-resume-after require --stall-window-after-flush')
-    if args.command == 'run' and args.restart_after_update and (not args.feed or args.expect_refusal or args.fail_new_daemon or args.ceditor):
-        parser.error('--restart-after-update requires a successful in-app update (--feed) without --ceditor, whose own service would outlive the restart')
+    if args.command == 'run' and args.restart_after_update and (args.expect_refusal or args.fail_new_daemon or args.ceditor):
+        parser.error('--restart-after-update requires a successful update without --ceditor, whose own service would outlive the restart')
+    if args.command == 'run' and (args.unsent_text or args.held_approval or args.go_back) and (
+            args.expect_refusal or args.fail_new_daemon or args.successor_fault):
+        parser.error('--unsent-text, --held-approval and --go-back check a completed update')
+    if args.command == 'run' and args.go_back and (args.ceditor or args.new_terminal_after_restore):
+        parser.error('--go-back stops the daemon that --ceditor and --new-terminal-after-restore use')
     if args.command == 'run' and args.bundled_ceditor and (args.expect_refusal or args.fail_new_daemon or args.expect_terminal_restart_failure):
         parser.error('--bundled-ceditor requires a successful update and serving NEW daemon')
     if args.command == 'run' and args.plain_restart and (args.expect_refusal or args.fail_new_daemon):

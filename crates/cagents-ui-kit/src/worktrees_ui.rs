@@ -730,7 +730,15 @@ fn row_name(
     let mut name = match &worktree.deletion {
         // Pressing a row being deleted goes nowhere.
         Some(RowDeletion::Deleting) => format!("{}, deleting", worktree.label()),
-        Some(RowDeletion::Failed { .. }) => format!("Open {}, delete failed", worktree.label()),
+        Some(RowDeletion::Failed { review, .. }) => format!(
+            "Open {}, {}",
+            worktree.label(),
+            if *review {
+                "not deleted"
+            } else {
+                "delete failed"
+            }
+        ),
         None => format!("Open {}", worktree.label()),
     };
     if primary {
@@ -922,7 +930,7 @@ impl<'a> View<'a> {
         if self.projects.is_empty() {
             return placeholder("No projects are open")
                 .icon(Icon::Worktree.handle())
-                .detail("Open a Git project and its checkouts appear here.")
+                .detail("Open a Git project and its worktrees appear here.")
                 .action(crate::ui_controls::open_folder(
                     self.sidebar(SidebarAction::OpenRepositoryPicker),
                 ))
@@ -1026,8 +1034,8 @@ impl<'a> View<'a> {
                         Some(crate::sidebar::StandIn::Waiting(device)) => {
                             format!("This project loads once {device} is back.")
                         }
-                        None if p.reloading => "Reading checkouts…".to_owned(),
-                        None => "No checkouts listed yet.".to_owned(),
+                        None if p.reloading => "Reading worktrees…".to_owned(),
+                        None => "No worktrees listed yet.".to_owned(),
                     })
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .width(Length::Fill),
@@ -1110,7 +1118,7 @@ impl<'a> View<'a> {
                 ])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center),
-                format!("{working} working in this project's checkouts"),
+                format!("{working} working in this project's worktrees"),
             ));
         }
         if waiting > 0 {
@@ -1119,7 +1127,7 @@ impl<'a> View<'a> {
                     format!("{waiting} waiting"),
                     Tone::Themed(design::warning_color),
                 ),
-                "Agents waiting for you in this project's checkouts",
+                "Agents waiting for you in this project's worktrees",
             ));
         }
         // Its pull requests open as a pane listing them, from which any can be
@@ -1498,7 +1506,7 @@ impl<'a> View<'a> {
         if current {
             title.push(crate::interaction::tooltip(
                 badge("Current", Tone::Themed(design::accent_color)),
-                "The checkout of the pane you were last in",
+                "The worktree of the pane you were last in",
             ));
         }
         if worktree.detached {
@@ -1533,13 +1541,32 @@ impl<'a> View<'a> {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ),
-            Some(RowDeletion::Failed { reason, can_keep }) => {
+            Some(RowDeletion::Failed {
+                reason,
+                can_keep,
+                review,
+            }) => {
+                let (said, tone, again, keep) = if *review {
+                    (
+                        "Not deleted",
+                        design::warning_color as fn(&_) -> _,
+                        "Review again",
+                        "Keep the worktree",
+                    )
+                } else {
+                    (
+                        "Delete failed",
+                        design::destructive_color as fn(&_) -> _,
+                        "Retry delete",
+                        "Keep the worktree and dismiss the failed deletion",
+                    )
+                };
                 second.push(crate::interaction::tooltip(
-                    badge("Delete failed", Tone::Themed(design::destructive_color)),
+                    badge(said, Tone::Themed(tone)),
                     reason.to_string(),
                 ));
                 second.push(
-                    crate::ui_controls::button::secondary("Retry delete")
+                    crate::ui_controls::button::secondary(again)
                         .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
                             project_id: project.id,
                             worktree_id: worktree.id,
@@ -1548,15 +1575,12 @@ impl<'a> View<'a> {
                 );
                 if *can_keep {
                     second.push(
-                        icon_button(
-                            Icon::Close,
-                            "Keep the worktree and dismiss the failed deletion",
-                        )
-                        .on_press_maybe(self.sidebar(SidebarAction::DismissWorktreeDeletion {
-                            project_id: project.id,
-                            worktree_id: worktree.id,
-                        }))
-                        .into(),
+                        icon_button(Icon::Close, keep)
+                            .on_press_maybe(self.sidebar(SidebarAction::DismissWorktreeDeletion {
+                                project_id: project.id,
+                                worktree_id: worktree.id,
+                            }))
+                            .into(),
                     );
                 }
             }
@@ -1568,6 +1592,20 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
+        // Nothing failed, so what stopped it is worth reading without a hover.
+        if let Some(RowDeletion::Failed {
+            reason,
+            review: true,
+            ..
+        }) = deletion
+        {
+            details.push(
+                design::caption(reason.to_string())
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.
         let agents = self
@@ -1730,7 +1768,7 @@ impl<'a> View<'a> {
             chips.push(self.disclosure(
                 row,
                 "Show fewer".to_owned(),
-                format!("Show fewer sessions in {place}"),
+                format!("Show fewer chats and terminals in {place}"),
                 false,
             ));
         } else if !hidden.is_empty() {
@@ -1880,15 +1918,15 @@ impl<'a> View<'a> {
                 .into(),
                 popover_item(
                     Icon::Chat.handle(),
-                    "New thread here",
-                    "A chat working in this checkout",
+                    "New chat here",
+                    "A chat working in this worktree",
                     command(ProjectCommand::NewChannel),
                 )
                 .into(),
                 popover_item(
                     Icon::Terminal.handle(),
                     "New terminal here",
-                    "A shell in this checkout",
+                    "A shell in this worktree",
                     command(ProjectCommand::NewTerminal),
                 )
                 .into(),

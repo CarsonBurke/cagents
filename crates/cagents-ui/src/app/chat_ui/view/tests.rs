@@ -16,9 +16,19 @@ pub(super) fn view_with<'a>(
     shortcuts: &crate::settings::KeyboardShortcuts,
     width: f32,
 ) -> Element<'a, Message> {
+    view_during(runtime, false, shortcuts, width)
+}
+
+/// [`view_with`] the pane in the middle of `transition`.
+fn view_during<'a>(
+    runtime: &'a Runtime,
+    transition: impl Into<ViewTransition<'a>>,
+    shortcuts: &crate::settings::KeyboardShortcuts,
+    width: f32,
+) -> Element<'a, Message> {
     runtime.view(
         None,
-        false,
+        transition,
         true,
         shortcuts,
         width,
@@ -154,7 +164,7 @@ fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
         true,
         crate::settings::SyntaxTheme::default(),
     );
-    draft.composer = text_editor::Content::with_text(text);
+    draft.composer = text_editor::Content::with_text(text).into();
     draft.view_refused = Some(scope.clone());
     let target = mount_focused(&mut app, draft);
     app.shared_views
@@ -236,7 +246,7 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
         crate::settings::SyntaxTheme::default(),
     );
     let original = "/review Keep this first message";
-    draft.composer = text_editor::Content::with_text("/rev Keep this first message");
+    draft.composer = text_editor::Content::with_text("/rev Keep this first message").into();
     Arc::make_mut(&mut draft.snapshot).skills = vec![chat::Skill {
         name: "review".into(),
         invocation: "$review".into(),
@@ -285,10 +295,11 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
 
     for command in ["/resume", "/btw why?"] {
         let draft = app.chat_runtime_mut(target).unwrap();
-        draft.composer = text_editor::Content::with_text(command);
+        draft.composer = text_editor::Content::with_text(command).into();
         assert!(!draft.workspace_holds_submission(true));
     }
-    app.chat_runtime_mut(target).unwrap().composer = text_editor::Content::with_text(original);
+    app.chat_runtime_mut(target).unwrap().composer =
+        text_editor::Content::with_text(original).into();
     app.set_workspace_reopening(None);
     assert!(!chat_runtime(&app, target.card).workspace_holds_submission(false));
     assert!(
@@ -444,7 +455,7 @@ fn a_provider_fork_receipt_places_its_pane_once_when_writable() {
             let CardKind::Chat(current) = &mut app.card_state_mut(target.card).unwrap().kind else {
                 panic!("expected the original chat");
             };
-            current.launch.session_id = Some("other conversation".into());
+            current.launch.session_id = Some("other chat".into());
         }
         app.set_workspace_reopening(None);
         drop(app.resume_workspace_chat_transitions());
@@ -485,10 +496,12 @@ pub(super) fn view_at(runtime: &Runtime, width: f32) -> Element<'_, Message> {
     view_with(runtime, &Default::default(), width)
 }
 
-/// [`view_with`] the chat mounted in `target`'s card, with `app`'s shortcuts.
+/// [`view_with`] the chat mounted in `target`'s card, with `app`'s shortcuts
+/// and the change the pane is in the middle of.
 pub(super) fn card_view(app: &Cagents, target: Target, width: f32) -> Element<'_, Message> {
-    view_with(
+    view_during(
         chat_runtime(app, target.card),
+        app.chat_pane_transition(target.card),
         &app.settings.keyboard_shortcuts,
         width,
     )
@@ -1592,7 +1605,11 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
         texts.0.join(" ")
     };
     assert!(!inspect(app.chat_runtime_mut(target).unwrap()).contains("Distinct parent reasoning"));
-    drop(app.handle_chat_ui(Action::Find(target, "Distinct parent reasoning".into())));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "Distinct parent reasoning".into(),
+    ));
     assert!(inspect(app.chat_runtime_mut(target).unwrap()).contains("Distinct parent reasoning"));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -2188,7 +2205,7 @@ fn unstarted_conversation_footer_is_a_neutral_draft_not_a_pending_connection() {
         assert!(draft.handle().is_none());
         assert!(draft.queued.is_none());
         assert_eq!(draft.conversation_status(false), (None, "Draft".into()));
-        assert_eq!(draft.conversation_status(true).1, "Switching session");
+        assert_eq!(draft.conversation_status(true).1, "Switching chat");
         draft.error = Some("Local attachment could not be read".into());
         assert_eq!(
             draft.conversation_status(false),
@@ -2469,7 +2486,7 @@ fn a_reopened_stop_notice_exposes_its_wording_and_button_separately() {
     assert!(button_bounds(&nodes, CHECK_AND_CONTINUE_LABEL).is_some());
     assert!(button_bounds(&nodes, "Scheduled").is_some());
 
-    runtime.composer = widget::text_editor::Content::with_text("Draft");
+    runtime.composer = widget::text_editor::Content::with_text("Draft").into();
     let mut draft_notice = runtime
         .unknown_outcome_notice()
         .expect("unknown outcome notice with draft and schedule");
@@ -3004,14 +3021,14 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         {
             let snap = Arc::make_mut(&mut tool_rt.snapshot);
             snap.compacting = true;
-            snap.detail = "Claude is compacting the conversation".into();
+            snap.detail = "Claude is compacting the chat".into();
         }
         let (glyph, label) = tool_rt.timeline_activity(false, None).unwrap();
         assert_eq!(
             tool_rt.closing_line(glyph, label, false, None),
             Some((
                 TurnStateGlyph::WorkingDot,
-                "Claude is compacting the conversation".to_owned()
+                "Claude is compacting the chat".to_owned()
             ))
         );
     }
@@ -3675,8 +3692,7 @@ fn cold_child_find_acceptance_changes_retained_revision_without_another_query_ed
     handle.publish_snapshot_for_test(snapshot);
     app.chat_runtime_mut(target).unwrap().refresh();
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
-    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
-    let mut task = app.resume_current_find(target, false);
+    let mut task = app.handle_chat_ui(Action::Find(target, "needle".into()));
     // The admitted raw snapshot predates reader preparation. Its first
     // accepted Pattern cannot authorize uncapping a later ready reader.
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -3858,7 +3874,17 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
         .into_iter()
         .map(|(child, id)| chat::Subagent {
             id: child.into(),
-            items: vec![Arc::new(item(id, "child needle"))],
+            // Long messages on both sides keep it off the screen, so Find scrolls.
+            items: (0..12)
+                .map(|index| {
+                    if index == 6 {
+                        item(id, "child needle")
+                    } else {
+                        item(&format!("other-{index}"), &"Other words. ".repeat(80))
+                    }
+                })
+                .map(Arc::new)
+                .collect(),
             ..native_child_fixture()
         })
         .collect();
@@ -3873,7 +3899,7 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
     for (child, item, framed) in [("a", "bc", "1:abc"), ("ab", "c", "2:abc")] {
         drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(child.into()))));
         preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        let task = app.handle_chat_ui(Action::Find(target, "needle".into()));
+        let task = find_navigation::find_for_test(&mut app, target, "needle".into());
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert_eq!(runtime.find_matches.iter().collect::<Vec<_>>(), vec![item]);
         let expected =
@@ -3899,6 +3925,7 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
             ) {
                 if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
                     policy.visit = false;
+                    policy.wanted = Some(self.expected.clone());
                 }
             }
             fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -3917,7 +3944,7 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
         );
         assert_eq!(
             anchors.count, 1,
-            "actual selected child widget owns its Find anchor"
+            "the selected child's row owns its Find anchor"
         );
         executor.block_on(async {
             let mut stream = iced::runtime::task::into_stream(task)
@@ -3965,18 +3992,22 @@ fn actual_find_navigation_keeps_its_thirty_second_expiry() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    let mut stream = iced::runtime::task::into_stream(app.begin_find_navigation(target, None))
-        .expect("navigation owns its production deadline");
+    let mut stream = iced::runtime::task::into_stream(app.begin_find_navigation(
+        target,
+        "answer".into(),
+        "answer".into(),
+    ))
+    .expect("navigation owns its production deadline");
     executor.block_on(async {
         // Iced tasks yield before polling their futures. Receiving the
         // actual resume proves both batched timers have started.
         let started = tokio::time::Instant::now();
-        assert!(matches!(
-            stream.next().await,
-            Some(iced::runtime::Action::Output(cosmic::Action::App(
-                Message::ChatUi(Action::FindResume(..))
+        while !matches!(
+            stream.next().await.expect("navigation resumes"),
+            iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                Action::FindResume(..)
             )))
-        ));
+        ) {}
         tokio::time::advance(started + Duration::from_secs(29) - tokio::time::Instant::now()).await;
         assert!(stream.next().now_or_never().is_none());
         assert!(
@@ -4207,7 +4238,10 @@ fn drive_deep_find(append_target: bool) {
             preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
         }
         let mut streams = Vec::new();
-        let mut availability = Box::pin(flow_layout::availability_stream());
+        let mut availability = Box::pin(iced::futures::stream::select(
+            flow_layout::availability_stream(),
+            find_navigation::availability_stream(),
+        ));
         push(
             &mut streams,
             app.handle_chat_ui(Action::Find(target, needle.into())),
@@ -4230,6 +4264,7 @@ fn drive_deep_find(append_target: bool) {
                 .expect("real request from an evicted unrelated leaf")
         });
         let mut stalled_locations = 0;
+        let mut navigated = false;
         let mut tree = Tree::empty();
         let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 500.0));
         let limits = layout::Limits::new(iced::Size::ZERO, viewport.size());
@@ -4293,7 +4328,7 @@ fn drive_deep_find(append_target: bool) {
                 }
                 // Drive the same coalesced current-state/change stream as
                 // the native subscription, after actual permit release.
-                if let Some(Some(message)) = availability.next().now_or_never() {
+                while let Some(Some(message)) = availability.next().now_or_never() {
                     effects.push(iced::runtime::Action::Output(cosmic::Action::App(message)));
                 }
                 // A native redraw is paced by the event loop. Keep this
@@ -4363,6 +4398,7 @@ fn drive_deep_find(append_target: bool) {
                 },
             );
             let pending = runtime.find_navigation.pending();
+            navigated |= pending;
             if visible.sample.is_some() {
                 last_geometry = visible.sample;
             }
@@ -4394,12 +4430,14 @@ fn drive_deep_find(append_target: bool) {
                 push(&mut streams, app.update(message));
             }
             if release.is_some() {
+                let corrections = app
+                    .chat_runtime_mut(target)
+                    .unwrap()
+                    .find_navigation
+                    .correction_count();
+                navigated |= corrections.is_some();
                 assert!(
-                    app.chat_runtime_mut(target)
-                        .unwrap()
-                        .find_navigation
-                        .correction_count()
-                        .is_some_and(|count| count < 16),
+                    !navigated || corrections.is_some_and(|count| count < 16),
                     "delayed current geometry keeps Find pending without spending its correction budget"
                 );
                 if stalled_locations >= 24 {
@@ -4501,7 +4539,11 @@ fn drive_deep_find(append_target: bool) {
                 // handoff to the process-owned std reclaimer.
                 preparation::retirement_barrier();
             }
-            if !pending && visible.found && (!append_target || accepted_publications == 24) {
+            if navigated
+                && !pending
+                && visible.found
+                && (!append_target || accepted_publications == 24)
+            {
                 seen = true;
                 break;
             }
@@ -4735,7 +4777,7 @@ fn selected_native_child_renders_identity_and_way_back() {
     assert!(
         labels
             .iter()
-            .any(|label| label.starts_with("Back to the conversation")),
+            .any(|label| label.starts_with("Back to the chat")),
         "{labels:?}"
     );
 }
@@ -5109,6 +5151,36 @@ fn redraw_at(frame: &mut ReaderFrame<'_>, now: std::time::Instant) {
         iced::Event::Window(iced::window::Event::RedrawRequested(now)),
         iced::mouse::Cursor::Unavailable,
     ));
+}
+
+/// While the transcript says that it is loading, nothing else says that the
+/// pane is connecting.
+#[test]
+fn a_conversation_loading_while_it_connects_says_one_thing() {
+    let mut reader = NativeReader::new(&[]);
+    drop(reader.fresh_frame());
+    reader.publish(|snapshot| snapshot.items = vec![Arc::new(cold_rich())]);
+    let card = reader.target.card;
+    let session = reader.runtime().session.clone();
+    drop(
+        reader
+            .app
+            .start_chat(card, session, chat::Intent::Restore, None, false),
+    );
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+
+    let opened = std::time::Instant::now();
+    let mut frame = reader.frame();
+    redraw_at(&mut frame, opened);
+    redraw_at(&mut frame, opened + scroll::LOADING_LABEL_DELAY);
+    let waiting = reader_says(&frame);
+    assert!(waiting.contains(scroll::LOADING_LABEL), "{waiting}");
+    assert!(!waiting.contains("Connecting to this"), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    let shown = reader_says(&reader.frame());
+    assert!(shown.contains("Connecting to this"), "{shown}");
 }
 
 #[test]
@@ -5888,8 +5960,7 @@ fn native_child_header_returns_to_the_conversation_through_a_real_narrow_rebuild
     let back = a11y_nodes(&accessible)
         .find(|node| {
             node.node().role() == iced_accessibility::accesskit::Role::Button
-                && node.node().label()
-                    == Some("Back to the conversation: Waiting for your permission")
+                && node.node().label() == Some("Back to the chat: Waiting for your permission")
         })
         .and_then(|node| node.node().bounds())
         .unwrap_or_else(|| panic!("a way back: {labels:?}"));
@@ -7459,7 +7530,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         assert!(says(&second), "{:?}", second.text);
     }
     // With a draft, Send stands where Stop was, so only Escape confirms.
-    runtime.composer = text_editor::Content::with_text("Run the tests again");
+    runtime.composer = text_editor::Content::with_text("Run the tests again").into();
     runtime.interrupt_armed = Some(Instant::now());
     let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(!laid.controls.contains_key("chat-stop"));
@@ -7495,7 +7566,7 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     let snapshot = runtime.snapshot.clone();
     assert!(runtime.commands.push(pending, message, &snapshot).is_some());
     assert!(runtime.turn_under_way());
-    runtime.composer = text_editor::Content::with_text("Then fix them");
+    runtime.composer = text_editor::Content::with_text("Then fix them").into();
     let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(laid.controls.contains_key("chat-submit-0"));
     assert!(!laid.controls.contains_key("chat-stop"));
@@ -7505,11 +7576,11 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     );
     assert_eq!(
         composer_placeholder(Some(PromptMode::Steer), true),
-        "Steer this turn"
+        "Send while it works"
     );
     assert_eq!(
         composer_placeholder(Some(PromptMode::Queue), false),
-        "Queue for the next turn"
+        "Send when it's done"
     );
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     let laid = lay_out(&runtime, 900.0, None, &roles);
@@ -7517,7 +7588,7 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
         !laid.controls.contains_key("chat-stop"),
         "the draft's Send stands in for Stop"
     );
-    runtime.composer = text_editor::Content::new();
+    runtime.composer = text_editor::Content::new().into();
     let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(laid.controls.contains_key("chat-stop"));
 }
@@ -7540,7 +7611,7 @@ fn a_draft_shows_one_send_in_place_of_stop() {
                 "an empty draft has no Send at {width} (busy {busy})"
             );
             assert_eq!(empty.controls.contains_key("chat-stop"), busy);
-            runtime.composer = text_editor::Content::with_text("Run the tests again");
+            runtime.composer = text_editor::Content::with_text("Run the tests again").into();
             let typed = lay_out(&runtime, width, None, &roles);
             let send = typed.controls["chat-submit-0"];
             let editor = typed.controls["chat-composer"];
@@ -8120,7 +8191,7 @@ fn inspector_chat_fixture(width: f32) -> (Cagents, CardId) {
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     runtime.target.card = card;
-    runtime.composer = text_editor::Content::with_text("retained draft");
+    runtime.composer = text_editor::Content::with_text("retained draft").into();
     app.card_state_mut(card).unwrap().kind = CardKind::Chat(runtime.session.clone());
     app.cards.insert(card, CardRuntime::Chat(Box::new(runtime)));
     drop(app.workspace.resize_viewport(width));
@@ -12490,14 +12561,14 @@ fn submit_tooltips_name_the_chord_the_preference_bound() {
             Some(PromptMode::Queue),
             true,
             "Enter".to_owned(),
-            Some("Queue for the next turn"),
+            Some("Send when it's done"),
         ),
         (
             PromptMode::Queue,
             Some(PromptMode::Steer),
             false,
             format!("{primary}+Enter"),
-            Some("Steer the active turn"),
+            Some("Send while it works"),
         ),
         (PromptMode::Queue, None, true, "Enter".to_owned(), None),
     ] {
@@ -12529,28 +12600,20 @@ fn an_empty_refused_composer_says_why_it_cannot_send() {
         (
             Reopen::AfterRestart,
             false,
-            "Messages can be sent once this conversation reopens",
+            "Messages can be sent once this chat reopens",
         ),
         (
             Reopen::UpdateRecovery,
             false,
-            "Messages can be sent once this conversation reopens",
+            "Messages can be sent once this chat reopens",
         ),
         (
             Reopen::UpdateStopped,
             false,
-            "Reopen this conversation to send a message",
+            "Reopen this chat to send a message",
         ),
-        (
-            Reopen::Unproven,
-            true,
-            "Start a new conversation to send a message",
-        ),
-        (
-            Reopen::Unproven,
-            false,
-            "This conversation can't take new messages",
-        ),
+        (Reopen::Unproven, true, "Start a new chat to send a message"),
+        (Reopen::Unproven, false, "This chat can't take new messages"),
     ] {
         let unsendable = Some(reopen.unsendable(fresh));
         assert_eq!(
@@ -13170,7 +13233,7 @@ fn the_step_an_approval_is_about_waits_among_those_that_run() {
 fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
     let (short, tall) = (request_ceiling(400.0), request_ceiling(1360.0));
     assert!(tall > short, "{short} {tall}");
-    assert!(tall < 1360.0 * 0.75, "the conversation keeps some of it");
+    assert!(tall < 1360.0 * 0.75, "the chat keeps some of it");
     assert!(short >= 320.0, "{short}");
     assert!(request_ceiling(f32::INFINITY).is_finite());
 
@@ -14662,8 +14725,8 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                             "Message",
                             "Send message",
                             "Cancel active turn",
-                            "Steer the active turn",
-                            "Queue for the next turn",
+                            "Send while it works",
+                            "Send when it's done",
                         ]
                         .iter()
                         .any(|name| label.starts_with(name))
@@ -14685,8 +14748,8 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                     .map(|(_, bounds)| *bounds)
                     .unwrap_or_else(|| panic!("{state}: the draft: {controls:?}"));
                 let send = find("Send message")
-                    .or_else(|| find("Steer the active turn"))
-                    .or_else(|| find("Queue for the next turn"));
+                    .or_else(|| find("Send while it works"))
+                    .or_else(|| find("Send when it's done"));
                 let stop = find("Cancel active turn");
                 let trailing = match (busy, draft.is_empty()) {
                     (false, true) => {
@@ -15269,7 +15332,7 @@ fn a_compound_command_is_prepared_as_the_command_it_is() {
     assert!(runtime.cache["toolu_compound"].coordination.is_none());
     let texts = turn_texts(&runtime);
     assert!(
-        texts.iter().all(|text| !text.contains("live sessions")),
+        texts.iter().all(|text| !text.contains("live chats")),
         "{texts:?}"
     );
     assert!(
@@ -15288,7 +15351,7 @@ fn a_compound_command_is_prepared_as_the_command_it_is() {
     assert!(runtime.cache["toolu_sessions"].coordination.is_some());
     let texts = turn_texts(&runtime);
     assert!(
-        texts.iter().any(|text| text.contains("live sessions")),
+        texts.iter().any(|text| text.contains("live chats")),
         "{texts:?}"
     );
 }
@@ -15496,7 +15559,7 @@ fn a_lone_coordinating_step_still_running_says_so() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("live sessions") && !text.contains("· working")),
+            .any(|text| text.contains("live chats") && !text.contains("· working")),
         "{texts:?}"
     );
 }
@@ -15760,7 +15823,7 @@ fn a_send_now_under_way_says_how_it_stands() {
         },
         queued_messages: vec![chat::QueuedMessage::new("a".into(), "First".into())],
         busy: true,
-        detail: "Claude is compacting the conversation".into(),
+        detail: "Claude is compacting the chat".into(),
         send_now: Some(chat::SendNow::Delivering),
         compacting: true,
         ..Snapshot::default()
@@ -15771,7 +15834,7 @@ fn a_send_now_under_way_says_how_it_stands() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     runtime.snapshot = Arc::new(fallback);
     let reason = "It goes in at Claude Code's next step, which can wait for work already under \
-                  way, such as compacting the conversation.";
+                  way, such as compacting the chat.";
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
     let labels = |runtime: &Runtime| -> Vec<String> {
@@ -15812,8 +15875,7 @@ fn a_send_now_under_way_says_how_it_stands() {
     let shown = labels(&runtime);
     assert!(
         shown.contains(
-            &"Waiting for compaction. It waits for Claude Code to finish compacting the \
-              conversation."
+            &"Waiting for compaction. It waits for Claude Code to finish compacting the chat."
                 .to_owned()
         ),
         "{shown:?}"
@@ -15904,6 +15966,30 @@ fn a_single_queued_message_is_one_line() {
     assert!(
         names.iter().any(|name| name == "Copy queued message"),
         "the keyboard still reaches a sent message's copy: {names:?}"
+    );
+}
+
+/// A waiting message shows its own words, with a mark for the lines it
+/// quotes. One of quotes alone has them for its title.
+#[test]
+fn a_queued_message_marks_the_lines_it_quotes() {
+    const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let mut message = chat::QueuedMessage::new("a".into(), format!("{QUOTE}Why one?"));
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let quoted = "Next turn. Sent when this turn ends. Quotes src/a.rs, line 3, staged";
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(names.iter().any(|name| name == quoted), "{names:?}");
+
+    Arc::make_mut(&mut runtime.snapshot).queued_messages[0].text = QUOTE.into();
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(
+        !names.iter().any(|name| name.contains("Quotes")),
+        "{names:?}"
     );
 }
 
@@ -17129,7 +17215,7 @@ fn a_selected_subagent_is_named_by_its_bar_alone() {
     // what it stops, after its name. All three are level.
     let stop =
         control(&controls, "Stop Scout").unwrap_or_else(|| panic!("the bar's Stop: {controls:?}"));
-    let back = control(&controls, "Back to the conversation")
+    let back = control(&controls, "Back to the chat")
         .unwrap_or_else(|| panic!("the way back: {controls:?}"));
     let middle = |bounds: iced::Rectangle| bounds.y + bounds.height / 2.0;
     for other in [stop, back] {

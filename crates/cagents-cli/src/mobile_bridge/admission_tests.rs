@@ -132,7 +132,7 @@ impl Phone {
 
     fn told(&self) -> api::ServerLine {
         match self.told.outgoing.recv_timeout(PATIENCE).unwrap() {
-            Outgoing::Line(line) => line,
+            Outgoing::Line(line) => *line,
             _ => panic!("expected a line for the phone"),
         }
     }
@@ -184,7 +184,10 @@ fn a_phone_is_served_what_the_person_allowed_until_the_daemon_ends_it() {
     let api::ServerLine::Welcome(welcome) = phone.told() else {
         panic!("expected a welcome");
     };
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::Publish]
+    );
     assert!(phone.ended.try_recv().is_err());
 
     drop(lease);
@@ -205,7 +208,10 @@ fn a_daemon_that_keeps_no_record_serves_a_line_as_it_did_but_never_a_named_phone
     let api::ServerLine::Welcome(welcome) = phone.told() else {
         panic!("expected a welcome");
     };
-    assert_eq!(welcome.withheld, [api::Feature::StartWork]);
+    assert_eq!(
+        welcome.withheld,
+        [api::Feature::StartWork, api::Feature::Publish]
+    );
     assert_eq!(phone.hangs_up(), Ok(()));
 
     let phone = Phone::connects(named());

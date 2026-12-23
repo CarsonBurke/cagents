@@ -75,7 +75,7 @@ pub(in crate::app) fn observe(
     let waits = match read(client) {
         Ok(waits) => waits,
         Err(error @ ControlError::Remote { .. }) => {
-            tracing::debug!(%error, "the daemon did not say what waits for usage");
+            tracing::debug!(%error, "the background service did not say what waits for usage");
             return Ok(());
         }
         Err(error) => return Err(error.to_string()),
@@ -231,7 +231,7 @@ impl Cagents {
 
     pub(super) fn resting_label(&self, chat: TerminalId) -> String {
         self.session_title(chat)
-            .unwrap_or_else(|| "A conversation".to_owned())
+            .unwrap_or_else(|| "A chat".to_owned())
     }
 }
 

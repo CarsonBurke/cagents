@@ -758,6 +758,9 @@ impl Cagents {
                     _ => Task::none(),
                 }
             }
+            Message::Repository(RepositoryAction::AskAboutLines { card, text }) => {
+                self.ask_about_lines(card, text)
+            }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)
             }
@@ -1231,6 +1234,7 @@ impl Cagents {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
+                crate::ui_trace::startup("window opened");
                 // The workspace is on screen: a daemon startup notice has
                 // nothing left to explain.
                 instance::dismiss_startup_wait_notice();
@@ -1407,7 +1411,7 @@ impl Cagents {
                             "Couldn't find where to keep your settings, so changes won't be saved."
                         } else if self.settings_write_blocked {
                             // Nothing saves until the unreadable file is replaced.
-                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
                         } else {
                             "Couldn't save your settings. Change the setting again to retry."
                         };

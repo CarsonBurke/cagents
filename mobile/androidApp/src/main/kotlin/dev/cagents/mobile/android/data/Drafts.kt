@@ -330,6 +330,7 @@ class Drafts(
 
     /** [file] as a message sends it. */
     fun outgoing(file: DraftFile): OutgoingFile = object : OutgoingFile {
+        override val id = file.id
         override val name get() = file.name
         override val size get() = file.size
         override val sha256 get() = file.sha256
@@ -343,8 +344,11 @@ class Drafts(
 
     /** Forgets the draft for [session] if it is still [sent]: one written since is kept. */
     fun delivered(computer: String, session: String, sent: Draft) {
-        write(computer) { forget(computer, session, sent) }
-        delivered.tryEmit(Delivery(computer, session, sent))
+        // Also where it went on while the message was on its way.
+        for (id in generateSequence(session) { moved[it] }) {
+            write(computer) { forget(computer, id, sent) }
+            delivered.tryEmit(Delivery(computer, id, sent))
+        }
     }
 
     /**
@@ -352,13 +356,22 @@ class Drafts(
      * conversation is open in a session. It stays where it is when [to] has
      * a draft of its own, or when it may have arrived already.
      */
-    fun move(computer: String, from: String, to: String) = write(computer) {
-        val draft = load(computer, from)
-        if (draft != null && draft.sentAs == null && load(computer, to) == null) {
-            save(computer, to, draft)
-            forget(computer, from, draft)
+    fun move(computer: String, from: String, to: String) {
+        if (from == to) return
+        // The newer way holds, and never leads round in a circle.
+        moved -= to
+        moved[from] = to
+        write(computer) {
+            val draft = load(computer, from)
+            if (draft != null && draft.sentAs == null && load(computer, to) == null) {
+                save(computer, to, draft)
+                forget(computer, from, draft)
+            }
         }
     }
+
+    /** Where each draft moved from went, by session; used from the main thread. */
+    private val moved = HashMap<String, String>()
 
     fun clear() = write(null) { clear() }
 

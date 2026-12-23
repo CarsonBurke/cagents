@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -50,6 +51,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -83,6 +85,7 @@ import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
+import dev.cagents.mobile.protocol.SessionLimit
 import kotlin.time.TimeMark
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -102,6 +105,7 @@ fun ConversationScreen(
     /** Null while the list shows beside the conversation, which needs no way back to it. */
     onBack: (() -> Unit)?,
     onSettings: () -> Unit,
+    onUsage: () -> Unit,
     /** Set when it shows as a tab of its channel, whose bar and tab name it. */
     inChannel: InChannel? = null,
 ) {
@@ -140,7 +144,7 @@ fun ConversationScreen(
     }
 
     val state = conversation?.state ?: ConversationState()
-    val title = state.title ?: view.listedName?.text ?: "Conversation"
+    val title = state.title ?: view.listedName?.text ?: "Chat"
     // Whether the transcript keeps to the newest item as items arrive. Only
     // the person scrolling changes it, and sending a message turns it back on.
     var follow by rememberSaveable(session) { mutableStateOf(true) }
@@ -190,7 +194,10 @@ fun ConversationScreen(
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
-                    BottomPanel(vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, snackbar, above) {
+                    BottomPanel(
+                        vm, session, conversation, view.directory, view.leadingRequest, live, caps, watch, snackbar, above,
+                        limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
+                    ) {
                         follow = true
                     }
                 }
@@ -264,6 +271,10 @@ internal data class ConversationView(
     val leadingRequest: String? = null,
     /** The provider, as the bridge names it, for its mark. */
     val provider: String? = null,
+    /** The usage limit that stopped its agent. */
+    val limit: SessionLimit? = null,
+    /** Whether this phone can't have it go on until it is paired again. */
+    val startWorkWithheld: Boolean = false,
 ) {
     val computer: String get() = capabilities.computer
 
@@ -288,6 +299,8 @@ internal data class ConversationView(
                 remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
                 leadingRequest = listed?.request?.id,
                 provider = listed?.provider,
+                limit = listed?.limit,
+                startWorkWithheld = remote.withholds(Feature.StartWork),
             )
         }
     }
@@ -469,6 +482,8 @@ private fun BottomPanel(
     watch: ConversationWatch,
     snackbar: SnackbarHostState,
     above: () -> Dp,
+    /** What it waits for once it ran out of usage. */
+    limited: @Composable () -> Unit,
     onSent: () -> Unit,
 ) {
     val state = conversation.state
@@ -483,8 +498,8 @@ private fun BottomPanel(
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
     val blocked = state.readOnly ?: when {
-        conversation.ended != null -> "This conversation can't be followed right now."
-        state.exited -> "This conversation has ended."
+        conversation.ended != null -> "This chat can't be followed right now."
+        state.exited -> "This chat has ended."
         else -> null
     }
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
@@ -513,6 +528,11 @@ private fun BottomPanel(
             }
             Column(Modifier.clearOfSides()) {
                 if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
+
+                if (blocked == null) limited()
+
+                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected)
+                SendAgainDialog(vm, watch, connected && blocked == null, onSent)
 
                 if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
 
@@ -607,6 +627,47 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             }
         }
     }
+}
+
+/** Says of the draft below that it wasn't sent, or may have been, until it is sent again or the person knows. */
+@Composable
+private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: ConversationWatch, connected: Boolean) {
+    val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
+    val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
+    val holds by produceState(false, unconfirmed.message, watch.text, watch.images, watch.files) { value = watch.holds(unconfirmed.message) }
+    if (!holds) return
+    val asking = unconfirmed.askable && connected && vm.remote.value.supports(Feature.MessageKeys)
+    Notice(
+        when {
+            asking -> "Checking whether this message was sent…"
+            unconfirmed.maybeSent -> "This message may have been sent. Check the chat before sending it again."
+            else -> "This message wasn’t sent. It is ready to send again."
+        },
+        action = "OK".takeUnless { asking },
+    ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+}
+
+/**
+ * Asks whether to send a message that may have been sent already, for as
+ * long as nobody can say: the computer's answer can still come and settle it.
+ */
+@Composable
+private fun SendAgainDialog(vm: MainViewModel, watch: ConversationWatch, enabled: Boolean, onSent: () -> Unit) {
+    val doubt = watch.doubt ?: return
+    val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
+    if (left.none { it.message.key == doubt.key && it.maybeSent }) {
+        LaunchedEffect(doubt) { watch.dontSendAgain() }
+        return
+    }
+    AlertDialog(
+        onDismissRequest = watch::dontSendAgain,
+        title = { Text("Send it again?") },
+        text = { Text("This message may have been sent already. Check the chat first: if it is there, your agent would get it twice.") },
+        confirmButton = {
+            TextButton(onClick = { watch.sendAgain { delivered -> if (delivered) onSent() } }, enabled = enabled) { Text("Send again") }
+        },
+        dismissButton = { TextButton(onClick = watch::dontSendAgain) { Text("Don’t send") } },
+    )
 }
 
 @Composable

@@ -783,11 +783,12 @@ impl Cagents {
     pub(in crate::app) fn refresh_routing_accounts(
         &mut self,
         current: &Account,
+        only: Option<&AccountId>,
     ) -> (BTreeSet<AccountId>, Task<Message>) {
         let now = now_ms();
         let candidates: Vec<_> = self
             .account_ui
-            .alternate_accounts(current)
+            .alternate_accounts(current, only)
             .filter(|candidate| {
                 candidate.usage().present
                     && candidate.sign_in_terminal.is_none()
@@ -2216,7 +2217,7 @@ impl Cagents {
                     }
                     // The next tick asks again.
                     Err(error) => {
-                        tracing::debug!(%error, "the daemon could not say which sign-ins ended");
+                        tracing::debug!(%error, "the background service could not say which sign-ins ended");
                         Task::none()
                     }
                 }
@@ -2607,8 +2608,12 @@ impl Cagents {
         if state.queued.is_none() {
             state.reading_sign_in = None;
         }
-        if state.login_confirmed() {
-            let signed_in = std::mem::take(&mut state.sign_in_unread) || !was_confirmed;
+        // A failed read leaves the last answer standing, which confirms
+        // nothing about a sign-in since; nor does one begun before that
+        // sign-in worked.
+        if state.login_confirmed() && state.usage().failure.is_none() {
+            let answers = state.queued.is_none() && std::mem::take(&mut state.sign_in_unread);
+            let signed_in = answers || !was_confirmed;
             state.confirmed.readings += 1;
             state.confirmed.sign_ins += u64::from(signed_in);
         }
@@ -4253,8 +4258,8 @@ impl Cagents {
             })
     }
 
-    /// Whose choice keeps a conversation launched as `recipe` on its account
-    /// while that account is out, or None where it goes on under another.
+    /// Whose choice says where a conversation launched as `recipe` goes while
+    /// its account is out, or None where it goes on under any other.
     pub(in crate::app) fn account_held_by(
         &self,
         provider: Provider,
@@ -4285,9 +4290,28 @@ impl Cagents {
                 },
             );
         }
-        match registry.hold(None, provider, account, recorded) {
+        match registry.hold(provider, account, recorded) {
             Hold::Preferred => None,
             Hold::Pinned => Some(HeldBy::Conversation),
+        }
+    }
+
+    /// Where a conversation launched as `recipe` can go on once its account
+    /// is out.
+    pub(in crate::app) fn account_reach(&self, provider: Provider, recipe: &LaunchRecipe) -> Reach {
+        match self.account_held_by(provider, recipe) {
+            None => Reach::Anywhere,
+            Some(HeldBy::ProjectElsewhere) => self
+                .project_for_directory(&recipe.working_directory)
+                .and_then(|(_, _, repository)| {
+                    self.account_ui.registry.fixed_account(
+                        repository,
+                        provider,
+                        self.account_ui.homes.as_ref(),
+                    )
+                })
+                .map_or(Reach::Stays, Reach::Only),
+            Some(HeldBy::Conversation | HeldBy::Project) => Reach::Stays,
         }
     }
 
@@ -4308,14 +4332,52 @@ impl Cagents {
         self.account_ui.routing_blocked(current, now_ms())
     }
 
-    /// The account a conversation on `model` moves to from `current`.
+    /// [`Self::routing_account_blocked`] for a conversation that found its
+    /// sign-in to work at `signed_in`, which is newer than a reading from
+    /// before it that says signed out.
+    pub(in crate::app) fn routing_account_blocked_since(
+        &self,
+        current: &Account,
+        signed_in: Option<Millis>,
+    ) -> bool {
+        let superseded = || {
+            let now = now_ms();
+            self.account_ui.account(&current.id()).is_some_and(|state| {
+                self.account_ui.signed_out(state, now)
+                    && state
+                        .probe
+                        .snapshot()
+                        .zip(signed_in)
+                        .is_some_and(|(snapshot, at)| snapshot.observed_at <= at)
+            })
+        };
+        self.routing_account_blocked(current) && !superseded()
+    }
+
+    /// Reads the account `id` again where it was last read as signed out.
+    pub(in crate::app) fn reread_signed_out_account(&mut self, id: &AccountId) -> Task<Message> {
+        let now = now_ms();
+        if !self
+            .account_ui
+            .account(id)
+            .is_some_and(|state| self.account_ui.signed_out(state, now))
+        {
+            return Task::none();
+        }
+        self.probe_account(id, Trigger::Fallback, now)
+            .unwrap_or_else(Task::none)
+    }
+
+    /// The account a conversation on `model` moves to from `current`, `only`
+    /// to that one where its project has it chosen.
     pub(in crate::app) fn available_routing_account(
         &self,
         current: &Account,
+        only: Option<&AccountId>,
         model: Option<&str>,
     ) -> Option<Account> {
         self.account_ui
-            .available_alternate(current, model, now_ms())
+            .available_alternate(current, only, model, now_ms())
     }
 
     /// Why a conversation on `model` can't leave `current`, once no account
@@ -4323,9 +4385,12 @@ impl Cagents {
     pub(in crate::app) fn no_alternate_note(
         &self,
         current: &Account,
+        only: Option<&AccountId>,
         model: Option<&str>,
     ) -> &'static str {
-        if model.is_some_and(|model| {
+        if only.is_some() {
+            account::routing::NO_PROJECT_ALTERNATE
+        } else if model.is_some_and(|model| {
             self.account_ui
                 .passed_over_for_model(current, model, now_ms())
         }) {
@@ -4373,13 +4438,17 @@ impl Cagents {
     pub(in crate::app) fn routing_alternate_in_order(
         &self,
         current: &Account,
+        only: Option<&AccountId>,
         model: Option<&str>,
         remaining: &BTreeSet<AccountId>,
         confirmed_before_timeout: Option<&BTreeSet<AccountId>>,
     ) -> Option<(Account, bool)> {
         let now = now_ms();
         let mut earlier_pending = false;
-        for candidate in self.account_ui.alternates_offering(current, model, now) {
+        for candidate in self
+            .account_ui
+            .alternates_offering(current, only, model, now)
+        {
             if confirmed_before_timeout.is_none_or(|ids| ids.contains(&candidate.id))
                 && self.account_ui.usage_available_for_routing(candidate, now)
             {

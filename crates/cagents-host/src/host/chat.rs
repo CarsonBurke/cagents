@@ -30,9 +30,9 @@ mod lost_execution;
 pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
 mod upgrade;
-pub(super) use commands::answer_pending;
 use commands::*;
 pub(in crate::host) use commands::{Begun, Unanswered, prepare_ordinary_pane_resume};
+pub(super) use commands::{answer_pending, find};
 #[cfg(target_os = "macos")]
 pub(super) use upgrade::record_agent_login_path;
 #[cfg(target_os = "linux")]

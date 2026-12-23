@@ -277,7 +277,7 @@ fn an_expired_drain_names_the_turns_and_whether_it_held_work() {
     let held = message(true);
     assert!(
         held.contains(
-            "Update not installed after waiting 2 hours; 1 conversation still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
+            "Update not installed after waiting 2 hours; 1 chat still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
         ),
         "{held}"
     );

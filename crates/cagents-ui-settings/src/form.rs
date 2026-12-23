@@ -15,6 +15,8 @@ use cagents_ui_kit::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SettingsCategory {
     Notifications,
+    /// "Closing & restarting". Saved windows and recent commands know the page
+    /// by the name it had when it held more.
     General,
     Appearance,
     Terminal,
@@ -37,10 +39,10 @@ impl SettingsCategory {
         Self::Accounts,
         Self::Notifications,
         Self::Keyboard,
+        Self::Projects,
         Self::Terminal,
         Self::Editor,
         Self::Links,
-        Self::Projects,
         Self::Inspector,
         Self::General,
         Self::Experimental,
@@ -50,7 +52,7 @@ impl SettingsCategory {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Notifications => "Notifications",
-            Self::General => "General",
+            Self::General => "Closing & restarting",
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
             Self::Editor => "Editor",
@@ -369,14 +371,14 @@ impl SettingsField {
             Self::ShortcutToggleProjects => "Toggle Projects sidebar",
             Self::ShortcutRenamePane => "Rename focused pane",
             Self::ShortcutCommandPalette => "Command palette",
-            Self::ShortcutNewThread => "New thread",
-            Self::ShortcutChatPermissions => "Choose chat permission mode",
+            Self::ShortcutNewThread => "New chat",
+            Self::ShortcutChatPermissions => "Choose chat permissions",
             Self::ShortcutChatModel => "Choose chat model",
             Self::ShortcutChatAccount => "Choose chat account",
             Self::ShortcutDictate => "Dictate",
             Self::ShortcutFilterAttention => "Show projects needing attention",
             Self::ShortcutOpenProject => "New project",
-            Self::ShortcutToggleCheckouts => "Show or hide checkouts",
+            Self::ShortcutToggleCheckouts => "Show or hide worktrees",
             Self::ShortcutRunCommand => "Run a command",
             Self::ShortcutToggleInspector => "Toggle inspector",
             Self::ShortcutToggleAllInspectors => "Show or hide all inspectors",
@@ -482,7 +484,9 @@ impl SettingsField {
             | Self::ShowWorktreeChangesIcons
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
-            | Self::FocusFollowsMouse => SettingsCategory::Appearance,
+            | Self::FocusFollowsMouse
+            | Self::MaxHotCards
+            | Self::HibernationDelayMs => SettingsCategory::Appearance,
             Self::TerminalLineHeight
             | Self::TerminalPadding
             | Self::TerminalScrollSize
@@ -494,11 +498,7 @@ impl SettingsField {
             | Self::TerminalFontFamily
             | Self::TerminalScrollbackMib
             | Self::ConfirmMultilinePaste => SettingsCategory::Terminal,
-            Self::MaxHotCards
-            | Self::HibernationDelayMs
-            | Self::RelaunchAgentsOnUpgrade
-            | Self::ResumeSessionsAfterReboot
-            | Self::Confirm(_) => SettingsCategory::General,
+            Self::ResumeSessionsAfterReboot | Self::Confirm(_) => SettingsCategory::General,
             Self::WorkStaleAfterDays
             | Self::CandidatesEnabled
             | Self::ManagedWorktreeDirectory
@@ -528,7 +528,7 @@ impl SettingsField {
             | Self::EditorFontFamily
             | Self::EditorFontSize
             | Self::DiffHideUnchanged => SettingsCategory::Editor,
-            Self::CheckForUpdates => SettingsCategory::About,
+            Self::CheckForUpdates | Self::RelaunchAgentsOnUpgrade => SettingsCategory::About,
             Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
             | Self::LinkOpenGesture

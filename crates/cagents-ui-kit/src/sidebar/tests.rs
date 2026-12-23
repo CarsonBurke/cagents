@@ -128,7 +128,7 @@ fn project_and_worktree_menu_creation_labels_match_their_scope() {
     assert_eq!(super::project_channel_command_label(None), "New channel");
     assert_eq!(
         super::project_channel_command_label(Some(crate::model::WorktreeId::new())),
-        "New thread"
+        "New chat"
     );
 }
 
@@ -289,15 +289,14 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
     assert!(
         names
             .iter()
-            .any(|name| name.contains("3 unread conversations")
-                && name.contains("1 conversation failed")),
+            .any(|name| name.contains("3 unread chats") && name.contains("1 chat failed")),
         "{names:?}"
     );
     let prefix = format!("{}:", project.worktrees[0].label());
     assert!(
         names.iter().any(|name| name
             .lines()
-            .any(|line| line.starts_with(&prefix) && line.contains("1 conversation failed"))),
+            .any(|line| line.starts_with(&prefix) && line.contains("1 chat failed"))),
         "{names:?}"
     );
     state.set_agent_activity(
@@ -1113,7 +1112,7 @@ fn attention_lists_one_pane_row_per_conversation() {
     assert_eq!(
         state.nav.retained_attention,
         BTreeMap::from([(SelectionRow::Card(cards[0]), Listing::Read)]),
-        "reading through the alias keeps the conversation's row"
+        "reading through the alias keeps the chat's row"
     );
 }
 
@@ -2817,7 +2816,7 @@ fn hidden_checkouts_leave_folders_and_unowned_news_alone() {
         let badges = names
             .iter()
             .filter(|name| name.starts_with("Open ") || name.starts_with("Project "))
-            .filter(|name| name.ends_with(", 1 unread conversation"))
+            .filter(|name| name.ends_with(", 1 unread chat"))
             .count();
         (badges, names)
     };
@@ -2918,17 +2917,17 @@ fn the_checkouts_toggle_says_what_it_does_in_every_project() {
             (
                 crate::settings::SidebarWorktrees::Grouped,
                 Toggled::True,
-                "Hide checkouts",
+                "Hide worktrees",
             ),
             (
                 crate::settings::SidebarWorktrees::Expanded,
                 Toggled::True,
-                "Hide checkouts",
+                "Hide worktrees",
             ),
             (
                 crate::settings::SidebarWorktrees::Hidden,
                 Toggled::False,
-                "Show checkouts in every project",
+                "Show worktrees in every project",
             ),
         ] {
             state.set_sidebar_worktrees(mode);
@@ -2960,7 +2959,7 @@ fn the_checkouts_toggle_says_what_it_does_in_every_project() {
             let toggle = buttons.get(bell + 1).expect("beside the bell");
             assert_eq!(
                 (toggle.label(), toggle.toggled()),
-                (Some("Show checkouts"), Some(pressed)),
+                (Some("Show worktrees"), Some(pressed)),
                 "{mode:?}, compact {compact}: the name stays and it is pressed while they show"
             );
             assert!(
@@ -2995,11 +2994,11 @@ fn the_checkouts_toggle_names_the_all_view_from_attention() {
     for (mode, tooltip) in [
         (
             crate::settings::SidebarWorktrees::Grouped,
-            "Hide checkouts in the All view",
+            "Hide worktrees in the All view",
         ),
         (
             crate::settings::SidebarWorktrees::Hidden,
-            "Show checkouts in the All view",
+            "Show worktrees in the All view",
         ),
     ] {
         state.set_sidebar_worktrees(mode);
@@ -4616,6 +4615,67 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+/// Resting on one of a row's actions opens that action's tooltip alone.
+/// Beside it, the row's own opens.
+#[test]
+fn a_row_and_its_actions_show_one_tooltip_at_a_time() {
+    use cosmic::iced::{
+        Event, Point, Rectangle,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use std::time::{Duration, Instant};
+    let control = |name: &'static str, width: f32| {
+        crate::interaction::tooltip(
+            button::custom(design::body(name))
+                .name(name)
+                .width(width)
+                .height(32)
+                .on_press(SidebarAction::OpenRepositoryPicker),
+            name,
+        )
+    };
+    let renderer = headless_renderer();
+    let mut element = RowInteraction::actions(
+        control("Collapse", 200.0),
+        widget::container(control("Discard", 32.0))
+            .align_right(Length::Fill)
+            .into(),
+        0.0,
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(200.0, 32.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let mut now = Instant::now();
+    let mut rest = |at: Point| {
+        now += Duration::from_secs(2);
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Window(window::Event::RedrawRequested(now)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+        }
+        let open = |child: usize| crate::interaction::open_tooltips(&tree.children[child]);
+        (open(0), open(1))
+    };
+    assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "on the row");
+    assert_eq!(rest(Point::new(184.0, 16.0)), (0, 1), "on its action");
+    assert_eq!(rest(Point::new(20.0, 16.0)), (1, 0), "back on the row");
+}
+
 #[test]
 fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
     use cosmic::iced::{
@@ -5792,10 +5852,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
         unread: 1,
         ..AttentionSummary::default()
     });
-    assert!(
-        news.ends_with(", 1 agent working, 1 unread conversation"),
-        "{news}"
-    );
+    assert!(news.ends_with(", 1 agent working, 1 unread chat"), "{news}");
     assert!(!news.contains("unread agent update"), "{news}");
 }
 
@@ -6145,6 +6202,7 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
             Some(&RowDeletion::Failed {
                 reason: "busy".into(),
                 can_keep: false,
+                review: false,
             }),
             AttentionSummary::default(),
             true
@@ -7630,6 +7688,60 @@ fn a_group_command_leaves_out_the_rows_already_clicked() {
     assert_eq!(stage_all(&source), []);
 }
 
+/// A discard of the whole group leaves alone the files the person has just
+/// asked to stage, which it would throw away. Their rows say so until Git is
+/// read again, after the staging itself has ended.
+#[test]
+fn a_discard_leaves_out_what_is_being_staged_or_unstaged() {
+    let mut source = changed_files(&[], &["a.rs", "b.rs"]);
+    let discard = SidebarAction::ChangeGroup {
+        key: source.key.clone(),
+        area: ChangeArea::Unstaged,
+        command: ChangeGroupCommand::Discard,
+    };
+    let discarded = |source: &SourceControlModel| match resolve_group_command(source, &discard) {
+        Some(SidebarAction::RequestDiscard { request, .. }) => {
+            assert!(!request.confirmed && request.untracked.is_empty());
+            request
+                .tracked
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect()
+        }
+        other => {
+            assert!(other.is_none(), "{other:?}");
+            Vec::new()
+        }
+    };
+    assert_eq!(discarded(&source), [repo_path("a.rs"), repo_path("b.rs")]);
+
+    let click = |source: &mut SourceControlModel, unstage, path: &str| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(unstage, [repo_path(path)]);
+        source.set_index_clicks(Some(Arc::new(clicks)));
+        source.settle_index_clicks();
+    };
+    click(&mut source, false, "a.rs");
+    assert!(!source.busy(), "the staging has ended");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    click(&mut source, false, "b.rs");
+    assert_eq!(discarded(&source), []);
+
+    // Partly staged: what was unstaged is back in the file, but this row
+    // doesn't show it yet.
+    let mut source = changed_files(&["a.rs"], &["a.rs", "b.rs"]);
+    let offers_discard = |source: &SourceControlModel| {
+        let row = &source.group(ChangeArea::Unstaged).unwrap().rows()[0];
+        worktree_panel::row_commands(source, ChangeArea::Unstaged, row, false)
+            .iter()
+            .any(|command| matches!(command.action, Some(SidebarAction::RequestDiscard { .. })))
+    };
+    assert!(offers_discard(&source));
+    click(&mut source, true, "a.rs");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    assert!(!offers_discard(&source));
+}
+
 #[test]
 fn reports_of_different_operations_each_say_which_they_are() {
     use crate::repository::{MutationFailure, MutationOutcome, PushOutcome};
@@ -8390,7 +8502,7 @@ fn cached_sidebar_project_submenu_opens_over_expanded_rows_at_label_and_arrow() 
             let label = probe
                 .texts
                 .iter()
-                .find(|(text, _)| text == "Checkouts in sidebar")
+                .find(|(text, _)| text == "Worktrees in the sidebar")
                 .unwrap_or_else(|| panic!("{case}: project menu missing: {:?}", probe.texts))
                 .1;
             let folder = probe
@@ -8445,7 +8557,7 @@ fn cached_sidebar_project_submenu_opens_over_expanded_rows_at_label_and_arrow() 
             let show_entries = probe
                 .texts
                 .iter()
-                .filter(|(text, _)| text == "Show checkouts in every project")
+                .filter(|(text, _)| text == "Show worktrees in every project")
                 .count();
             assert_eq!(
                 show_entries,
@@ -11553,7 +11665,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     assert_eq!(
         names
             .iter()
-            .filter(|name| name.ends_with(", 1 unread conversation"))
+            .filter(|name| name.ends_with(", 1 unread chat"))
             .count(),
         2,
         "each row says its news instead: {names:?}"
@@ -11569,7 +11681,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     );
     assert!(
         names.iter().any(|name| name.starts_with(&folded)
-            && name.contains("unread conversation")
+            && name.contains("unread chat")
             && !name.contains("working")),
         "{names:?}"
     );
@@ -12833,6 +12945,8 @@ fn rows_out_of_view_let_frame_broadcasts_pass() {
     );
 
     let over_scrolled = mouse::Cursor::Available(Point::new(10.0, 1010.0));
+    // The row the pointer moved over asked whether it was on an action.
+    drop(Logs::take(&logs.queries));
     let _ = list.as_widget().mouse_interaction(
         tree,
         Layout::new(&node),
@@ -13850,9 +13964,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter().any(|(name, _)| name
-            == &format!(
-                "{plain}, 1 channel, 1 agent waiting for your input, 1 unread conversation"
-            )),
+            == &format!("{plain}, 1 channel, 1 agent waiting for your input, 1 unread chat")),
         "the collapsed header aggregates the child's outstanding wait: {rows:?}"
     );
     assert!(
@@ -14022,7 +14134,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     assert_eq!(
         unread_rows
             .iter()
-            .filter(|(name, _)| name == &format!("{plain}, 1 unread conversation"))
+            .filter(|(name, _)| name == &format!("{plain}, 1 unread chat"))
             .count(),
         1,
         "the rendered Folder root has exactly one unread count: {unread_rows:?}"
@@ -14038,7 +14150,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         key.worktree_id,
         Activity::new(Provider::Omp, ActivityState::Working),
     );
-    let working = format!("{plain}, 1 agent working, 1 unread conversation");
+    let working = format!("{plain}, 1 agent working, 1 unread chat");
     let (rows, _) = sidebar.attention_frame();
     assert_eq!(rows.iter().filter(|(name, _)| name == &working).count(), 1);
     // Its run ends without saying how, which is for the user to look at.
@@ -14367,7 +14479,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread conversation"))
+            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread chat"))
     );
     assert!(
         !rows
@@ -14383,7 +14495,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     // row's own, and neither badge's digits are read again.
     assert_eq!(
         rows.iter()
-            .filter(|(name, _)| name.ends_with(", 1 unread conversation"))
+            .filter(|(name, _)| name.ends_with(", 1 unread chat"))
             .count(),
         2,
         "expanded Folder root and channel each render only their own unread count: {rows:?}"
@@ -14402,11 +14514,11 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread conversation"))
+            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread chat"))
     );
     assert_eq!(
         rows.iter()
-            .filter(|(name, _)| name.ends_with(", 1 unread conversation"))
+            .filter(|(name, _)| name.ends_with(", 1 unread chat"))
             .count(),
         2,
         "with checkouts hidden, the root and channel still render only their own unread count"
@@ -14421,8 +14533,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         .state
         .apply(&SidebarAction::ToggleProject(folder.id));
     let (rows, _) = sidebar.attention_frame();
-    let collapsed =
-        format!("{plain}, 1 channel, 1 agent waiting for your input, 2 unread conversations");
+    let collapsed = format!("{plain}, 1 channel, 1 agent waiting for your input, 2 unread chats");
     assert!(
         rows.iter().any(|(name, _)| name == &collapsed),
         "collapsed header retains the existing full-project aggregate: {rows:?}"
@@ -15012,10 +15123,12 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
     entry.worktrees[1].deletion = Some(RowDeletion::Failed {
         reason: "The worktree has changes".into(),
         can_keep: true,
+        review: false,
     });
     entry.channels[0].deletion = Some(RowDeletion::Failed {
         reason: "Daemon unreachable".into(),
         can_keep: true,
+        review: false,
     });
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
@@ -15063,9 +15176,27 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
             .any(|name| name.ends_with("could not be deleted: The worktree has changes")),
         "{names:?}"
     );
+    // One that changed after it was confirmed didn't fail.
+    entry.worktrees[1].deletion = Some(RowDeletion::Failed {
+        reason: "It changed.".into(),
+        can_keep: true,
+        review: true,
+    });
+    let changed = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+    let names = accessible_names(&renderer, body(&changed, &state, false, false));
+    for expected in ["Review deleting fix-sidebar again", "Keep fix-sidebar"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+    assert!(
+        names
+            .iter()
+            .any(|name| name.ends_with(", not deleted: It changed.")),
+        "{names:?}"
+    );
     entry.channels[0].deletion = Some(RowDeletion::Failed {
         reason: "Daemon unreachable".into(),
         can_keep: false,
+        review: false,
     });
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
@@ -15996,6 +16127,21 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
             (b"rename-source", modified),
         ],
     );
+}
+
+/// A folder says what it holds with a dot, but a conflict in it with the
+/// letter a conflicted file has, which needs no color to be told apart.
+#[test]
+fn a_folder_with_a_conflict_has_its_letter() {
+    let texts = |status| {
+        drawn_texts(tree_git_mark(status, true), 100.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts(TreeGitStatus::Conflicted), ["U"]);
+    assert!(texts(TreeGitStatus::Modified).is_empty());
+    assert!(texts(TreeGitStatus::Untracked).is_empty());
 }
 
 #[test]
@@ -20155,7 +20301,7 @@ fn a_channel_says_its_unread_news_once() {
     )
     .accessible_name_for_test()
     .to_owned();
-    assert!(name.contains("1 unread conversation"), "{name}");
+    assert!(name.contains("1 unread chat"), "{name}");
     assert!(!name.contains("unread agent update"), "{name}");
 }
 

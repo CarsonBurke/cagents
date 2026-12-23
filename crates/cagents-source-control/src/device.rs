@@ -286,7 +286,9 @@ impl DeadlineExecutor {
         // A command is capped below the whole budget to leave room for a
         // follow-up check after one times out.
         let (budget, per_command) = match request {
-            RepositoryRequest::Push(_) => (Duration::from_secs(45), Duration::from_secs(30)),
+            RepositoryRequest::Push(_) | RepositoryRequest::PushCommit { .. } => {
+                (Duration::from_secs(45), Duration::from_secs(30))
+            }
             RepositoryRequest::Commit { .. }
             | RepositoryRequest::Continue { .. }
             | RepositoryRequest::Skip { .. } => {

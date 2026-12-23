@@ -571,6 +571,16 @@ pub enum Action {
     FindAvailable,
     FindRetry(Target),
     FindGroups(Target, u64, u64, u64, Option<find_navigation::RawResult>),
+    /// What the daemon found beyond the loaded window, by the search's epoch.
+    FindWhole(
+        Target,
+        u64,
+        find_navigation::whole::Ask,
+        Option<Result<Option<chat::find::Found>, String>>,
+    ),
+    /// The first and last item on screen, where a search starts from.
+    FindFrom(Target, Option<(String, String)>),
+    FindTryAgain(Target),
     FindHighlight(Target, u64),
     FindHighlighted(
         Target,
@@ -580,7 +590,7 @@ pub enum Action {
     ),
     SelectionRequested(Target, Option<selection::CopyRequest>),
     SelectionPrepared(Target, selection::Prepared),
-    FindResume(Target, find_navigation::Intent, bool),
+    FindResume(Target, find_navigation::Intent),
     FindExpired(Target, find_navigation::Intent),
     FindIndexed(
         Target,
@@ -612,6 +622,15 @@ pub enum Action {
     /// Files or text dropped on the conversation.
     Dropped(Target, file_drop::Payload),
     RemoveAttachment(Target, usize, Removal),
+    /// Puts quoted lines in the draft.
+    Quote(Target, String),
+    /// Takes the draft's `index`th quoted lines off it.
+    RemoveQuote(Target, usize, Removal),
+    /// Shows the lines of the draft's `index`th quote, or folds them again.
+    ToggleQuote(Target, usize),
+    /// Shows a message not yet in the conversation whole, or its quotes
+    /// folded again.
+    ToggleLocalQuotes(Target, u64),
     /// Undo in the composer, or redo when `true`.
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
@@ -814,6 +833,8 @@ impl Action {
             | Self::DraftPermissionResolved(target, ..)
             | Self::ThumbnailLoaded(target, ..)
             | Self::FindGroups(target, ..)
+            | Self::FindWhole(target, ..)
+            | Self::FindFrom(target, ..)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1095,6 +1116,9 @@ impl Action {
             Self::FindAvailable => "FindAvailable",
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
+            Self::FindWhole(..) => "FindWhole",
+            Self::FindFrom(..) => "FindFrom",
+            Self::FindTryAgain(..) => "FindTryAgain",
             Self::FindHighlight(..) => "FindHighlight",
             Self::FindHighlighted(..) => "FindHighlighted",
             Self::SelectionRequested(..) => "SelectionRequested",
@@ -1111,6 +1135,10 @@ impl Action {
             Self::Attached(..) => "Attached",
             Self::Dropped(..) => "Dropped",
             Self::RemoveAttachment(..) => "RemoveAttachment",
+            Self::Quote(..) => "Quote",
+            Self::RemoveQuote(..) => "RemoveQuote",
+            Self::ToggleQuote(..) => "ToggleQuote",
+            Self::ToggleLocalQuotes(..) => "ToggleLocalQuotes",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
             Self::OpenAttachment(..) => "OpenAttachment",
@@ -1197,6 +1225,8 @@ impl Action {
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
                 | Self::FindGroups(..)
+                | Self::FindWhole(..)
+                | Self::FindFrom(..)
                 | Self::FindHighlight(..)
                 | Self::FindHighlighted(..)
                 | Self::FindResume(..)
@@ -1371,6 +1401,8 @@ impl Action {
             | Self::Paste(target)
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
+            | Self::Quote(target, _)
+            | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)
             | Self::TakeBackAllQueued(target)

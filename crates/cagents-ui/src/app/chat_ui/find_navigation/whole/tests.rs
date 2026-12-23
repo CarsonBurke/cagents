@@ -1,0 +1,428 @@
+use super::*;
+use crate::chat::find::Match;
+
+const EPOCH: u64 = 7;
+
+fn place(item: i64) -> Place {
+    Place { item, inside: None }
+}
+fn answer(start: u64, end: u64, at: &[u64], done: bool) -> Found {
+    Found {
+        matches: at.iter().map(|at| found(*at)).collect(),
+        start,
+        end,
+        next: place(end as i64),
+        known: None,
+        newest: Some(place(start as i64 - 1)),
+        since: None,
+        done,
+        earlier: Earlier::None,
+    }
+}
+fn found(at: u64) -> Match {
+    Match {
+        item: name(at),
+        index: at,
+        hidden: None,
+    }
+}
+fn name(at: u64) -> String {
+    format!("item-{at}")
+}
+/// The window over `items`, with its own matches at `at`.
+fn show(whole: &mut Whole, items: Range<u64>, count: u64, at: &[u64]) {
+    show_named(whole, items, count, at, name);
+}
+fn show_named(
+    whole: &mut Whole,
+    items: Range<u64>,
+    count: u64,
+    at: &[u64],
+    name: impl Fn(u64) -> String,
+) {
+    let places = items.clone().map(|at| (name(at), at)).collect();
+    whole.window(
+        Window {
+            newest: items.end == count,
+            oldest: items.start == 0,
+            items,
+        },
+        places,
+        at.iter().map(|at| (*at, name(*at))).collect(),
+    );
+}
+/// Asks as the window does, and takes `found` for the answer.
+fn reply(whole: &mut Whole, found: Found) -> Start {
+    let now = Instant::now();
+    let ask = whole.ask(EPOCH, 1, None, now).expect("more to ask for");
+    whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(found))), now);
+    ask.from
+}
+/// Typed in a conversation of 100 items, its last 20 loaded and the last
+/// five of those on screen.
+fn typed(at: &[u64]) -> Whole {
+    let mut whole = Whole::default();
+    whole.begin();
+    whole.set_origin(Some((95, 99)));
+    show(&mut whole, 80..100, 100, at);
+    whole
+}
+
+#[test]
+fn a_count_is_given_once_the_whole_conversation_is_searched() {
+    let mut whole = typed(&[85, 97]);
+    assert_eq!(whole.go(), Some(97), "a match on screen needs no wait");
+    assert!(!whole.settled());
+    assert_eq!(
+        reply(&mut whole, answer(100, 40, &[97, 85, 50], false)),
+        Start::Newest
+    );
+    assert!(!whole.settled(), "part of the conversation is no count");
+    assert_eq!(
+        reply(&mut whole, answer(40, 0, &[3], true)),
+        Start::Before(place(40)),
+        "the next part goes on where the last ended"
+    );
+    assert!(whole.settled());
+    assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+    assert!(whole.ask(EPOCH, 2, None, Instant::now()).is_none());
+}
+
+#[test]
+fn the_nearest_match_above_comes_first_and_one_below_only_without_it() {
+    let mut whole = typed(&[]);
+    assert_eq!(whole.go(), None);
+    reply(&mut whole, answer(100, 60, &[70, 62], false));
+    assert_eq!(whole.go(), Some(70), "found before the count is known");
+
+    let mut whole = Whole::default();
+    whole.begin();
+    whole.set_origin(Some((82, 84)));
+    show(&mut whole, 80..100, 100, &[90, 95]);
+    assert_eq!(whole.go(), None, "one above may still turn up");
+    reply(&mut whole, answer(100, 0, &[95, 90], true));
+    assert_eq!(whole.go(), Some(90));
+}
+
+#[test]
+fn a_reader_whose_screen_told_nothing_is_at_the_end() {
+    let mut whole = Whole::default();
+    whole.begin();
+    show(&mut whole, 0..3, 3, &[0, 1]);
+    assert_eq!(whole.go(), None, "where they are is not known yet");
+    whole.set_origin(None);
+    assert_eq!(whole.go(), Some(1));
+}
+
+#[test]
+fn stepping_waits_for_what_could_be_nearer_and_wraps_at_the_ends() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    whole.step(false);
+    assert_eq!(whole.go(), Some(85), "both are loaded");
+    whole.step(false);
+    assert_eq!(whole.go(), None);
+    reply(&mut whole, answer(100, 40, &[97, 85, 50], false));
+    assert_eq!(whole.go(), Some(50));
+    whole.step(false);
+    assert_eq!(whole.go(), None);
+    reply(&mut whole, answer(40, 0, &[], true));
+    assert_eq!(whole.go(), Some(97), "before the first is the last");
+    whole.step(true);
+    assert_eq!(whole.go(), Some(50), "after the last is the first");
+    whole.step(true);
+    assert_eq!(whole.go(), Some(85));
+}
+
+#[test]
+fn a_match_the_reader_moved_away_from_keeps_its_place() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    whole.step(false);
+    whole.stay();
+    assert_eq!(whole.go(), None, "their own scrolling is not undone");
+    assert!(whole.needs_origin());
+    assert_eq!(whole.rank(), Some(2));
+}
+
+#[test]
+fn what_an_agent_adds_is_counted_and_what_it_rewrites_is_not() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    reply(&mut whole, answer(100, 0, &[97, 85, 3], true));
+    show(&mut whole, 82..102, 102, &[85, 97, 101]);
+    assert_eq!((whole.rank(), whole.len()), (Some(3), 4));
+    assert!(
+        whole.ask(EPOCH, 5, None, Instant::now()).is_none(),
+        "the window finds what comes at its own end"
+    );
+    // Text only the window found, which it no longer finds.
+    show(&mut whole, 82..102, 102, &[85, 97]);
+    assert_eq!((whole.rank(), whole.len()), (Some(3), 3));
+    // An item that went, whose neighbor takes its place in the count.
+    show_named(&mut whole, 82..102, 102, &[85, 97], |at| {
+        if at == 97 {
+            "rewritten".into()
+        } else {
+            name(at)
+        }
+    });
+    assert_eq!(whole.go(), Some(97));
+    assert_eq!(whole.current().unwrap().item, "rewritten");
+    assert_eq!(whole.len(), 3);
+}
+
+#[test]
+fn additions_outside_the_window_are_searched_for_at_most_every_two_seconds() {
+    let mut whole = typed(&[]);
+    reply(&mut whole, answer(100, 0, &[3], true));
+    show(&mut whole, 0..20, 100, &[3]);
+    let now = Instant::now();
+    let ask = whole.ask(EPOCH, 5, None, now).unwrap();
+    assert_eq!(
+        (ask.from, ask.after),
+        (Start::After(place(99)), Duration::ZERO),
+        "the last item may have grown since"
+    );
+    let mut more = answer(99, 103, &[101], true);
+    more.newest = Some(place(102));
+    whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(more))), now);
+    assert_eq!(whole.len(), 2);
+    assert!(whole.settled());
+    assert!(
+        whole.ask(EPOCH, 5, None, now).is_none(),
+        "nothing has changed"
+    );
+    let ask = whole.ask(EPOCH, 6, None, now).unwrap();
+    assert_eq!(ask.after, NEWER_PAUSE);
+    assert_eq!(ask.from, Start::After(place(102)));
+    // An answer that ran out goes on at once from where it ended.
+    let part = answer(102, 110, &[], false);
+    whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(part))), now);
+    let ask = whole.ask(EPOCH, 6, None, now).unwrap();
+    assert_eq!(
+        (ask.from, ask.after),
+        (Start::After(place(110)), Duration::ZERO)
+    );
+}
+
+#[test]
+fn earlier_messages_that_arrive_move_every_match() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    reply(&mut whole, answer(100, 60, &[97, 85, 70], false));
+    // The provider gave ten more, ahead of all of these.
+    let mut rest = answer(70, 0, &[], true);
+    rest.matches = vec![found(4)];
+    reply(&mut whole, rest);
+    assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+    assert_eq!(whole.hit(107).unwrap().item, name(97));
+    assert_eq!(whole.hit(80).unwrap().item, name(70));
+    // The window learns of them on its own.
+    show_named(&mut whole, 90..110, 110, &[95, 107], |at| name(at - 10));
+    assert_eq!((whole.rank(), whole.len()), (Some(4), 4));
+}
+
+#[test]
+fn a_window_that_has_not_heard_of_earlier_messages_counts_each_match_once() {
+    let window = |whole: &mut Whole| show(whole, 80..100, 100, &[85, 97]);
+    // The search of the window can end on either side of the answer.
+    for early in [true, false] {
+        let mut whole = Whole::default();
+        whole.begin();
+        whole.set_origin(Some((95, 99)));
+        whole.know(&(80..100).map(|at| (name(at), at)).collect());
+        assert_eq!(whole.known(), Some("item-80"));
+        if early {
+            window(&mut whole);
+        }
+        // Ten more came before all of these.
+        let mut all = answer(110, 0, &[], true);
+        all.known = Some(90);
+        all.matches = [97, 85, 3]
+            .map(|at| Match {
+                index: at + 10,
+                ..found(at)
+            })
+            .into();
+        reply(&mut whole, all);
+        for _ in 0..2 {
+            window(&mut whole);
+            assert_eq!(whole.len(), 3);
+            assert_eq!(whole.hit(107).unwrap().item, name(97));
+        }
+        assert_eq!(whole.go(), Some(107));
+        assert_eq!(whole.rank(), Some(3));
+        whole.step(false);
+        assert_eq!(whole.go(), Some(95));
+    }
+}
+
+#[test]
+fn a_conversation_that_lost_items_is_searched_again() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    reply(&mut whole, answer(100, 0, &[97, 85, 3], true));
+    // The window is elsewhere when ten items go from before the match.
+    let window = |whole: &mut Whole| show(whole, 0..20, 90, &[3]);
+    window(&mut whole);
+    reply(&mut whole, answer(89, 90, &[], true));
+    assert!(!whole.settled());
+    assert_eq!(whole.count(), Some((Some(3), 3)), "it said so before");
+    window(&mut whole);
+    whole.step(false);
+    assert_eq!(whole.go(), None, "a press waits for the search");
+    let now = Instant::now();
+    let ask = whole.ask(EPOCH, 1, None, now).unwrap();
+    assert_eq!((ask.from, ask.after), (Start::Newest, EARLIER_PAUSE));
+    let mut all = answer(90, 0, &[], true);
+    all.matches = [(87, 97), (75, 85), (3, 3)]
+        .map(|(index, item)| Match {
+            index,
+            ..found(item)
+        })
+        .into();
+    whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(all))), now);
+    assert_eq!(whole.go(), Some(75), "the match before the same one");
+    assert_eq!(whole.count(), Some((Some(2), 3)));
+}
+
+#[test]
+fn a_window_that_has_not_heard_of_lost_items_is_not_searched_over_and_over() {
+    let mut whole = typed(&[85, 97]);
+    whole.go();
+    let mut pauses = Vec::new();
+    for _ in 0..3 {
+        whole.know(&(80..100).map(|at| (name(at), at)).collect());
+        let now = Instant::now();
+        let ask = whole.ask(EPOCH, 1, None, now).unwrap();
+        pauses.push(ask.after);
+        let mut less = answer(90, 0, &[], true);
+        less.known = Some(70);
+        whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(less))), now);
+        show(&mut whole, 80..100, 100, &[85, 97]);
+    }
+    assert_eq!(pauses, [Duration::ZERO, EARLIER_PAUSE, NEWER_PAUSE]);
+    // The match they were at went with the others.
+    show(&mut whole, 70..90, 90, &[75]);
+    whole.know(&(70..90).map(|at| (name(at), at)).collect());
+    let mut all = answer(90, 0, &[75], true);
+    all.known = Some(70);
+    reply(&mut whole, all);
+    assert_eq!(whole.go(), Some(75), "its neighbor takes its place");
+    assert_eq!(whole.count(), Some((Some(1), 1)));
+}
+
+#[test]
+fn a_longer_query_starts_from_the_match_stepped_to() {
+    for (stepped, expected) in [(false, 97), (true, 85)] {
+        let mut whole = typed(&[85, 90, 97]);
+        whole.go();
+        if stepped {
+            whole.step(false);
+            whole.go();
+            whole.step(false);
+            assert_eq!(whole.go(), Some(85));
+        }
+        whole.begin();
+        assert!(!whole.needs_origin());
+        show(&mut whole, 80..100, 100, &[85, 97]);
+        assert_eq!(whole.go(), Some(expected));
+    }
+}
+
+#[test]
+fn earlier_messages_on_their_way_are_waited_for_and_said() {
+    let mut whole = typed(&[]);
+    let mut part = answer(100, 0, &[3], true);
+    part.earlier = Earlier::Loading;
+    reply(&mut whole, part.clone());
+    assert!(!whole.settled());
+    let now = Instant::now();
+    assert_eq!(whole.missing(now), None);
+    assert_eq!(whole.missing(now + EARLIER_SAID), Some(Missing::Reading));
+    let ask = whole.ask(EPOCH, 1, None, now).unwrap();
+    assert_eq!(
+        (ask.from, ask.after),
+        (Start::Before(place(0)), EARLIER_PAUSE)
+    );
+    part = answer(0, 0, &[], true);
+    part.earlier = Earlier::Failed;
+    part.since = Some(9);
+    whole.answer(EPOCH, EPOCH, ask, Some(Ok(Some(part))), now);
+    assert!(whole.settled());
+    assert_eq!(whole.missing(now), Some(Missing::Unread(Some(9))));
+    whole.try_again();
+    assert!(!whole.settled());
+    assert!(whole.ask(EPOCH, 1, None, now).unwrap().retry);
+    assert!(!whole.settled(), "until it is answered");
+}
+
+#[test]
+fn an_older_daemon_leaves_the_loaded_part() {
+    let now = Instant::now();
+    for told in [true, false] {
+        let mut whole = typed(&[85, 97]);
+        if told {
+            assert_eq!(whole.ask(EPOCH, 1, Some(Loaded::Older), now), None);
+        } else {
+            // The chat's own process predates the search.
+            let ask = whole.ask(EPOCH, 1, None, now).unwrap();
+            whole.answer(EPOCH, EPOCH, ask, Some(Ok(None)), now);
+        }
+        assert!(whole.settled());
+        assert_eq!(whole.missing(now), Some(Missing::Older));
+        assert_eq!(whole.go(), Some(97));
+        whole.step(true);
+        assert_eq!(whole.go(), Some(85));
+        // All of a short conversation is loaded, so nothing is left out.
+        show(&mut whole, 0..100, 100, &[85, 97]);
+        assert_eq!(whole.missing(now), None);
+    }
+}
+
+#[test]
+fn a_failed_search_can_be_tried_again() {
+    let now = Instant::now();
+    let mut whole = typed(&[97]);
+    let ask = whole.ask(EPOCH, 1, None, now).unwrap();
+    whole.answer(EPOCH, EPOCH, ask, Some(Err("gone".into())), now);
+    assert_eq!(whole.missing(now), Some(Missing::Failed));
+    whole.try_again();
+    assert_eq!(whole.ask(EPOCH, 1, None, now).unwrap().from, Start::Newest);
+}
+
+#[test]
+fn an_answer_to_an_older_query_is_dropped() {
+    let now = Instant::now();
+    let mut whole = typed(&[]);
+    let old = whole.ask(EPOCH, 1, None, now).unwrap();
+    whole.begin();
+    assert_eq!(
+        whole.ask(EPOCH + 1, 1, None, now),
+        None,
+        "one search at a time"
+    );
+    whole.answer(
+        EPOCH,
+        EPOCH + 1,
+        old,
+        Some(Ok(Some(answer(100, 0, &[3], true)))),
+        now,
+    );
+    assert_eq!(whole.len(), 0);
+    assert!(whole.ask(EPOCH + 1, 1, None, now).is_some());
+}
+
+#[test]
+fn what_the_window_holds_but_does_not_draw_is_not_counted() {
+    let mut whole = typed(&[]);
+    let mut part = answer(100, 0, &[3], true);
+    part.matches.push(Match {
+        item: "undrawn".into(),
+        index: 90,
+        hidden: None,
+    });
+    reply(&mut whole, part);
+    assert_eq!(whole.len(), 1);
+}

@@ -323,7 +323,7 @@ fn notice_visible(runtime: &mut Runtime, key: &str) -> bool {
 fn an_api_error_and_its_report_are_one_notice_in_the_providers_words() {
     let said = "API Error: Opus 5.5's safeguards flagged this session \
             (https://policy.example.test/usage). You may be seeing this for the first time.\n\n\
-            Try rephrasing the request in a new session or change your model.\n\n\
+            Try rephrasing the request in a new chat or change your model.\n\n\
             Request ID: req_fixture";
     let report = chat::failure::claude_error_report("invalid_request", said);
     let (mut runtime, handle) = live_runtime(
@@ -783,10 +783,7 @@ fn a_recorded_command_stop_is_drawn_where_it_happened_in_any_window() {
     );
     assert_eq!(incident.at, Some(2), "at its own place");
     assert_eq!(incident.kind, Some(FailureKind::CommandOutOfMemory));
-    assert!(
-        !incident.current(),
-        "a record, not the conversation's state"
-    );
+    assert!(!incident.current(), "a record, not the chat's state");
     assert_eq!(
         incident.summary,
         "A command failed because the computer ran out of memory"

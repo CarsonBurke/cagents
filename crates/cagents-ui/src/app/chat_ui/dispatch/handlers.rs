@@ -100,9 +100,9 @@ impl Cagents {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         if unrestricted {
-                            "This terminal's agent is not running, so a new conversation was opened beside it, with this terminal's approvals and sandbox left off."
+                            "This terminal's agent is not running, so a new chat was opened beside it, with this terminal's approvals and sandbox left off."
                         } else {
-                            "This terminal's agent is not running, so a new conversation was opened beside it."
+                            "This terminal's agent is not running, so a new chat was opened beside it."
                         },
                     ));
                     return self.insert_chat_card(fresh, Some(card), draft_from);
@@ -324,7 +324,9 @@ impl Cagents {
                 let rehydrating = runtime.presentation_evicted;
                 let refresh_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake refresh");
+                let signed_in_before = runtime.signed_in_at;
                 runtime.refresh();
+                let signed_in = runtime.signed_in_at != signed_in_before;
                 let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                 drop(refresh_part);
                 let rest_part = crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake rest");
@@ -436,6 +438,11 @@ impl Cagents {
                     self.persist();
                 }
                 let refresh_limits = self.refresh_chat_limit_accounts();
+                let refresh_login = if signed_in {
+                    self.reread_mended_account(target)
+                } else {
+                    Task::none()
+                };
                 drop(rest_part);
                 let _tasks_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
@@ -443,6 +450,7 @@ impl Cagents {
                     self.observe_update_resume_advance(target.card),
                     settled,
                     refresh_limits,
+                    refresh_login,
                     if reported_limit {
                         self.refresh_alternates_for_limit(target)
                     } else {
@@ -583,7 +591,7 @@ impl Cagents {
                 return self.decline_send(
                     target,
                     SendRefusal::ProviderConversationChanged,
-                    "The provider switched conversations. Review the draft and send again.",
+                    "The agent switched chats. Review the draft and send again.",
                 );
             }
         }
@@ -616,6 +624,10 @@ impl Cagents {
         // sends it. An empty composer has nothing to send again.
         if runtime.update_restore_released() && runtime.composer_has_draft() {
             runtime.release_start_block();
+        }
+        if runtime.command_leaves_quotes(mode) {
+            runtime.note_attempt("Take the quoted lines off to use this command.");
+            return Task::none();
         }
         if runtime.attachment_inserts.count() != 0 {
             match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {
@@ -663,7 +675,8 @@ impl Cagents {
         if workspace_admitted
             && let Some((current, runtime)) = self.automatic_chat_source(target, mode)
         {
-            let note = self.no_alternate_note(&current, runtime.chosen_model().id);
+            let only = self.chat_account_limited_to(runtime);
+            let note = self.no_alternate_note(&current, only.as_ref(), runtime.chosen_model().id);
             return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         }
         let held_for_update = self.chat_held_for_update(target);
@@ -752,18 +765,18 @@ impl Cagents {
         }
         let unavailable = match mode {
             PromptMode::Steer if !runtime.snapshot.capabilities.steer => {
-                Some("This conversation can't accept a message in the current turn.")
+                Some("This chat can't accept a message in the current turn.")
             }
             PromptMode::Queue if !runtime.snapshot.capabilities.queue => {
-                Some("This conversation can't queue a message right now.")
+                Some("This chat can't queue a message right now.")
             }
             PromptMode::Send if runtime.turn_under_way() => {
                 // Providers without their own queue can still hold
                 // a follow-up in this window until the turn ends.
                 Some(if runtime.submit_modes().contains(&PromptMode::Steer) {
-                    "A turn is under way. Steer your message into it or queue it for the next turn."
+                    "The agent is working. Send your message while it works, or when it's done."
                 } else {
-                    "A turn is under way. Queue your message for the next turn or send it when this one finishes."
+                    "The agent is working. Choose Send when it's done, or wait until it is."
                 })
             }
             _ => None,
@@ -790,7 +803,7 @@ impl Cagents {
             None => self.decline_send(
                 target,
                 SendRefusal::CommandNotAdmitted,
-                "The conversation could not take this message. Send the draft again.",
+                "The chat could not take this message. Send the draft again.",
             ),
         };
         Task::batch([continued, sent])
@@ -927,7 +940,7 @@ impl Cagents {
         if kept && !close {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
-                "Unsent chat work kept. Switch back to chat or use Resume conversation after closing the terminal.",
+                "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal.",
             ));
         }
         if close {

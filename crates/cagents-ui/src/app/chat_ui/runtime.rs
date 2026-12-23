@@ -418,8 +418,9 @@ impl Runtime {
             cleanup.cancelled.extend(step.cancelled);
             cleanup.retry = cleanup.retry.take().or(step.retry);
         };
+        let (words, quotes) = self.composer.editing();
         let mut draft = draft_images::Draft {
-            text: draft_images::Buffer(&mut self.composer),
+            text: draft_images::Buffer(words),
             observe_edit: if track_inputs {
                 Some(&mut observe)
             } else {
@@ -430,6 +431,7 @@ impl Runtime {
                 .as_mut()
                 .map_or_else(Vec::new, dictation::Pane::places),
             attachments: &mut self.attachments,
+            quotes,
             changed: false,
         };
         let replay = if redo {
@@ -476,6 +478,7 @@ impl Runtime {
     pub(in crate::app) fn settle_restored_notice(&mut self) {
         if self.restored_waiting.is_some()
             && self.attachments.is_empty()
+            && self.composer.quotes().is_empty()
             && (0..self.composer.line_count()).all(|index| {
                 self.composer
                     .with_line(index, |line| line.text.trim().is_empty())
@@ -489,7 +492,7 @@ impl Runtime {
     /// Takes every `[Image N]` of `token` out of the text as one undo step,
     /// which detaches its image. Answers whether the text held one.
     pub(in crate::app) fn remove_image_token(&mut self, token: &str) -> bool {
-        let text = self.composer.text();
+        let text = self.composer.words();
         let found: Vec<usize> = text.match_indices(token).map(|(at, _)| at).collect();
         if found.is_empty() {
             return false;
@@ -533,6 +536,50 @@ impl Runtime {
         );
         self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.end_history_walk();
+        true
+    }
+
+    /// Whether the draft is a command that carries no message, so that sending
+    /// it would leave its quoted lines behind.
+    pub(super) fn command_leaves_quotes(&self, mode: PromptMode) -> bool {
+        if self.composer.quotes().is_empty() {
+            return false;
+        }
+        let words = self.composer.words();
+        match slash_invocation(&words, &self.snapshot) {
+            Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments) => true,
+            Some(SlashInvocation::Compact) => mode == PromptMode::Send,
+            Some(SlashInvocation::Command(_)) => false,
+            None => resume_invocation(&words).is_some(),
+        }
+    }
+
+    /// Adds or takes off quoted lines, as `change` does, as one undoable
+    /// step. Answers whether it did.
+    pub(super) fn change_quotes(
+        &mut self,
+        change: impl FnOnce(&mut quotes::Composer) -> bool,
+    ) -> bool {
+        let before = self.composer.quotes().into();
+        if !change(&mut self.composer) {
+            return false;
+        }
+        self.composer_undo.record_effect(
+            draft_images::Beside::Quotes {
+                before,
+                after: self.composer.quotes().into(),
+            },
+            self.composer.selection_span(),
+            std::time::Instant::now(),
+        );
+        // Like any edit, it makes the message shown the draft.
+        self.end_history_walk();
+        self.dismiss_suggestion();
+        self.mutate_attachment_draft(draft_input::Mutation::Attachments);
+        self.completion.restart(true);
+        self.revision = self.revision.wrapping_add(1);
+        self.settle_restored_notice();
+        self.aim_empty_draft();
         true
     }
 
@@ -707,12 +754,16 @@ impl Runtime {
             selection: None,
         });
         if keep_selection && !draft_empty {
+            let unsent = self.unsent_composer();
+            let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
-                self.unsent_composer(),
+                flat.as_ref().unwrap_or(unsent),
                 &mut composer,
                 0,
             );
         }
+        let mut composer = quotes::Composer::from(composer);
+        composer.gather();
         self.replace_draft(composer);
         // The draft a walk through sent messages set aside is in `combined`,
         // and its attachments rather than the recalled message's follow it.
@@ -901,11 +952,18 @@ impl Runtime {
                 },
                 selection: None,
             });
+            let unsent = self.unsent_composer();
+            let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
-                self.unsent_composer(),
+                flat.as_ref().unwrap_or(unsent),
                 &mut composer,
                 offset,
             );
+            let mut composer = quotes::Composer::from(composer);
+            if composer.gather() {
+                // What comes next goes after all of it.
+                end = composer.text().len();
+            }
             self.replace_edited_draft(composer);
             let previous_count = existing.len();
             self.replace_attachments(existing);
@@ -1435,10 +1493,8 @@ impl Runtime {
                 Some((_, SentAfter::Different))
             )
         } else if self.may_have_arrived() {
-            matches!(
-                &self.draft_echo,
-                Some((revision, DraftEcho::Latest)) if *revision == self.revision
-            )
+            matches!(&self.draft_echo, Some((_, DraftEcho::Latest)))
+                && self.begins_with_maybe_sent()
         } else {
             return None;
         };
@@ -1457,7 +1513,7 @@ impl Runtime {
         let (revision, DraftEcho::Repeat(delivery)) = self.draft_echo.as_ref()? else {
             return None;
         };
-        (*revision == self.revision
+        ((*revision == self.revision || self.may_have_arrived())
             && attachments.is_empty()
             && !self.attachment_inserts.has_jobs()
             && delivery.matches_session(&self.session)
@@ -1469,16 +1525,23 @@ impl Runtime {
     /// conversation already has, so it is not offered again: the whole text
     /// where it is exactly that message, or, for one still being sent as its
     /// chat closed, the lines it leads. Any other text is the reader's own
-    /// and stays.
+    /// and stays. An edit ends the check, except while the draft still holds
+    /// a message that may have arrived.
     pub(in crate::app) fn settle_draft_echo(&mut self) {
         let Some((revision, mut echo)) = self.draft_echo.take() else {
             return;
         };
-        if revision != self.revision
+        let in_doubt = !matches!(echo, DraftEcho::First) && self.may_have_arrived();
+        if revision != self.revision && !in_doubt {
+            // The original composer has changed.
+            return;
+        }
+        if self.history.draft().is_some()
             || !self.attachments.is_empty()
             || self.attachment_inserts.has_jobs()
         {
-            // The original composer has changed.
+            // Not that message as the composer stands, though it may be again.
+            self.draft_echo = in_doubt.then_some((revision, echo));
             return;
         }
         if let DraftEcho::Repeat(delivery) = &mut echo
@@ -1545,6 +1608,7 @@ impl Runtime {
             // which is the reader's own however it went.
             let composer = self.composer.text();
             if matches!(&echo, DraftEcho::Repeat(delivery) if !delivery.matches_draft(&composer)) {
+                self.draft_echo = in_doubt.then_some((revision, echo));
                 return;
             }
             match &echo {
@@ -1556,7 +1620,7 @@ impl Runtime {
         };
         if let Some(rest) = repeated {
             self.replace_draft(text_editor::Content::with_text(&rest));
-            self.end_standing(&composer_note::Standing::MayHaveArrived);
+            self.end_may_have_arrived();
             self.draft_echo_settled = true;
         }
     }
@@ -1697,13 +1761,10 @@ impl Runtime {
 
     /// Puts a whole new draft in the composer. Whatever the completion list
     /// was doing belonged to the old one.
-    pub(in crate::app) fn replace_draft(
-        &mut self,
-        composer: text_editor::Content<cosmic::Renderer>,
-    ) {
+    pub(in crate::app) fn replace_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.opening_attachment = None;
         self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
-        self.composer = composer;
+        self.composer = composer.into();
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
         self.detached_attachments.clear();
@@ -1763,6 +1824,7 @@ impl Runtime {
             visible_limit_episode: None,
             sign_in_check: None,
             signed_in_turn: None,
+            signed_in_at: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
             helper_rows: std::cell::RefCell::new(None),
@@ -1858,7 +1920,8 @@ impl Runtime {
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
-            composer: text_editor::Content::new(),
+            composer: quotes::Composer::new(),
+            open_local_prompt: None,
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
@@ -2017,6 +2080,7 @@ impl Runtime {
         self.limit_refresh_pending = false;
         self.sign_in_check = None;
         self.signed_in_turn = None;
+        self.signed_in_at = None;
         self.agents_hold = None;
         self.finished_agents_shown = false;
         self.agents_limit = agents::PAGE;
@@ -2219,7 +2283,9 @@ impl Runtime {
         } else {
             format!("{}\n{written}", queued.prompt.text())
         };
-        self.replace_draft(text_editor::Content::with_text(&text));
+        let mut composer = quotes::Composer::from(text_editor::Content::with_text(&text));
+        composer.gather();
+        self.replace_draft(composer);
         let written = self.replace_attachments(std::mem::take(&mut queued.prompt.attachments));
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
@@ -2366,26 +2432,24 @@ impl Runtime {
     /// Readiness for the updater's saved-pane gate; no provider is launched here.
     pub(in crate::app) fn restored_pane_ready(&self) -> Result<bool, String> {
         if self.is_draft() {
-            return Err("A hosted conversation became an unstarted draft".into());
+            return Err("A hosted chat became an unstarted draft".into());
         }
         if self.disconnected {
             return Err(self
                 .error
                 .clone()
-                .unwrap_or_else(|| "Conversation is disconnected".into()));
+                .unwrap_or_else(|| "Chat is disconnected".into()));
         }
-        let handle = self
-            .handle()
-            .ok_or("Conversation has no native attachment")?;
+        let handle = self.handle().ok_or("Chat has no native attachment")?;
         if !handle.is_connected() {
-            return Err("Conversation connection closed during recovery".into());
+            return Err("Chat connection closed during recovery".into());
         }
         let snapshot = handle.snapshot();
         if self.is_saved_history_snapshot(&snapshot) {
             return Ok(!snapshot.history_loading);
         }
         if snapshot.exited || snapshot.read_only_reason.is_some() {
-            return Err("Conversation cannot accept a message after recovery".into());
+            return Err("Chat cannot accept a message after recovery".into());
         }
         Ok(snapshot.ready && !snapshot.history_loading)
     }
@@ -2729,7 +2793,7 @@ impl Runtime {
                 .map(|line| line.text.len() + line.ending.as_str().len())
                 .sum::<usize>()
                 + caret.column;
-            let mut message = self.composer.text();
+            let mut message = self.composer.words();
             message.insert_str(offset.min(message.len()), &at_caret);
             completion::unloaded(
                 &message,
@@ -3576,6 +3640,7 @@ impl Runtime {
             self.dismiss_image_viewer();
             self.deferred_hold = false;
             self.restore_find_disclosures();
+            self.find_navigation.whole.clear();
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
@@ -3774,6 +3839,12 @@ impl Runtime {
             None => Some(&*self.unfolded),
         };
         let is_parent = context.is_none();
+        // What the reader sees first: the rows around the place they asked
+        // for, or those their saved window showed.
+        let reading = is_parent
+            .then(|| self.landing_rows(snapshot))
+            .flatten()
+            .unwrap_or_else(|| self.scroll_memory.reading_rows(context.as_deref()));
         let mut dirty_parent_all =
             is_parent && self.cache_synced_stamp.get() != Some(self.cache.stamp());
         let mut dirty_parent_items: Vec<usize> = Vec::new();
@@ -3926,13 +3997,12 @@ impl Runtime {
         let start = resume.unwrap_or(0).min(items.len());
         let end = resume.map_or(items.len(), |_| start.saturating_add(128).min(items.len()));
         let mut stopped = false;
-        // Admit the rows a returning reader's saved window showed first, then
+        // Admit the rows the reader sees first ahead of the rest, those then
         // from the newest item back: the streaming answer and the rows a
         // reader at the latest edge sees come next, and admission that runs
         // out leaves the oldest history waiting. The cursor stores the
-        // newest-back position; the saved window's rows lead every pass, and
+        // newest-back position; the rows seen first lead every pass, and
         // are cheap to pass over once staged.
-        let reading = self.scroll_memory.reading_rows(context.as_deref());
         let returning: Vec<usize> = (0..items.len())
             .rev()
             .filter(|&index| reading.contains(&items[index].id))

@@ -85,7 +85,7 @@ class StartFailed(val step: StartStep, override val cause: Exception) : Exceptio
      * again with the same [WorkStarter] finds out without doing it twice.
      */
     val uncertain: Boolean
-        get() = (cause is ConnectionLost && !cause.unsent) || (cause as? RequestFailed)?.code == ErrorCode.OutcomeUnknown
+        get() = mayHaveBeenDone(cause)
 }
 
 /** What a start's agent is, apart from its first message. */
@@ -347,6 +347,10 @@ class WorkStarter(
 /** What a phone whose pairing doesn't allow starting work is told, where it would look to start some. */
 fun pairAgainToStartWork(computer: String): String =
     "To start agents from this phone, pair it again on ${computer.ifBlank { "the computer" }}."
+
+/** What a phone whose pairing doesn't allow it is told where it would commit or push. */
+fun pairAgainToPublish(computer: String): String =
+    "To commit and push from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
 
 /**
  * What went wrong with a start, for the person, on [computer]. [withheld]

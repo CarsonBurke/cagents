@@ -2150,6 +2150,25 @@ fn answer_wire_request(
     {
         return own_admission::reply_to_device(host, &gate, shared, operation, reply, stream);
     }
+    if let ClientRequest::Agent {
+        authority,
+        operation:
+            operation @ (crate::agent_execution::Operation::Close(agent)
+            | crate::agent_execution::Operation::CloseInterrupted { agent, .. }),
+    } = &request
+    {
+        return own_admission::close_agent(
+            host,
+            client_id,
+            &gate,
+            &mut shared,
+            &request,
+            authority,
+            operation,
+            *agent,
+            stream,
+        );
+    }
     if let ClientRequest::Command {
         authority,
         operation: crate::commands::Request::Run(run),

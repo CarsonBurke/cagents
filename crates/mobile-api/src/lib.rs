@@ -31,12 +31,18 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use serde::{Deserialize, Serialize};
 
+mod accounts;
 pub mod pairing;
 mod work;
 
+pub use accounts::{
+    AccountProvider, AccountState, AccountUsage, Accounts, LimitWait, LimitWaitChange,
+    LimitWaitState, SessionLimit, UsageWindow,
+};
 pub use work::{
-    Check, CheckCounts, CheckState, PullRequestPage, PullRequestState, ReviewState, Work,
-    WorkChanges, WorkCommit, WorkItem, WorkProject, WorkPullRequest, WorkSize,
+    Check, CheckCounts, CheckState, CommitOffer, NextStep, NextStepGroup, PullRequestOffer,
+    PullRequestPage, PullRequestState, PushOffer, ReviewState, SentBack, Work, WorkChanges,
+    WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
 };
 
 /// The newest API version this build speaks.
@@ -248,6 +254,9 @@ pub enum Call {
         png_base64: String,
         #[serde(default)]
         mode: SendMode,
+        /// As in [`Call::Send`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// Send a message with 1 to [`MAX_UPLOAD_IMAGES`] PNGs, in order. Under
     /// [`Feature::MultipleImages`], which a client checks first: a server
@@ -261,6 +270,9 @@ pub enum Call {
         images: Vec<ImageUpload>,
         #[serde(default)]
         mode: SendMode,
+        /// As in [`Call::Send`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// Send the computer one part of a file to go with a message, in order,
     /// each once the one before it was answered. The computer keeps the file
@@ -269,6 +281,13 @@ pub enum Call {
     /// Under [`Feature::AttachFiles`].
     #[serde(rename = "file.stage")]
     StageFile(FilePart),
+    /// Ask how much of a file the computer still has from a connection that
+    /// ended, before sending its first part on this one. Answers with
+    /// [`Reply::received`], from where `file.stage` goes on: 0 to start over,
+    /// or the whole size when nothing is missing. The file is then staged on
+    /// this connection as far as that. Under [`Feature::ResumeUploads`].
+    #[serde(rename = "file.resume")]
+    ResumeFile(FileToResume),
     /// Drop files staged on this connection that no message will carry,
     /// whole or in part. One it doesn't know is already gone. Under
     /// [`Feature::AttachFiles`].
@@ -288,6 +307,9 @@ pub enum Call {
         files: Vec<String>,
         #[serde(default)]
         mode: SendMode,
+        /// As in [`Call::Send`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// Send the user's message to a watched conversation, as the desktop
     /// composer sends it: sent outright, a message that is one of the
@@ -302,6 +324,21 @@ pub enum Call {
         text: String,
         #[serde(default)]
         mode: SendMode,
+        /// A fresh UUID naming this message, under which it is delivered at
+        /// most once and `message.outcome` later finds it. Under
+        /// [`Feature::MessageKeys`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// Ask what became of the message sent under `key`, whose answer never
+    /// came. Answers with [`Reply::message`]. A message the computer never
+    /// got can't arrive any more once this has said so. Under
+    /// [`Feature::MessageKeys`].
+    #[serde(rename = "message.outcome")]
+    MessageOutcome {
+        key: String,
+        /// The [`Welcome::service`] of the connection it was sent on.
+        service: String,
     },
     /// Stop a watched conversation's current turn.
     #[serde(rename = "conversation.interrupt")]
@@ -508,6 +545,40 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
+    /// Read what can be done next with a listed branch, each step as it would
+    /// be carried out: answered with the reply's `next`. Under
+    /// [`Feature::Publish`], like the three ops below.
+    #[serde(rename = "work.next")]
+    ReadWorkNext { item: String },
+    /// Commit what a [`CommitOffer`] listed, with `message`: everything, or
+    /// with `staged_only` its [`CommitOffer::staged`]. `seen` is the offer's
+    /// own, and the computer refuses once that is no longer what it would
+    /// commit. Answered with the reply's `done`.
+    #[serde(rename = "work.commit")]
+    CommitWork {
+        item: String,
+        seen: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        staged_only: bool,
+    },
+    /// Push the commits a [`PushOffer`] listed where it said, never by force.
+    /// `seen` is as for `work.commit`. Answered with the reply's `done`.
+    #[serde(rename = "work.push")]
+    PushWork { item: String, seen: String },
+    /// Open the pull request a [`PullRequestOffer`] described, with the
+    /// person's `title` and `body`. `seen` is as for `work.commit`. Answered
+    /// with the reply's `done`.
+    #[serde(rename = "work.open_pull_request")]
+    OpenPullRequest {
+        item: String,
+        seen: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        body: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        draft: bool,
+    },
     /// Find conversations the computer's providers keep, among those that ran
     /// in its open projects or in `project`, by [`Project::id`]. Every word
     /// of `query` must be in the title, the place or what was said; without
@@ -538,6 +609,23 @@ pub enum Call {
         conversation: String,
         prompt: String,
         idempotency_key: String,
+    },
+    /// Read the computer's accounts and what each has left, in the reply's
+    /// `accounts`, from the readings the computer has. Under
+    /// [`Feature::Usage`].
+    #[serde(rename = "accounts.read")]
+    ReadAccounts {},
+    /// Read how a conversation that ran out of usage goes on, in the reply's
+    /// `limit`, which is absent when it doesn't wait for usage. Under
+    /// [`Feature::LimitWaits`].
+    #[serde(rename = "limit.read")]
+    ReadLimitWait { session: String },
+    /// Decide how it goes on, answered with its `limit` as it then is. Under
+    /// [`Feature::LimitWaits`] and [`Feature::StartWork`].
+    #[serde(rename = "limit.change")]
+    ChangeLimitWait {
+        session: String,
+        change: LimitWaitChange,
     },
 }
 
@@ -571,8 +659,10 @@ impl Call {
         "conversation.send_image",
         "conversation.send_images",
         "file.stage",
+        "file.resume",
         "file.discard",
         "conversation.send_files",
+        "message.outcome",
         "conversation.send",
         "conversation.interrupt",
         "conversation.remove_queued",
@@ -594,9 +684,16 @@ impl Call {
         "work.pull_request",
         "work.changes",
         "work.file",
+        "work.next",
+        "work.commit",
+        "work.push",
+        "work.open_pull_request",
         "history.search",
         "history.reopen",
         "history.resume",
+        "accounts.read",
+        "limit.read",
+        "limit.change",
     ];
 
     /// What this call may do on the computer. Classified without a fallback
@@ -625,7 +722,8 @@ impl Call {
             | Self::UnwatchWork {}
             | Self::ReadPullRequest { .. }
             | Self::ReadWorkChanges { .. }
-            | Self::ReadWorkFile { .. } => Access::Read,
+            | Self::ReadWorkFile { .. }
+            | Self::ReadLimitWait { .. } => Access::Read,
             Self::AcknowledgeNotification { .. }
             | Self::RegisterPush { .. }
             | Self::UnregisterPush { .. }
@@ -634,8 +732,10 @@ impl Call {
             | Self::SendImage { .. }
             | Self::SendImages { .. }
             | Self::StageFile(_)
+            | Self::ResumeFile(_)
             | Self::DiscardFiles { .. }
             | Self::SendFiles { .. }
+            | Self::MessageOutcome { .. }
             | Self::Interrupt { .. }
             | Self::RemoveQueued { .. }
             | Self::SendQueuedNow { .. }
@@ -652,7 +752,17 @@ impl Call {
             | Self::CreateChannel { .. }
             | Self::StartSession { .. }
             | Self::ReopenConversation { .. }
-            | Self::ResumeConversation { .. } => Access::StartWork,
+            | Self::ResumeConversation { .. }
+            // Whose accounts the computer has is shown only to a phone that
+            // may choose among them.
+            | Self::ReadAccounts {}
+            // Going on with a conversation its limit stopped spends another
+            // account's usage.
+            | Self::ChangeLimitWait { .. } => Access::StartWork,
+            Self::ReadWorkNext { .. }
+            | Self::CommitWork { .. }
+            | Self::PushWork { .. }
+            | Self::OpenPullRequest { .. } => Access::Publish,
         }
     }
 }
@@ -673,6 +783,9 @@ pub enum Access {
     /// Starts new work: a worktree, a channel or an agent, and what there is
     /// to start. Under [`Feature::StartWork`].
     StartWork,
+    /// Commits, pushes and opens pull requests, and reads what there is to.
+    /// Under [`Feature::Publish`].
+    Publish,
 }
 
 /// How a message reaches a conversation that is already working.
@@ -692,6 +805,21 @@ pub enum SendMode {
     Unknown,
 }
 
+/// What became of a message, as `message.outcome` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOutcome {
+    /// The conversation has it.
+    Sent,
+    /// The conversation never got it and never will under that key.
+    NotSent,
+    /// The provider was given it and has yet to answer: ask again.
+    Pending,
+    /// The conversation may have it, or the outcome is from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
 /// One PNG of a `conversation.send_images` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageUpload {
@@ -705,7 +833,9 @@ pub struct ImageUpload {
 /// One part of a file, for `file.stage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePart {
-    /// Names the file on this connection: a fresh UUID for each.
+    /// Names the file on this connection: a fresh UUID for each. Under
+    /// [`Feature::ResumeUploads`] the client keeps it for as long as it tries
+    /// to send the same file, so the computer knows it again.
     pub upload: String,
     /// What the file is called, up to [`MAX_FILE_NAME_BYTES`]. Shown to the
     /// person and the agent; never a path.
@@ -718,6 +848,15 @@ pub struct FilePart {
     pub offset: u64,
     /// 1 to [`MAX_FILE_PART_BYTES`] in standard padded base64.
     pub base64: String,
+}
+
+/// A file `file.resume` asks after, as each [`FilePart`] of it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileToResume {
+    pub upload: String,
+    pub name: String,
+    pub total: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,9 +927,27 @@ pub struct Reply {
     /// The `work.changes` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<Box<WorkChanges>>,
+    /// The `work.next` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<WorkNext>>,
+    /// What `work.commit`, `work.push` or `work.open_pull_request` did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<Box<WorkDone>>,
     /// The `history.search` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Box<SavedConversations>>,
+    /// The `accounts.read` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Box<Accounts>>,
+    /// The `limit.read` or `limit.change` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Box<LimitWait>>,
+    /// How many bytes of a file `file.resume` found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    /// The `message.outcome` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<MessageOutcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -822,6 +979,11 @@ pub struct Welcome {
     /// the computer allows them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<Feature>,
+    /// Names what this connection's messages are sent to, for a later
+    /// `message.outcome`, which hands it back as it is. Under
+    /// [`Feature::MessageKeys`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 /// The key a phone registers with its push distributor, so that only this
@@ -912,14 +1074,34 @@ pub enum Feature {
     /// `work.pull_request`, `work.changes` and `work.file` ops: the branches
     /// and pull requests in progress on the computer, and what each changes.
     Work,
+    /// The `work.next`, `work.commit`, `work.push` and
+    /// `work.open_pull_request` ops: committing a branch's changes, pushing
+    /// them and opening its pull request, each shown before it is done. Only
+    /// for a phone paired to allow [`Feature::StartWork`], and withheld with
+    /// it.
+    Publish,
     /// The `history.search`, `history.reopen` and `history.resume` ops:
     /// finding a conversation the computer's providers keep and going on with
     /// it. The last two are for a phone paired to allow
     /// [`Feature::StartWork`].
     History,
+    /// The `accounts.read` op, for a phone paired to allow
+    /// [`Feature::StartWork`], and each [`Session::limit`]: what the
+    /// computer's accounts have left, and which agents ran out.
+    Usage,
+    /// The `limit.read` and `limit.change` ops: how a conversation that ran
+    /// out of usage goes on. The last is for a phone paired to allow
+    /// [`Feature::StartWork`].
+    LimitWaits,
     /// The `file.stage`, `file.discard` and `conversation.send_files` ops: a
     /// message with files that aren't images, such as a log or a PDF.
     AttachFiles,
+    /// The `file.resume` op: a file whose connection ended before it was
+    /// whole goes on from what the computer has, for a day.
+    ResumeUploads,
+    /// [`Welcome::service`], the messages' `key` and the `message.outcome`
+    /// op: finding out what became of a message whose answer was lost.
+    MessageKeys,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -1000,7 +1182,8 @@ pub enum ErrorCode {
     CommandChanged,
     /// The computer may or may not have done it, as when the session took an
     /// answer without confirming it in time. Read the state again rather
-    /// than repeating the request. `request.answer` reports it, and so do
+    /// than repeating the request. `request.answer` reports it, as do
+    /// `work.commit`, `work.push` and `work.open_pull_request`, and so do
     /// `worktree.create`, `channel.create` and `session.start`, which can be
     /// repeated as they were: the same branch, channel ID or
     /// `idempotency_key` makes nothing twice.
@@ -1322,6 +1505,10 @@ pub struct Session {
     /// The provider's last reported failure, such as a usage limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The usage limit that keeps it from going on. Under
+    /// [`Feature::Usage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SessionLimit>,
     /// Unix milliseconds of the conversation's last saved activity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_at: Option<u64>,

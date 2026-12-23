@@ -33,7 +33,12 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
             let scope = scope.unwrap_or(Scope::Sessions(Sessions::All));
             let found = match request(Operation::Stopped(scope.clone())).map_err(protocol_error)? {
                 Reply::Stopped(found) => found,
-                _ => return Err(AppError::new("resume", "Unexpected reply from the daemon")),
+                _ => {
+                    return Err(AppError::new(
+                        "resume",
+                        "Unexpected reply from the background service",
+                    ));
+                }
             };
             if listing {
                 return Ok(listed(
@@ -73,7 +78,7 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
             }
             Ok(_) => Outcome::Failed {
                 session,
-                reason: "Unexpected reply from the daemon".into(),
+                reason: "Unexpected reply from the background service".into(),
             },
             Err(ControlError::Remote { mut message, .. }) => {
                 format::qualify_diagnostic(&mut message);
@@ -85,7 +90,7 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
                 Outcome::Failed {
                     session,
                     reason: format!(
-                        "{}; the daemon may still be starting it, so check with `{program} resume --list` before trying again",
+                        "{}; the background service may still be starting it, so check with `{program} resume --list` before trying again",
                         error.message
                     ),
                 }

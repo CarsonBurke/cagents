@@ -301,16 +301,14 @@ mod tests {
         workspace_model::ModelEdit,
     };
 
-    /// A run waiting to carry on a turn an update stopped is not its retained
-    /// actor's to end: the actor's loss or late outcome commits, and leaves
-    /// the run waiting.
-    #[test]
-    fn native_actor_loss_leaves_a_run_waiting_to_carry_on_an_update_stopped_turn() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut registry = Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+    /// An agent whose retained actor started its only run.
+    fn started_in_a_retained_actor(
+        registry: &mut Registry,
+        directory: &std::path::Path,
+    ) -> (Run, chat::Session, Record) {
         registry
             .apply(&ModelEdit::OpenProject {
-                repository: directory.path().into(),
+                repository: directory.into(),
                 name: "Retained loss fixture".into(),
                 kind: ProjectKind::Folder,
             })
@@ -324,8 +322,8 @@ mod tests {
                         provider: Provider::Claude,
                         account: None,
                         target: Target {
-                            repository: directory.path().into(),
-                            directory: directory.path().into(),
+                            repository: directory.into(),
+                            directory: directory.into(),
                             placement: None,
                         },
                         surface: Surface::Chat,
@@ -351,7 +349,7 @@ mod tests {
                 recipe: LaunchRecipe {
                     program: "claude".into(),
                     arguments: Vec::new(),
-                    working_directory: directory.path().into(),
+                    working_directory: directory.into(),
                     environment: Default::default(),
                     unset_environment: Default::default(),
                 },
@@ -386,29 +384,24 @@ mod tests {
                 2,
             )
             .unwrap();
-        registry
-            .mark_update_suspension(accepted.agent.id, 3)
-            .unwrap()
-            .unwrap();
-        let waiting = registry
-            .report_agent_run(
-                accepted.run.id,
-                started.revision,
-                crate::agent_execution::Update::Finished {
-                    state: State::Cancelled,
-                    result: ResultSummary::default(),
-                },
-                4,
-            )
-            .unwrap();
-        assert_eq!(waiting.state, State::Accepted);
+        (started, source, owner)
+    }
+
+    /// Neither the loss of the actor nor its late word of the turn that already
+    /// stopped changes `run`.
+    fn assert_outlives_its_actor(
+        registry: &mut Registry,
+        source: &chat::Session,
+        owner: &Record,
+        run: RunId,
+    ) {
         assert!(
             !registry
                 .commit_native_actor_loss(
                     Uuid::new_v4(),
-                    &owner,
-                    &source,
-                    &[accepted.run.id],
+                    owner,
+                    source,
+                    &[run],
                     "Retained storage failed",
                     5
                 )
@@ -418,7 +411,7 @@ mod tests {
         // actor's outbox still moves on past that outcome.
         let actor = Uuid::new_v4();
         let late = NativeActorEvent::Execution {
-            run: accepted.run.id,
+            run,
             update: crate::agent_execution::Update::Finished {
                 state: State::Succeeded,
                 result: ResultSummary {
@@ -429,20 +422,72 @@ mod tests {
         };
         assert!(
             !registry
-                .commit_native_actor_event(actor, &owner, &source, 1, &late, 6)
+                .commit_native_actor_event(actor, owner, source, 1, &late, 6)
                 .unwrap()
         );
         assert!(
             !registry
-                .commit_native_actor_event(actor, &owner, &source, 1, &late, 7)
+                .commit_native_actor_event(actor, owner, source, 1, &late, 7)
                 .unwrap()
         );
-        assert_eq!(registry.agent_run(accepted.run.id).unwrap(), waiting);
-        assert!(
-            registry
-                .agent_run_resumes_after_update(accepted.run.id)
-                .unwrap()
-        );
+    }
+
+    /// A run waiting to carry on a turn an update stopped is not its retained
+    /// actor's to end: the actor's loss or late outcome commits, and leaves
+    /// the run waiting.
+    #[test]
+    fn native_actor_loss_leaves_a_run_waiting_to_carry_on_an_update_stopped_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+        let (started, source, owner) = started_in_a_retained_actor(&mut registry, directory.path());
+        registry
+            .mark_update_suspension(started.agent, 3)
+            .unwrap()
+            .unwrap();
+        let waiting = registry
+            .report_agent_run(
+                started.id,
+                started.revision,
+                crate::agent_execution::Update::Finished {
+                    state: State::Cancelled,
+                    result: ResultSummary::default(),
+                },
+                4,
+            )
+            .unwrap();
+        assert_eq!(waiting.state, State::Accepted);
+        assert_outlives_its_actor(&mut registry, &source, &owner, started.id);
+        assert_eq!(registry.agent_run(started.id).unwrap(), waiting);
+        assert!(registry.agent_run_resumes_after_update(started.id).unwrap());
+    }
+
+    /// Nor is one that waits to go on past a usage limit.
+    #[test]
+    fn native_actor_loss_leaves_a_run_waiting_to_go_on_past_a_usage_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+        let (started, source, owner) = started_in_a_retained_actor(&mut registry, directory.path());
+        let held = registry
+            .report_agent_run(
+                started.id,
+                started.revision,
+                crate::agent_execution::Update::Finished {
+                    state: State::Failed,
+                    result: ResultSummary {
+                        diagnostic: Some(
+                            "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)"
+                                .into(),
+                        ),
+                        ..Default::default()
+                    },
+                },
+                4,
+            )
+            .unwrap();
+        assert_eq!(held.state, State::Accepted);
+        assert_outlives_its_actor(&mut registry, &source, &owner, started.id);
+        assert_eq!(registry.agent_run(started.id).unwrap(), held);
+        assert!(registry.agent_run_is_held(started.id).unwrap());
     }
 
     #[test]

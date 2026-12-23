@@ -164,8 +164,14 @@ data class Link(
     val startWorkWithheld: Boolean,
     /** Whether the computer lists its work in progress. */
     val work: Boolean,
+    /** Whether the person can commit, push and open pull requests here. */
+    val publish: Boolean,
+    /** Whether the computer could but this phone's pairing doesn't allow it. */
+    val publishWithheld: Boolean,
     /** Whether the computer finds the conversations its providers keep. */
     val history: Boolean,
+    /** Whether the computer tells what its accounts have left, to a phone that may start work. */
+    val usage: Boolean,
 ) {
     constructor(remote: RemoteState) : this(
         remote.connection,
@@ -178,7 +184,10 @@ data class Link(
         remote.supports(Feature.StartWork) && remote.projects != null,
         remote.withholds(Feature.StartWork),
         remote.supports(Feature.Work),
+        remote.supports(Feature.Publish),
+        remote.withholds(Feature.Publish),
         remote.supports(Feature.History) && remote.projects != null,
+        remote.supports(Feature.Usage),
     )
 }
 
@@ -290,8 +299,8 @@ fun sessionName(session: Session): SessionName {
     return when {
         provider != null && folder != null -> SessionName("$provider in $folder", provider, folder)
         provider != null -> SessionName(provider, provider)
-        folder != null -> SessionName("Untitled session in $folder", folder = folder)
-        else -> SessionName("Untitled session")
+        folder != null -> SessionName("Untitled in $folder", folder = folder)
+        else -> SessionName("Untitled")
     }
 }
 

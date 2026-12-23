@@ -15,6 +15,7 @@ pub mod cut_markdown;
 pub mod draft_permission;
 pub mod edit_preview;
 pub mod failure;
+pub mod find;
 pub mod fresh;
 pub mod latest;
 pub mod managed_permission;
@@ -28,7 +29,6 @@ pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;
 mod read_only;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod readable;
 mod request_answer;
 mod request_summary;

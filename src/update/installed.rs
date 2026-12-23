@@ -524,7 +524,7 @@ pub(super) fn perform(
         })
         .transpose()
         .map_err(|error| {
-            invalid(format!("The replacement terminal service could not start. Your current workspace is still open. {error}"))
+            invalid(format!("The replacement background service could not start. Your current workspace is still open. {error}"))
         })?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[cfg(target_os = "macos")]
@@ -615,7 +615,7 @@ pub(super) fn perform(
         if let Some(standby) = standby.as_mut() {
             if confirmed.daemon.is_some() && handoff.is_none() {
                 return Err(invalid(
-                    "The replacement did not receive the terminal service lease",
+                    "The replacement did not receive the background service lease",
                 ));
             }
             let receipt = survivors.recovery_receipt();
@@ -689,7 +689,7 @@ pub(super) fn perform(
             };
             started.map_err(|error| {
                 invalid(format!(
-                    "The replacement terminal service did not confirm startup: {error}"
+                    "The replacement background service did not confirm startup: {error}"
                 ))
             })?;
             return confirm_daemon_ready(&daemon, Some(standby.pid()), timeout);
@@ -927,7 +927,7 @@ fn candidate_maintenance(
     handoff.inherit(&mut command)?;
     bounded_command(
         &mut command,
-        "Preparing terminal service recovery",
+        "Preparing background service recovery",
         SMALL_ASSET_LIMIT,
         Duration::from_secs(30),
         &CancellationToken::new(),
@@ -1571,7 +1571,7 @@ fn confirm_daemon_startup_at(
     let timed_out = |restoring: bool| {
         invalid(if restoring {
             format!(
-                "Timed out confirming restored panes: the terminal service is still restoring saved panes. {guidance}"
+                "Timed out confirming restored panes: the background service is still restoring saved panes. {guidance}"
             )
         } else {
             format!("Timed out confirming restored panes. {guidance}")
@@ -1599,13 +1599,13 @@ fn confirm_daemon_startup_at(
     let mut client = ControlClient::from_stream_with_deadline(stream, deadline)
         .map_err(|error| failed(&error, false))?;
     let ownership = |proof: &crate::model::HostSessionProof| {
-        let unavailable = || invalid("the confirmed terminal service changed or is unavailable");
+        let unavailable = || invalid("the confirmed background service changed or is unavailable");
         peer.verify(proof).map_err(|_| unavailable())?;
         if pid.is_some_and(|pid| pid != peer.pid())
             || (retained != Some(proof)
                 && peer.executable().map_err(|_| unavailable())? != expected)
         {
-            return Err(invalid("the confirmed terminal service changed"));
+            return Err(invalid("the confirmed background service changed"));
         }
         Ok(())
     };
@@ -1864,7 +1864,7 @@ fn startup_failure(error: &io::Error, reason: Option<&str>, successor_runs: bool
     let mut parts = Vec::new();
     if successor_runs {
         parts.push(
-            "The installed version's terminal service is running, but its startup command did not confirm it."
+            "The installed version's background service is running, but its startup command did not confirm it."
                 .to_owned(),
         );
     }
@@ -2791,7 +2791,7 @@ else: raise AssertionError(sys.argv)
                 result
                     .unwrap_err()
                     .to_string()
-                    .contains("terminal service changed")
+                    .contains("background service changed")
             );
             assert_eq!(
                 requests,
@@ -2836,7 +2836,7 @@ else: raise AssertionError(sys.argv)
         let error = result.unwrap_err().to_string();
         assert!(
             error.contains(
-                "Timed out confirming restored panes: the terminal service is still restoring saved panes"
+                "Timed out confirming restored panes: the background service is still restoring saved panes"
             ),
             "{error}"
         );
@@ -2908,7 +2908,7 @@ exit 1"#,
         );
         assert_eq!(
             startup_failure(&failure.error, Some(&reason), true).to_string(),
-            "The installed version's terminal service is running, but its startup command did \
+            "The installed version's background service is running, but its startup command did \
              not confirm it. The matched daemon startup command failed (exit status: 1). It \
              reported: could not verify the running cagents daemon: daemon response deadline \
              expired. Check cagents daemon status before retrying the update."
@@ -2954,12 +2954,12 @@ exit 1"#,
     fn budget_failure_keeps_its_own_guidance() {
         let error = io::Error::new(
             io::ErrorKind::TimedOut,
-            "The matched terminal service exceeded its startup budget; its original command was retained until its actual wait completed. Check cagents daemon status before retrying",
+            "The matched background service exceeded its startup budget; its original command was retained until its actual wait completed. Check cagents daemon status before retrying",
         );
         assert_eq!(
             startup_failure(&error, None, true).to_string(),
-            "The installed version's terminal service is running, but its startup command did \
-             not confirm it. The matched terminal service exceeded its startup budget; its \
+            "The installed version's background service is running, but its startup command did \
+             not confirm it. The matched background service exceeded its startup budget; its \
              original command was retained until its actual wait completed. Check cagents \
              daemon status before retrying."
         );

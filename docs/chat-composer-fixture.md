@@ -228,7 +228,7 @@ out of memory, create `fixture-stop-on-prompt`. The next prompt gets the start
 of an answer, then the provider kills itself with SIGKILL; the file is removed
 first, so a resumed provider answers normally. Create an empty
 `fixture-launches` as well to record each provider start: a line holds the
-conversation ID it resumed, or `new`. After pressing **Resume conversation**
+conversation ID it resumed, or `new`. After pressing **Resume chat**
 on the stopped card, the file ends with exactly one line naming the
 conversation that stopped, and no prompt is sent until you send one.
 To see a resume that fails, create `fixture-fail-resume` too: the next
@@ -434,7 +434,9 @@ both from the inspector while a turn runs.
 
 A `control_request` the frames send, such as a `can_use_tool` approval or
 question, stays open until the app answers it or the turn settles. To hold
-the replay while the request is open, follow it with `_sleep` or `_await`.
+the replay while the request is open, follow it with `_sleep` or `_await`,
+or with `{"_answered": true}` to wait for the answer itself, however long it
+takes.
 A Stop withdraws each request still waiting in the active turn with a
 `control_cancel_request` before answering the interrupt, as Claude Code
 2.1.296 does. Send now with a queued message also withdraws waiting

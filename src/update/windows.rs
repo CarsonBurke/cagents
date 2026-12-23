@@ -359,7 +359,7 @@ pub(super) fn reopen_failure(
                         )
                     } else {
                         (
-                            "Once the installation is unlocked and the terminal service is ready",
+                            "Once the installation is unlocked and the background service is ready",
                             "",
                         )
                     };
@@ -567,7 +567,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     }
     if census.verify_absence().is_ok() {
         return Err(invalid(
-            "Start the selected terminal service with `cagents daemon start`, then retry the window command",
+            "Start the selected background service with `cagents daemon start`, then retry the window command",
         ));
     }
     let daemon = selected.join("bin/cagentsd");
@@ -596,7 +596,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     let notes = crate::instance::verified_window_restore_notes(&saved.slots, launched, verified)?;
     if confirm_owner()? != serving {
         return Err(invalid(
-            "The terminal service changed during window verification",
+            "The background service changed during window verification",
         ));
     }
     let receipt = census.verify_with_target_retiring(&selected, &state, id)?;
@@ -612,7 +612,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
             Ok(())
         } else {
             Err(invalid(
-                "The terminal service changed during window verification",
+                "The background service changed during window verification",
             ))
         }
     });

@@ -162,12 +162,12 @@ impl Server {
             initial,
             store,
             startup.source.clone(),
-            move |update, confirmed: Option<String>| {
+            move |update, confirmed: Option<String>, turn| {
                 if matches!(update, Update::PromptAvailable) {
                     available.fetch_add(1, Ordering::Release);
                 }
                 let mut journal = outcomes.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(error) = journal.append(&update, confirmed.as_deref()) {
+                if let Err(error) = journal.record(&update, confirmed.as_deref(), turn) {
                     let _ = journal.record_loss(&format!(
                         "Retained actor outcome continuity is unconfirmed: {error}"
                     ));
@@ -386,6 +386,7 @@ impl Server {
         let generation = state.generation;
         let turn_generation = state.turn_generation;
         let scheduled_turn = state.scheduled_turn;
+        let parent_turn = super::super::super::active_parent_turn(&state).is_some();
         let exited = state.exited;
         let session_id = state.session_id.clone();
         let title = state.title.clone();
@@ -510,6 +511,7 @@ impl Server {
             schedule,
             stops_schedule,
             scheduled_turn: Some(scheduled_turn),
+            parent_turn: Some(parent_turn),
             work_hold: Some(work_hold),
             account_reports,
             side_answers,
@@ -1179,6 +1181,10 @@ impl Server {
             "file_query" => {
                 let (command,) = decode!((Command,));
                 value!(self.actor.file_query(&command)?)
+            }
+            "find" => {
+                let (request,) = decode!((chat::find::Request,));
+                value!(self.actor.find(&request)?)
             }
             "visible" => {
                 let (visible,) = decode!((bool,));

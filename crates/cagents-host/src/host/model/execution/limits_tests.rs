@@ -118,6 +118,124 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
+fn said(text: &str, input_tokens: u64, output_tokens: u64) -> ResultSummary {
+    ResultSummary {
+        text: text.into(),
+        usage: crate::chat::Usage {
+            input_tokens,
+            output_tokens,
+            // The conversation has all it read and said so far.
+            context_tokens: input_tokens + output_tokens,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Goes on from a stop, and has its provider begin that turn.
+fn go_on(registry: &mut Registry, run: RunId, now_ms: u64) {
+    let chat = chat(registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(claim(registry, run, now_ms));
+    start(registry, run, now_ms);
+}
+
+/// The owner reads one result, which has the work from before each stop too.
+#[test]
+fn a_run_that_went_on_reports_all_of_its_work() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+    let run = head.run.id;
+    let at_limit = |result: ResultSummary| ResultSummary {
+        // Claude also says it as its answer.
+        text: format!("{}\n\n{LIMIT}", result.text),
+        diagnostic: Some(LIMIT.into()),
+        ..result
+    };
+    let first = at_limit(said("Read the code.", 100, 10));
+    report(&mut registry, run, State::Failed, first, 5);
+    go_on(&mut registry, run, 6);
+    let second = at_limit(said("Wrote half.", 200, 20));
+    report(&mut registry, run, State::Failed, second, 7);
+    go_on(&mut registry, run, 8);
+    let last = said("Wrote the rest.", 300, 30);
+    report(&mut registry, run, State::Succeeded, last, 9);
+
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Succeeded);
+    assert_eq!(
+        ended.result.text,
+        "Read the code.\n\nWrote half.\n\nWrote the rest."
+    );
+    assert_eq!(ended.result.diagnostic, None);
+    let usage = &ended.result.usage;
+    assert_eq!((usage.input_tokens, usage.output_tokens), (600, 60));
+}
+
+/// Codex counts the whole conversation, so its last count has all of it.
+#[test]
+fn a_count_of_the_whole_conversation_is_not_added_up() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _source) = stopped_at_limit(&mut registry, &spawn, 5);
+    let left = |text: &str| Stopped {
+        result: said(text, 100, 10),
+        ..stopped(&registry.db, head.run.id).unwrap().unwrap()
+    };
+    let whole = left("before").followed_by(Provider::Codex, said("after", 300, 30));
+    assert_eq!(whole.text, "before\n\nafter");
+    assert_eq!(
+        (whole.usage.input_tokens, whole.usage.output_tokens),
+        (300, 30)
+    );
+    // Nor is one repeated by a turn that did nothing, whatever it said.
+    for text in ["", LIMIT] {
+        let whole = left("before").followed_by(Provider::Claude, said(text, 100, 10));
+        assert_eq!(whole.usage.input_tokens, 100, "{text:?}");
+    }
+    // A turn can work without a word.
+    for (before, after) in [("", "after"), ("before", ""), ("", "")] {
+        let whole = left(before).followed_by(Provider::Claude, said(after, 300, 30));
+        assert_eq!(
+            (whole.usage.input_tokens, whole.usage.output_tokens),
+            (400, 40)
+        );
+    }
+}
+
+/// Each process of the provider counts what it cost from nothing.
+#[test]
+fn a_run_that_went_on_elsewhere_costs_what_both_processes_did() {
+    let cost = |earlier, later| {
+        let usage = |cost_microusd| crate::chat::Usage {
+            cost_microusd,
+            ..Default::default()
+        };
+        used_by_both(Provider::Claude, &usage(earlier), usage(later)).cost_microusd
+    };
+    assert_eq!(cost(Some(500), Some(200)), Some(700));
+    assert_eq!(cost(Some(500), Some(800)), Some(800));
+    assert_eq!(cost(Some(500), None), Some(500));
+    assert_eq!(cost(None, Some(200)), Some(200));
+}
+
+/// Where not all of it fits, how it ended is kept.
+#[test]
+fn the_end_of_a_long_result_is_kept() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+    let run = head.run.id;
+    let first = ResultSummary {
+        diagnostic: Some(LIMIT.into()),
+        ..said(&"a".repeat(MAX_RESULT_BYTES), 1, 1)
+    };
+    report(&mut registry, run, State::Failed, first, 5);
+    go_on(&mut registry, run, 6);
+    report(&mut registry, run, State::Succeeded, said("done", 1, 1), 7);
+    let result = registry.agent_run(run).unwrap().result;
+    assert!(result.text.ends_with("a\n\ndone"));
+    assert!(result.text.len() <= MAX_RESULT_BYTES && result.truncated);
+}
+
 /// An agent whose Codex refuses to begin its turn at the limit.
 fn refused_at_limit(registry: &mut Registry, spawn: &mut Submit) -> (Accepted, HostedSession) {
     let Destination::New(spec) = &mut spawn.destination else {

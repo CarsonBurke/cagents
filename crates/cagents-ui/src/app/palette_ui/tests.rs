@@ -1050,13 +1050,21 @@ fn palette_filters_commands_without_changing_workspace() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let before = app.workspace.order().collect::<Vec<_>>();
     let _ = app.update_palette(Action::Open);
-    let _ = app.update_palette(Action::Query("newthr".into()));
-    let entries = app.palette_entries();
+    // Its older name still finds it.
+    for query in ["newch", "new thread"] {
+        let _ = app.update_palette(Action::Query(query.into()));
+        let entries = app.palette_entries();
+        assert!(
+            entries.iter().any(|(label, _, message)| label == "New chat"
+                && matches!(message, Message::RunCommand(Command::NewThread))),
+            "{query}"
+        );
+    }
+    let _ = app.update_palette(Action::Query("resume conversation".into()));
     assert!(
-        entries
+        app.palette_entries()
             .iter()
-            .any(|(label, _, message)| label == "New thread"
-                && matches!(message, Message::RunCommand(Command::NewThread)))
+            .any(|(_, _, message)| matches!(message, Message::ResumeConversation(_)))
     );
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), before);
     let _ = app.update_palette(Action::Close);
@@ -1194,6 +1202,8 @@ fn what_is_typed_finds_what_it_means_first() {
         ("settings keyboard", "Settings: Keyboard"),
         ("notif", "Settings: Notifications"),
         ("version", "Settings: About"),
+        ("general", "Settings: Closing & restarting"),
+        ("settings general", "Settings: Closing & restarting"),
         ("terminal", "New terminal"),
         ("term", "New terminal"),
         ("newterm", "New terminal"),
@@ -1201,8 +1211,8 @@ fn what_is_typed_finds_what_it_means_first() {
             "terminal col",
             "Focus pane: Terminal colours · Commit palette work · cagents",
         ),
-        ("chat", "New thread"),
-        ("new chat", "New thread"),
+        ("chat", "New chat"),
+        ("new chat", "New chat"),
         ("channel", "New channel"),
         ("rename", "Rename focused pane"),
         ("close", "Close focused pane"),
@@ -1210,8 +1220,8 @@ fn what_is_typed_finds_what_it_means_first() {
         ("accounts", "Open Accounts"),
         ("usage", "Open Accounts"),
         ("find", "Find in pane"),
-        ("resume", "Resume conversation"),
-        ("history", "Resume conversation"),
+        ("resume", "Resume chat"),
+        ("history", "Resume chat"),
         ("add project", "New project"),
         ("fix login", "Open channel: Fix the login page · cagents"),
         ("onboard", "Open channel: New onboarding · cagents"),
@@ -1253,7 +1263,7 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Mark all as read",
         "Choose chat model",
         "Choose chat account",
-        "Choose chat permission mode",
+        "Choose chat permissions",
     ] {
         assert!(!offers(&app, idle), "{idle}");
     }

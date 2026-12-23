@@ -79,6 +79,7 @@ pub use cagents_os::flock;
 pub use cagents_os::fs_safety;
 pub use cagents_os::fs_watch;
 pub use cagents_os::git_marker;
+pub use cagents_os::heap;
 // The CLI links this and `repository` for the phone's bridge, which asks the
 // daemon's Git; their tests run in the lanes that run Git themselves.
 #[cfg(any(feature = "ui", feature = "host", not(test)))]

@@ -1,9 +1,16 @@
 //! The selected lines of a comparison, as something to paste elsewhere: a
 //! patch, or where they are.
+use super::diff_selection::{OLD, UNIFIED, line};
 use crate::diff_view::{DiffHunk, DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT};
+use crate::text_selection::document::Side;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
+
+/// How much of a selection a message quotes; an agent reads the rest from the
+/// file, whose lines the quote names.
+const QUOTED_LINES: usize = 200;
+const QUOTED_BYTES: usize = 16 * 1024;
 
 /// The whole lines a selection takes from a comparison. In the split layout a
 /// row is a change with both its lines, whichever side was selected.
@@ -41,6 +48,69 @@ impl<'a> Lines<'a> {
     /// Whether any of them was added or removed.
     pub(super) fn has_change(&self) -> bool {
         self.numbers().any(|(_, _, changed)| changed)
+    }
+
+    /// The lines as a message to an agent begins, with room below for the
+    /// question: where they are, of which `comparison`, and what they say. A
+    /// long selection gives its first lines and says how many there are.
+    pub(super) fn quote(
+        &self,
+        old_path: &Path,
+        path: &Path,
+        side: Side,
+        comparison: &str,
+    ) -> Option<String> {
+        let reference = self.reference(old_path, path, side == OLD)?;
+        let texts = || {
+            self.rows
+                .clone()
+                .filter_map(|row| Some((row, line(self.model, side, row)?)))
+        };
+        // Removed lines beside others need their signs to be told apart.
+        let signs = side == UNIFIED && {
+            let removed = |row: usize| self.model.inline_rows[row].kind == DiffRowKind::Deletion;
+            self.rows.clone().any(removed) && !self.rows.clone().all(removed)
+        };
+        let count = texts().count();
+        let mut code = String::new();
+        let mut shown = 0;
+        for (row, text) in texts().take(QUOTED_LINES) {
+            if shown > 0 && code.len() + text.len() > QUOTED_BYTES {
+                break;
+            }
+            if signs {
+                code.push(match self.model.inline_rows[row].kind {
+                    DiffRowKind::Deletion => '-',
+                    DiffRowKind::Addition => '+',
+                    _ => ' ',
+                });
+            }
+            code.push_str(text);
+            code.push('\n');
+            shown += 1;
+        }
+        let language = if signs {
+            "diff"
+        } else {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| extension.chars().all(char::is_alphanumeric))
+                .unwrap_or("")
+        };
+        // Longer than any run of backticks in the code, which would end it.
+        let ticks = code
+            .split(|character| character != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        let fence = "`".repeat((ticks + 1).max(3));
+        let mut quote = format!("About {reference}, in {comparison}:\n\n");
+        let _ = write!(quote, "{fence}{language}\n{code}{fence}\n");
+        if shown < count {
+            let _ = writeln!(quote, "(The first {shown} of {count} lines.)");
+        }
+        quote.push('\n');
+        Some(quote)
     }
 
     /// Where the lines are, as `path:12` or `path:12-18`: in the new version,

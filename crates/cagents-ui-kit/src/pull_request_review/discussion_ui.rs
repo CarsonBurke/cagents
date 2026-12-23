@@ -176,9 +176,15 @@ impl From<&Mutation> for Write {
 
 /// The button that settles a write GitHub never answered.
 const CHECKED_GITHUB: &str = "I checked GitHub; continue";
-/// Why something else has to wait for [`CHECKED_GITHUB`]. The review's files
-/// can be hidden, and the button with them.
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” above the review's files.";
+// What something else has to wait for. Each of these is also said away from
+// the review, whose files can be hidden, and the button it names with them.
+/// Waits for [`CHECKED_GITHUB`].
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” above the review's files. If they're hidden, press Show review files first.";
+/// Waits for a draft that couldn't be saved. Trying again doesn't always
+/// help, and the reason, which is beside the button, says what does.
+const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are above the review's files. If they're hidden, press Show review files first.";
+const SAVING: &str = "Your review draft is still being saved. Try again in a moment.";
+const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
 
 pub(super) struct DiscussionState {
     revision: u64,
@@ -299,6 +305,7 @@ impl State {
     }
     pub(super) fn drafts_cache_saved(&mut self, version: Option<String>) {
         self.discussion.drafts_saved = true;
+        self.drop_unsaved_notice();
         if version.is_some() {
             self.discussion.cache_version = version;
         }
@@ -378,10 +385,9 @@ impl State {
         if self.cache.is_none() {
             "A review draft can't be saved here. Post it, or cancel or clear it, first."
         } else if self.unsaved_draft_reason().is_some() {
-            // Trying again doesn't always help, and the reason says what does.
-            "Your review draft couldn't be saved. The reason is above the review's files."
+            UNSAVED
         } else {
-            "Your review draft is still being saved. Try again in a moment."
+            SAVING
         }
     }
 
@@ -392,9 +398,21 @@ impl State {
             .filter(|_| self.drafts_need_save())
     }
 
+    /// Whether something was refused because the draft isn't saved.
+    pub(super) fn held_by_unsaved_draft(&self) -> bool {
+        matches!(self.notice.as_deref(), Some(UNSAVED | SAVING))
+    }
+
+    /// Takes back a refusal that no longer holds.
+    pub(super) fn drop_unsaved_notice(&mut self) {
+        if self.held_by_unsaved_draft() {
+            self.notice = None;
+        }
+    }
+
     pub(super) fn block_discussion_navigation(&mut self) -> bool {
         if self.existing_checkout.busy() {
-            self.notice = Some("This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files.".into());
+            self.notice = Some(CHECKING_OUT.into());
             return true;
         }
         let message = if self.discussion.busy {

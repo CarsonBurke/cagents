@@ -14,6 +14,8 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.PreferencesSetStore
+import dev.cagents.mobile.android.data.PreferencesStartStore
+import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SettingsStore
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.StoredLockPreferences
@@ -22,6 +24,7 @@ import dev.cagents.mobile.android.push.AgentNotifications
 import dev.cagents.mobile.android.push.LockScreenContent
 import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.push.PushStore
+import dev.cagents.mobile.android.push.UploadWorker
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.Pairing
 import dev.cagents.mobile.android.ssh.PhoneKey
@@ -33,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -66,11 +70,12 @@ val Context.graph: AppGraph get() = (applicationContext as CagentsApplication).g
 /** The app's long-lived objects. */
 class AppGraph(private val app: Application) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val settings = SettingsStore(app)
     val hostKeys = HostKeyStore(app)
+    val settings = SettingsStore(app, hostKeys::typedKey)
     val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope, current = { settings.settings.value.computer }) {
         Log.w("cagents", "Couldn't keep a draft", it)
     }
+    val sends = SendsUnderWay(PreferencesStartStore(app.getSharedPreferences("sends", Context.MODE_PRIVATE)), scope)
     val controller = RemoteController(
         scope = scope,
         transport = SshBridgeTransport(
@@ -165,6 +170,10 @@ class AppGraph(private val app: Application) {
 
         agentNotifications.createChannels()
         push.start()
+        // A long upload outlives a while in the background.
+        scope.launch {
+            controller.uploads.map { it > 0 }.distinctUntilChanged().filter { it }.collect { UploadWorker.enqueue(app) }
+        }
         // What shows on the lock screen follows the app lock, for what is already posted too.
         scope.launch {
             lock.enabled.drop(1).collect {

@@ -130,7 +130,9 @@ private class StoredHostKeys(private val store: HostKeyStore, private val target
         }
     }
 
-    override fun preferred(host: String) = store.pinnedType(target.hostKeyId(host))?.let(::hostKeyAlgorithms).orEmpty()
+    // At an address new to it, a computer is recognized by a key it is known by, if it is asked for that one.
+    override fun preferred(host: String) =
+        (store.pinnedType(target.hostKeyId(host))?.let(::listOf) ?: target.hostKeys.keys.sorted()).flatMap(::hostKeyAlgorithms)
 }
 
 /**

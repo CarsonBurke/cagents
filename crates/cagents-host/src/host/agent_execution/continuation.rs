@@ -36,13 +36,15 @@ use crate::{
         routing::{Hold, Selected},
     },
     agent::Provider,
-    agent_execution::{HostedSession, Lineage, directory::UsageLimit},
+    agent_execution::{
+        Authority, HostedSession, Lineage, State as RunState, Update, directory::UsageLimit,
+    },
     chat::{self, Command, runtime},
     host::{
         chat::Availability,
         model::{HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
     },
-    model::{RunId, TerminalId},
+    model::{AgentId, RunId, TerminalId},
     moment::{Calendar, timestamp_ms},
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerResponse},
 };
@@ -108,9 +110,10 @@ struct State {
     stops: BTreeMap<TerminalId, Stop>,
     /// The turn up to which the person ended each conversation's work.
     ended: BTreeMap<TerminalId, Turn>,
-    /// The turn each conversation was in, or was in last, when the person
-    /// last wrote to it, and when that was. A later turn is their own.
-    written: BTreeMap<TerminalId, (Turn, u64)>,
+    /// The turn each conversation was in, or was in last, each time the
+    /// person wrote to it lately, and when that was. A later turn is their
+    /// own.
+    written: BTreeMap<TerminalId, Vec<(Turn, u64)>>,
     moving: Option<Moving>,
     /// The process each moved conversation runs in, by the ones it had
     /// before. A close can still name one of those.
@@ -150,21 +153,27 @@ impl State {
     }
 
     fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
-        self.written
-            .get(&chat)
-            .is_some_and(|(turn, at)| *turn == stop.turn && *at >= stop.at)
+        self.written.get(&chat).is_some_and(|written| {
+            written
+                .iter()
+                .any(|(turn, at)| *turn == stop.turn && *at >= stop.at)
+        })
     }
 }
 
 /// A turn of a conversation, in the process that ran it: a process counts its
 /// own turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Turn {
+pub(in crate::host) struct Turn {
     instance: uuid::Uuid,
     number: u64,
 }
 
 impl Turn {
+    pub(in crate::host) fn new(instance: uuid::Uuid, number: u64) -> Self {
+        Self { instance, number }
+    }
+
     /// The turn `chat` is in, or was in last.
     fn of(host: &SharedHost, chat: TerminalId) -> Option<Self> {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -258,14 +267,14 @@ impl Done {
 
     /// The process the conversation moved to, once the move has ended. `None`
     /// where it did not move.
-    fn wait(&self) -> Result<Option<chat::Session>, String> {
+    fn wait(&self, patience: Duration) -> Result<Option<chat::Session>, String> {
         let ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
         let (ended, _) = self
             .changed
-            .wait_timeout_while(ended, CLOSE_WAIT, |ended| ended.is_none())
+            .wait_timeout_while(ended, patience, |ended| ended.is_none())
             .unwrap_or_else(|p| p.into_inner());
         ended.clone().ok_or_else(|| {
-            "The conversation is still moving to another account. Try again when it has.".into()
+            "The chat is still moving to another account. Try again when it has.".into()
         })
     }
 }
@@ -281,7 +290,17 @@ impl Whereabouts {
     /// The process to close instead of the one the close named, once no move
     /// is under way. `None` where that is still the one.
     pub(in crate::host) fn settled(self) -> Result<Option<chat::Session>, String> {
-        let moved = self.moving.map_or(Ok(None), |moving| moving.wait())?;
+        self.settled_within(CLOSE_WAIT)
+    }
+
+    /// The same, for one who can wait only `patience` for the move.
+    pub(in crate::host) fn settled_within(
+        self,
+        patience: Duration,
+    ) -> Result<Option<chat::Session>, String> {
+        let moved = self
+            .moving
+            .map_or(Ok(None), |moving| moving.wait(patience))?;
         Ok(moved.or(self.arrived))
     }
 }
@@ -345,6 +364,13 @@ impl Continuations {
         self.state().arrived.get(&chat).copied()
     }
 
+    /// The move `chat` is on, if that is to close the process it arrives in.
+    fn closes(&self, chat: TerminalId) -> Option<Arc<Done>> {
+        let state = self.state();
+        let moving = state.moving.as_ref()?;
+        (moving.ends && moving.carries(chat)).then(|| Arc::clone(&moving.done))
+    }
+
     /// Whether a move closed the process it took `chat` to.
     fn closed_there(&self, chat: TerminalId) -> bool {
         let state = self.state();
@@ -360,7 +386,11 @@ impl Continuations {
     fn write(&self, chat: TerminalId, turn: Option<Turn>) -> bool {
         let mut state = self.state();
         if let Some(turn) = turn {
-            state.written.insert(chat, (turn, now()));
+            let now = now();
+            let written = state.written.entry(chat).or_default();
+            // A run held for longer is given up, and nothing asks for more.
+            written.retain(|(_, at)| now <= after(*at, RECENT));
+            written.push((turn, now));
         }
         state
             .moving
@@ -399,18 +429,19 @@ impl Continuations {
     }
 
     /// The last turn in `chat` that was not the person's own, for a run that
-    /// stopped there at `stopped_ms`.
+    /// stopped there at `stopped_ms`: the one it was in when they first wrote
+    /// after that.
     fn last_turn_of_run(
         &self,
         host: &SharedHost,
         chat: TerminalId,
         stopped_ms: u64,
     ) -> Option<Turn> {
-        let written = self.state().written.get(&chat).copied();
-        written
-            .filter(|(_, at)| *at >= stopped_ms)
-            .map(|(turn, _)| turn)
-            .or_else(|| Turn::of(host, chat))
+        let written = self.state().written.get(&chat).and_then(|written| {
+            let mut since = written.iter().filter(|(_, at)| *at >= stopped_ms);
+            since.next().map(|(turn, _)| *turn)
+        });
+        written.or_else(|| Turn::of(host, chat))
     }
 
     fn keep_modes(&self, host: &SharedHost, now: u64) {
@@ -516,10 +547,19 @@ impl Continuations {
                 .stops
                 .get(chat)
                 .map(|stop| stop.next == Next::Settled);
+            // The run and the limit are read apart, so one just stopped may
+            // show no limit yet.
+            let sure = after(held.stopped_ms, RETRY);
+            // One that has ended no turn by then was opened under the same ID
+            // since, and isn't the one the run stopped in. A turn refused
+            // before it began isn't counted, but did end.
+            let ran_it = |handle: &runtime::Handle| {
+                now < sure || handle.turn_generation() > 0 || handle.finished_at().is_some()
+            };
             let handle = host
                 .chat_presentation()
                 .handle(*chat)
-                .filter(|handle| !handle.is_completed());
+                .filter(|handle| !handle.is_completed() && ran_it(handle));
             // Too old to start by itself, or a person took the agent over or
             // reopened its conversation, which may have other settings now.
             let until = after(held.stopped_ms, RECENT);
@@ -528,9 +568,6 @@ impl Continuations {
                 // Followed, and looked at below.
                 (Some(false), Some(_)) => Some(u64::MAX),
                 (None, Some(handle)) => {
-                    // The run and the limit are read apart, so one just
-                    // stopped may show no limit yet.
-                    let sure = after(held.stopped_ms, RETRY);
                     if limits.contains_key(chat) {
                         Some(u64::MAX)
                     } else if now < sure {
@@ -657,8 +694,14 @@ impl Continuations {
         else {
             return Ok(Verdict::Leave);
         };
-        if availability != Availability::Running || handle.is_read_only_history() {
+        if handle.is_read_only_history() {
             return Ok(Verdict::Leave);
+        }
+        match availability {
+            Availability::Running => {}
+            // Which can be called off.
+            Availability::Retiring => return Ok(Verdict::Wait(after(now, RETRY))),
+            Availability::Parked | Availability::Exited => return Ok(Verdict::Leave),
         }
         if handle.confirmed_session_id().is_none() {
             // Its first turn confirms the conversation, just after the limit
@@ -702,22 +745,22 @@ impl Continuations {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(agent) = registry.agent_for_session(chat)?
                 && !agent.closed
-                && !registry.agent_is_interactive(agent.id)?
                 && run.is_none()
             {
+                // The registry holds the run that can go on once its
+                // provider's report of the stop has settled, which may have
+                // been since `run` was read.
+                if registry.agent_has_unsettled_work(agent.id)?
+                    || registry.agent_waits_at_limit(agent.id)?
+                {
+                    return Ok(Verdict::Wait(after(now, SETTLING)));
+                }
                 // Its owner follows its runs, which a prompt outside them
-                // would leave behind. The registry holds the run that can go
-                // on once its provider's report of the stop has settled,
-                // which may have been since `run` was read.
-                return Ok(
-                    if registry.agent_has_unsettled_work(agent.id)?
-                        || registry.agent_waits_at_limit(agent.id)?
-                    {
-                        Verdict::Wait(after(now, SETTLING))
-                    } else {
-                        Verdict::Leave
-                    },
-                );
+                // would leave behind. Where a person took it over, only a
+                // turn of their own goes on, not a run that has just ended.
+                if !registry.agent_is_interactive(agent.id)? || self.has_ended(chat, &stop.turn) {
+                    return Ok(Verdict::Leave);
+                }
             }
         }
         if !handle.stops_schedule()
@@ -1121,12 +1164,12 @@ impl<'a> Attempt<'a> {
         let provider = source.launch.provider;
         let model = super::settings::normalize_recorded_model(provider, kept.model.clone());
         let (model, effort) = (model.as_deref(), kept.reasoning.as_deref());
-        let pinned = account_selection::hold(self.host, source)? == Hold::Pinned;
+        let reach = account_selection::reach(self.host, source)?;
         let seen = self.wait.waits_for.as_ref().map(|waits| waits.seen_ms);
         let since = seen.filter(|_| !self.begin.reread);
         let mut refreshed = None;
         loop {
-            let accounts = AccountSelection::installation()?.for_conversation();
+            let accounts = AccountSelection::current(self.host)?.for_conversation();
             let current = match handle {
                 Some(_) => accounts.running(self.host, source),
                 None => self
@@ -1138,13 +1181,13 @@ impl<'a> Attempt<'a> {
             if self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
                 return Ok(Go::Here);
             }
-            let others = current
+            let (others, barred) = current
                 .as_ref()
-                .map(|current| accounts.others(provider, &current.id()))
+                .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
             // One under an account cagents doesn't know has nothing to move
             // away from.
-            let own = pinned || others.is_empty();
+            let own = others.is_empty();
             let limit = self.begin.limit.as_ref();
             let own_back = limit
                 .and_then(|limit| limit.resets_at)
@@ -1156,10 +1199,11 @@ impl<'a> Attempt<'a> {
                 registry.accounts_left(self.wait.lineage, accounts.now())
             })?;
             left.extend(current.as_ref().map(Account::id));
+            left.extend(barred.iter().map(Account::id));
             if let Some(current) = current.as_ref().filter(|_| !own) {
                 let reservations = Arc::clone(self.host.account_reservations());
                 let mut routing = account_selection::Routing::lock(&reservations);
-                let accounts = AccountSelection::installation()?
+                let accounts = AccountSelection::current(self.host)?
                     .for_conversation()
                     .with_load(self.host, &mut routing);
                 if let Some(Selected {
@@ -1905,6 +1949,33 @@ pub(in crate::host) fn closed_wherever(
     }
 }
 
+/// The move of `agent`'s conversation that is to close the agent once it
+/// arrives, for a close by its owner to wait for. One that is already over has
+/// closed it.
+pub(in crate::host) fn closes_on_arrival(
+    host: &SharedHost,
+    authority: &Authority,
+    agent: AgentId,
+) -> Option<Whereabouts> {
+    let courier = host.services().mailbox()?;
+    let owner = super::origin(host, authority).ok()?;
+    let registry = registry(host).ok()?;
+    let read = || {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent(agent)
+            .ok()
+    };
+    let agent = read().filter(|agent| agent.origin == owner)?;
+    let moving = courier.continuations().closes(agent.session?.id());
+    // A move closes the agent before it ends, so one missed above has.
+    (moving.is_some() || read()?.closed).then_some(Whereabouts {
+        arrived: None,
+        moving,
+    })
+}
+
 /// The person moved `chat` to an account themselves, so what closes one of its
 /// earlier processes closes `successor`.
 pub(in crate::host) fn switched(host: &SharedHost, chat: TerminalId, successor: TerminalId) {
@@ -1946,6 +2017,48 @@ pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
     host.services()
         .mailbox()
         .is_some_and(|courier| courier.continuations().write(chat, Turn::of(host, chat)))
+}
+
+/// The provider in `chat` reported `update` of `run` at the end of `turn`, and
+/// `registry` has it. The owner of a run that failed is told so, and may give
+/// the work out again. Where a person took the agent over meanwhile, their
+/// conversation would otherwise still go on with it.
+pub(in crate::host) fn reported(
+    host: &SharedHost,
+    registry: &Registry,
+    run: RunId,
+    update: &Update,
+    chat: TerminalId,
+    turn: Turn,
+) {
+    if !matches!(
+        update,
+        Update::Finished {
+            state: RunState::Failed,
+            ..
+        }
+    ) {
+        return;
+    }
+    let theirs = || {
+        let run = registry.agent_run(run)?;
+        // One that is held goes on as itself, and one the person sent from
+        // the agent's console is theirs to go on.
+        Ok::<_, String>(
+            !run.state.is_terminal() || registry.agent_dispatch_is_authorized(run.agent, run.id)?,
+        )
+    };
+    match theirs() {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Some(courier) = host.services().mailbox() {
+                courier.continuations().leave(chat, turn);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%chat, %error, "cannot tell whose run a usage limit stopped");
+        }
+    }
 }
 
 /// The person moves `chat` to an account themselves, with a message for it. A
@@ -2000,6 +2113,41 @@ pub(in crate::host) fn arriving(host: &SharedHost, chat: TerminalId) -> bool {
     })
 }
 
+/// Whether `command` changes a setting that `chat` can't be given now, since a
+/// move is about to give the conversation the ones it had.
+pub(super) fn settings_on_the_way(host: &SharedHost, chat: TerminalId, command: &Command) -> bool {
+    match command {
+        Command::SetModel { .. } => arriving(host, chat),
+        Command::SetPermissionMode { .. } => {
+            arriving(host, chat)
+                || conversation(host, chat).is_some_and(|(conversation, _)| {
+                    host.services().owed_modes().is_held(&conversation)
+                        && host.services().mailbox().is_some_and(|courier| {
+                            let state = courier.continuations().state();
+                            state.moving.as_ref().is_some_and(|m| m.carries(chat))
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a usage limit stopped the conversation of `lineage` and it is about
+/// to go on by itself. What starts another turn there first would keep it from
+/// that. One that hasn't gone on a while after its usage was back holds
+/// nothing up.
+pub(in crate::host) fn goes_on_soon(host: &SharedHost, lineage: Lineage, now: u64) -> bool {
+    with_registry(host, |registry| registry.limit_wait(lineage))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
+            None
+        })
+        .is_some_and(|wait| {
+            wait.phase == WaitPhase::Waiting
+                && now <= after(wait.until_ms().unwrap_or(wait.stopped_ms), RECENT)
+        })
+}
+
 /// The permission mode `chat` had before its process closed for another
 /// account, where the one it runs in now doesn't have it.
 pub(super) fn owed_mode(
@@ -2014,7 +2162,7 @@ pub(super) fn owed_mode(
     let (conversation, instance) = conversation(host, chat)?;
     let shown = handle.permission_mode();
     let courier = host.services().mailbox();
-    // A move keeps what is owed as it is until it ends.
+    // A move keeps what its conversation is owed as it is until it ends.
     let state = courier
         .as_ref()
         .map(|courier| courier.continuations().state());
@@ -2028,7 +2176,7 @@ pub(super) fn owed_mode(
     }
     // It may change from here on. The courier saves that, since the caller
     // can hold the registry.
-    if moving.is_none() {
+    if moving.is_none_or(|moving| !moving.carries(chat)) {
         modes.note(&conversation, None);
         drop(state);
         if let Some(courier) = &courier {

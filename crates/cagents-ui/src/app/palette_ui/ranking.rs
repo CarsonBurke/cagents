@@ -179,6 +179,8 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         }
         Message::ResumeConversation(_) => &[
             "resume",
+            "resume conversation",
+            "conversation",
             "history",
             "old chats",
             "past chats",
@@ -218,10 +220,13 @@ fn command_names(command: Command) -> &'static [&'static str] {
             "new agent",
             "conversation",
             "new conversation",
+            "thread",
+            "new thread",
         ],
         Command::ToggleInspector => &["inspector", "details"],
         Command::OpenSettings => &["settings", "preferences", "options", "configuration"],
-        Command::OpenWorktrees => &["worktrees"],
+        Command::OpenWorktrees => &["worktrees", "checkouts"],
+        Command::ToggleCheckouts => &["checkouts", "show checkouts", "hide checkouts"],
         Command::OpenCandidates => &["candidates"],
         Command::EndChat => &["stop agent", "kill", "quit chat", "terminate"],
         Command::ReopenPane => &["reopen", "undo close", "restore pane"],
@@ -242,7 +247,13 @@ fn command_names(command: Command) -> &'static [&'static str] {
 /// one it names.
 fn page_names(page: SettingsCategory) -> &'static [&'static str] {
     match page {
-        SettingsCategory::General => &["settings", "preferences", "confirmations"],
+        SettingsCategory::General => &[
+            "settings",
+            "general",
+            "preferences",
+            "confirmations",
+            "ask before",
+        ],
         SettingsCategory::Notifications => &["settings", "alerts", "sounds"],
         SettingsCategory::Appearance => &[
             "settings",
@@ -263,6 +274,12 @@ fn page_names(page: SettingsCategory) -> &'static [&'static str] {
         SettingsCategory::Accounts => &["settings", "default account"],
         SettingsCategory::Projects => &["settings", "worktrees", "source control"],
         SettingsCategory::Experimental => &["settings", "experiments"],
-        SettingsCategory::About => &["settings", "version", "updates", "release notes"],
+        SettingsCategory::About => &[
+            "settings",
+            "version",
+            "updates",
+            "release notes",
+            "reset settings",
+        ],
     }
 }

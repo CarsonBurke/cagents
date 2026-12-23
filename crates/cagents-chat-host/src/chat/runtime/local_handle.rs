@@ -106,21 +106,22 @@ impl LocalHandle {
             None,
             None,
             Default::default(),
-            notify,
+            move |update, _| notify(update),
         )
     }
 
     /// The helper captures its immutable physical account before spawning.
     /// `notify` also receives the conversation the provider had confirmed
     /// when it published each update. A frame's confirmation is installed
-    /// before the outcomes it settles are published.
+    /// before the outcomes it settles are published. With what happened to a
+    /// run it receives the turn that was in, by [`Snapshot::turn_generation`].
     pub(super) fn start_retained(
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
         mut store: Store,
         source: super::super::Session,
-        notify: impl Fn(Update, Option<String>) + Send + Sync + 'static,
+        notify: impl Fn(Update, Option<String>, Option<u64>) + Send + Sync + 'static,
         observer: RetainedObserver,
     ) -> Result<Self, String> {
         let scope = resolve_retained_launch_scope(source.launch.provider, &spec)?;
@@ -143,9 +144,9 @@ impl LocalHandle {
             scope,
             Some(observer),
             confirmed_session,
-            move |update| {
+            move |update, turn| {
                 let confirmed = followed.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                notify(update, confirmed)
+                notify(update, confirmed, turn)
             },
         )
     }
@@ -160,7 +161,7 @@ impl LocalHandle {
         launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
         retained_observer: Option<RetainedObserver>,
         confirmed_session: Arc<Mutex<Option<String>>>,
-        notify: impl Fn(Update) + Send + Sync + 'static,
+        notify: impl Fn(Update, Option<u64>) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         spec.withhold_environment();
         // Compare the reconstructible launch context, before the daemon adds
@@ -338,7 +339,17 @@ impl LocalHandle {
         let completed_descendants = Arc::new(Mutex::new(None));
         let detached_native = Arc::new(Mutex::new(None));
         let retained_native = Arc::new(Mutex::new(None));
-        let notify: Arc<dyn Fn(Update) + Send + Sync> = Arc::new(notify);
+        let turns = state.clone();
+        let notify: Arc<dyn Fn(Update) + Send + Sync> = Arc::new(move |update| {
+            // Nothing is published while the state is locked.
+            let turn = matches!(update, Update::Execution { .. }).then(|| {
+                turns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .turn_generation
+            });
+            notify(update, turn);
+        });
         let inner = Arc::new(Inner {
             commands,
             wake: Mutex::new(wake),
@@ -1452,6 +1463,32 @@ impl LocalHandle {
         command: &Command,
     ) -> Result<Option<super::super::FileChangeReply>, String> {
         self.0.cache_reader.file_query(command)
+    }
+    /// Finds text in the cached conversation, off the actor and its store.
+    /// A search that comes to the oldest cached item has the provider's
+    /// earlier pages read for the next one.
+    pub(crate) fn find(
+        &self,
+        request: &crate::chat::find::Request,
+    ) -> Result<crate::chat::find::Found, String> {
+        use crate::chat::find::{Earlier, Start};
+        let store = || self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let had_earlier = store().has_provider_earlier();
+        let mut found = self.0.cache_reader.find(request)?;
+        if found.done && !matches!(request.from, Start::After(_)) {
+            let live = !self.0.history_only
+                && !self.0.completed.load(Ordering::Acquire)
+                && !self.0.stop.load(Ordering::Acquire);
+            found.earlier = store().earlier_for_find(live, request.retry);
+            // The last of them may have arrived behind this search.
+            if had_earlier && found.earlier == Earlier::None {
+                found.earlier = Earlier::Loading;
+            }
+            if found.earlier == Earlier::Loading {
+                self.wake();
+            }
+        }
+        Ok(found)
     }
     /// A diagnostic backing may need to clear itself on failure. Its
     /// caller must let that read run with the owning store.

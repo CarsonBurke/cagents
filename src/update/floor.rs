@@ -121,7 +121,7 @@ fn stop_list(
                     .iter()
                     .find(|chat| chat.id == item.id)
                     .ok_or(StopListError::InventoryChanged(
-                        "The source conversations changed during stop review",
+                        "The running chats changed during stop review",
                     ))?;
                 items.push(chat_item_with_state(
                     chat,
@@ -1053,7 +1053,7 @@ fn shutdown_refusal(outcome: &ShutdownOutcome) -> &'static str {
 fn recovery_not_confirmed(item: &mut super::floor_display::StopItem) {
     item.recovery = match item.kind {
         impact::SessionKind::NativeChat => {
-            "could not confirm that the captured transcript was saved; start a new conversation"
+            "could not confirm that the captured transcript was saved; start a new chat"
         }
         impact::SessionKind::Terminal => {
             "could not confirm that the terminal's update recovery was saved; restart the terminal"
@@ -1064,7 +1064,7 @@ fn recovery_not_confirmed(item: &mut super::floor_display::StopItem) {
 
 /// After interrupted turns, when the update stopped before the service that
 /// ran them: what the person does to continue each.
-const STILL_OPEN: &str = "These conversations are still open; send one a message to continue it. An agent with queued prompts goes on to them by itself.\n";
+const STILL_OPEN: &str = "These chats are still open; send one a message to continue it. An agent with queued prompts goes on to them by itself.\n";
 
 pub(super) fn interrupted_turns_report<'a>(labels: impl Iterator<Item = &'a str>) -> String {
     let mut labels = labels.peekable();
@@ -1099,7 +1099,7 @@ fn completed_error(
     }
     let mut message = format!("{error}\n");
     if service {
-        message.push_str("The terminal service accepted the stop.\n");
+        message.push_str("The background service accepted the stop.\n");
     }
     message.push_str(&background_recovery(background_tasks));
     message.push_str("Ended or stopped:\n");
@@ -1165,7 +1165,7 @@ enum FloorProgress {
 
 /// Names what kept the source from checkpointing, as the review did.
 fn acknowledged_prepare_required(daemon: &impact::DaemonImpact) -> UpdateError {
-    let mut message = "The installed update requires the source to checkpoint its live work. The current terminal service is still running.".to_owned();
+    let mut message = "The installed update requires the source to checkpoint its live work. The current background service is still running.".to_owned();
     for notice in daemon.review_notices() {
         message.push(' ');
         message.push_str(&notice);
@@ -1229,7 +1229,7 @@ fn quiesce_inner(
             state,
             job,
             UpdatePhase::ClosingWindows,
-            "Checking that the update can go ahead before interrupting any conversation",
+            "Checking that the update can go ahead before interrupting any chat",
         )?;
         source.preflight_floor(state, job, daemon)?;
         confirmation::check_cancelled(state, job)?;
@@ -1475,7 +1475,7 @@ fn quiesce_inner(
                 }
                 outcome => {
                     return Err(invalid(format!(
-                        "The terminal service did not accept the stop: {}. The update ended without requesting termination.",
+                        "The background service did not accept the stop: {}. The update ended without requesting termination.",
                         shutdown_refusal(&outcome)
                     )));
                 }
@@ -1548,12 +1548,12 @@ fn quiesce_inner(
         let daemon = current
             .daemon
             .as_ref()
-            .ok_or_else(|| invalid("The source disappeared after ending conversations"))?;
+            .ok_or_else(|| invalid("The source disappeared after ending chats"))?;
         if daemon.sessions.iter().any(|item| {
             item.disposition == impact::Disposition::Interrupted || item.waits_for_work()
         }) {
             return Err(invalid(
-                "A conversation started working again; review the update before preparing it",
+                "A chat started working again; review the update before preparing it",
             ));
         }
         // No prompt or new destructive scope is permitted after the first end.
@@ -1784,8 +1784,8 @@ fn settle_for_preparation(
 }
 
 /// A preparation still refused as busy after the reviewed conversations ended.
-/// The terminal service and its terminals kept running.
-const PREPARE_BUSY_AFTER_ENDS: &str = "The source daemon stayed busy finishing another operation, so it did not checkpoint. The terminal service and its terminals were not stopped; the conversations below had already ended. Retry the update once it finishes.";
+/// The background service and its terminals kept running.
+const PREPARE_BUSY_AFTER_ENDS: &str = "The background service stayed busy finishing another operation, so it wasn't updated. It and its terminals were not stopped; the chats below had already ended. Retry the update once it finishes.";
 
 fn settle_interrupts(
     state: &Path,
@@ -1893,7 +1893,7 @@ fn interrupt_turns(
         "Waiting for the confirmed interruptions before preparing the update",
     )?;
     eprintln!(
-        "Waiting for these conversations to stop: {}",
+        "Waiting for these chats to stop: {}",
         interrupted.values().cloned().collect::<Vec<_>>().join(", ")
     );
     if let Err(error) = source.begin_interrupts(daemon, deadline) {
@@ -1996,7 +1996,7 @@ fn within_one_generation<T>(
         }
     }
     Err(invalid(
-        "The source's conversations and terminals kept changing while the update read them. Update again once they settle.",
+        "The running chats and terminals kept changing while the update read them. Update again once they settle.",
     ))
 }
 
@@ -2540,7 +2540,7 @@ impl Survivors {
             let action = if recorded {
                 "open its tab to continue"
             } else {
-                "start a new conversation to continue"
+                "start a new chat to continue"
             };
             report.push_str(&format!("  {label}: {action}\n"));
         }
@@ -3005,7 +3005,7 @@ impl Survivors {
                 (
                     process,
                     TerminalId::from_uuid(uuid::Uuid::nil()),
-                    "terminal service".to_owned(),
+                    "background service".to_owned(),
                 ),
             );
         }

@@ -75,7 +75,7 @@ impl widget::menu::Action for ContextCommand<'_> {
 
 pub(super) fn project_channel_command_label(worktree: Option<WorktreeId>) -> &'static str {
     if worktree.is_some() {
-        "New thread"
+        "New chat"
     } else {
         "New channel"
     }
@@ -382,13 +382,13 @@ pub(super) fn context_controls_with_display<'a>(
             }) {
                 if !global.shows_checkouts() {
                     entries.push(Item::Button(
-                        "Show checkouts in every project".into(),
+                        "Show worktrees in every project".into(),
                         Some(worktree_icon()),
                         ContextCommand::ShowCheckouts(project_id, global),
                     ));
                 } else if override_mode.is_some_and(|mode| !mode.shows_checkouts()) {
                     entries.push(Item::Button(
-                        "Show checkouts".into(),
+                        "Show worktrees".into(),
                         Some(worktree_icon()),
                         ContextCommand::ShowCheckouts(project_id, global),
                     ));
@@ -403,7 +403,7 @@ pub(super) fn context_controls_with_display<'a>(
             let mut choices = Vec::new();
             if !global.shows_checkouts() {
                 choices.push(Item::Button(
-                    "Show checkouts in every project".into(),
+                    "Show worktrees in every project".into(),
                     Some(worktree_icon()),
                     ContextCommand::ShowCheckouts(project_id, global),
                 ));
@@ -432,7 +432,7 @@ pub(super) fn context_controls_with_display<'a>(
                     }),
             );
             entries.push(Item::Divider);
-            entries.push(Item::Folder("Checkouts in sidebar".into(), choices));
+            entries.push(Item::Folder("Worktrees in the sidebar".into(), choices));
         }
         items(&std::collections::HashMap::new(), entries)
     })

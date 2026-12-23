@@ -173,6 +173,8 @@ pub(super) struct RecoveredDraftSelection {
 impl RecoveredDraftSelection {
     fn capture(runtime: &Runtime, canonical: &chat::Session, draft: &str) -> Option<Self> {
         let composer = runtime.unsent_composer();
+        let flat = composer.flat();
+        let composer: &text_editor::Content = flat.as_ref().unwrap_or(composer);
         let text = editor_text(composer);
         let prefix = draft.strip_suffix(text.text())?;
         // The stash puts any still-unsent messages on their own lines before
@@ -553,7 +555,7 @@ impl Cagents {
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
                 if client.proof() != &proof {
-                    return Err("The workspace observer's daemon changed".into());
+                    return Err("The workspace observer's background service changed".into());
                 }
                 if !matches!(
                     client.workspace_registry_identity(),
@@ -568,7 +570,7 @@ impl Cagents {
                 let resolved = client
                     .resolve_existing_chat(source.clone())
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?
-                    .ok_or("Update this device's daemon to rejoin the saved conversation.")?;
+                    .ok_or("Update this device's background service to rejoin the saved chat.")?;
                 if !exact_reopening_successor(&source, &resolved, &proof) {
                     return Err("The retained actor no longer matches the saved pane".into());
                 }
@@ -1643,11 +1645,11 @@ impl Cagents {
                 .is_some_and(|draft| !draft.trim().is_empty())
                 || self.chat_ui.draft_attachments.contains_key(&pane.id);
             let notice = if saved_copy.is_some() {
-                "Could not reconnect this conversation. Your draft is in the pane beside it. Retry to reconnect."
+                "Could not reconnect this chat. Your draft is in the pane beside it. Retry to reconnect."
             } else if kept_here {
-                "Could not reconnect this conversation. Retry to reconnect; your unsent draft comes back with it."
+                "Could not reconnect this chat. Retry to reconnect; your unsent draft comes back with it."
             } else {
-                "Could not reconnect this conversation. Retry to reconnect."
+                "Could not reconnect this chat. Retry to reconnect."
             };
             self.cards
                 .insert(pane.id, CardRuntime::Failed(notice.into()));

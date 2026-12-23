@@ -91,7 +91,7 @@ fn human(report: &Report, names: &BTreeMap<String, String>) -> String {
     let Some(since) = report.since else {
         let _ = writeln!(
             text,
-            "No routing forecasts have been recorded. One is recorded when automatic routing compares several accounts with current usage for a new conversation, and the conversation starts."
+            "No routing forecasts have been recorded. One is recorded when automatic routing compares several accounts with current usage for a new chat, and the chat starts."
         );
         rates(&mut text, report, names);
         return text;
@@ -137,10 +137,10 @@ fn human(report: &Report, names: &BTreeMap<String, String>) -> String {
 
     let _ = writeln!(text, "\nSpending until the reset, in shares of the window");
     consumption(&mut text, "All forecasts", overall);
-    consumption(&mut text, "With the routed conversation", &report.routed);
+    consumption(&mut text, "With the routed chat", &report.routed);
     let _ = writeln!(
         text,
-        "  Well-calibrated forecasts give 10%, 50% and 90%. A window that ran out counts as spending what was left. Conversations routed later also spend from the window, so spending above the forecast is expected."
+        "  Well-calibrated forecasts give 10%, 50% and 90%. A window that ran out counts as spending what was left. Chats routed later also spend from the window, so spending above the forecast is expected."
     );
 
     let _ = writeln!(text, "\nBy account and window");
@@ -207,7 +207,7 @@ fn rates(text: &mut String, report: &Report, names: &BTreeMap<String, String>) {
     }
     let _ = writeln!(
         text,
-        "\nLearned rates, in shares of the window one working conversation spends per hour"
+        "\nLearned rates, in shares of the window one working chat spends per hour"
     );
     for rate in &report.rates {
         let _ = writeln!(

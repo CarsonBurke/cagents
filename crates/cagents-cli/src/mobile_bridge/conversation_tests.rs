@@ -129,7 +129,7 @@ fn next_line(lines: &Lines) -> api::ServerLine {
         .recv_timeout(WAIT)
         .expect("a line for the phone")
     {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         Outgoing::Exit => panic!("the bridge exited"),
         Outgoing::TerminalScreen(_) => panic!("unexpected terminal screen"),
     }
@@ -232,6 +232,7 @@ fn finish_watch(removed: bool) {
     assert!(watch.send(Command::Chat {
         id: 7,
         command: chat::Command::Interrupt,
+        key: None,
     }));
     let interrupt = daemon.receive();
     assert!(matches!(
@@ -261,7 +262,7 @@ fn finish_watch(removed: bool) {
                 retryable: false,
             }),
         );
-        "The conversation was closed."
+        "The chat was closed."
     } else {
         daemon.respond(
             &final_read,
@@ -278,7 +279,7 @@ fn finish_watch(removed: bool) {
             next_line(&lines),
             api::ServerLine::Event(api::Event::Conversation(update)) if update.state.exited
         ));
-        "The conversation ended."
+        "The chat ended."
     };
     assert_eq!(
         ending.recv_timeout(WAIT).unwrap(),
@@ -288,7 +289,7 @@ fn finish_watch(removed: bool) {
     let api::ServerLine::Error { id: Some(7), error } = next_line(&lines) else {
         panic!("the interrupt is answered");
     };
-    assert_eq!(error.code, api::ErrorCode::Unavailable);
+    assert_eq!(error.code, api::ErrorCode::OutcomeUnknown);
 }
 
 #[test]
@@ -343,6 +344,7 @@ fn refresh_read_checkpoint(transient_read: bool) {
     assert!(watch.send(Command::Chat {
         id: 2,
         command: chat::Command::Interrupt,
+        key: None,
     }));
     let interrupt = daemon.receive();
     assert!(matches!(
@@ -414,14 +416,16 @@ fn refresh_read_checkpoint(transient_read: bool) {
 
         // Commands can still use the watch while the actor waits to publish
         // its scheduled reread, and no extra presentation request races them.
+        let key = uuid::Uuid::new_v4();
         assert!(watch.send(Command::Chat {
             id: 6,
             command: chat::Command::Interrupt,
+            key: Some(key),
         }));
         let pending_command = daemon.receive();
         assert!(matches!(
             pending_command.request,
-            ClientRequest::ChatCommand { .. }
+            ClientRequest::ChatDeliver { delivery, .. } if delivery == key
         ));
         daemon.notify(ServerMessage::ChatChanged { chat_id });
         let presentation = daemon.receive();
@@ -499,6 +503,37 @@ fn refresh_read_checkpoint(transient_read: bool) {
     );
 }
 
+/// Taken for refusals, these would have the person ask for them twice.
+#[test]
+fn a_change_the_provider_never_confirmed_may_have_been_made() {
+    use chat::failure::{
+        COMMAND_UNACKNOWLEDGED, PARKED_BEFORE_INPUT,
+        delivery::{DELIVERY_NOT_SENT, LOST_DELIVERY_OUTCOME},
+    };
+    let read = |code, message: &str| {
+        not_done(&ProtocolError {
+            code,
+            message: message.into(),
+            retryable: false,
+        })
+        .code
+    };
+    for unknown in [COMMAND_UNACKNOWLEDGED, LOST_DELIVERY_OUTCOME] {
+        assert_eq!(
+            read(ProtocolErrorCode::TerminalUnavailable, unknown),
+            api::ErrorCode::OutcomeUnknown
+        );
+    }
+    assert_eq!(
+        read(ProtocolErrorCode::TerminalUnavailable, DELIVERY_NOT_SENT),
+        api::ErrorCode::Unavailable
+    );
+    assert_eq!(
+        read(ProtocolErrorCode::NotAdmitted, PARKED_BEFORE_INPUT),
+        api::ErrorCode::NotAllowed
+    );
+}
+
 #[test]
 fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands() {
     let root = tempfile::tempdir().unwrap();
@@ -535,7 +570,8 @@ fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands(
 
     assert!(watch.send(Command::Chat {
         id: 2,
-        command: chat::Command::Interrupt
+        command: chat::Command::Interrupt,
+        key: None,
     }));
     assert!(watch.send(Command::Detail {
         id: 3,
@@ -556,6 +592,7 @@ fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands(
         }],
         files: files::Taken::default(),
         mode: api::SendMode::Send,
+        key: None,
         slot: upload_slot.clone(),
     }));
     drop(watch);

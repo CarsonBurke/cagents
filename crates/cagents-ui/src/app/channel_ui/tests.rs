@@ -909,7 +909,7 @@ fn a_channel_row_holds_panes_while_any_card_in_it_is_open() {
 
     app.refresh_sidebar_channels();
     let row = &app.sidebar_model.projects[0].channels[0];
-    assert_eq!(row.chats, 0, "a shell is not a conversation");
+    assert_eq!(row.chats, 0, "a shell is not a chat");
     assert!(row.has_panes, "but it is an open pane");
 
     Arc::make_mut(&mut app.durable).cards[0].existence =
@@ -1957,7 +1957,7 @@ fn a_closing_projects_refused_channel_stays_retryable_alone() {
     drop(app.handle_channel_ui(Action::SessionsClosed(
         doomed,
         app.channel_ui.close_operation(doomed),
-        Err("the daemon refused".into()),
+        Err("the background service refused".into()),
     )));
     assert!(channel_exists(&app, doomed));
     assert!(app.channel_ui.failed.contains_key(&doomed));
@@ -2143,10 +2143,10 @@ fn already_gone_close_errors_are_distinguished_from_real_daemon_refusals() {
         );
     }
     for real in [
-        "the daemon refused",
+        "the background service refused",
         "The native actor still owns work; use its existing close path",
         "fixture retirement unavailable",
-        "Cannot reach the daemon to close sessions",
+        "Cannot reach the background service to close its chats and terminals",
     ] {
         assert!(
             !is_already_gone_close_error(real),
@@ -2435,12 +2435,12 @@ fn a_channel_retired_while_its_sessions_close_is_not_refused_as_changed() {
     drop(app.handle_channel_ui(Action::SessionsClosed(
         doomed,
         operation,
-        Err("the daemon refused".into()),
+        Err("the background service refused".into()),
     )));
     let notice = app.status.as_ref().expect("the failed close is reported");
     assert_eq!(
         notice.details.as_deref(),
-        Some("the daemon refused"),
+        Some("the background service refused"),
         "{notice:?}"
     );
 }
@@ -2597,7 +2597,7 @@ fn deleting_the_active_channel_retires_its_chats_and_lands_on_a_survivor() {
         .expect("the card is tombstoned rather than forgotten");
     assert!(
         !chat.existence.is_open(),
-        "a conversation that lived only in the channel goes with it"
+        "a chat that lived only in the channel goes with it"
     );
     assert_eq!(
         app.persistent_workspace().kept_chat_drafts[&conversation].text,
@@ -2678,7 +2678,7 @@ fn a_deletion_says_what_closes_and_what_can_be_opened_again() {
     assert_eq!(note(0, 0), "No chats or terminals are open in it.");
     assert_eq!(
         note(1, 0),
-        "This stops and closes a chat. You can open the chat again from Resume conversation in the new tab (+) menu. \
+        "This stops and closes a chat. You can open the chat again from Resume chat in the new tab (+) menu. \
          The channel can't be brought back."
     );
     assert_eq!(
@@ -2687,7 +2687,7 @@ fn a_deletion_says_what_closes_and_what_can_be_opened_again() {
     );
     assert_eq!(
         note(3, 1),
-        "This stops and closes 3 chats and a terminal. You can open the chats again from Resume conversation in the new tab (+) menu. \
+        "This stops and closes 3 chats and a terminal. You can open the chats again from Resume chat in the new tab (+) menu. \
          The channel and its terminal can't be brought back."
     );
     assert_eq!(
@@ -2738,6 +2738,7 @@ fn a_channel_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() 
         Some(RowDeletion::Failed {
             reason: "the daemon is unreachable".into(),
             can_keep: true,
+            review: false,
         })
     );
     assert_eq!(
@@ -2804,7 +2805,7 @@ fn channel_close_transport_failure_keeps_the_local_request_visible() {
         )));
         let notice = app.status.take().unwrap();
         let heading = if already_removed {
-            "The channel was removed, but closing its sessions failed"
+            "The channel was removed, but closing its chats and terminals failed"
         } else {
             "Could not delete Investigation"
         };
