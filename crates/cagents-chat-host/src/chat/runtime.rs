@@ -601,6 +601,8 @@ impl ConversationNaming {
             .or_else(|| {
                 self.opening
                     .as_ref()
+                    // Nothing it opened with says what it is about.
+                    .filter(|title| !matches!(title, super::OpeningTitle::Conversation))
                     .map(|title| (title.text().to_owned(), Prompt))
             })
     }

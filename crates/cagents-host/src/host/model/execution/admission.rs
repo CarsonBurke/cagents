@@ -902,7 +902,7 @@ fn prompt_channel(
         params![
             channel.to_string(),
             repository_key(repository)?,
-            crate::workspace_model::channel_title_from_prompt(prompt)
+            crate::workspace_model::request_title(prompt)
                 .unwrap_or_else(|| format!("{} agent", spec.provider.label())),
             ordinal,
             creator.map(|lineage| lineage.to_string()),

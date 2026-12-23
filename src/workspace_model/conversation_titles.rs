@@ -1,6 +1,28 @@
-//! Cheap fallback naming, shared by live conversations and resume discovery.
-//! Provider names remain preferable. This only examines a bounded prompt when
-//! conversation content changes; it does not run inference or read history.
+//! What a chat is called, and the short form of a request that names one
+//! nothing else does.
+//!
+//! A chat has one title, which [`ChatNames`] picks for every place that shows
+//! it: its tab, the sidebar, Resume, notifications, the Agents page, the
+//! `cagents` listings and the phone. The first of these it has:
+//!
+//! 1. the name the person gave its pane, else the name an agent gave it;
+//! 2. the name the person gave the channel, for the channel's first chat;
+//! 3. the name and task it was started with, for an agent's chat;
+//! 4. the title its provider wrote about the conversation. What a provider
+//!    calls every new conversation, or picks at random, is not one: see
+//!    [`crate::agent::muse::Opening`] and the ACP adapter's placeholders;
+//! 5. a short form of the first thing asked in it ([`request_title`]);
+//! 6. [`NEW_CHAT`].
+//!
+//! A given name stays until whoever gave it changes or clears it. The
+//! automatic title below it changes only when
+//!
+//! - the provider first writes a title, or changes or withdraws its own; or
+//! - the conversation opened with something that names no task, such as a
+//!   greeting or a picture, and a later message is the first that does.
+//!
+//! A short form only examines a bounded prompt when conversation content
+//! changes; it does not run inference or read history.
 
 use crate::github_identity::PullRequestKey;
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -8,6 +30,59 @@ use std::{borrow::Cow, ops::Range};
 
 const INPUT_BYTES: usize = 32 * 1024;
 const INPUT_LINES: usize = 128;
+
+/// What a chat is called until it has a title.
+pub const NEW_CHAT: &str = "New chat";
+
+/// Everything that names a chat. See the module's documentation for the
+/// order and what each is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChatNames<'a> {
+    /// The name the person gave the pane.
+    pub person: Option<&'a str>,
+    /// The name an agent gave the pane.
+    pub agent: Option<&'a str>,
+    /// The person's name for the channel whose first chat this is.
+    pub channel: Option<&'a str>,
+    /// The name and task of an agent's chat, as [`agent_label`] says them.
+    ///
+    /// [`agent_label`]: crate::agent_execution::agent_label
+    pub started_as: Option<&'a str>,
+    /// Its conversation's own title: the provider's, or its first request's.
+    pub conversation: Option<&'a str>,
+}
+
+impl<'a> ChatNames<'a> {
+    /// The chat's title, or `None` for one nothing names yet, which a reader
+    /// is shown as [`NEW_CHAT`].
+    pub fn title(self) -> Option<&'a str> {
+        [
+            self.person,
+            self.agent,
+            self.channel,
+            self.started_as,
+            self.conversation,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|name| !name.trim().is_empty())
+    }
+}
+
+/// Whether `title`, saved as a chat's own, says only that it had none when it
+/// was saved: the name a build from before [`NEW_CHAT`] saved for a new chat
+/// or one it could not name.
+pub fn is_unnamed_chat(title: &str, provider: crate::agent::Provider) -> bool {
+    let title = title.trim();
+    title.is_empty()
+        || title == NEW_CHAT
+        || title == provider.chat_title()
+        || title == UNNAMED_CONVERSATION
+}
+
+/// What a conversation that opened with nothing that could name it was
+/// called.
+pub(crate) const UNNAMED_CONVERSATION: &str = "Conversation";
 
 pub fn channel_title(text: &str) -> Option<String> {
     let title = crate::names::normalize_card_name(text)?;
@@ -27,6 +102,20 @@ pub fn channel_title(text: &str) -> Option<String> {
     ))
 }
 
+/// The short form of a request that names the conversation it opens: the line
+/// [`channel_title_from_prompt`] picks, else, for a request too short to read
+/// as a task, such as "Refactor", its first line with words.
+pub fn request_title(prompt: &str) -> Option<String> {
+    request_title_with_images(prompt, false)
+}
+
+/// [`request_title`] for a prompt with independently known image attachments.
+pub fn request_title_with_images(prompt: &str, has_image: bool) -> Option<String> {
+    let mut lines = candidates(prompt, has_image).peekable();
+    let first = lines.peek().map(|(_, title)| title.clone());
+    best_task(lines).or(first)
+}
+
 /// Prefer a task-bearing instruction to greetings, quoted context, commands
 /// and pasted scaffolding. Equal candidates retain their original order.
 pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
@@ -35,29 +124,35 @@ pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
 
 /// Name a submitted or saved prompt with independently known image attachments.
 pub fn channel_title_from_prompt_with_images(prompt: &str, has_image: bool) -> Option<String> {
+    best_task(candidates(prompt, has_image))
+}
+
+/// What a task the person wrote themselves scores: no later line beats it.
+const BEST_SCORE: usize = 3;
+
+fn best_task(lines: impl Iterator<Item = (Option<usize>, String)>) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
-    for (score, title) in candidates(prompt, has_image) {
-        if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
+    for (score, title) in lines {
+        if let Some(score) = score
+            && best.as_ref().is_none_or(|(previous, _)| score > *previous)
+        {
             best = Some((score, title));
+            if score == BEST_SCORE {
+                break;
+            }
         }
     }
     best.map(|(_, title)| title)
 }
 
-/// The first line of a prompt that could title it, passing over what
-/// [`channel_title_from_prompt`] passes over, such as headings of one word,
-/// greetings, commands and fenced or attached context.
-pub fn first_title_line(prompt: &str) -> Option<String> {
-    candidates(prompt, false).next().map(|(_, title)| title)
-}
-
-/// Each line that could title the prompt, scored, in order.
-fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize, String)> + '_ {
+/// Each line that could title the prompt, in order, with its score as a task,
+/// or `None` for one whose words name none.
+fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (Option<usize>, String)> + '_ {
     let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
     let prompt = &prompt[..limit];
     let command = crate::chat::claude_command_parts(prompt);
     let command_title = command.and_then(|(name, arguments, _)| {
-        candidate(&format!("{name} {arguments}"), false, has_image, None)
+        titled(&format!("{name} {arguments}"), false, has_image, None)
     });
     let markup = if command.is_none() && prompt.contains("]:") {
         parse_link_markup(prompt)
@@ -149,7 +244,7 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
             if !quoted && with_image {
                 has_image = true;
             }
-            candidate(
+            titled(
                 text.display.trim().trim_start_matches(['>', ' ']),
                 quoted,
                 has_image || with_image,
@@ -159,12 +254,75 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
     command_title.into_iter().chain(lines)
 }
 
-fn strip_task_preamble(line: &str) -> &str {
+/// `line` as a title: as a task, with its score, else as its words.
+fn titled(
+    line: &str,
+    quoted: bool,
+    with_image: bool,
+    unlinked: Option<&str>,
+) -> Option<(Option<usize>, String)> {
+    candidate(line, quoted, with_image, unlinked)
+        .map(|(score, title)| (Some(score), title))
+        .or_else(|| words(line).map(|title| (None, title)))
+}
+
+/// The words of a line that names no task, less its Markdown marks. A caption
+/// for something attached is not the person's.
+fn words(line: &str) -> Option<String> {
+    let line = line.trim();
+    let unmarked = line.trim_start_matches('#');
+    let line = if line.len() - unmarked.len() <= 6
+        && (unmarked.is_empty() || unmarked.starts_with(char::is_whitespace))
+    {
+        unmarked.trim()
+    } else {
+        line
+    };
+    let line = ["**", "__"]
+        .iter()
+        .find_map(|marker| line.strip_prefix(marker)?.strip_suffix(marker))
+        .unwrap_or(line);
+    let line = without_courtesy(line);
+    let line = line.trim_end_matches([':', '.', '!']).trim();
+    let lower = line.to_ascii_lowercase();
+    if !line.chars().any(char::is_alphanumeric)
+        || ATTACHMENT_CAPTIONS
+            .iter()
+            .any(|caption| lower.starts_with(caption))
+    {
+        return None;
+    }
+    channel_title(line)
+}
+
+/// How cagents introduces what it attaches to a prompt.
+const ATTACHMENT_CAPTIONS: &[&str] = &["image inputs (in order)", "unlabeled image", "attached file"];
+
+/// `line` less a courtesy such as "please", whose next word then opens it.
+/// A word that isn't plain, such as a file's name, keeps its spelling.
+fn without_courtesy(line: &str) -> Cow<'_, str> {
+    let rest = strip_courtesy(line);
+    let word = rest.split_whitespace().next().unwrap_or_default();
+    if rest.len() == line.len()
+        || word.is_empty()
+        || !word.bytes().all(|byte| byte.is_ascii_lowercase())
+    {
+        return Cow::Borrowed(rest);
+    }
+    let mut raised = rest.to_owned();
+    raised[..1].make_ascii_uppercase();
+    Cow::Owned(raised)
+}
+
+/// `line` less its list, heading or quotation marks.
+fn strip_marks(line: &str) -> &str {
     let line = line.trim_start_matches(['#', '*', '-', ' ', '"', '“', '”']);
-    let line = line
-        .split_once(". ")
+    line.split_once(". ")
         .filter(|(prefix, _)| !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()))
-        .map_or(line, |(_, rest)| rest.trim_start_matches(['*', ' ']));
+        .map_or(line, |(_, rest)| rest.trim_start_matches(['*', ' ']))
+}
+
+fn strip_courtesy(line: &str) -> &str {
     strip_prefix(
         line,
         &[
@@ -186,7 +344,8 @@ fn candidate(
     with_image: bool,
     unlinked: Option<&str>,
 ) -> Option<(usize, String)> {
-    let line = strip_task_preamble(line);
+    let line = without_courtesy(strip_marks(line));
+    let line = line.as_ref();
     if line.is_empty() || line.starts_with(['$', '@']) {
         return None;
     }
@@ -216,7 +375,8 @@ fn candidate(
     }
     // A skill's prose arguments can title the work. When its argument is
     // a pull request, the command and PR together say what was requested.
-    let unlinked = unlinked.map(|text| strip_task_preamble(text.trim_start_matches(['>', ' '])));
+    let unlinked =
+        unlinked.map(|text| strip_courtesy(strip_marks(text.trim_start_matches(['>', ' ']))));
     let mut command = None;
     let line = if let Some(invocation) = line.strip_prefix('/') {
         let (name, arguments) = invocation.split_once(char::is_whitespace)?;
@@ -334,7 +494,7 @@ fn candidate(
     }
     let text = line.replace('`', "");
     let title = channel_title(&text)?;
-    let score = meaningful.min(12) + usize::from(task) * 64 + usize::from(!quoted) * 16;
+    let score = usize::from(task) * 2 + usize::from(!quoted);
     Some((score, title))
 }
 

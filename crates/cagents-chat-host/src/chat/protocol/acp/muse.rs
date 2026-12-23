@@ -39,6 +39,8 @@ pub static PROFILE: Profile = Profile {
     cancel_stops_background: false,
     backgrounds_commands: false,
     subagents: false,
+    // "cedar-cluster", for one; see `agent::muse::Opening`.
+    picks_names: true,
     // Muse's models offer reasoning effort, and what its thoughts carry has
     // not been recorded, so they stay reasoning.
     thoughts_narrate: false,
@@ -56,6 +58,7 @@ pub(crate) fn create(
 ) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
     let (spec, mut adapter) = super::prepare(&PROFILE, launch)?;
     adapter.prefer_loaded_model = prefer_loaded_model;
+    adapter.logs = crate::agent::muse::data_root(&launch.recipe);
     Ok((spec, Box::new(adapter)))
 }
 

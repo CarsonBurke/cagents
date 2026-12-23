@@ -6,10 +6,8 @@
 //! is added to the conversations it lists. Antigravity 1.5.13 answers
 //! `{"sessions": [{"sessionId", "cwd", "title", "updatedAt"}]}` in one page,
 //! unordered; the protocol allows more pages through `nextCursor`.
-#[cfg(any(target_os = "linux", test))]
-use std::collections::HashMap;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     time::Duration,
@@ -42,6 +40,8 @@ pub struct Listed {
     pub id: String,
     /// The directory the conversation works in.
     pub directory: PathBuf,
+    /// What the agent or the person called it, or a short form of its first
+    /// request where the agent keeps no title of its own.
     pub title: Option<String>,
     pub updated_at_unix_ms: Option<i64>,
 }
@@ -83,6 +83,7 @@ pub async fn list(
         )),
         None => program,
     };
+    let mut data = None;
     let listed = tokio::time::timeout(TIMEOUT, async {
         let mut command = if provider == Provider::Antigravity {
             if !account.is_system() {
@@ -94,6 +95,9 @@ pub async fn list(
         } else {
             command_with_path(account, &program, search_path)
         };
+        if provider == Provider::Muse {
+            data = muse_data(&command);
+        }
         command.args(arguments);
         let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
         let listed = ask(&mut session).await;
@@ -103,6 +107,16 @@ pub async fn list(
     })
     .await
     .unwrap_or_else(|_| Err(Asked::Failed("it did not answer in time".into())));
+    let listed = match listed {
+        Ok(Some(mut listed)) if provider == Provider::Muse => {
+            let read = tokio::task::spawn_blocking(move || {
+                title_muse(data.as_deref(), &mut listed);
+                listed
+            });
+            Ok(Some(read.await.unwrap_or_default()))
+        }
+        listed => listed,
+    };
     listed.map_err(|asked| match asked {
         Asked::SignedOut => Unlisted::SignedOut,
         Asked::Failed(error) => {
@@ -110,6 +124,41 @@ pub async fn list(
             Unlisted::Failed
         }
     })
+}
+
+/// Muse's data folder, as `command` will find it.
+fn muse_data(command: &tokio::process::Command) -> Option<PathBuf> {
+    let command = command.as_std();
+    let set = |name: &str| {
+        match command.get_envs().find(|(key, _)| *key == name) {
+            Some((_, value)) => value.map(OsStr::to_owned),
+            None => std::env::var_os(name),
+        }
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    };
+    set("XDG_DATA_HOME")
+        .or_else(|| Some(set("HOME")?.join(".local/share")))
+        .map(|data| data.join("muse"))
+}
+
+/// Replaces the random names Muse lists its conversations by with what each
+/// was first asked, keeping the names the person chose.
+fn title_muse(data: Option<&Path>, listed: &mut [Listed]) {
+    let mut openings = data.map_or_else(HashMap::new, |data| {
+        let ids = listed.iter().map(|entry| entry.id.as_str()).collect();
+        crate::agent::muse::Opening::read_all(data, &ids)
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    });
+    for entry in listed {
+        let opening = openings.remove(&entry.id).unwrap_or_default();
+        entry.title = entry
+            .title
+            .take()
+            .filter(|title| opening.is_chosen(title))
+            .or_else(|| crate::workspace_model::request_title(opening.request.as_deref()?));
+    }
 }
 
 /// How asking went wrong.
