@@ -66,6 +66,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -514,7 +515,14 @@ private fun AttentionCard(
                 (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail)?.let {
                     // Answered from here, all of what is asked shows.
                     val lines = if (entry.answers.isEmpty()) 4 else Int.MAX_VALUE
-                    Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        // What an approval would do is literal: a command, a path.
+                        fontFamily = FontFamily.Monospace.takeIf { limited == null && entry.ask == Ask.Approval && entry.request != null },
+                        maxLines = lines,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 // Beneath the request, what else came while it waited.
                 entry.asides.forEach { aside ->
