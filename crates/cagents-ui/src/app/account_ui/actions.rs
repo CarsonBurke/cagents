@@ -1478,24 +1478,25 @@ impl Cagents {
                 // Refused before the home was made, so pressing Add again
                 // tries the same thing afresh.
                 Err(RequestError::Refused(refusal)) => {
-                    self.status = Some(TransientNotice::warning(format!(
-                        "{}, so no {} account was added. Try again in a moment.",
-                        refusal.cause(),
-                        provider.label()
-                    )));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{}, so no {} account was added. Try again in a moment.",
+                            refusal.cause(),
+                            provider.label()
+                        ),
+                    ));
                     Task::none()
                 }
                 Err(RequestError::Failed(error)) => {
-                    self.status = Some(
-                        TransientNotice::failure(
-                            format!(
-                                "Couldn't add the {} account on the device. Try again.",
-                                provider.label()
-                            ),
-                            error,
-                        )
-                        .answering_request(),
-                    );
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        format!(
+                            "Couldn't add the {} account on the device. Try again.",
+                            provider.label()
+                        ),
+                        error,
+                    ));
                     Task::none()
                 }
             },
@@ -1509,13 +1510,11 @@ impl Cagents {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
-                        self.status = Some(
-                            TransientNotice::failure(
-                                "Couldn't read the device's accounts. Try again.",
-                                error,
-                            )
-                            .answering_request_if(requested),
-                        );
+                        self.status = Some(TransientNotice::failure(
+                            Raised::asked_if(requested),
+                            "Couldn't read the device's accounts. Try again.",
+                            error,
+                        ));
                         return Task::none();
                     }
                 };
@@ -1571,13 +1570,11 @@ impl Cagents {
                 let recipe = match result {
                     Ok(recipe) => recipe,
                     Err(error) => {
-                        self.status = Some(
-                            TransientNotice::failure(
-                                "Couldn't prepare the sign-in on the device. Try again.",
-                                error,
-                            )
-                            .answering_request(),
-                        );
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't prepare the sign-in on the device. Try again.",
+                            error,
+                        ));
                         return Task::none();
                     }
                 };
@@ -1587,6 +1584,7 @@ impl Cagents {
                     .is_some_and(|state| self.account_sign_in_running(&state.account))
                 {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This account is already signing in. Finish or close its sign-in terminal first.",
                     ));
                     return Task::none();
@@ -1646,7 +1644,8 @@ impl Cagents {
                         } else {
                             "Couldn't read your added accounts, so they aren't listed yet."
                         };
-                        self.status = Some(TransientNotice::failure(message, error));
+                        self.status =
+                            Some(TransientNotice::failure(Raised::Background, message, error));
                     }
                     Err(_) => {}
                 }
@@ -1978,26 +1977,27 @@ impl Cagents {
                 Task::none()
             }
             Action::Saved { origin, result } => {
+                let raised = Raised::asked_if(matches!(origin, RegistrySaveOrigin::Requested));
                 match result {
                     Ok(registry) => self.account_ui.set_registry(*registry),
                     // Refused before anything was saved: the accounts still
                     // show what the device has, and the same change can be
                     // made again.
                     Err(RequestError::Refused(refusal)) => {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "{}, so the change to your accounts was not saved. Try again in a moment.",
-                            refusal.cause()
-                        )));
+                        self.status = Some(TransientNotice::warning(
+                            raised,
+                            format!(
+                                "{}, so the change to your accounts was not saved. Try again in a moment.",
+                                refusal.cause()
+                            ),
+                        ));
                     }
                     Err(RequestError::Failed(error)) => {
-                        let notice = TransientNotice::failure(
+                        self.status = Some(TransientNotice::failure(
+                            raised,
                             "Couldn't save the change to your accounts. Try again.",
                             error,
-                        );
-                        self.status = Some(match origin {
-                            RegistrySaveOrigin::Requested => notice.answering_request(),
-                            RegistrySaveOrigin::Background => notice,
-                        });
+                        ));
                     }
                 }
                 Task::none()
@@ -2056,11 +2056,14 @@ impl Cagents {
                         self.account_ui.set_registry(registry);
                         self.account_ui.table.link = None;
                         self.status = Some(
-                            TransientNotice::success(if recovered {
-                                "That account home is already listed."
-                            } else {
-                                "Existing account home added."
-                            })
+                            TransientNotice::success(
+                                Raised::Asked,
+                                if recovered {
+                                    "That account home is already listed."
+                                } else {
+                                    "Existing account home added."
+                                },
+                            )
                             .with_key(NoticeKey::AccountLink),
                         );
                         let id = self
@@ -2076,20 +2079,25 @@ impl Cagents {
                     // stays open to add it again.
                     Err(RequestError::Refused(refusal)) => {
                         self.status = Some(
-                            TransientNotice::warning(format!(
-                                "{}, so the account home was not added. Try again in a moment.",
-                                refusal.cause()
-                            ))
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                format!(
+                                    "{}, so the account home was not added. Try again in a moment.",
+                                    refusal.cause()
+                                ),
+                            )
                             .with_key(NoticeKey::AccountLink),
                         );
                         Task::none()
                     }
                     Err(RequestError::Failed(error)) => {
                         self.status = Some(
-                            TransientNotice::error("Could not use that account home.")
-                                .with_details(self.account_ui.address_display.text(&error))
-                                .with_key(NoticeKey::AccountLink)
-                                .answering_request(),
+                            TransientNotice::error(
+                                Raised::Asked,
+                                "Could not use that account home.",
+                            )
+                            .with_details(self.account_ui.address_display.text(&error))
+                            .with_key(NoticeKey::AccountLink),
                         );
                         Task::none()
                     }
@@ -2192,13 +2200,11 @@ impl Cagents {
                     // With its original card gone, the sign-in counts as ended.
                     Ok(()) => Task::batch([self.retire_offstrip_card(card), self.check_logins()]),
                     Err(error) => {
-                        self.status = Some(
-                            TransientNotice::failure(
-                                "Couldn't stop the sign-in. Try again.",
-                                error,
-                            )
-                            .answering_request_if(requested),
-                        );
+                        self.status = Some(TransientNotice::failure(
+                            Raised::asked_if(requested),
+                            "Couldn't stop the sign-in. Try again.",
+                            error,
+                        ));
                         Task::none()
                     }
                 }
@@ -2423,6 +2429,7 @@ impl Cagents {
                         // attempt said.
                         left_behind.map(|error| {
                             TransientNotice::failure(
+                                Raised::Asked,
                                 "The account was removed, but some of its files were left behind.",
                                 error,
                             )
@@ -2430,14 +2437,18 @@ impl Cagents {
                     }
                     // Refused before anything was admitted, so the account
                     // is still listed and still works.
-                    Err(RequestError::Refused(refusal)) => Some(TransientNotice::warning(format!(
-                        "{}, so {} was not removed. Try again in a moment.",
-                        refusal.cause(),
-                        name.as_deref().unwrap_or("the account")
-                    ))),
+                    Err(RequestError::Refused(refusal)) => Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{}, so {} was not removed. Try again in a moment.",
+                            refusal.cause(),
+                            name.as_deref().unwrap_or("the account")
+                        ),
+                    )),
                     // Nothing came back to say what changed, so the account
                     // stays as last listed.
                     Err(RequestError::Failed(error)) => Some(TransientNotice::failure(
+                        Raised::Asked,
                         format!(
                             "Couldn't remove {}. Try again.",
                             name.as_deref().unwrap_or("the account")
@@ -2446,7 +2457,7 @@ impl Cagents {
                     )),
                 };
                 match notice {
-                    Some(notice) => self.status = Some(notice.with_key(key).answering_request()),
+                    Some(notice) => self.status = Some(notice.with_key(key)),
                     None => self.resolve_notice(key),
                 }
                 // A reply kept by the forgotten row can no longer release
@@ -2668,9 +2679,12 @@ impl Cagents {
             account = %id,
             "account home reports a different login than it was added with"
         );
-        self.status = Some(TransientNotice::error(format!(
-            "{name} is now signed in to a different login ({now}) than it was added with. Sign it in again, or remove it."
-        )));
+        self.status = Some(TransientNotice::error(
+            Raised::Background,
+            format!(
+                "{name} is now signed in to a different login ({now}) than it was added with. Sign it in again, or remove it."
+            ),
+        ));
     }
 
     /// A synchronous fence covering discovery and terminals awaiting spawn.
@@ -2695,6 +2709,7 @@ impl Cagents {
         };
         if self.account_sign_in_running(&account) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This account is already signing in. Finish or close its sign-in terminal first.",
             ));
             return Task::none();
@@ -2705,7 +2720,10 @@ impl Cagents {
             .expect("account checked above")
             .owner;
         if account.provider == Provider::Codex && !device && self.codex_browser_busy() {
-            self.status = Some(TransientNotice::warning(account::login::BUSY));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                account::login::BUSY,
+            ));
             return Task::none();
         }
         self.account_ui.preparing_logins.insert(owner);
@@ -2721,7 +2739,7 @@ impl Cagents {
                         crate::device_service::Operation::AccountLogin { account },
                     )? {
                         crate::device_service::Reply::Login(recipe) => Ok(recipe),
-                        _ => Err("The device did not prepare its provider login".into()),
+                        _ => Err("The device didn't start the sign-in.".into()),
                     }
                 })
                 .await
@@ -2784,7 +2802,11 @@ impl Cagents {
         let program = match program {
             Ok(program) => Some(program),
             Err(error) => {
-                self.status = Some(TransientNotice::warning(error));
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't start the sign-in.",
+                    error,
+                ));
                 return Task::none();
             }
         };
@@ -2795,6 +2817,7 @@ impl Cagents {
         // home's login before this one found the CLI.
         if self.account_sign_in_running(&state.account) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This account is already signing in. Finish or close its sign-in terminal first.",
             ));
             return Task::none();
@@ -2812,10 +2835,10 @@ impl Cagents {
                     )
                 });
         let Some(launch) = launch else {
-            self.status = Some(TransientNotice::error(format!(
-                "{} could not be started to sign in.",
-                state.name()
-            )));
+            self.status = Some(TransientNotice::error(
+                Raised::Asked,
+                format!("{} could not be started to sign in.", state.name()),
+            ));
             return Task::none();
         };
         self.open_account_sign_in(id, launch)
@@ -3213,13 +3236,17 @@ impl Cagents {
         }
         let Some(homes) = self.account_ui.homes.clone() else {
             self.status = Some(TransientNotice::error(
-                "Accounts cannot be added: this system offers no data directory.",
+                Raised::Asked,
+                "Can't add accounts: Cagents found no folder on this computer to keep them in.",
             ));
             return Task::none();
         };
         if provider == Provider::Codex && !device {
             if self.codex_browser_busy() {
-                self.status = Some(TransientNotice::warning(account::login::BUSY));
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    account::login::BUSY,
+                ));
                 return Task::none();
             }
             self.account_ui.browser_preparing = true;
@@ -3241,10 +3268,10 @@ impl Cagents {
         let Some(homes) = self.account_ui.homes.clone() else {
             self.status = Some(
                 TransientNotice::error(
-                    "Accounts cannot be added: this system offers no data directory.",
+                    Raised::Asked,
+                    "Can't add accounts: Cagents found no folder on this computer to keep them in.",
                 )
-                .with_key(NoticeKey::SignIn(key))
-                .answering_request(),
+                .with_key(NoticeKey::SignIn(key)),
             );
             return Task::none();
         };
@@ -3354,14 +3381,14 @@ impl Cagents {
             Ok(ready) => ready,
             Err(error) => {
                 let notice = TransientNotice::failure(
+                    Raised::Asked,
                     format!(
                         "Couldn't add {} {} account. Try again.",
                         article(provider, false),
                         provider.label()
                     ),
                     error,
-                )
-                .answering_request();
+                );
                 self.account_home_failed(source, notice);
                 return Task::none();
             }
@@ -3379,10 +3406,13 @@ impl Cagents {
         let Some(launch) = launch else {
             self.account_home_failed(
                 source,
-                TransientNotice::error(format!(
-                    "{} could not be started to sign in.",
-                    probe::cli_name(provider)
-                )),
+                TransientNotice::error(
+                    Raised::Asked,
+                    format!(
+                        "{} could not be started to sign in.",
+                        probe::cli_name(provider)
+                    ),
+                ),
             );
             if source.is_some() {
                 return self.discard_cancelled_code_home(key, home);
@@ -3714,7 +3744,7 @@ impl Cagents {
                                 .map_err(|error| RequestError::Failed(error.to_string()))
                         }
                         _ => Err(RequestError::Failed(
-                            "The device did not verify its provider login".into(),
+                            "The device didn't confirm the sign-in.".into(),
                         )),
                     }
                 })
@@ -3748,7 +3778,7 @@ impl Cagents {
                 // The CLI can retain an identity after its credentials have
                 // expired. Keep the configured home pending and retry rather
                 // than register it or mistake this for a cancelled sign-in.
-                Outcome::Failed("The provider needs this account to sign in again".into())
+                Outcome::Failed("This account's sign-in expired. Sign in again.".into())
             }
             outcome => outcome,
         };
@@ -3782,7 +3812,7 @@ impl Cagents {
                 // would still claim cagents is trying, so it gives way to this.
                 if !login.recovered || self.notice_stands(NoticeKey::SignIn(key)) {
                     self.status = Some(
-                        TransientNotice::warning(format!(
+                        TransientNotice::warning(Raised::asked_if(!login.recovered), format!(
                             "{} could not say which account signed in. cagents will check again the next time it starts.",
                             probe::cli_name(login.provider)
                         ))
@@ -3893,7 +3923,9 @@ impl Cagents {
                 refusal.cause()
             )
         };
-        self.status = Some(TransientNotice::warning(notice).with_key(NoticeKey::SignIn(key)));
+        self.status = Some(
+            TransientNotice::warning(Raised::Background, notice).with_key(NoticeKey::SignIn(key)),
+        );
     }
 
     pub(super) fn login_settled(
@@ -3936,7 +3968,7 @@ impl Cagents {
                     login.next_check =
                         now_ms() + LOGIN_RETRY * Millis::from(login.discard_failures);
                     self.status = Some(
-                        TransientNotice::warning(format!(
+                        TransientNotice::warning(Raised::Background, format!(
                             "The unfinished {provider} sign-in could not be discarded yet. cagents will try again."
                         ))
                         .with_details(error.to_string())
@@ -3947,7 +3979,7 @@ impl Cagents {
                 if login.discard_cancelled_code {
                     login.phase = LoginPhase::DiscardFailed;
                     self.status = Some(
-                        TransientNotice::error(format!(
+                        TransientNotice::error(Raised::asked_if(!login.recovered), format!(
                             "The unfinished {provider} sign-in could not be discarded. Retry from Accounts."
                         ))
                         .with_details(error.to_string())
@@ -3964,7 +3996,7 @@ impl Cagents {
                 // Each retry replaces the warning before it, and the save that
                 // lands replaces it with the outcome.
                 self.status = Some(
-                    TransientNotice::warning(format!(
+                    TransientNotice::warning(Raised::Background, format!(
                         "The new {provider} account could not be saved yet. cagents will try again."
                     ))
                     .with_details(error.to_string())
@@ -4004,8 +4036,10 @@ impl Cagents {
                     added.push(' ');
                     added.push_str(ANTIGRAVITY_TELEMETRY_NOTE);
                 }
-                self.status =
-                    Some(TransientNotice::success(added).with_key(NoticeKey::SignIn(key)));
+                self.status = Some(
+                    TransientNotice::success(Raised::asked_if(!login.recovered), added)
+                        .with_key(NoticeKey::SignIn(key)),
+                );
                 self.close_settled_sign_in(login.provider, &login.home)
             }
             Ok(Settled::Duplicate { existing, registry }) => {
@@ -4018,8 +4052,11 @@ impl Cagents {
                     .map(|state| self.account_ui.display_name(state))
                     .unwrap_or_else(|| "an account you already have".into());
                 self.status = Some(
-                    TransientNotice::warning(format!("That login is already added as {name}."))
-                        .with_key(NoticeKey::SignIn(key)),
+                    TransientNotice::warning(
+                        Raised::asked_if(!login.recovered),
+                        format!("That login is already added as {name}."),
+                    )
+                    .with_key(NoticeKey::SignIn(key)),
                 );
                 self.close_settled_sign_in(login.provider, &login.home)
             }
@@ -4042,7 +4079,7 @@ impl Cagents {
                     format!("The new {provider} account could not be saved.")
                 };
                 self.status = Some(
-                    TransientNotice::error(message)
+                    TransientNotice::error(Raised::asked_if(!login.recovered), message)
                         .with_details(error.to_string())
                         .with_key(NoticeKey::SignIn(key)),
                 );

@@ -185,7 +185,7 @@ impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{NoticeKey, TransientNotice, tests::context_inspector_test_app};
+    use crate::app::{NoticeKey, Raised, TransientNotice, tests::context_inspector_test_app};
     use crate::model::WorktreeId;
     use cosmic::Application;
     use cosmic::iced::advanced::widget::operation::{Scrollable, scrollable::AbsoluteOffset};
@@ -269,7 +269,8 @@ mod tests {
         let worktree = WorktreeId::new();
         app.report_notice(TransientNotice {
             merged_worktree_fingerprint: Some("merged-changes".into()),
-            ..TransientNotice::warning(TEXT).with_key(NoticeKey::MergedWorktree(worktree))
+            ..TransientNotice::warning(Raised::Background, TEXT)
+                .with_key(NoticeKey::MergedWorktree(worktree))
         });
         let notice = app.notices.recent().next().unwrap().id;
 
@@ -411,8 +412,11 @@ mod tests {
         assert!(app.notification_ui.acknowledged_for_test(daemon_id));
         app.report_notice(TransientNotice {
             merged_worktree_fingerprint: Some("other-changes".into()),
-            ..TransientNotice::warning("Unrelated changes from a merged worktree")
-                .with_key(NoticeKey::MergedWorktree(WorktreeId::new()))
+            ..TransientNotice::warning(
+                Raised::Background,
+                "Unrelated changes from a merged worktree",
+            )
+            .with_key(NoticeKey::MergedWorktree(WorktreeId::new()))
         });
         let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
         let _ = ui.update(
@@ -444,7 +448,7 @@ mod tests {
         let mut record = |text: &'static str| {
             app.report_notice(TransientNotice {
                 merged_worktree_fingerprint: Some(text.to_owned()),
-                ..TransientNotice::warning(text)
+                ..TransientNotice::warning(Raised::Background, text)
                     .with_key(NoticeKey::MergedWorktree(WorktreeId::new()))
             });
             app.notices.recent().next().unwrap().id

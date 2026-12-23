@@ -328,7 +328,10 @@ impl Cagents {
 
     fn refuse_elsewhere(&mut self, device: DeviceKey) {
         tracing::debug!(?device, "refused an action for another device's project");
-        self.status = Some(TransientNotice::warning(elsewhere_notice(device)));
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            elsewhere_notice(device),
+        ));
     }
 }
 
@@ -390,6 +393,9 @@ pub(super) fn computer_name(device: DeviceKey) -> String {
     place(device).name()
 }
 
+/// What the window calls the computer it runs on.
+pub(super) const THIS_COMPUTER: &str = "this computer";
+
 /// The computer a device key names, as the window speaks of it.
 #[derive(Debug, PartialEq)]
 enum Place {
@@ -405,7 +411,7 @@ enum Place {
 impl Place {
     fn name(self) -> String {
         match self {
-            Self::ThisComputer => "this computer".to_owned(),
+            Self::ThisComputer => THIS_COMPUTER.to_owned(),
             Self::Named(name) => name,
             Self::Unknown => "another computer".to_owned(),
         }

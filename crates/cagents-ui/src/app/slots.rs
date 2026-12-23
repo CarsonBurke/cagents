@@ -756,6 +756,7 @@ impl Cagents {
                 Some(slot) => Placement::Slot(slot),
                 None => {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "That slot has left the workspace. Close this list and choose a slot again.",
                     ));
                     return None;
@@ -772,6 +773,7 @@ impl Cagents {
     pub(super) fn refuse_palette_pane(&mut self, card: CardId) -> bool {
         if !card_is_open(&self.durable, card) || self.closes_out_of_sight(card) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "That pane is no longer open. Choose another.",
             ));
             return true;
@@ -780,6 +782,7 @@ impl Cagents {
         // any open does.
         if self.focused_repository_is_saving() {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The focused repository is saving. Choose again when the save finishes.",
             ));
             return true;
@@ -876,7 +879,7 @@ impl Cagents {
             return false;
         }
         self.status = Some(
-            TransientNotice::warning(if slots == most {
+            TransientNotice::warning(Raised::Asked, if slots == most {
                 format!("The workspace has {most} slots, the most Panes side by side allows.")
             } else {
                 format!("The workspace has {slots} slots, and Panes side by side allows {most}.")
@@ -884,9 +887,7 @@ impl Cagents {
             .with_details(
                 "Put the pane in one of the slots instead, remove a slot, or raise Panes side by side in Settings > Appearance.",
             )
-            .with_key(NoticeKey::SlotLimit)
-            .answering_gesture()
-            .answering_request(),
+            .with_key(NoticeKey::SlotLimit),
         );
         true
     }
@@ -1308,9 +1309,11 @@ impl Cagents {
             |name| format!("\u{201c}{name}\u{201d}"),
         );
         self.status = Some(
-            TransientNotice::warning(format!("{subject} has no open panes to put in a slot."))
-                .with_details("To start one, leave the workspace, then open it.")
-                .answering_gesture(),
+            TransientNotice::warning(
+                Raised::Asked,
+                format!("{subject} has no open panes to put in a slot."),
+            )
+            .with_details("To start one, leave the workspace, then open it."),
         );
     }
 

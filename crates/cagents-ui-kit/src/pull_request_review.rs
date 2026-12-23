@@ -2126,7 +2126,7 @@ impl State {
                             worktree: source.worktree,
                             pull_request: Arc::new(pull_request),
                         })
-                        .map_err(|error| error.to_string())
+                        .map_err(read_failure)
                 })
                 .await
                 .unwrap_or_else(|error| Err(format!("Pull request lookup failed: {error}")));
@@ -3388,21 +3388,28 @@ impl State {
                     .into(),
             );
         }
-        rows.push(
-            widget::row::with_children(vec![
-                crate::ui_controls::FadeText::caption(self.progress_label())
-                    .width(Length::Fill)
-                    .into(),
-                self.review_control(modal_open),
-            ])
-            .spacing(space::M)
-            .align_y(Alignment::Center)
-            .padding(Padding {
-                top: space::S,
-                ..Padding::ZERO
-            })
-            .into(),
-        );
+        // Nothing can be counted or reviewed of one that never loaded.
+        let unread = matches!(self.load, LoadState::Failed(_))
+            && self.files.is_empty()
+            && !self.has_discussion_authority()
+            && self.pending_count() == 0;
+        if !unread {
+            rows.push(
+                widget::row::with_children(vec![
+                    crate::ui_controls::FadeText::caption(self.progress_label())
+                        .width(Length::Fill)
+                        .into(),
+                    self.review_control(modal_open),
+                ])
+                .spacing(space::M)
+                .align_y(Alignment::Center)
+                .padding(Padding {
+                    top: space::S,
+                    ..Padding::ZERO
+                })
+                .into(),
+            );
+        }
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
             rows.push(confirmation);
         }
@@ -3517,6 +3524,9 @@ impl State {
             crate::live_read::Retry::Ready(Action::Refresh)
         };
         let failure = match (&self.load, &self.read_error) {
+            (LoadState::Failed(message), _) if message == PULL_REQUEST_MISSING => {
+                Some(message.clone())
+            }
             (LoadState::Failed(message), _) => {
                 Some(format!("Couldn’t load this pull request. {message}"))
             }
@@ -4886,6 +4896,20 @@ fn same_diff_authority(a: &ReviewContext, b: &ReviewContext) -> bool {
         && a.viewer == b.viewer
 }
 
+/// What a pull request that GitHub has no answer for says, which is the same
+/// whether it is gone or kept from this account.
+const PULL_REQUEST_MISSING: &str = "This pull request no longer exists, or you can't see it.";
+
+/// Why GitHub couldn't be asked about a pull request, as the person reads it.
+fn read_failure(error: impl std::fmt::Display) -> String {
+    let error = error.to_string();
+    if error.contains("Could not resolve to a PullRequest") {
+        PULL_REQUEST_MISSING.to_owned()
+    } else {
+        error
+    }
+}
+
 fn load_review(
     api: &dyn GitHubReviewApi,
     git: &dyn crate::repository::PullRequestGit,
@@ -4899,7 +4923,7 @@ fn load_review(
     // need only fresh viewed/conversation data, never another fetch or diff.
     let initial = api
         .review_refresh(&key, cancellation)
-        .map_err(|error| error.to_string())?;
+        .map_err(read_failure)?;
     let initial_context = &initial.context;
     if let Some(previous) = previous
         && same_diff_authority(&previous.context, initial_context)
@@ -4951,14 +4975,12 @@ fn load_review(
             Some(snapshot) => snapshot,
             None => api
                 .review_refresh(&key, cancellation)
-                .map_err(|error| error.to_string())?,
+                .map_err(read_failure)?,
         };
         let context = snapshot.context;
         let files = snapshot.files;
         let discussion_stamp = snapshot.metadata.map(|metadata| metadata.updated_at);
-        let pull_request = api
-            .pull_request(&key, cancellation)
-            .map_err(|error| error.to_string())?;
+        let pull_request = api.pull_request(&key, cancellation).map_err(read_failure)?;
         if !metadata_matches_context(&pull_request, &context) {
             if attempts == 0 {
                 attempts += 1;

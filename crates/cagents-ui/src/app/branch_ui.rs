@@ -165,7 +165,9 @@ fn comparison_refused(
                 format!("Choose Retry file recovery for {name}, then open this comparison again")
             }
             Some(RetainedEditorBlocker::Durability) => {
-                format!("Resolve the save warning on {name}, then open this comparison again")
+                format!(
+                    "The last save of {name} isn't confirmed. Retry it or reload the file, then open this comparison again"
+                )
             }
             Some(RetainedEditorBlocker::PendingWork) => {
                 format!("{name} is loading. Open this comparison again when it finishes")
@@ -703,11 +705,10 @@ impl Cagents {
                 || path.to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            self.status = Some(TransientNotice::warning(comparison_refused(
-                &name,
-                refusal,
-                self.retained_editor_blocker(card),
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                comparison_refused(&name, refusal, self.retained_editor_blocker(card)),
+            ));
             return (focus, None);
         }
         let (card, prepare) =
@@ -752,7 +753,7 @@ mod tests {
                 ),
                 (
                     Blocker::Durability,
-                    "Resolve the save warning on notes.md, then open this comparison again",
+                    "The last save of notes.md isn't confirmed. Retry it or reload the file, then open this comparison again",
                 ),
                 (
                     Blocker::PendingWork,

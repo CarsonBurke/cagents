@@ -848,7 +848,7 @@ impl Cagents {
             Ok(()) => self.resolve_notice(key),
             Err(error) => {
                 self.status = Some(
-                    TransientNotice::warning(format!(
+                    TransientNotice::warning(Raised::Background, format!(
                         "Couldn't mark {}'s new output as read, so it may show as unread again.",
                         self.terminal_notice_pane(card)
                     ))

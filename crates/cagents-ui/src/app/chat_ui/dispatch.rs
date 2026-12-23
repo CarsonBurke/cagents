@@ -892,6 +892,7 @@ impl Cagents {
             Action::RetainedCopyCommitted(card, result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
                         "Couldn't save a copy of the draft. Keep this window open so the draft isn't lost, and try saving again.",
                         error,
                     ));
@@ -920,7 +921,7 @@ impl Cagents {
                         // it is the conversation the card still names: it is
                         // let go, not closed, and a retry reconnects to it.
                         drop(ready.fail(format!(
-                            "The upgraded conversation was not saved: {failure}. Its saved identity is retained; retry to reconnect."
+                            "This conversation's new place couldn't be saved: {failure}. The conversation itself is safe; retry to reconnect."
                         )));
                     }
                 }
@@ -950,7 +951,7 @@ impl Cagents {
                         // rebind in fact committed, the card reopens the closed
                         // successor from its saved history.
                         let started = ready.fail(format!(
-                            "The reopened conversation was not saved: {failure}. Its saved identity is retained; retry to reopen it."
+                            "The reopened conversation couldn't be saved: {failure}. The one you had is untouched; retry to reopen it."
                         ));
                         let retire = started.map_or_else(Task::none, |handle| {
                             self.retire_chat(target.card, Some(handle), None)
@@ -1080,6 +1081,7 @@ impl Cagents {
                 let retired = result.is_ok();
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
+                        Raised::Background,
                         "Couldn't confirm that a closed conversation stopped, so its agent may still be running.",
                         error,
                     ));
@@ -1236,6 +1238,7 @@ impl Cagents {
                 // only be placed while that strip is the one on screen.
                 if !self.workspace.order().any(|id| id == card) {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "The chat has stopped. Return to it and switch again to open its terminal.",
                     ));
                     return retry;
@@ -1402,7 +1405,8 @@ impl Cagents {
                     let text = runtime.unsent_text();
                     if !text.trim().is_empty() {
                         text_copy::invalidate();
-                        self.status = Some(TransientNotice::success("Copied message"));
+                        self.status =
+                            Some(TransientNotice::success(Raised::Asked, "Copied message"));
                         return iced::clipboard::write(text).map(cosmic::Action::App);
                     }
                 }
@@ -3246,6 +3250,7 @@ impl Cagents {
                     .cloned()
                 else {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This agent is closed or not open on this device.",
                     ));
                     return Task::none();
@@ -3264,6 +3269,7 @@ impl Cagents {
                     // Until it starts, only a pane the daemon already
                     // placed for it can be shown.
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This agent has not started yet; open it once it has.",
                     ));
                     return Task::none();
@@ -3430,7 +3436,7 @@ impl Cagents {
             }
             Action::SessionLinkOpened(result) => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::warning(error));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, error));
                 }
             }
             Action::OpenUrl(raw) => return self.open_chat_url(None, &raw),
@@ -3596,13 +3602,14 @@ impl Cagents {
             Action::ImageCopied(intent, _) if !intent.is_current() => {}
             Action::ImageCopied(intent, result) => match result {
                 Ok(Some(png)) => {
-                    self.status = Some(TransientNotice::success("Copied image"));
+                    self.status = Some(TransientNotice::success(Raised::Asked, "Copied image"));
                     return intent.write_data(png);
                 }
                 Ok(None) => {}
                 Err(error) => {
                     self.status = Some(
-                        TransientNotice::error("Could not copy the image").with_details(error),
+                        TransientNotice::error(Raised::Asked, "Could not copy the image")
+                            .with_details(error),
                     );
                 }
             },
@@ -3665,7 +3672,10 @@ impl Cagents {
                 let Some(text) = text else {
                     return Task::none();
                 };
-                self.status = Some(TransientNotice::success("Copied queued message"));
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    "Copied queued message",
+                ));
                 return text_copy::write_shared_literal(text);
             }
             Action::CopySharedCode(target, text) => {
@@ -3676,12 +3686,12 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                self.status = Some(TransientNotice::success("Copied code block"));
+                self.status = Some(TransientNotice::success(Raised::Asked, "Copied code block"));
                 return text_copy::write_shared_literal(text);
             }
             Action::CopyLiteral(text) => {
                 text_copy::invalidate();
-                self.status = Some(TransientNotice::success("Copied code block"));
+                self.status = Some(TransientNotice::success(Raised::Asked, "Copied code block"));
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
@@ -4369,6 +4379,7 @@ impl Cagents {
             }
             Action::DismissCloseRefusal(target) => return self.dismiss_close_refusal(target),
             Action::ReopenRefusedClose(session) => return self.reopen_refused_close(session),
+            Action::StopRefusedChat(session) => return self.stop_refused_chat(session),
             Action::RetryParkedStop(target, generation) => {
                 return self.retry_parked_stop(target, generation);
             }
@@ -4414,7 +4425,7 @@ impl Cagents {
                 self.observe_agent_activity_for_card(target.card, None);
                 if let Err(error) = result {
                     self.status = Some(
-                        TransientNotice::warning(format!(
+                        TransientNotice::warning(Raised::Asked, format!(
                             "Couldn't confirm that the chat in {} stopped, so its agent may still be running.",
                             self.notice_pane_or(target.card)
                         ))

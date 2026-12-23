@@ -760,7 +760,10 @@ fn an_old_offstrip_close_cannot_retire_or_report_against_a_retried_sign_in() {
         .state(card)
         .map(|(exposure, residency)| (*exposure, residency.clone()));
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
-    app.status = Some(TransientNotice::warning("replacement is current"));
+    app.status = Some(TransientNotice::warning(
+        Raised::Background,
+        "replacement is current",
+    ));
     for result in [Ok(()), Err("old close failed".into())] {
         let task = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
@@ -838,7 +841,10 @@ fn offstrip_close_requires_original_source_but_allows_its_legitimate_exit() {
             _ => unreachable!(),
         }
         let current = app.card_state(card).unwrap().clone();
-        app.status = Some(TransientNotice::warning("current state"));
+        app.status = Some(TransientNotice::warning(
+            Raised::Background,
+            "current state",
+        ));
         for result in [Ok(()), Err("stale failure".into())] {
             let task = app.update(Message::AccountUi(Action::OffstripClosed {
                 card,

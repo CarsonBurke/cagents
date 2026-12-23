@@ -1034,14 +1034,17 @@ impl Cagents {
                         // The window's banner already names an outage,
                         // which the row then waits on quietly.
                         ((newly && !out_of_reach) || project.reloading).then(|| {
-                            TransientNotice::warning(lost_read_notice(&project.name, &reason))
-                                .with_details(detail.clone())
+                            TransientNotice::warning(
+                                Raised::Background,
+                                lost_read_notice(&project.name, &reason),
+                            )
+                            .with_details(detail.clone())
                         })
                     }
                     ReadFailure::Failed(_) => {
                         self.device_ui.disconnected.remove(&project_id);
                         self.device_ui.probe.forget(project_id);
-                        Some(TransientNotice::warning(reason.clone()))
+                        Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
                 };
                 project.unreachable = Some(reason);
@@ -1180,6 +1183,7 @@ impl Cagents {
         {
             self.device_ui.entering = None;
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The workspace changed. Open the project again.",
             ));
             return Task::none();
@@ -1225,6 +1229,7 @@ impl Cagents {
         }
         if !checkout_available {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 if entry.kind == ProjectEntryKind::CreatedWorktree {
                     "The device created the worktree but it is no longer in the checkout list."
                 } else {
@@ -1325,6 +1330,7 @@ impl Cagents {
             .is_some_and(|recreating| self.recreating_device_worktree(&recreating.path));
         if self.device_ui.busy || reading_back {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Wait for the current device operation to finish, then try again.",
             ));
             return Task::none();
@@ -1393,10 +1399,13 @@ impl Cagents {
         let device = crate::device::selected().map(|device| device.name.as_str());
         let error = match result {
             Ok(Reply::WorktreeCreated { .. }) => {
-                self.status = Some(TransientNotice::success(match &recreating.branch {
-                    Some(branch) => format!("Recreated the {name} worktree on {branch}."),
-                    None => format!("Recreated the {name} worktree."),
-                }));
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    match &recreating.branch {
+                        Some(branch) => format!("Recreated the {name} worktree on {branch}."),
+                        None => format!("Recreated the {name} worktree."),
+                    },
+                ));
                 let Some(project) = self.sidebar_model.project(recreating.project_id) else {
                     return Task::none();
                 };
@@ -1406,18 +1415,24 @@ impl Cagents {
                 return self.repository_load_task(repository, Some(project_id), false);
             }
             Ok(_) => {
-                self.status = Some(TransientNotice::warning(format!(
-                    "{} gave an unexpected answer to recreating {name}. Try again.",
-                    device.unwrap_or("The device")
-                )));
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    format!(
+                        "{} gave an unexpected answer to recreating {name}. Try again.",
+                        device.unwrap_or("The device")
+                    ),
+                ));
                 return Task::none();
             }
             Err(Unanswered::Unreached(error)) => {
                 self.status = Some(
-                    TransientNotice::warning(format!(
-                        "{} didn't recreate {name}. Try again.",
-                        device.unwrap_or("The device")
-                    ))
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{} didn't recreate {name}. Try again.",
+                            device.unwrap_or("The device")
+                        ),
+                    )
                     .with_cause(error.trim()),
                 );
                 return Task::none();
@@ -1513,10 +1528,13 @@ impl Cagents {
                 // outdated device's notice never lacks.
                 let lacking = "The project's main checkout isn't on a branch, so a new worktree \
                                has none to start from.";
-                self.status = Some(TransientNotice::warning(match reason {
-                    Some(reason) => format!("{reason} {lacking}"),
-                    None => lacking.to_owned(),
-                }));
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    match reason {
+                        Some(reason) => format!("{reason} {lacking}"),
+                        None => lacking.to_owned(),
+                    },
+                ));
                 return Task::none();
             }
         };
@@ -1569,7 +1587,8 @@ impl Cagents {
                     Some(id) => match project.worktrees.iter().find(|worktree| worktree.id == id) {
                         Some(worktree) => worktree.path.clone(),
                         None => {
-                            self.status = Some(TransientNotice::warning(CHECKOUT_NOT_LOADED));
+                            self.status =
+                                Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
                             return Task::none();
                         }
                     },
@@ -1583,6 +1602,7 @@ impl Cagents {
                 };
                 if project.kind == ProjectKind::Folder {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This project is a folder, not a Git repository, so it has no worktrees.",
                     ));
                     return Task::none();
@@ -1595,11 +1615,13 @@ impl Cagents {
                     });
                 };
                 let Some(checkout) = project.worktrees.iter().find(|row| row.id == from) else {
-                    self.status = Some(TransientNotice::warning(CHECKOUT_NOT_LOADED));
+                    self.status =
+                        Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
                     return Task::none();
                 };
                 let Some(branch) = checkout.branch.clone() else {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "This checkout is detached and has no starting branch.",
                     ));
                     return Task::none();
@@ -1629,7 +1651,8 @@ impl Cagents {
                         .iter()
                         .find(|worktree| Some(worktree.id) == worktree_id)
                 }) else {
-                    self.status = Some(TransientNotice::warning(CHECKOUT_NOT_LOADED));
+                    self.status =
+                        Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
                     return Task::none();
                 };
                 match row.pull_request() {
@@ -1645,7 +1668,7 @@ impl Cagents {
             }
             SidebarRoute::GitHub { project_id } => self.open_device_github(project_id),
             SidebarRoute::Unavailable(reason) => {
-                self.status = Some(TransientNotice::warning(reason));
+                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                 Task::none()
             }
         }
@@ -1705,7 +1728,7 @@ impl Cagents {
         };
         if let Some(reason) = self.device_switch_blocker() {
             self.status = Some(
-                TransientNotice::warning("This window can't switch devices yet")
+                TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
                     .with_details(reason),
             );
             self.report_status_notice();
@@ -1773,6 +1796,7 @@ impl Cagents {
                 Err(error) => {
                     self.status = Some(
                         TransientNotice::warning(
+                            Raised::Asked,
                             "Couldn't read your saved devices, so the list may be out of date.",
                         )
                         .with_cause(error),
@@ -1796,7 +1820,7 @@ impl Cagents {
             if self.device_ui.open {
                 self.device_ui.notice = Some(reason.into());
             }
-            self.status = Some(TransientNotice::warning(reason));
+            self.status = Some(TransientNotice::warning(Raised::Asked, reason));
             return Task::none();
         }
         if self.device_ui.busy
@@ -1893,24 +1917,33 @@ impl Cagents {
                         if let Some(reason) = self.device_switch_blocker() {
                             self.device_ui.ready_switch = Some(opened);
                             self.status = Some(
-                                TransientNotice::warning("This window is still open")
-                                    .with_details(reason),
+                                TransientNotice::warning(
+                                    Raised::Asked,
+                                    "This window is still open",
+                                )
+                                .with_details(reason),
                             );
                             return self.return_to_switch_source(source_token);
                         }
                         return self.commit_application_exit(opened.placement());
                     }
                     Ok(false) => {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "The window on {} closed. Choose the device to start a new switch.",
-                            device_label(&opened.device),
-                        )));
+                        self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
+                            format!(
+                                "The window on {} closed. Choose the device to start a new switch.",
+                                device_label(&opened.device),
+                            ),
+                        ));
                     }
                     Err(error) => {
                         self.device_ui.ready_switch = Some(opened);
                         self.status = Some(
-                            TransientNotice::warning("Could not reach the open device window")
-                                .with_details(error),
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                "Could not reach the open device window",
+                            )
+                            .with_details(error),
                         );
                     }
                 }
@@ -2014,10 +2047,13 @@ impl Cagents {
                         if let Some(reason) = self.device_switch_blocker() {
                             self.device_ui.ready_switch = Some(opened);
                             self.status = Some(
-                                TransientNotice::warning(format!(
-                                    "Opened {} in a separate window",
-                                    device_label(&device)
-                                ))
+                                TransientNotice::warning(
+                                    Raised::Asked,
+                                    format!(
+                                        "Opened {} in a separate window",
+                                        device_label(&device)
+                                    ),
+                                )
                                 .with_details(reason),
                             );
                             return self.return_to_switch_source(source_token);
@@ -2034,7 +2070,7 @@ impl Cagents {
                         });
                     }
                     Err(OpenFailure::Other(error)) => {
-                        self.status = Some(TransientNotice::warning(error))
+                        self.status = Some(TransientNotice::warning(Raised::Asked, error))
                     }
                 }
                 return Task::none();
@@ -2057,14 +2093,18 @@ impl Cagents {
                         return self.finish_device_switch();
                     }
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "Finish switching or keep both windows before choosing another device.",
                     ));
                     return Task::none();
                 }
                 if replace && let Some(reason) = self.device_switch_blocker() {
                     self.status = Some(
-                        TransientNotice::warning("This window can't switch devices yet")
-                            .with_details(reason),
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "This window can't switch devices yet",
+                        )
+                        .with_details(reason),
                     );
                     return Task::none();
                 }
@@ -2110,7 +2150,8 @@ impl Cagents {
             Action::OpenFile { path, fragment } => {
                 let Some((directory, file)) = path.parent().zip(path.file_name()) else {
                     self.status = Some(TransientNotice::warning(
-                        "The link does not name a device file",
+                        Raised::Asked,
+                        "That link doesn't lead to a file on the device.",
                     ));
                     return Task::none();
                 };
@@ -2733,8 +2774,10 @@ impl Cagents {
                         };
                         self.device_ui.open = false;
                         let focus = self.focus_after_dialog();
-                        self.status =
-                            Some(TransientNotice::success("Worktree created on the device."));
+                        self.status = Some(TransientNotice::success(
+                            Raised::Asked,
+                            "Worktree created on the device.",
+                        ));
                         if let Some(project) = self
                             .sidebar_model
                             .projects
@@ -2797,7 +2840,7 @@ impl Cagents {
                         self.device_ui.file_revision = file_revision;
                         self.device_ui.notice = Some(match reply {
                             Reply::SavedUnconfirmed { error } => format!(
-                                "Saved on device; durability could not be confirmed: {error}"
+                                "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: {error}"
                             ),
                             _ => "Saved on device".into(),
                         });
@@ -3346,7 +3389,8 @@ impl Cagents {
     fn open_device_image(&mut self, path: PathBuf, entry: Option<PathBuf>) -> Task<Message> {
         if !path.is_absolute() {
             self.status = Some(TransientNotice::error(
-                "The image needs an absolute device path.",
+                Raised::Asked,
+                "That isn't the image's full path on the device, so it can't be opened.",
             ));
             return Task::none();
         }

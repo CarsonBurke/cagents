@@ -2536,6 +2536,7 @@ impl Cagents {
             .filter(|path| device.is_some() || path.is_dir())
         else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The chat’s folder is gone. Open a workspace, then use Reopen closed pane to recover its unsent work there.",
             ));
             return Task::none();
@@ -2671,7 +2672,7 @@ impl Cagents {
         self.resume_error(error);
         if self.resume_ui.open {
             // The first request can close the picker before its error is drawn.
-            self.status = Some(TransientNotice::error(error));
+            self.status = Some(TransientNotice::error(Raised::Asked, error));
         }
         true
     }
@@ -3855,7 +3856,7 @@ impl Cagents {
     fn resume_error(&mut self, error: &str) {
         self.resume_ui.error = Some(error.into());
         if !self.resume_ui.open {
-            self.status = Some(TransientNotice::error(error));
+            self.status = Some(TransientNotice::error(Raised::Asked, error));
         }
     }
 }

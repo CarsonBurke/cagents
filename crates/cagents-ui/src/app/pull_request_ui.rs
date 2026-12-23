@@ -528,7 +528,7 @@ impl Cagents {
             }
             Action::Copy { text, notice } => {
                 chat_ui::invalidate_copy_intent();
-                self.status = Some(TransientNotice::success(notice));
+                self.status = Some(TransientNotice::success(Raised::Asked, notice));
                 iced::clipboard::write(text)
             }
             Action::CopyPullRequests {
@@ -543,22 +543,22 @@ impl Cagents {
                     // Said over the status bar, where the copy's own notice
                     // would have been.
                     let one = matches!(copying, Copying::One(_));
-                    self.status = Some(
-                        TransientNotice::warning(match format {
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        match format {
                             CopyAs::Branch if one => {
                                 "GitHub hasn't named this pull request's branch"
                             }
                             CopyAs::Branch => "GitHub hasn't named these pull requests' branches",
                             _ => "No pull requests to copy",
-                        })
-                        .answering_gesture(),
-                    );
+                        },
+                    ));
                     return Task::none();
                 };
                 chat_ui::invalidate_copy_intent();
                 // A menu closes as it copies, so the status bar says so
                 // briefly; the header's button turns to a check as well.
-                self.status = Some(TransientNotice::success(notice).answering_gesture());
+                self.status = Some(TransientNotice::success(Raised::Asked, notice));
                 let written = iced::clipboard::write(text);
                 if !header {
                     return written;
@@ -768,12 +768,10 @@ impl Cagents {
                 .conversation(card)
                 .and_then(|conversation| conversation.worktree_label(&path))
                 .unwrap_or_else(|| path.display().to_string());
-            self.status = Some(
-                TransientNotice::warning(format!(
-                    "{label} isn't in Projects, so its changes can't be shown here"
-                ))
-                .answering_gesture(),
-            );
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("{label} isn't in Projects, so its changes can't be shown here"),
+            ));
             return Task::none();
         };
         let show = self.show_worktree_changes(card, path);

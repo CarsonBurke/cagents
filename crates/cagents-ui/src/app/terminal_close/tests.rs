@@ -2768,7 +2768,8 @@ fn close_dialog_over_a_popup_restores_the_readers_keyboard_nav() {
         boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("incarnation"),
     };
-    app.notices.record(TransientNotice::warning("first"));
+    app.notices
+        .record(TransientNotice::warning(Raised::Background, "first"));
     app.core.set_keyboard_nav(true);
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices));
     assert!(app.chrome_ui.is_open());
@@ -3096,7 +3097,8 @@ fn a_close_behind_a_dialog_says_the_dialog_comes_first() {
 fn a_close_under_an_open_menu_closes_the_menu_and_the_pane() {
     let (mut app, _) = retry_close_fixture();
     let settings = settings_beside(&mut app);
-    app.notices.record(TransientNotice::warning("first"));
+    app.notices
+        .record(TransientNotice::warning(Raised::Background, "first"));
     drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
     assert!(app.chrome_ui.is_open());
     drop(app.update(Message::CloseCard(settings)));
@@ -3293,7 +3295,7 @@ fn close_kept_notices_retire_when_transfer_or_terminal_start_settles() {
     app.report_close_kept_while(
         card,
         super::super::notices::CloseKeptCondition::UpdatePrepared,
-        TransientNotice::warning("undrained update refusal"),
+        TransientNotice::warning(Raised::Background, "undrained update refusal"),
     );
     app.window_exit.update_prepared = false;
     app.resolve_card_notices();
@@ -3307,7 +3309,7 @@ fn close_kept_notices_retire_when_transfer_or_terminal_start_settles() {
     app.report_close_kept_while(
         card,
         super::super::notices::CloseKeptCondition::ViewsConnecting,
-        TransientNotice::warning("still connecting"),
+        TransientNotice::warning(Raised::Background, "still connecting"),
     );
     app.report_status_notice();
     assert!(app.notice_stands(NoticeKey::CloseKept(card)));

@@ -160,10 +160,14 @@ impl Cagents {
         if !self.settings.show_status_bar {
             return None;
         }
-        let lead = widget::row::with_children(vec![
-            self.status_bar_accounts(),
-            iced::widget::Space::new().width(Length::Fill).into(),
-        ])
+        // In a narrow window the accounts make way for an answer.
+        let accounts = (!self.answer_takes_figures()).then(|| self.status_bar_accounts());
+        let lead = widget::row::with_children(
+            accounts
+                .into_iter()
+                .chain([self.notice_row()])
+                .collect::<Vec<_>>(),
+        )
         .spacing(space::S)
         .align_y(Alignment::Center);
         // Its controls keep their place and their words at every width; the

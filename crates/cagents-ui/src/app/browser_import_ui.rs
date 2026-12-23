@@ -540,7 +540,7 @@ impl Cagents {
                 }
                 if let Some(reason) = self.browser_unavailable_reason() {
                     self.status = Some(
-                        TransientNotice::error(reason.to_string())
+                        TransientNotice::error(Raised::Asked, reason.to_string())
                             .with_key(NoticeKey::BrowserUnavailable),
                     );
                     return Task::none();
