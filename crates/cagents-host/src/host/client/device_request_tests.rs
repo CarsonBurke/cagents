@@ -551,6 +551,51 @@ fn chat_account_route_answers_only_a_negotiated_connection() {
 }
 
 #[test]
+fn a_conversation_that_waits_for_no_usage_has_nothing_to_change() {
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::named::{LimitWaitChange, LimitWaits},
+    };
+    use std::{os::unix::net::UnixStream, thread};
+
+    let root = tempfile::tempdir().unwrap();
+    let host = fixture();
+    host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&root.path().join("model.sqlite3")).unwrap(),
+    );
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let mut ask = |change| {
+        client.limit_waits(LimitWaits {
+            chats: vec![TerminalId::new()],
+            change,
+        })
+    };
+    assert!(ask(None).unwrap().unwrap().waits.is_empty());
+    for change in [
+        LimitWaitChange::Stop,
+        LimitWaitChange::Again,
+        LimitWaitChange::Start,
+    ] {
+        let answer = ask(Some(change));
+        assert!(
+            matches!(
+                answer,
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+    }
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn terminal_transcript_path_comes_from_the_negotiated_daemon() {
     use crate::terminal_ipc::{
         ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, ServerEnvelope, ServerMessage,

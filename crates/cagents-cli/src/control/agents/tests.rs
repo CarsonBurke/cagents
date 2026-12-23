@@ -2006,6 +2006,19 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         assert_eq!(run.state, Some(cagents::agent_execution::State::Failed));
         assert_eq!(run.result, "Actual result");
     }
+    let mut held = found.unwrap().clone();
+    held.session.delegation.as_mut().unwrap().run_state =
+        Some(cagents::agent_execution::State::Accepted);
+    let waiting = with_standing(
+        "agent 1234 (claude) run 5678 Accepted".into(),
+        Some(&held),
+        super::super::sessions::now_ms(),
+    );
+    assert!(
+        waiting
+            .contains("resets 3pm\nThe run goes on by itself once there is usage again\nAccount "),
+        "{waiting}"
+    );
     assert_eq!(
         with_standing(status.into(), None, super::super::sessions::now_ms()),
         status

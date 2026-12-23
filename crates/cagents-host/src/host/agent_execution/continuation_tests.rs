@@ -2096,6 +2096,25 @@ impl LimitedAgent {
         assert!(matches!(reply, Reply::Requests(requests) if requests.is_empty()));
     }
 
+    /// When a listing says the agent can work again.
+    fn limited_until(&self) -> Option<i64> {
+        let listing = super::super::directory::sessions(
+            &self.chat.host,
+            &Authority::default(),
+            crate::agent_execution::directory::Scope::All,
+        )
+        .unwrap();
+        let mut members = listing.sessions.into_iter();
+        members
+            .find_map(|member| {
+                let agent = member.session.delegation.as_ref()?.agent;
+                (agent == self.agent).then_some(member.limit)
+            })
+            .expect("the agent is listed")
+            .expect("a limit stops it")
+            .resets_at
+    }
+
     fn is_held(&self, run: RunId) -> bool {
         self.registry(|registry| registry.agent_run_is_held(run).unwrap())
     }
@@ -2250,6 +2269,15 @@ fn an_agents_run_waits_while_every_account_is_out() {
         accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
     });
     let run = agent.waiting_run();
+    let until = now() / 1000 * 1000 + 7_200_000;
+    agent
+        .chat
+        .change_wait(|wait| wait.waits_for.as_mut().unwrap().until_ms = Some(until));
+    assert_eq!(
+        agent.limited_until(),
+        Some(until as i64 / 1000),
+        "a listing says when the run goes on"
+    );
     let next = agent.submit("and then this");
     agent.chat.look_now();
     agent.chat.assert_stays(2);

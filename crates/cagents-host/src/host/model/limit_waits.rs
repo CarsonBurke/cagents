@@ -133,6 +133,13 @@ impl LimitWait {
     pub(in crate::host) fn until_ms(&self) -> Option<u64> {
         self.waits_for.as_ref()?.until_ms
     }
+
+    /// When the conversation goes on by itself, as far as that is known: the
+    /// first of its accounts that is back can be another than the one that
+    /// stopped it. None while nothing starts it.
+    pub(in crate::host) fn goes_on_ms(&self) -> Option<u64> {
+        self.until_ms().filter(|_| self.phase == WaitPhase::Waiting)
+    }
 }
 
 fn sql(error: rusqlite::Error) -> String {
@@ -175,6 +182,15 @@ impl Registry {
             .collect();
         waits.sort_by_key(|wait| (wait.until_ms().unwrap_or(0), wait.stopped_ms, wait.lineage));
         Ok(waits)
+    }
+
+    /// When each conversation that waits goes on, where that is known.
+    pub(in crate::host) fn limited_until(&self) -> Result<BTreeMap<Lineage, u64>, String> {
+        Ok(self
+            .limit_waits()?
+            .into_iter()
+            .filter_map(|wait| Some((wait.lineage, wait.goes_on_ms()?)))
+            .collect())
     }
 
     pub(in crate::host) fn limit_wait(

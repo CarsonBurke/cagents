@@ -282,19 +282,37 @@ account ran out follows the finished turn. If the chat's process has already end
 by then, the chat still arrives under the other account and waits for you
 there, or is closed there; a message sent in that moment is refused and stays
 in the composer. The chat does not return to an account before that account's usage
-does. All of this happens within ten minutes of the chat coming to rest, with
-its turn and its subagents finished and its questions answered: one that still
-waits then, or has found no account with usage left, is left to you.
+does.
+
+With no account left to move to, the chat waits for the first that is back and
+then goes on by itself, moving there if it isn't the one it has. The line above
+the composer says when: "Every Claude account is out of usage. Continues by
+itself today at 17:00, when Work resets." A chat whose account was chosen waits
+for that one alone. Where no reset is known, the line says so, and cagents
+reads the accounts' usage every quarter of an hour.
+
+- **Try now** has it look at the accounts again and go on at once if it can.
+- **Don't continue** keeps it stopped, also after a restart, until you press
+  **Continue by itself again** or, once usage is back, **Start now**. Stop does
+  the same.
+- Sending a message or closing the chat ends the wait. So does closing every
+  pane that shows it, deleting its channel or removing its directory.
+
+The wait is saved, so it outlasts the chat's process, the daemon and a reboot.
+The chat keeps its model, effort and permission mode, and is asked to go on
+once. If the daemon ended just as it asked, or the chat's history doesn't show
+whether someone went on with it, the line says to look at its last messages,
+and the chat waits for you to start it. It also waits for you when the usage
+has been back for more than a day, as after a computer was off over a weekend.
+Chats that waited start a few seconds apart, and one that runs out again waits
+for the new reset. After the daemon ended without the computer restarting, a
+chat whose earlier process may still run goes on once you open it.
 
 An agent's run goes on the same way and stays the same run, so whoever waits
-for it gets its real result. It also goes on where it is, if its own account
-has usage again first. Where the agent must keep its account, or no other has
-usage left once the agent's subagents and commands have finished, the run fails
-with the limit that stopped it instead of waiting for a reset. So does one that
-limits have stopped five times, each within ten minutes of the last, and one
-whose conversation you move or reopen yourself, or that the daemon has to
-reopen, before the run goes on: it would start again by itself, perhaps with
-other permissions than it had.
+for it gets its real result, hours later if need be. It fails with the limit
+that stopped it when limits have stopped it five times, each within ten minutes
+of the last, when its usage was back for more than a day before it could go on,
+or when you move or reopen its conversation yourself before it goes on.
 
 Codex can refuse a turn at the limit before it begins. An agent's run is then
 sent again whole, since the conversation never had its prompt. Your own chat
