@@ -408,10 +408,13 @@ class Running(unittest.TestCase):
 
     def test_a_copy_that_may_be_at_fault_is_built_without(self):
         elsewhere = "error: could not compile `serde`\n"
-        unreadable = "error[E0786]: found invalid metadata files for crate `serde`\n --> src/lib.rs:1\n"
+        # What rustc says of a crate cut off at its start, at its end, and of a missing one.
+        unreadable = "error[E0786]: found invalid metadata files for crate `serde`\n --> src/lib.rs:1:1\n"
+        cut = "error: linking with `cc` failed: exit status: 1\n  |\n  = note: truncated or malformed archive\n"
+        missing = "error: extern location for serde does not exist: libserde.rlib\n --> src/lib.rs:1:1\n"
         wrong = "error[E0308]: mismatched types\n --> src/lib.rs:7:9\n"
-        for copy, first, again in (("a-copy", elsewhere, True), ("a-copy", unreadable, True), ("a-copy", wrong, False),
-                                   ("", elsewhere, False)):
+        for copy, first, again in (("a-copy", elsewhere, True), ("a-copy", unreadable, True), ("a-copy", cut, True),
+                                   ("a-copy", missing, True), ("a-copy", wrong, False), ("", elsewhere, False)):
             with self.subTest(copy=copy, first=first), tempfile.TemporaryDirectory(prefix="rust-ci-") as home, \
                     contextlib.redirect_stdout(io.StringIO()):
                 root, out, built = Path(home), Path(home, "out"), []

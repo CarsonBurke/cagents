@@ -656,8 +656,8 @@ def side_by_side(command, log, environment):
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
-# How rustc rejects a compiled crate it cannot read, at the line that uses it.
-UNREADABLE = re.compile(r"^error\[E0(?:460|461|462|463|514|786)\]", re.MULTILINE)
+# How rustc rejects a compiled crate it cannot read or find, at the line that uses it.
+UNREADABLE = re.compile(r"^error(?:\[E0(?:460|461|462|463|514|786)\]|: extern location for \S+ does not exist)", re.MULTILINE)
 # A harness ends with its failed tests' names, then its result.
 FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
 # Cargo ends with every harness that failed, in the order they ran.
