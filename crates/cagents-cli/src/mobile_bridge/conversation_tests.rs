@@ -288,7 +288,7 @@ fn finish_watch(removed: bool) {
     let api::ServerLine::Error { id: Some(7), error } = next_line(&lines) else {
         panic!("the interrupt is answered");
     };
-    assert_eq!(error.code, api::ErrorCode::Unavailable);
+    assert_eq!(error.code, api::ErrorCode::OutcomeUnknown);
 }
 
 #[test]
@@ -496,6 +496,37 @@ fn refresh_read_checkpoint(transient_read: bool) {
             id: command_id,
             reply: api::Reply::default()
         }
+    );
+}
+
+/// Taken for refusals, these would have the person ask for them twice.
+#[test]
+fn a_change_the_provider_never_confirmed_may_have_been_made() {
+    use chat::failure::{
+        COMMAND_UNACKNOWLEDGED, PARKED_BEFORE_INPUT,
+        delivery::{DELIVERY_NOT_SENT, LOST_DELIVERY_OUTCOME},
+    };
+    let read = |code, message: &str| {
+        not_done(&ProtocolError {
+            code,
+            message: message.into(),
+            retryable: false,
+        })
+        .code
+    };
+    for unknown in [COMMAND_UNACKNOWLEDGED, LOST_DELIVERY_OUTCOME] {
+        assert_eq!(
+            read(ProtocolErrorCode::TerminalUnavailable, unknown),
+            api::ErrorCode::OutcomeUnknown
+        );
+    }
+    assert_eq!(
+        read(ProtocolErrorCode::TerminalUnavailable, DELIVERY_NOT_SENT),
+        api::ErrorCode::Unavailable
+    );
+    assert_eq!(
+        read(ProtocolErrorCode::NotAdmitted, PARKED_BEFORE_INPUT),
+        api::ErrorCode::NotAllowed
     );
 }
 

@@ -39,6 +39,17 @@ class ConnectionLost(
 ) : Exception(message)
 
 /**
+ * Whether what was asked for may have been done although it failed: its
+ * answer was lost on the way, or the computer itself can't tell. Any other
+ * failure means that it wasn't.
+ */
+fun mayHaveBeenDone(e: Throwable?): Boolean = when (e) {
+    is RequestFailed -> e.code == ErrorCode.OutcomeUnknown
+    is ConnectionLost -> !e.unsent
+    else -> false
+}
+
+/**
  * One connection's protocol: the handshake, numbered requests and their
  * answers, and the events in between. [run] reads until the connection ends;
  * [call] may be used from any coroutine meanwhile.
