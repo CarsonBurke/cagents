@@ -203,7 +203,7 @@ reports that descriptor. Inspect or close it before deciding how to proceed.
 
 ### Concurrent runs
 
-A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. Each caller may hold 8 slots at once, and all callers together 32. A caller is a session lineage, the user's shells together, or one automation. These are the daemon's own limits, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past the total: the agents holding those slots may be stopped on the prompts it answers. It still runs once at a time.
+A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. Each caller may hold 8 slots at once, and all callers together 32. A caller is a session lineage or one automation. What a person starts from their own shells counts only toward the 32, so they can hand over ten things at once. These are the daemon's own limits, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past the total: the agents holding those slots may be stopped on the prompts it answers. It still runs once at a time.
 
 A submission past either limit is refused before anything is accepted, so the same command succeeds once a slot frees. The CLI reports it as `limit_reached`, retryable, listing the caller's own runs that hold slots; other callers' runs are only counted:
 
@@ -293,6 +293,7 @@ The listing is a page that fits an agent's context: at most 20 sessions, each on
 cagents ls
 cagents ls --all
 cagents whoami
+cagents work show 123   # which session holds a pull request, instead of asking each
 ```
 
 ```text
@@ -307,8 +308,8 @@ SESSION   PROVIDER  STATE    ACCOUNT   CONTEXT
 ACCOUNT   LEFT          RESETS
 work      6% of Weekly  in 3 days
 hint: `cagents ls --limit 0` lists them all; `cagents transcript SESSION` reads one;
-      `cagents send SESSION MESSAGE` messages one; `cagents ls --all` lists every project;
-      `cagents account list` shows what is left of every account
+      `cagents send SESSION MESSAGE` messages one; `cagents work show 123` says who holds pull request 123;
+      `cagents ls --all` lists every project; `cagents account list` shows what is left of every account
 ```
 
 A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix. A plain shell's ID is shown in full, because only the `terminal` commands take it and they need the whole ID. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. An account that needs attention is listed once, below the rows, with what is left of it: one a listed row is limited on, or whose reading says it is limited, running low or signed out. A stale reading alone lists none; `cagents account list` shows every account. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.

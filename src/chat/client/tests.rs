@@ -4729,9 +4729,13 @@ fn restore_against(
 /// holds an earlier one, and of nothing where the window's state is the same.
 #[test]
 fn a_message_held_behind_another_is_told_to_the_daemon() {
-    let session = omp_card(Some(CONVERSATION), Some(host_proof("live")));
+    let session = omp_card(Some(CONVERSATION), Some(host_proof("before-the-update")));
+    let resolved = Session {
+        proof: Some(host_proof("live")),
+        ..session.clone()
+    };
     let (seen, requests) = std::sync::mpsc::channel();
-    let handle = super::fixture::restore_watched(session, seen, |request| {
+    let handle = super::fixture::restore_watched(session, resolved, seen, |request| {
         let ClientRequest::ChatAttach { session } = request else {
             panic!("a live conversation is attached: {request:?}");
         };

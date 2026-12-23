@@ -287,7 +287,7 @@ pub(in crate::app) fn close_followed(
         return here(session, closed);
     };
     match close_where_it_moved(client, &session, &live, may_leave) {
-        Followed::There(closing, closed) => return (closing, closed),
+        Followed::There(closing, closed) => return (*closing, closed),
         // This close took the move back.
         Followed::Stayed => closed = client.close_chat(session.clone()),
         Followed::No => {}
@@ -298,7 +298,7 @@ pub(in crate::app) fn close_followed(
 /// What a close found where a conversation can have gone by itself.
 enum Followed {
     /// The process it went to, and how closing that one ended.
-    There(Closing, Result<(), crate::control::ControlError>),
+    There(Box<Closing>, Result<(), crate::control::ControlError>),
     /// It was on its way, and runs where it did after all.
     Stayed,
     /// It went nowhere, so nothing was closed.
@@ -346,7 +346,7 @@ fn close_where_it_moved(
                 session: next.unwrap_or_else(|| session.clone()),
                 moved_from: Some(session.clone()),
             };
-            Followed::There(closing, closed)
+            Followed::There(Box::new(closing), closed)
         }
     }
 }
@@ -389,7 +389,7 @@ fn close_sessions_through(
             let closing = match chats.iter().find(|live| live.id == session.id) {
                 Some(live) => Some(close_followed(&mut client, socket, live.clone())),
                 None => match close_where_it_moved(&mut client, session, &chats, false) {
-                    Followed::There(closing, closed) => Some((closing, closed)),
+                    Followed::There(closing, closed) => Some((*closing, closed)),
                     Followed::Stayed | Followed::No => None,
                 },
             };
