@@ -121,6 +121,17 @@ pub struct KeyboardShortcuts {
     pub end_chat: Vec<String>,
     /// [`Self::next_decision`], going back.
     pub previous_decision: Vec<String>,
+    /// Returns the focused editor to the place before the last jump: a
+    /// definition, a line gone to, or another file.
+    pub go_back: Vec<String>,
+    /// [`Self::go_back`], the other way.
+    pub go_forward: Vec<String>,
+    /// Asks for a line of the focused editor's file to go to.
+    pub go_to_line: Vec<String>,
+    /// Searches the text of the worktree's files. Unbound by default: the
+    /// chord people try for it, `Ctrl+Shift+F`, opens the project search,
+    /// whose last row leads here.
+    pub search_files: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -216,6 +227,10 @@ impl KeyboardShortcuts {
                 next_decision: chords(&["Alt+Shift+A"]),
                 end_chat: Vec::new(),
                 previous_decision: chords(&["Alt+Shift+Z"]),
+                go_back: chords(&["Alt+Left"]),
+                go_forward: chords(&["Alt+Right"]),
+                go_to_line: chords(&["Ctrl+G"]),
+                search_files: Vec::new(),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -289,6 +304,11 @@ impl KeyboardShortcuts {
                 next_decision: chords(&["Cmd+Option+Shift+A"]),
                 end_chat: Vec::new(),
                 previous_decision: chords(&["Cmd+Option+Shift+Z"]),
+                // Xcode's chords: Option+Left moves by word in the text.
+                go_back: chords(&["Cmd+Ctrl+Left"]),
+                go_forward: chords(&["Cmd+Ctrl+Right"]),
+                go_to_line: chords(&["Cmd+L"]),
+                search_files: Vec::new(),
             },
         }
     }
@@ -442,7 +462,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 62] {
+    pub fn actions(&self) -> [&Vec<String>; 66] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -506,6 +526,10 @@ impl KeyboardShortcuts {
             &self.next_decision,
             &self.end_chat,
             &self.previous_decision,
+            &self.go_back,
+            &self.go_forward,
+            &self.go_to_line,
+            &self.search_files,
         ]
     }
 
@@ -574,6 +598,10 @@ impl KeyboardShortcuts {
             59 => self.next_decision = chords,
             60 => self.end_chat = chords,
             61 => self.previous_decision = chords,
+            62 => self.go_back = chords,
+            63 => self.go_forward = chords,
+            64 => self.go_to_line = chords,
+            65 => self.search_files = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -681,7 +709,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-pub(super) const SHORTCUT_ACTIONS: [&str; 62] = [
+pub(super) const SHORTCUT_ACTIONS: [&str; 66] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -744,6 +772,10 @@ pub(super) const SHORTCUT_ACTIONS: [&str; 62] = [
     "next_decision",
     "end_chat",
     "previous_decision",
+    "go_back",
+    "go_forward",
+    "go_to_line",
+    "search_files",
 ];
 
 /// The shortcut action that opens the Candidates view, which

@@ -521,7 +521,8 @@ impl Cagents {
                 }
             }
         };
-        self.move_lsp_caret(card, at)
+        // Opening the file was the jump; this is where it lands.
+        self.land_lsp_caret(card, at, RepositoryRuntime::arrive_at)
     }
 
     /// Convert only the destination buffer's text, without acquiring an LSP
@@ -539,10 +540,23 @@ impl Cagents {
     /// no caret at all, so a jump into a result would answer the user with a
     /// frame that looks exactly like the one they clicked in.
     pub(super) fn move_lsp_caret(&mut self, card: CardId, at: LspPosition) -> Task<Message> {
+        self.land_lsp_caret(card, at, RepositoryRuntime::reveal_position)
+    }
+
+    fn land_lsp_caret(
+        &mut self,
+        card: CardId,
+        at: LspPosition,
+        land: fn(
+            &mut RepositoryRuntime,
+            CardId,
+            LspPosition,
+        ) -> Result<Task<RepositoryAction>, repository_widget::RevealRefusal>,
+    ) -> Task<Message> {
         // From Preview or Diff, the buffer comes on screen first: the reader
         // asked to see the line.
         let revealed = match self.cards.get_mut(&card) {
-            Some(CardRuntime::Repository(runtime)) => runtime.reveal_position(card, at),
+            Some(CardRuntime::Repository(runtime)) => land(runtime, card, at),
             _ => Err(repository_widget::RevealRefusal::NotInBuffer),
         };
         self.reconcile_completion_intent(card);

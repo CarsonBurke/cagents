@@ -83,6 +83,7 @@ mod card_helpers;
 mod card_runtime;
 mod card_views;
 mod chat_activity;
+mod file_navigation;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;

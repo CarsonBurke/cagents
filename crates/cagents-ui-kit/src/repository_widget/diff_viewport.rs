@@ -294,6 +294,7 @@ impl RepositoryRuntime {
         if self.blocks_navigation() || self.directory_only || !basis.is_immutable() {
             return Task::none();
         }
+        self.leave_place();
         let path = path.as_path().to_path_buf();
         let old_path = old_path.map(|path| path.as_path().to_path_buf());
         let retained = self
@@ -400,6 +401,9 @@ impl RepositoryRuntime {
         }
         let path = file.path.clone();
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
+        if !reopening || self.committed_selection.is_some() {
+            self.leave_place();
+        }
         // The file actions are the file's: another file's may have no More to
         // hold them, which would keep it open unseen until one does.
         if !reopening {

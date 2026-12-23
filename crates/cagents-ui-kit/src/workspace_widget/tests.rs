@@ -4010,7 +4010,8 @@ fn every_shortcut_descriptor_has_a_unique_configurable_binding() {
         // Showing or hiding checkouts changes a lasting preference, and New
         // editor came after the chords near New terminal's were in people's
         // tables, so those two are left for the user to bind. So is End chat,
-        // which stops work.
+        // which stops work, and searching files' text, whose usual chord
+        // already opens the project search that leads to it.
         assert_eq!(
             keys.is_empty(),
             matches!(
@@ -4018,6 +4019,7 @@ fn every_shortcut_descriptor_has_a_unique_configurable_binding() {
                 GlobalShortcut::ToggleCheckouts
                     | GlobalShortcut::NewEditor
                     | GlobalShortcut::EndChat
+                    | GlobalShortcut::SearchFiles
             ),
             "{} is bound by default exactly when it should be",
             descriptor.label

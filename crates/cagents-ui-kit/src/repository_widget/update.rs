@@ -605,7 +605,7 @@ impl RepositoryRuntime {
                     let line = match self.pending_line.take() {
                         Some((path, line, column)) if path == identity.path => {
                             self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
-                            self.go_to_line(identity.card, line, column)
+                            self.place_on_line(identity.card, line, column)
                         }
                         _ => None,
                     };
@@ -613,7 +613,7 @@ impl RepositoryRuntime {
                         .pending_fragment
                         .take()
                         .map_or_else(Task::none, |fragment| {
-                            self.preview_fragment(identity.card, &fragment)
+                            self.show_fragment(identity.card, &fragment)
                         });
                     // The open asked Git again for the comparison it kept on
                     // screen, as the reader asked for a fresh read.
@@ -789,7 +789,7 @@ impl RepositoryRuntime {
                     // chosen, and the restore below shows it.
                     self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
                     line_task = self
-                        .go_to_line(identity.card, line, column)
+                        .place_on_line(identity.card, line, column)
                         .unwrap_or_else(Task::none);
                 }
                 self.refresh_find_matches();
@@ -814,7 +814,7 @@ impl RepositoryRuntime {
                     .pending_fragment
                     .take()
                     .map_or_else(Task::none, |fragment| {
-                        self.preview_fragment(identity.card, &fragment)
+                        self.show_fragment(identity.card, &fragment)
                     });
                 Task::batch([
                     retone,
@@ -2307,6 +2307,10 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 crate::ui_controls::return_focus(opener)
+            }
+            RepositoryAction::Travel { card, travel } => {
+                self.deferred_open = None;
+                self.travel(card, travel)
             }
             RepositoryAction::EditorFocus { change, .. } => {
                 self.keyboard_focus = change == text_editor::FocusChange::Keyboard;

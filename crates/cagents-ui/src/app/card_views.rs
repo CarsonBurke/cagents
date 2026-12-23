@@ -1086,8 +1086,14 @@ impl Cagents {
                     )
                     .into()
             });
-            let trailing: Vec<Element<'a, Message>> =
-                preview.into_iter().chain(toolbar_toggle()).collect();
+            // Before the toggles, which stay put as the readout's width
+            // changes.
+            let trailing: Vec<Element<'a, Message>> = self
+                .caret_readout(runtime)
+                .into_iter()
+                .chain(preview)
+                .chain(toolbar_toggle())
+                .collect();
             let trailing = (!trailing.is_empty()).then(|| {
                 widget::row::with_children(trailing)
                     .spacing(space::XXS)

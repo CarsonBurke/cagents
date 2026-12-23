@@ -152,6 +152,14 @@ pub enum GlobalShortcut {
     /// Makes Tab move focus out of a file editor rather than indent, or
     /// indent again.
     ToggleTabFocus,
+    /// Returns the focused editor to the place before its last jump.
+    GoBack,
+    /// Takes back [`Self::GoBack`].
+    GoForward,
+    /// Asks for a line of the focused editor's file to go to.
+    GoToLine,
+    /// Searches the text of the worktree's files.
+    SearchFiles,
 }
 
 /// Where a shortcut applies, which decides when its chord is withheld from
@@ -649,6 +657,30 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         repeatable: false,
         scope: ShortcutScope::Editor,
     },
+    ShortcutDescriptor {
+        action: GlobalShortcut::GoBack,
+        label: "Go back",
+        repeatable: true,
+        scope: ShortcutScope::Editor,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::GoForward,
+        label: "Go forward",
+        repeatable: true,
+        scope: ShortcutScope::Editor,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::GoToLine,
+        label: "Go to line",
+        repeatable: false,
+        scope: ShortcutScope::Editor,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::SearchFiles,
+        label: "Search the text of files",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
 ];
 
 /// A set of global shortcuts, such as those the owner does not offer now:
@@ -758,6 +790,10 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::NewTerminal => &shortcuts.new_terminal,
         GlobalShortcut::NewEditor => &shortcuts.new_editor,
         GlobalShortcut::ToggleTabFocus => &shortcuts.toggle_tab_focus,
+        GlobalShortcut::GoBack => &shortcuts.go_back,
+        GlobalShortcut::GoForward => &shortcuts.go_forward,
+        GlobalShortcut::GoToLine => &shortcuts.go_to_line,
+        GlobalShortcut::SearchFiles => &shortcuts.search_files,
         GlobalShortcut::NewChannel => &shortcuts.new_channel,
         GlobalShortcut::ClonePane => &shortcuts.clone_pane,
         GlobalShortcut::CloseFocusedCard => &shortcuts.close_focused_column,

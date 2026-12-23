@@ -2197,6 +2197,14 @@ pub(super) fn editable_document_view<'a>(
                 card,
                 action: EditorLspAction::Definition(caret_position(&document.content, at)),
             })
+            .on_travel(move |forward| RepositoryAction::Travel {
+                card,
+                travel: if forward {
+                    Travel::Forward
+                } else {
+                    Travel::Back
+                },
+            })
             .on_context_menu(move |at| RepositoryAction::ContextMenuAt {
                 card,
                 at: at.and_then(|at| caret_position(&document.content, at)),
