@@ -110,9 +110,9 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.DecisionKind
 import dev.cagents.mobile.client.FieldValue
 import dev.cagents.mobile.client.Material
+import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
-import dev.cagents.mobile.client.namesRule
 import dev.cagents.mobile.client.type
 import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.Feature
@@ -1171,21 +1171,22 @@ private fun Actions(
                     }
                 }
                 val secondary = (if (keep != null) listOfNotNull(primary) else emptyList()) + decision.alternatives + (decision.refusals - setOfNotNull(keep))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    maxItemsInEachRow = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    secondary.forEach { action ->
-                        val takesNote = features.notes && action.note
-                        SecondaryButton(
-                            label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
-                            enabled = live && !(revised && (action == primary || action in decision.alternatives)),
-                            sending = sending == action.id,
-                            modifier = (if (action.namesRule) Modifier.fillMaxWidth() else Modifier.weight(1f)).fillMaxRowHeight(),
-                        ) {
-                            if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
+                buttonRows(secondary).forEach { row ->
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        row.forEach { action ->
+                            val takesNote = features.notes && action.note
+                            SecondaryButton(
+                                label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
+                                enabled = live && !(revised && (action == primary || action in decision.alternatives)),
+                                sending = sending == action.id,
+                                modifier = Modifier.weight(1f).fillMaxRowHeight(),
+                            ) {
+                                if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
+                            }
                         }
                     }
                 }
