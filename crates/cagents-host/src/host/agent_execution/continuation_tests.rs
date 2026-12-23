@@ -2684,6 +2684,38 @@ fn session(host: &SharedHost, agent: AgentId) -> TerminalId {
     agent.session.unwrap().id()
 }
 
+/// The computer shuts down while the agent works. It goes on as the same run
+/// once cagents runs again, looks at what it had done first, and has the
+/// permission mode a person chose for it meanwhile.
+#[test]
+fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    agent.chat.choose_mode(agent.chat.chat.id, "plan");
+    let run = agent.submit("HOLD_UNTIL_INTERRUPT");
+    eventually("the turn beginning", || {
+        agent.chat.root.join("turn-open").exists()
+    });
+    agent.chat.keep_history(&[]);
+    // The next look must not find it before the daemon is gone.
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    agent.chat.reboot();
+
+    let host = &agent.chat.host;
+    let ended = run_ended(host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CONTINUE_AFTER_CUT), "{prompts:?}");
+    let opened = agent.chat.handle(session(host, agent.agent));
+    assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
+}
+
 /// Its owner waits for one run, and that run is what goes on and ends. What
 /// was asked of the agent after it still comes after it.
 #[test]

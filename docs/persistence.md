@@ -692,6 +692,10 @@ stores, so an old copy can never feed a later upgrade or seed.
   puts back. A prompt not yet sent to an agent without a session ends as
   cancelled, with the reason. Daemons at schema 68 read the variant, so between
   them there is nothing to convert.
+- Schema 69 marks runs that were cut off with their process
+  (`agent_run_limits.cut`) and keeps the permission mode a person chose for an
+  agent. An older daemon would carry such a run on as one a usage limit stopped,
+  so the 69 → 68 step ends each still waiting as interrupted.
 - An added field needs no step: a reader skips it. Protocol 326's
   `chat::Request::subject` is stored only in JSON (settled permission prompts,
   final chat snapshots), and its `Command::RevisePlan` is never stored, so 325

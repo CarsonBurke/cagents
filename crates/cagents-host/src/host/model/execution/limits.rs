@@ -333,9 +333,7 @@ pub(super) fn cut_off(
         return Ok(None);
     }
     let cuts = match stopped(tx, run.id)? {
-        Some(last)
-            if last.cut && now_ms < last.stopped_ms.saturating_add(CUT_AGAIN_WITHIN_MS) =>
-        {
+        Some(last) if last.cut && now_ms < last.stopped_ms.saturating_add(CUT_AGAIN_WITHIN_MS) => {
             last.stops + 1
         }
         _ => 1,

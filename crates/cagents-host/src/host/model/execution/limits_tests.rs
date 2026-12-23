@@ -420,18 +420,207 @@ fn stops_close_together_are_carried_on_only_so_often() {
 }
 
 /// What was sent to carry a run on may have reached its provider, so the next
-/// daemon doesn't send it again.
+/// daemon asks the agent to look at what it did instead of sending it again.
 #[test]
 fn a_daemon_lost_after_sending_a_run_on_does_not_send_it_twice() {
     let (mut registry, _directory, spawn) = fixture();
-    let (head, _queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
     let run = head.run.id;
     let chat = chat(&registry, run);
     assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
     assert!(claim(&mut registry, run, 6));
     registry.interrupt_unproven_agent_runs(7).unwrap();
-    assert_eq!(registry.agent_run(run).unwrap().state, State::Interrupted);
-    assert!(registry.agent_has_unverified_run(head.agent.id).unwrap());
+    assert_cut(&registry, run, queued);
+}
+
+/// `run` was cut off, and is asked to look at what it did before going on.
+fn assert_cut(registry: &Registry, run: RunId, queued: RunId) {
+    assert_carries_on(registry, &registry.agent_run(run).unwrap(), queued);
+    assert!(registry.agent_run_was_cut_off(run).unwrap());
+    assert_eq!(
+        registry.held_run_prompt(run).unwrap().as_deref(),
+        Some(crate::chat::CONTINUE_AFTER_CUT)
+    );
+    // Its process is gone, so another takes it, at once.
+    assert!(!registry.agent_run_is_held(run).unwrap());
+    assert_eq!(registry.held_run_goes_on_in(run).unwrap(), None);
+}
+
+/// An agent in a turn, with another prompt queued behind.
+fn at_work(registry: &mut Registry, spawn: &Submit) -> (RunId, RunId) {
+    let (head, _source) = agent_in_a_turn(registry, spawn);
+    let queued = registry
+        .submit_agent(&Origin::User, &follow_up(head.agent.id, "behind"), 3)
+        .unwrap();
+    (head.run.id, queued.run.id)
+}
+
+/// The next daemon finds the run as the last one left it, whether that one was
+/// killed or told to end with the computer.
+#[test]
+fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
+    for told in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        if told {
+            assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 1);
+            // What its process still says as it ends is about the turn that
+            // was cut off.
+            report(
+                &mut registry,
+                run,
+                State::Cancelled,
+                ResultSummary::default(),
+                5,
+            );
+            assert_cut(&registry, run, queued);
+        }
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        assert_cut(&registry, run, queued);
+        let cut = registry.agent_run(run).unwrap();
+        registry.interrupt_unproven_agent_runs(7).unwrap();
+        assert_eq!(registry.agent_run(run).unwrap(), cut, "asked once");
+
+        assert!(claim(&mut registry, run, 8));
+        start(&mut registry, run, 9);
+        report(&mut registry, run, State::Succeeded, Default::default(), 10);
+        assert_eq!(registry.agent_run(run).unwrap().state, State::Succeeded);
+        assert!(stopped(&registry.db, run).unwrap().is_none());
+        assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+    }
+}
+
+/// Work that takes the computer down with it is left alone after a while. One
+/// cut off now and then goes on each time.
+#[test]
+fn cuts_close_together_are_carried_on_only_so_often() {
+    for (apart, carried) in [(60_000, MOST_CUTS), (CUT_AGAIN_WITHIN_MS, MOST_CUTS + 2)] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let mut goes_on = 0;
+        for cut in 0..MOST_CUTS + 2 {
+            let now = 5 + u64::from(cut) * apart;
+            registry.interrupt_unproven_agent_runs(now).unwrap();
+            if registry.agent_run(run).unwrap().state == State::Interrupted {
+                break;
+            }
+            goes_on += 1;
+            assert!(claim(&mut registry, run, now + 1));
+            start(&mut registry, run, now + 2);
+        }
+        assert_eq!(goes_on, carried);
+    }
+}
+
+/// Whoever asked for it learns that nothing proves what it did, and why it
+/// didn't go on.
+#[test]
+fn a_cut_off_run_that_cannot_go_on_is_left_to_look_at() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    report(
+        &mut registry,
+        run,
+        State::Failed,
+        ResultSummary {
+            diagnostic: Some("The folder is gone.".into()),
+            ..Default::default()
+        },
+        7,
+    );
+    let ended = registry.agent_run(run).unwrap();
+    // A report of the lost turn is not an answer about the one to come.
+    assert_eq!(ended.state, State::Accepted);
+    let revision = ended.revision;
+    registry
+        .update_agent_run(
+            run,
+            revision,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some("The folder is gone.".into()),
+                    ..Default::default()
+                },
+            },
+            8,
+        )
+        .unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert_eq!(
+        ended.result.diagnostic,
+        Some(format!(
+            "{CUT_OFF}. {CUT_NOT_CARRIED_ON}: The folder is gone"
+        ))
+    );
+    assert!(registry.agent_has_unverified_run(ended.agent).unwrap());
+}
+
+/// A person who wrote to the agent, or stopped it, decides what it does next.
+#[test]
+fn a_run_someone_else_decides_about_is_only_interrupted() {
+    for case in ["taken over", "stopped", "never sent"] {
+        let (mut registry, _directory, spawn) = fixture();
+        let run = if case == "never sent" {
+            let accepted = registry.submit_agent(&Origin::User, &spawn, 1).unwrap();
+            assert!(registry.claim_agent_dispatch(&accepted, 2).unwrap());
+            accepted.run.id
+        } else {
+            at_work(&mut registry, &spawn).0
+        };
+        let agent = registry.agent_run(run).unwrap().agent;
+        match case {
+            "taken over" => {
+                registry.claim_agent_interaction(agent, None).unwrap();
+            }
+            "stopped" => {
+                registry.forgo_update_continuations(agent, 5).unwrap();
+            }
+            _ => {}
+        }
+        assert_eq!(registry.cut_off_agent_runs(5).unwrap(), 0, "{case}");
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, State::Interrupted, "{case}");
+        assert!(!registry.agent_run_was_cut_off(run).unwrap(), "{case}");
+    }
+}
+
+/// An older daemon would send a cut off run on as one a limit stopped.
+#[test]
+fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
+    let (mut registry, directory, spawn) = fixture();
+    let (cut, _queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let other = Submit {
+        idempotency_key: "another".into(),
+        ..spawn
+    };
+    let (held, _source) = agent_in_a_turn(&mut registry, &other);
+    report(&mut registry, held.run.id, State::Failed, limited(), 7);
+    registry
+        .choose_agent_mode(held.agent.id, Some("plan"))
+        .unwrap();
+    assert_eq!(
+        registry.agent_chosen_mode(held.agent.id).unwrap(),
+        Some("plan".into())
+    );
+    let before = registry.agent_run(cut).unwrap();
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    assert_eq!(
+        crate::host::model::schema::downgrade(&path, 68).unwrap(),
+        Some(crate::host::model::SCHEMA_VERSION)
+    );
+    let registry = Registry::at(&path).unwrap();
+    let ended = registry.agent_run(cut).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert_eq!(ended.revision, before.revision + 1);
+    assert_eq!(ended.result.diagnostic, Some(format!("{CUT_OFF}.")));
+    assert!(registry.agent_run_is_held(held.run.id).unwrap());
+    assert_eq!(registry.agent_chosen_mode(held.agent.id).unwrap(), None);
 }
 
 #[test]
