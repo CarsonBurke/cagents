@@ -2643,7 +2643,7 @@ impl Cagents {
                 }
                 // A Stop made here that came to nothing says nothing of how
                 // the turn ends: someone else may still stop it.
-                if result.is_err() && pending.repeat == Some(Command::Interrupt) {
+                if result.is_err() && pending.stops_turn() {
                     runtime.followups_go = None;
                 }
                 // Nobody asked for this check. One refused, as when another
