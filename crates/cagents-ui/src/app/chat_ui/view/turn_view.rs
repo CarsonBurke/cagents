@@ -1466,7 +1466,7 @@ impl Runtime {
     ///
     /// Without one, a draft whose provider isn't installed says so, before
     /// it is tried. That follows Accounts, so it has nothing to dismiss.
-    pub(super) fn composer_note_view(
+    pub(in crate::app::chat_ui) fn composer_note_view(
         &self,
         provider_note: Option<String>,
         can_copy_draft: bool,
