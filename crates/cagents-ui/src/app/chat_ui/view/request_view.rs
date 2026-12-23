@@ -761,7 +761,7 @@ impl Runtime {
             RequestSurface::Transcript
         };
         let ceiling = request_ceiling(pane_height);
-        let width = content_width.min(crate::app::layout::READING_COLUMN) - 2.0 * step::GAP_M;
+        let width = content_width.min(super::super::layout::READING_COLUMN) - 2.0 * step::GAP_M;
         let mut decides = false;
         let mut cards: Vec<Element<'a, Message>> = requests
             .iter()

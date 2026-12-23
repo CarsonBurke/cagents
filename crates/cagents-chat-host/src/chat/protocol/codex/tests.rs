@@ -2936,6 +2936,7 @@ fn adapter() -> Codex {
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
         next_id: 0,
         pending: BTreeMap::new(),
+        unknown_kinds: BTreeMap::new(),
         requests: BTreeMap::new(),
         request_limit_notified: false,
         terminals: Default::default(),
