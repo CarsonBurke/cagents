@@ -1,6 +1,5 @@
 use super::*;
 
-use super::context_menus::context_controls_with_display;
 #[cfg(test)]
 pub(super) use super::context_menus::{
     ContextCommand, file_commands, project_channel_command_label, project_menu_commands,
@@ -9,6 +8,7 @@ pub(super) use super::context_menus::{
     FileMenus, ProjectMenus, context_controls, file_context_controls,
 };
 pub use super::context_menus::{ProjectCommand, device_menu_commands};
+use super::context_menus::{RowOffers, context_controls_with_display};
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
 pub fn search_is_reachable(model: &SidebarModel, _mode: SidebarMode) -> bool {
@@ -2749,7 +2749,7 @@ pub(super) fn project_view<'a>(
         project.menus,
         nav.rows.group_size(SelectionRow::Project(project_id)),
         nav.checkout_choices(entity.id),
-        root_left_unfinished(entity, nav),
+        root_offers(entity, nav),
     );
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(project_id), nav, !modal_open);
@@ -2849,13 +2849,19 @@ pub(super) fn folder_root_of(project: ProjectId) -> WorktreeId {
     WorktreeId::from_uuid(project.as_uuid())
 }
 
-/// Whether a chat in a Folder's root, which only its header can settle, left
-/// something unfinished.
-fn root_left_unfinished(project: &SidebarProject, nav: &NavigationListState) -> bool {
-    project.kind == ProjectKind::Folder
-        && nav
-            .row_unfinished(ChatRow::Worktree(project.id, folder_root(project)))
-            .is_some_and(|left| left.settles)
+/// What the chats in a Folder's root leave its header to offer, which no
+/// other row can.
+fn root_offers(project: &SidebarProject, nav: &NavigationListState) -> RowOffers {
+    if project.kind != ProjectKind::Folder {
+        return RowOffers::default();
+    }
+    let root = folder_root(project);
+    RowOffers {
+        unread: nav.worktree_attention(project.id, root).unread != 0,
+        unfinished: nav
+            .row_unfinished(ChatRow::Worktree(project.id, root))
+            .is_some_and(|left| left.settles),
+    }
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
@@ -3119,7 +3125,7 @@ fn compact_project<'a>(
         project.menus,
         nav.rows.group_size(SelectionRow::Project(entity.id)),
         nav.checkout_choices(entity.id),
-        root_left_unfinished(entity, nav),
+        root_offers(entity, nav),
     );
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(entity.id), nav, !modal_open);
@@ -4557,7 +4563,7 @@ fn channel_context_controls(
             entries.insert(
                 1,
                 Item::Button(
-                    "Mark as read".into(),
+                    MARK_READ_LABEL.into(),
                     Some(Icon::Check.handle()),
                     ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkRead),
                 ),
@@ -4600,6 +4606,9 @@ pub(super) struct ChannelContextCommand(
     pub(super) bool,
     pub(super) ChannelMenuCommand,
 );
+
+/// What a row's menu calls reading the news it shows.
+pub(super) const MARK_READ_LABEL: &str = "Mark as read";
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
 pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
@@ -4998,10 +5007,13 @@ pub(super) fn worktree_view(
             github_ready,
             ProjectMenus { primary, ..menus },
             selection_count,
-            row_state
-                .unfinished
-                .as_ref()
-                .is_some_and(|left| left.settles),
+            RowOffers {
+                unread: row_state.unread,
+                unfinished: row_state
+                    .unfinished
+                    .as_ref()
+                    .is_some_and(|left| left.settles),
+            },
         ),
         deletion,
         compact,

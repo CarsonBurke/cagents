@@ -102,8 +102,8 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
 | Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
-| Which chats are at work, what stopped ones left unfinished, and whose last turn failed | daemon | yes | `chats.sqlite3` |
-| What each agent was last asked and how it last ended, a line each, with the times | daemon | yes | `chats.sqlite3` |
+| Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
+| What each agent was last asked and how it last ended, a line each, with the times, until the chat is ended or 180 days pass | daemon | yes | `chats.sqlite3` |
 | Active channel/worktree, focused pane, per-worktree focus | window | no | window store |
 | Window layout (`window_view_v1`), workspace history | window | no | window store |
 | Per-pane presentation: browser scroll, editor caret and file, residency | window | no | window store |

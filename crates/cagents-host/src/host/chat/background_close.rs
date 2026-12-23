@@ -483,6 +483,7 @@ fn stop(host: &SharedHost, source: &Session, target: Option<CloseTarget>) -> Res
     if agent_remains || (!was_resident && may_be_retained) {
         close_retained_from_pane(host, &retired_source)?;
     }
+    super::super::unfinished::closed(host, source.id);
     Ok(())
 }
 
@@ -805,6 +806,43 @@ mod tests {
             ChatCloseOutcome::Finished(Err(reason)) if reason.contains("conversation is changing")
         ));
         assert!(host.lock().unwrap().chat_spawning.contains_key(&source.id));
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// What a chat was asked and said goes when its pane closes, hosted or
+    /// not, and stays while a close is refused.
+    #[test]
+    fn a_closed_chats_lines_go_with_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, source, _retry) = host(root.path());
+        let (record, _writer) =
+            crate::host::unfinished::Handle::at(&root.path().join("chats.sqlite3")).unwrap();
+        host.services().set_unfinished(Some(record.clone()));
+        record.latest(
+            source.id,
+            &crate::chat::latest::Latest {
+                asked: "Rank the results".into(),
+                started_at: Some(1),
+                ..Default::default()
+            },
+        );
+        let kept = || record.latest_since(Default::default()).chats.len();
+        let (mut client, server) = connect(&host, 1);
+        let mut close = || {
+            let receipt = Uuid::new_v4();
+            client.begin_chat_close(receipt, source.clone()).unwrap();
+            client.read_chat_close(receipt).unwrap()
+        };
+        host.lock()
+            .unwrap()
+            .chat_spawning
+            .insert(source.id, source.clone());
+        assert!(matches!(close(), ChatCloseOutcome::Finished(Err(_))));
+        assert_eq!(kept(), 1);
+        host.lock().unwrap().chat_spawning.remove(&source.id);
+        assert_eq!(close(), ChatCloseOutcome::Finished(Ok(())));
+        assert_eq!(kept(), 0);
         drop(client);
         server.join().unwrap();
     }

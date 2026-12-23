@@ -74,13 +74,13 @@ data class SettledRequest(
             after: String?,
             at: Long,
         ): SettledRequest {
-            val refused = action.stake == Stake.Refuse
+            val refused = action in decision.refusals
             val outcome = when (decision.kind) {
                 DecisionKind.Plan -> if (refused) SettledOutcome.PlanDeclined else SettledOutcome.PlanApproved
                 DecisionKind.Question, DecisionKind.Consent -> if (refused) SettledOutcome.Declined else SettledOutcome.Answered
                 DecisionKind.Approval -> if (refused) SettledOutcome.Denied else SettledOutcome.Allowed
             }
-            val command = decision.material?.takeIf { it.isCommand }?.text
+            val command = decision.literal?.takeIf { it.isCommand }?.text
             val subject = when {
                 command != null -> command.lineSequence().first { it.isNotBlank() }.trim()
                 decision.kind == DecisionKind.Plan -> decision.request.title.ifBlank { "The plan" }

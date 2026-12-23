@@ -1240,6 +1240,28 @@ impl SidebarState {
             .unwrap_or_default()
     }
 
+    /// The cards whose news the row of `worktree` shows. A channel's panes
+    /// show theirs on the channel's row.
+    pub fn unread_cards_on_worktree(
+        &self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> Vec<CardId> {
+        self.attention_projection
+            .as_ref()
+            .map(|projection| {
+                projection
+                    .owners
+                    .iter()
+                    .filter(|(card, owner)| {
+                        **owner == Some((project, worktree)) && self.has_card_update(**card)
+                    })
+                    .map(|(card, _)| *card)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The cards [`SidebarModel::set_panes`] will ask to name.
     pub fn pane_cards(&self) -> impl Iterator<Item = CardId> + '_ {
         self.projected_cards().iter().map(|card| card.card)
@@ -1890,6 +1912,17 @@ impl SidebarState {
     /// Whether `key`'s panel is asking how to pull.
     pub fn asks_how_to_pull(&self, key: &ActiveWorktreeKey) -> bool {
         self.pull_choice.as_ref() == Some(key)
+    }
+
+    /// Puts the question away once a read shows it settled some other way, as
+    /// by an agent, so it doesn't come back when the branches next diverge.
+    pub fn settle_pull_choice(&mut self, source: &SourceControlModel) {
+        if self.asks_how_to_pull(&source.key)
+            && matches!(source.data_state, SidebarDataState::Ready)
+            && !source.can_ask_how_to_pull()
+        {
+            self.pull_choice = None;
+        }
     }
 
     /// Clears the commit input. A successful commit calls this; a failed one
@@ -2626,6 +2659,8 @@ impl SidebarState {
             | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
+            | SidebarAction::MarkWorktreeRead(..)
+            | SidebarAction::MarkAllRead
             | SidebarAction::MarkDone(_)
             | SidebarAction::DeleteRow(_)
             | SidebarAction::DeleteSelectedRows

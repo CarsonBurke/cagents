@@ -275,6 +275,8 @@ pub struct Summary {
     /// Agents that do nothing themselves while something they left running
     /// goes on; see [`State::Background`].
     pub background: usize,
+    /// Those of `background` that finished what they were asked.
+    pub left_running: usize,
 }
 
 impl Summary {
@@ -297,6 +299,7 @@ impl Summary {
             question: usize::from(activity == Some(ActivityState::Question)),
             limited: 0,
             background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
+            left_running: usize::from(activity == Some(ActivityState::LeftRunning)),
         }
     }
 
@@ -335,6 +338,7 @@ impl Summary {
         if limited {
             self.working = 0;
             self.background = 0;
+            self.left_running = 0;
             self.failed = 0;
             self.crashed = 0;
             self.cut_off = 0;
@@ -418,14 +422,16 @@ impl Summary {
         Self {
             working: 0,
             background: 0,
+            left_running: 0,
             ..self
         }
     }
 
-    /// Agents working or with something running in their background, and
-    /// nothing the user has to act on.
+    /// Agents working or waiting for something in their background, and
+    /// nothing the user has to act on. One that finished is done, whatever
+    /// it left running.
     pub fn only_in_progress(self) -> bool {
-        (self.working != 0 || self.background != 0) && !self.needs_attention()
+        (self.working != 0 || self.background > self.left_running) && !self.needs_attention()
     }
 
     pub fn activity(self) -> Option<ActivityState> {
@@ -468,6 +474,10 @@ impl Summary {
             .min(self.waiting - self.approval - self.plan);
         self.limited = self.limited.max(other.limited);
         self.background = self.background.max(other.background);
+        self.left_running = self
+            .left_running
+            .max(other.left_running)
+            .min(self.background);
     }
 
     pub fn add(&mut self, other: Self) {
@@ -483,6 +493,7 @@ impl Summary {
         self.question += other.question;
         self.limited += other.limited;
         self.background += other.background;
+        self.left_running += other.left_running;
     }
 
     /// What `self` counts beyond `other`: the news of a total that rows
@@ -495,6 +506,7 @@ impl Summary {
         let plan = self.plan.saturating_sub(other.plan).min(waiting - approval);
         let failed = self.failed.saturating_sub(other.failed);
         let crashed = self.crashed.saturating_sub(other.crashed).min(failed);
+        let background = self.background.saturating_sub(other.background);
         Self {
             unread: self.unread.saturating_sub(other.unread),
             working: self.working.saturating_sub(other.working),
@@ -513,7 +525,11 @@ impl Summary {
                 .saturating_sub(other.question)
                 .min(waiting - approval - plan),
             limited: self.limited.saturating_sub(other.limited),
-            background: self.background.saturating_sub(other.background),
+            background,
+            left_running: self
+                .left_running
+                .saturating_sub(other.left_running)
+                .min(background),
         }
     }
 
@@ -530,6 +546,7 @@ impl Summary {
         self.question -= other.question;
         self.limited -= other.limited;
         self.background -= other.background;
+        self.left_running -= other.left_running;
     }
 
     /// The summary in words, each count with its noun, so it reads on its
@@ -1032,10 +1049,17 @@ mod tests {
         assert_eq!(background.activity(), Some(ActivityState::Background));
         assert!(!background.needs_attention() && background.only_in_progress());
         assert_eq!(background.without_work(), Summary::default());
-        assert_eq!(
-            Summary::card(Some(ActivityState::LeftRunning), false, None),
-            background
-        );
+        // One that finished looks the same, and is not in progress.
+        let left = Summary::card(Some(ActivityState::LeftRunning), false, None);
+        assert_eq!(left.state(), background.state());
+        assert_eq!(left.description(), background.description());
+        assert!(!left.needs_attention() && !left.only_in_progress());
+        assert_eq!(left.without_work(), Summary::default());
+        let mut both = left;
+        both.add(background);
+        assert!(both.only_in_progress());
+        both.remove(background);
+        assert_eq!(both, left);
         let unread = Summary::card(Some(ActivityState::Background), true, None);
         assert_eq!(unread.state(), Some(State::Unread));
         let mut channel = background;

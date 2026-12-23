@@ -13,10 +13,12 @@ use super::*;
 use crate::agent::ActivityState;
 use std::collections::{HashMap, HashSet};
 
-/// Actions emitted by the inline decision triage bar.
+/// Actions emitted by the inline decision triage bar, and the shortcuts'.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Next,
+    /// Goes through every agent to look at, not only those waiting.
+    Go(Way),
     Return,
     Dismiss,
     Refresh(Target),
@@ -81,9 +83,43 @@ pub(super) struct State {
     pub(super) triage: Option<TriageState>,
     /// How many waiting agents the window title last counted.
     pub(super) titled: usize,
+    /// How far a [`Way`] through the agents to look at has come, until the
+    /// person goes to another pane without it.
+    pass: Option<Pass>,
+}
+
+/// One walk through the agents to look at.
+#[derive(Debug)]
+struct Pass {
+    /// The pane it last opened.
+    card: CardId,
+    /// Where it goes on from: what the agent there needed, and the first of
+    /// its panes in the sidebar's order. Reading or answering an agent takes
+    /// it off the list, and its place still counts.
+    place: (Need, CardId),
+    /// Whether `card` is an agent waiting for the user that the walk turned
+    /// aside to, away from `place`.
+    aside: bool,
+    /// The conversations it came by while they waited for the user, for as
+    /// long as they still do.
+    seen: HashSet<TerminalId>,
 }
 
 impl State {
+    /// The focus moved to `focused`. A walk ends where the person goes
+    /// elsewhere by themselves.
+    pub(super) fn note_focus_moved(&mut self, focused: Option<CardId>) {
+        self.pass.take_if(|pass| Some(pass.card) != focused);
+    }
+
+    /// The person sent something to the agent in `card`. Having dealt with
+    /// that, they are led to whatever waits for them, also what they passed.
+    pub(super) fn note_acted(&mut self, card: CardId) {
+        if let Some(pass) = self.pass.as_mut().filter(|pass| pass.card == card) {
+            pass.seen.clear();
+        }
+    }
+
     /// Records a pending-decision marker when a chat connection drops so the
     /// conversation remains tracked as `NeedsRefresh` until live state returns
     /// or every open card for that conversation closes. Only flips the active
@@ -285,7 +321,7 @@ pub(super) struct DecisionEntry {
     pub status: DecisionStatus,
 }
 
-/// Distinct current-host conversations awaiting the user, and those that
+/// Distinct current-host conversations awaiting the user and those that
 /// failed, each ordered in Attention/workspace display order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DecisionQueue {
@@ -297,6 +333,125 @@ pub(super) struct DecisionQueue {
     /// A pane of each conversation whose last run went wrong and was not
     /// dealt with since.
     pub failed: Vec<CardId>,
+}
+
+/// Every agent to look at. It is read for a press of the shortcuts and for
+/// an open palette, and not kept: what is unread changes with every answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ToLookAt {
+    queue: DecisionQueue,
+    /// A pane of each conversation at rest that has something unread and is
+    /// not in `queue`.
+    unread: Vec<CardId>,
+}
+
+/// Why an agent is one to look at, the most pressing first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Need {
+    Waiting,
+    /// It waited when its connection dropped.
+    Refresh,
+    Failed,
+    Unread,
+}
+
+/// Which way to go through the agents to look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    Next,
+    Previous,
+}
+
+/// One agent to look at. Stops sort by what they need, then as the sidebar
+/// shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stop<'a> {
+    need: Need,
+    /// Where the first of its panes is in the sidebar's order.
+    place: usize,
+    step: Step<'a>,
+}
+
+impl Stop<'_> {
+    fn key(&self) -> (Need, usize) {
+        (self.need, self.place)
+    }
+
+    fn shows(&self, card: CardId) -> bool {
+        self.step.cards().contains(&card)
+    }
+}
+
+/// The stop after or before `from` in `stops`, which are in order, going
+/// around past either end. From nowhere, the way starts at that end.
+fn stop_beside<'a>(stops: &[Stop<'a>], from: Option<(Need, usize)>, way: Way) -> Option<Stop<'a>> {
+    match way {
+        Way::Next => stops
+            .iter()
+            .find(|stop| Some(stop.key()) > from)
+            .or(stops.first()),
+        Way::Previous => stops
+            .iter()
+            .rfind(|stop| from.is_some_and(|from| stop.key() < from))
+            .or(stops.last()),
+    }
+    .copied()
+}
+
+impl ToLookAt {
+    /// How many agents there are to look at.
+    pub(super) fn stop_count(&self) -> usize {
+        self.steps().count()
+    }
+
+    /// Each agent to look at once, for the most pressing of what it needs.
+    fn steps(&self) -> impl Iterator<Item = (Need, Step<'_>)> {
+        let waits = |card: &CardId| {
+            self.queue.asking.contains(card)
+                || self
+                    .queue
+                    .entries
+                    .iter()
+                    .any(|entry| entry.cards.contains(card))
+        };
+        let chats = self.queue.entries.iter().map(|entry| {
+            let need = match entry.status {
+                DecisionStatus::Pending => Need::Waiting,
+                DecisionStatus::NeedsRefresh => Need::Refresh,
+            };
+            (need, Step::Chat(entry))
+        });
+        let agents = |need| move |card| (need, Step::Agent(card));
+        chats
+            .chain(self.queue.asking.iter().map(agents(Need::Waiting)))
+            .chain(
+                self.queue
+                    .failed
+                    .iter()
+                    .filter(move |card| !waits(card))
+                    .map(agents(Need::Failed)),
+            )
+            .chain(self.unread.iter().map(agents(Need::Unread)))
+    }
+
+    /// Every agent to look at, across all workspaces: those waiting for the
+    /// user, those that failed, then those with something unread, each in
+    /// `order`, the sidebar's.
+    fn stops(&self, order: &[CardId]) -> Vec<Stop<'_>> {
+        let mut stops: Vec<_> = self
+            .steps()
+            .map(|(need, step)| Stop {
+                need,
+                place: order
+                    .iter()
+                    .position(|card| step.cards().contains(card))
+                    .unwrap_or(usize::MAX),
+                step,
+            })
+            .collect();
+        stops.sort_by_key(Stop::key);
+        stops
+    }
 }
 
 impl DecisionQueue {
@@ -443,6 +598,15 @@ pub(super) fn is_structured_decision_state(state: ActivityState) -> bool {
     )
 }
 
+/// The conversation a pane shows, for one that shows a chat or a terminal.
+fn conversation(card: &CardState) -> Option<TerminalId> {
+    match &card.kind {
+        CardKind::Chat(session) => Some(session.id),
+        CardKind::Terminal(session) => Some(session.id),
+        _ => None,
+    }
+}
+
 fn decision_activity_rank(state: ActivityState) -> u8 {
     match state {
         ActivityState::Approval => 3,
@@ -475,18 +639,15 @@ pub(super) fn pending_activity_before_disconnect(
         .filter(|state| is_structured_decision_state(*state))
 }
 
-/// Names "Next decision" in the command palette, with how many it leads to.
-pub(super) fn palette_label(summary: crate::sidebar::DecisionSummary) -> String {
-    match (summary.pending, summary.needs_refresh) {
-        (0, 0) => "Next decision".into(),
-        (0, stale) => format!("Next decision ({stale} disconnected)"),
-        (pending, _) => format!("Next decision ({pending})"),
-    }
-}
-
-/// Answers "Next decision" while nothing waits.
+/// Answers "Next decision" while nothing waits, and the way through the
+/// agents to look at while there are none.
 pub(super) fn none_waiting_notice() -> TransientNotice {
     TransientNotice::success(Raised::Asked, "Nothing is waiting for you")
+}
+
+/// Answers the shortcuts while there is no agent to look at.
+pub(super) fn none_to_look_at_notice() -> TransientNotice {
+    TransientNotice::success(Raised::Asked, "No agent is waiting, failed or unread")
 }
 
 /// What the command palette says beside "Next failed chat".
@@ -498,12 +659,12 @@ pub(super) fn failed_detail(summary: crate::sidebar::DecisionSummary) -> String 
     }
 }
 
-/// Where a press of "Next decision" goes.
+/// Where a press of "Next decision", or of the shortcuts, goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step<'a> {
     /// A chat whose question, approval or plan it can answer.
     Chat(&'a DecisionEntry),
-    /// Another agent waiting for the user; see [`DecisionQueue::asking`].
+    /// Another agent, only opened; see [`DecisionQueue::asking`].
     Agent(&'a CardId),
 }
 
@@ -629,11 +790,6 @@ impl Cagents {
         // The strip and the marks answer the same question, so whatever a
         // mark says waits for the user has a turn, and so does every failure.
         // Panes of one conversation have one turn between them.
-        let conversation = |card: &CardState| match &card.kind {
-            CardKind::Chat(session) => Some(session.id),
-            CardKind::Terminal(session) => Some(session.id),
-            _ => None,
-        };
         let mut waiting: HashSet<TerminalId> = entries.iter().map(|entry| entry.session).collect();
         let mut failing: HashSet<TerminalId> = HashSet::new();
         let mut asking = Vec::new();
@@ -664,6 +820,42 @@ impl Cagents {
             asking,
             failed,
         }
+    }
+
+    /// Every agent to look at: those of [`Self::decision_queue`], and those
+    /// with something unread.
+    pub(super) fn agents_to_look_at(&self) -> ToLookAt {
+        let queue = self.decision_queue();
+        let mut told: HashSet<TerminalId> = self.waiting_conversations(&queue).collect();
+        told.extend(queue.failed.iter().filter_map(|&card| self.shown_in(card)));
+        let unread = self
+            .ordered_open_current_host_cards()
+            .into_iter()
+            .filter(|card| {
+                let attention = self.sidebar_state.card_attention(card.id);
+                // Work in progress has more to say once it ends.
+                attention.unread != 0
+                    && attention.working == 0
+                    && conversation(card).is_none_or(|session| told.insert(session))
+            })
+            .map(|card| card.id)
+            .collect();
+        ToLookAt { queue, unread }
+    }
+
+    /// The conversations in `queue` that wait for the user, connected or not.
+    fn waiting_conversations(&self, queue: &DecisionQueue) -> impl Iterator<Item = TerminalId> {
+        let asking = queue.asking.iter().filter_map(|&card| self.shown_in(card));
+        queue
+            .entries
+            .iter()
+            .map(|entry| entry.session)
+            .chain(asking)
+    }
+
+    /// The conversation the pane `card` shows.
+    fn shown_in(&self, card: CardId) -> Option<TerminalId> {
+        self.card_state(card).and_then(conversation)
     }
 
     fn project_decision_entry(
@@ -903,6 +1095,12 @@ impl Cagents {
 
         let queue = self.decision_queue();
         self.sidebar_state.set_decisions(queue.summary());
+        // One that goes on and then asks again is one to stop at again.
+        if let Some(mut pass) = self.decision_inbox.pass.take() {
+            let waiting: HashSet<_> = self.waiting_conversations(&queue).collect();
+            pass.seen.retain(|session| waiting.contains(session));
+            self.decision_inbox.pass = Some(pass);
+        }
         self.decision_inbox.cached_queue = queue;
     }
 
@@ -1013,11 +1211,6 @@ impl Cagents {
             return Task::none();
         }
         let queue = self.decision_queue();
-        let active_triage = self
-            .decision_inbox
-            .triage
-            .as_ref()
-            .filter(|triage| self.workspace.focused() == Some(triage.active.card));
         let order = self.cards_in_sidebar_order();
         let focused = self.workspace.focused();
         let entry = match queue.next_waiting(&order, focused) {
@@ -1035,8 +1228,133 @@ impl Cagents {
             self.status = Some(none_waiting_notice());
             return Task::none();
         };
+        self.open_decision(entry)
+    }
 
-        let existing_origin = active_triage
+    /// Goes to the next agent to look at, or the one before, in any
+    /// workspace: those waiting for the user first, then those that failed,
+    /// then those with something unread. The way on turns aside to an agent
+    /// that waits and was not come by yet, and goes on from where it was
+    /// after it. Says so when there is none to look at.
+    fn open_agent_beside(&mut self, way: Way) -> Task<Message> {
+        if !self.can_navigate_for_decision() {
+            return Task::none();
+        }
+        let to_look_at = self.agents_to_look_at();
+        let order = self.cards_in_sidebar_order();
+        let stops = to_look_at.stops(&order);
+        let focused = self.workspace.focused();
+        let here = focused.and_then(|card| stops.iter().find(|stop| stop.shows(card)));
+        // Going elsewhere takes the focus along, which ends a walk.
+        let pass = self.decision_inbox.pass.take();
+        let (from, was_aside, mut seen) = match pass.filter(|pass| Some(pass.card) == focused) {
+            Some(pass) => {
+                let (need, card) = pass.place;
+                let place = order.iter().position(|other| *other == card);
+                (place.map(|place| (need, place)), pass.aside, pass.seen)
+            }
+            None => (here.map(Stop::key), false, HashSet::new()),
+        };
+        let conversation_at = |stop: &Stop<'_>| match stop.step {
+            Step::Chat(entry) => Some(entry.session),
+            Step::Agent(&card) => self.shown_in(card),
+        };
+        seen.extend(
+            here.filter(|stop| stop.need == Need::Waiting)
+                .and_then(conversation_at),
+        );
+        let beside = if was_aside {
+            // The agent turned aside to is not on the way, and the way back
+            // from it is to where the walk was.
+            let mut others = stops.clone();
+            others.retain(|stop| focused.is_none_or(|card| !stop.shows(card)));
+            let back = usize::from(way == Way::Previous);
+            let from = from.map(|(need, place)| (need, place + back));
+            stop_beside(&others, from, way).or(here.copied())
+        } else {
+            stop_beside(&stops, from, way)
+        };
+        let Some(beside) = beside else {
+            self.status = Some(none_to_look_at_notice());
+            return Task::none();
+        };
+        let mut aside = None;
+        if way == Way::Next
+            && let Some(from) = from
+        {
+            let onward = beside.key() > from;
+            if !(onward && beside.need == Need::Waiting) {
+                aside = stops.iter().copied().find(|stop| {
+                    stop.need == Need::Waiting
+                        && conversation_at(stop).is_some_and(|session| !seen.contains(&session))
+                });
+            }
+            if !onward && aside.is_none() {
+                // Around again, past each of them once more.
+                seen.clear();
+            }
+        }
+        let stop = aside.unwrap_or(beside);
+        let (need, place) = from.filter(|_| aside.is_some()).unwrap_or(stop.key());
+        if stop.need == Need::Waiting {
+            seen.extend(conversation_at(&stop));
+        }
+        let aside = aside.is_some();
+        let (card, task) = match stop.step {
+            Step::Chat(entry) => {
+                let entry = entry.clone();
+                (entry.card, self.open_decision(entry))
+            }
+            Step::Agent(&card) => {
+                let focus = self.focus_attention_card(card);
+                let read = if self.workspace.focused() == Some(card) {
+                    // Its other panes show the same news.
+                    let mirrors = self.unread_mirrors(card);
+                    self.mark_cards_read(mirrors)
+                } else {
+                    Task::none()
+                };
+                self.sync_decision_inbox_summary();
+                (card, Task::batch([focus, read]))
+            }
+        };
+        if self.workspace.focused() == Some(card) {
+            self.decision_inbox.pass = Some(Pass {
+                card,
+                place: (need, order.get(place).copied().unwrap_or(card)),
+                aside,
+                seen,
+            });
+        }
+        task
+    }
+
+    /// The other open panes of `card`'s conversation with something unread.
+    fn unread_mirrors(&self, card: CardId) -> Vec<CardId> {
+        let Some(shown) = self.shown_in(card) else {
+            return Vec::new();
+        };
+        self.durable
+            .cards
+            .iter()
+            .filter(|other| {
+                other.id != card
+                    && other.existence.is_open()
+                    && conversation(other) == Some(shown)
+                    && self.sidebar_state.has_card_update(other.id)
+            })
+            .map(|other| other.id)
+            .collect()
+    }
+
+    /// Opens `entry` with the bar that leads through decisions and back to
+    /// where the user was.
+    fn open_decision(&mut self, entry: DecisionEntry) -> Task<Message> {
+        let existing_origin = self
+            .decision_inbox
+            .triage
+            .as_ref()
+            .filter(|triage| self.workspace.focused() == Some(triage.active.card))
             .and_then(|triage| triage.origin.clone())
             .filter(|origin| {
                 !entry.cards.contains(&origin.card) && self.return_target_still_reachable(origin)
@@ -1117,10 +1435,11 @@ impl Cagents {
         Task::none()
     }
 
-    /// Handles inline triage bar actions (`Next`, `Return`, `Dismiss`, `Refresh`).
+    /// Handles the triage bar's actions and the shortcuts'.
     pub(super) fn update_decision_inbox(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Next => self.open_next_decision(),
+            Action::Go(way) => self.open_agent_beside(way),
             Action::Return => self.return_to_decision_origin(),
             Action::Dismiss => {
                 self.decision_inbox.triage = None;
@@ -1734,6 +2053,23 @@ mod tests {
         assert!(app.decision_inbox_outdated_by(working, working_session));
     }
 
+    /// What is unread is left to the shortcuts and the palette: an answer, and
+    /// news in another pane of a chat at work, leave the queue as it is.
+    #[test]
+    fn unread_news_never_projects_the_queue() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (chat, _, session) = add_live_chat(&mut app, "streaming");
+        let (hidden, _) = add_mirrored_chat(&mut app, chat);
+        show_chat(&mut app, chat, true);
+        publish_requests(&mut app, chat, Vec::new());
+        app.sidebar_state.observe_card_update(hidden);
+        for state in [ActivityState::Working, ActivityState::Idle] {
+            report_activity(&mut app, chat, state);
+            assert!(!app.decision_inbox_outdated_by(chat, session), "{state:?}");
+        }
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
+    }
+
     /// A chat keeps the request it showed when it left the screen. Once that is
     /// answered elsewhere it holds up nothing, and other chats' wakes stay cheap.
     #[test]
@@ -2065,12 +2401,217 @@ mod tests {
         drop(app.focus_workspace_card(idle));
         drop(app.update(Message::RunCommand(GlobalShortcut::NextDecision)));
         assert_eq!(app.workspace.focused(), Some(idle));
-        assert_eq!(app.decision_inbox.titled, 0);
+        assert_eq!(app.decision_inbox.titled, 0, "the title drops the count");
         assert!(
             app.notices
                 .recent()
-                .any(|logged| logged.notice.message == "Nothing is waiting for you")
+                .any(|logged| logged.notice.message == "No agent is waiting, failed or unread")
         );
+    }
+
+    /// The shortcuts go through every agent to look at, whatever workspace
+    /// it is in: waiting, failed, then unread. One read or answered on the
+    /// way does not send them back to the start.
+    #[test]
+    fn the_shortcuts_go_through_waiting_failed_and_unread_and_around() {
+        use crate::chat::unfinished::{Chat, FAILED, Fact, Reply};
+        use crate::workspace_widget::GlobalShortcut::{NextDecision, PreviousDecision};
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["unread", "read later", "failed", "asks", "asks too", "idle"];
+        let chats = titles.map(|title| add_live_chat(&mut app, title));
+        let failed_session = chats[2].2;
+        let [unread, later, failed, asks, asks_too, idle] = chats.map(|(card, ..)| card);
+        for card in [asks, asks_too] {
+            publish_requests(
+                &mut app,
+                card,
+                vec![sample_request(RequestKind::Approval, "r", "Allow", "cmd")],
+            );
+        }
+        let reply = Reply {
+            chats: vec![Chat {
+                session: failed_session,
+                provider: Provider::Claude,
+                conversation: None,
+                fact: Fact {
+                    kind: FAILED.into(),
+                    words: "failed".into(),
+                    unfinished: true,
+                    at_ms: Some(1),
+                    detail: None,
+                    pull_request: None,
+                },
+            }],
+            ..Reply::default()
+        };
+        drop(app.update(Message::NotificationUi(
+            super::super::notification_ui::Action::Unfinished(reply),
+        )));
+        // A failure's own news is not another stop.
+        for card in [unread, later, failed] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        assert_eq!(app.agents_to_look_at().stop_count(), 5);
+
+        drop(app.focus_workspace_card(idle));
+        let go = |app: &mut Cagents, shortcut| {
+            drop(app.update(Message::RunCommand(shortcut)));
+            app.workspace.focused().unwrap()
+        };
+        assert_eq!(go(&mut app, NextDecision), asks);
+        assert!(app.decision_inbox.triage.is_some(), "it can be answered");
+        publish_requests(&mut app, asks, Vec::new());
+        assert_eq!(go(&mut app, NextDecision), asks_too);
+        assert_eq!(go(&mut app, NextDecision), failed);
+        assert_eq!(go(&mut app, NextDecision), unread);
+        assert!(!app.sidebar_state.has_card_update(unread), "it was read");
+        assert_eq!(go(&mut app, NextDecision), later);
+        assert_eq!(go(&mut app, NextDecision), asks_too, "and around");
+
+        // What was read is no longer on the way back.
+        assert_eq!(go(&mut app, PreviousDecision), failed);
+        assert_eq!(go(&mut app, PreviousDecision), asks_too);
+        assert!(app.notices.is_empty());
+    }
+
+    /// Has `card` ask for an approval, as an agent out of sight does.
+    fn ask(app: &mut Cagents, card: CardId) {
+        let request = sample_request(RequestKind::Approval, "r", "Allow", "cmd");
+        publish_requests(app, card, vec![request]);
+    }
+
+    fn walk(app: &mut Cagents, way: Way) -> CardId {
+        drop(app.update(Message::DecisionInbox(Action::Go(way))));
+        app.workspace.focused().unwrap()
+    }
+
+    /// Whoever starts to wait while the person reads elsewhere is next, once:
+    /// left unanswered, it does not hold up the rest.
+    #[test]
+    fn the_way_turns_aside_to_an_agent_that_starts_to_wait() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "idle"];
+        let [asks, first, second, third, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), first);
+        ask(&mut app, asks);
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        assert_eq!(walk(&mut app, Way::Next), second, "on from where it was");
+
+        // It goes on, and asks again.
+        publish_requests(&mut app, asks, Vec::new());
+        ask(&mut app, asks);
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        assert_eq!(walk(&mut app, Way::Next), third);
+        assert_eq!(walk(&mut app, Way::Next), asks, "and around");
+    }
+
+    /// Agents left waiting on purpose are passed once a round, unless the
+    /// person deals with something or goes elsewhere by themselves.
+    #[test]
+    fn agents_stepped_past_come_up_again_after_the_person_acts() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "asks too", "first", "second", "third", "idle"];
+        let [asks, asks_too, first, second, third, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        for card in [asks, asks_too] {
+            ask(&mut app, card);
+        }
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        for card in [asks, asks_too, first] {
+            assert_eq!(walk(&mut app, Way::Next), card);
+        }
+        app.decision_inbox.note_acted(first);
+        for card in [asks, asks_too, second] {
+            assert_eq!(walk(&mut app, Way::Next), card);
+        }
+        drop(app.focus_workspace_card(idle));
+        drop(app.focus_workspace_card(second));
+        for card in [asks, asks_too, third, asks] {
+            assert_eq!(walk(&mut app, Way::Next), card);
+        }
+    }
+
+    /// Going back from an agent turned aside to returns to where the way was.
+    #[test]
+    fn the_way_back_from_an_agent_turned_aside_to_is_where_it_was() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "asks too", "first", "second"];
+        let [asks, asks_too, first, second] = titles.map(|title| add_live_chat(&mut app, title).0);
+        ask(&mut app, asks);
+        for card in [first, second] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(asks));
+        assert_eq!(walk(&mut app, Way::Next), first);
+        ask(&mut app, asks_too);
+        assert_eq!(walk(&mut app, Way::Next), asks_too);
+        app.sidebar_state.observe_card_update(first);
+        assert_eq!(walk(&mut app, Way::Previous), first);
+        assert_eq!(walk(&mut app, Way::Next), second);
+    }
+
+    /// An agent stands where the first of its panes does, whichever of them
+    /// was opened.
+    #[test]
+    fn the_way_goes_on_from_an_agent_and_not_from_the_pane_it_opened() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks first", "asks last", "asks in two panes"];
+        let [first, last, shown] = titles.map(|title| add_live_chat(&mut app, title).0);
+        let (mirror, _) = add_mirrored_chat(&mut app, shown);
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .arrange_within(&[first, mirror, last, shown]);
+        show_chat(&mut app, mirror, false);
+        show_chat(&mut app, shown, true);
+        for card in [first, last, shown] {
+            ask(&mut app, card);
+        }
+        let order = app.cards_in_sidebar_order();
+        let place = |card: &CardId| order.iter().position(|other| other == card).unwrap();
+        assert!([first, mirror, last, shown].is_sorted_by_key(place));
+
+        drop(app.focus_workspace_card(first));
+        assert_eq!(walk(&mut app, Way::Next), shown);
+        publish_requests(&mut app, shown, Vec::new());
+        assert_eq!(walk(&mut app, Way::Next), last);
+    }
+
+    /// The order alone: from outside it, a way starts at its own end.
+    #[test]
+    fn a_way_through_the_stops_goes_around_either_end() {
+        let cards = [0; 4].map(|_| CardId::new());
+        let to_look_at = ToLookAt {
+            queue: DecisionQueue {
+                asking: vec![cards[3]],
+                failed: vec![cards[2], cards[3]],
+                ..DecisionQueue::default()
+            },
+            unread: vec![cards[1], cards[0]],
+        };
+        let stops = to_look_at.stops(&cards);
+        let opened = |stop: Option<Stop<'_>>| stop.map(|stop| stop.step.cards()[0]);
+        let order: Vec<_> = stops.iter().map(|stop| stop.step.cards()[0]).collect();
+        assert_eq!(order, [cards[3], cards[2], cards[0], cards[1]]);
+        assert_eq!(opened(stop_beside(&stops, None, Way::Next)), Some(cards[3]));
+        assert_eq!(
+            opened(stop_beside(&stops, None, Way::Previous)),
+            Some(cards[1])
+        );
+        for (at, stop) in stops.iter().enumerate() {
+            let beside = |way| opened(stop_beside(&stops, Some(stop.key()), way));
+            assert_eq!(beside(Way::Next), Some(order[(at + 1) % 4]));
+            assert_eq!(beside(Way::Previous), Some(order[(at + 3) % 4]));
+        }
+        assert_eq!(stop_beside(&[], None, Way::Next), None);
+        assert_eq!(stop_beside(&[], None, Way::Previous), None);
     }
 
     #[test]
@@ -2449,16 +2990,20 @@ mod tests {
                 "next decision".into(),
             ))),
         );
-        assert_eq!(
-            palette_label(app.sidebar_state.decisions()),
-            "Next decision (2)"
-        );
+        let offered = |app: &Cagents, label: &str| {
+            app.palette_entries()
+                .iter()
+                .any(|(offered, ..)| offered == label)
+        };
+        assert!(offered(&app, "Next agent to look at (2)"));
+        // The second goes from waiting to finished, then is read.
         publish_requests(&mut app, second_card, Vec::new());
         app.refresh_palette();
-        assert_eq!(
-            palette_label(app.sidebar_state.decisions()),
-            "Next decision (1)"
-        );
+        assert_eq!(app.agents_to_look_at().unread, [second_card]);
+        assert!(offered(&app, "Next agent to look at (2)"));
+        drop(app.mark_cards_read(vec![second_card]));
+        app.refresh_palette();
+        assert!(offered(&app, "Next agent to look at (1)"));
         drop(app.update(Message::Palette(super::super::palette_ui::Action::Submit)));
         assert_eq!(app.workspace.focused(), Some(first_card));
         assert!(app.decision_inbox.triage.is_some());

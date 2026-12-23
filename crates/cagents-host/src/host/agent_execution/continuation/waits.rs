@@ -884,17 +884,13 @@ fn sessions(host: &SharedHost, wait: &LimitWait) -> Result<Vec<TerminalId>, Stri
     Ok(sessions)
 }
 
-/// Whether nothing shows the conversation any more, or its channel is gone, so
-/// that it is not to start again.
+/// Whether the conversation was put away, or nothing shows one that is no
+/// agent's, so that it is not to start again.
 fn gone(host: &SharedHost, wait: &LimitWait) -> Result<bool, String> {
     let sessions = sessions(host, wait)?;
     with_registry(host, |registry| {
         if let Some(agent) = registry.lineage_agent(wait.lineage)? {
-            return Ok(agent.closed
-                || match agent.channel() {
-                    Some(channel) => registry.channel(channel)?.is_none(),
-                    None => false,
-                });
+            return registry.was_put_away(&agent);
         }
         for session in sessions {
             if !registry.chat_placement(session)?.panes.is_empty() {

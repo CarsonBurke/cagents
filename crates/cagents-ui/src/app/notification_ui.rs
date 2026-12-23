@@ -19,7 +19,7 @@ use std::{
 pub enum Action {
     Snapshot(Snapshot),
     /// What stopped chats left unfinished changed.
-    Unfinished(Vec<crate::chat::unfinished::Chat>),
+    Unfinished(crate::chat::unfinished::Reply),
     /// What waits for usage changed.
     LimitWaits(Vec<crate::terminal_ipc::named::LimitWaitView>),
     Activated(Target),
@@ -449,7 +449,7 @@ fn observe(
     sender: &async_channel::Sender<Action>,
     presence: &Mutex<Presence>,
     bound: &mut bool,
-    unfinished: &mut Vec<crate::chat::unfinished::Chat>,
+    unfinished: &mut crate::chat::unfinished::Reply,
     waits: &mut Vec<crate::terminal_ipc::named::LimitWaitView>,
 ) -> Result<(), String> {
     let mut client = connect()?;
@@ -676,7 +676,7 @@ impl Cagents {
             .name("cagents-attention".into())
             .spawn(move || {
                 // Outlives a lost connection, as what the window shows does.
-                let mut unfinished = Vec::new();
+                let mut unfinished = crate::chat::unfinished::Reply::default();
                 let mut waits = Vec::new();
                 while !observer.is_closed() {
                     let mut bound = false;
@@ -1267,8 +1267,8 @@ impl Cagents {
             }
             Action::CommandsChanged => self.update_commands(super::command_ui::Action::Changed),
             Action::CommandRequestsChanged => self.command_requests_changed(),
-            Action::Unfinished(chats) => {
-                self.unfinished_changed(chats);
+            Action::Unfinished(reply) => {
+                self.unfinished_changed(reply);
                 Task::none()
             }
             Action::LimitWaits(waits) => {

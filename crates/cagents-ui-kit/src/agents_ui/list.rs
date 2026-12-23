@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{ActivityState, Provider, background::Background},
     agent_execution::{
         Lineage,
         directory::{Member, Owner, Sessions, Surface, UsageLimit},
@@ -79,6 +79,9 @@ pub struct Window {
     /// The titles of the channels that have one, which the listing gives
     /// each chat in them that has none.
     pub channels: HashMap<ChannelId, String>,
+    /// Chats the person marked as done after they went wrong. The listing
+    /// says how each did until its next turn.
+    pub settled: HashSet<TerminalId>,
 }
 
 /// What the rows are worked out from, besides the listing.
@@ -129,6 +132,8 @@ pub(super) struct Row {
     /// What goes on for an agent that finished: a command it left running,
     /// or when it runs again. Its row's line says what it answered.
     pub goes_on: Option<String>,
+    /// The same in a few words, as the row shows it.
+    pub goes_on_brief: Option<String>,
     pub unread: bool,
     /// The agent that started it, on a helper listed by itself.
     pub helps: Option<String>,
@@ -257,6 +262,7 @@ impl Agents {
                 row.text = latest.and_then(doing);
                 row.pull_request = None;
                 row.goes_on = None;
+                row.goes_on_brief = None;
                 row.search = search(&[
                     Some(&row.title),
                     row.text.as_deref(),
@@ -445,10 +451,13 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
     let latest = known.latest.get(&session.id);
     let pane = known.window.panes.get(&session.id);
     let stopped = pane.and_then(|pane| pane.stopped.as_ref());
-    let (group, mark, text) = standing(member, provider, stopped, known.now_ms);
-    let goes_on = (group == Group::Done)
-        .then(|| going_on(member, known.now_ms))
-        .flatten();
+    let settled = known.window.settled.contains(&session.id);
+    let (group, mark, text) = standing(member, provider, stopped, settled, known.now_ms);
+    let goes_on = |say| {
+        (group == Group::Done)
+            .then(|| going_on(member, known.now_ms, say))
+            .flatten()
+    };
     let text = text.or_else(|| match group {
         Group::Working => latest.and_then(doing),
         Group::Done => latest.and_then(said),
@@ -490,7 +499,8 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
         project,
         pull_request,
         mark,
-        goes_on,
+        goes_on: goes_on(Background::sentence),
+        goes_on_brief: goes_on(Background::brief),
         unread: pane.is_some_and(|pane| pane.unread),
         helps: None,
         at,
@@ -527,6 +537,7 @@ fn unlisted(id: TerminalId, pane: &Pane, chat: &Chat, known: &Known) -> Row {
         pull_request,
         mark: cut_off.map(AttentionState::of_left),
         goes_on: None,
+        goes_on_brief: None,
         unread: pane.unread,
         helps: None,
         at: latest
@@ -565,13 +576,17 @@ fn left(fact: &Fact) -> String {
 
 /// What goes on for an agent that does nothing itself, in the words every
 /// view says it in.
-fn going_on(member: &Member, now_ms: u64) -> Option<String> {
+fn going_on(
+    member: &Member,
+    now_ms: u64,
+    say: fn(&Background, ActivityState, u64) -> String,
+) -> Option<String> {
     let state = member.session.state;
     let left = state.runs_in_background() || state == ActivityState::Scheduled;
     let said = member
         .background
         .as_ref()
-        .map(|background| background.sentence(state, now_ms));
+        .map(|background| say(background, state, now_ms));
     said.or_else(|| state.words().map(str::to_owned))
         .filter(|_| left && !member.exited)
 }
@@ -581,6 +596,7 @@ fn standing(
     member: &Member,
     provider: Provider,
     left_off: Option<&Fact>,
+    settled: bool,
     now_ms: u64,
 ) -> (Group, Option<AttentionState>, Option<String>) {
     let waits = match member.session.state {
@@ -617,10 +633,10 @@ fn standing(
         return (
             Group::Working,
             Some(AttentionState::Background),
-            going_on(member, now_ms),
+            going_on(member, now_ms, Background::sentence),
         );
     }
-    if let Some(why) = failed(member, provider) {
+    if !settled && let Some(why) = failed(member, provider) {
         return (Group::NotFinished, Some(AttentionState::Failed), Some(why));
     }
     if let Some(fact) = left_off.filter(|fact| fact.unfinished) {
