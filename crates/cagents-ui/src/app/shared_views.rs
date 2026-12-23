@@ -630,8 +630,9 @@ enum RetainedEditorChangeSource {
     Removal { retired: bool },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RetainedEditorBlocker {
+/// What an editor has to finish before it can be put away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetainedEditorBlocker {
     Saving,
     Recovery,
     Durability,

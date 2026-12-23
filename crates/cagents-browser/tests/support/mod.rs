@@ -1,0 +1,180 @@
+//! A pane host run for real, with no display, for tests to speak to as the UI
+//! does.
+
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use cagents_browser::{
+    agent,
+    protocol::{self as wire, Event, PaneId, Request, Size},
+    transport::{self, Channel},
+};
+
+/// Serves the page `page` gives for each path, at the address returned, which
+/// ends in a slash.
+pub fn serve(page: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let page = Arc::new(page);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let page = page.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut asked = String::new();
+                let _ = reader.read_line(&mut asked);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+                    line.clear();
+                }
+                let page = page(asked.split_whitespace().nth(1).unwrap_or("/"));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+            });
+        }
+    });
+    base
+}
+
+pub struct Host {
+    channel: Channel,
+    child: Child,
+    profile: PathBuf,
+}
+
+/// The pane [`Host::open`] opens.
+pub const PANE: PaneId = PaneId(1);
+
+impl Host {
+    pub fn start(name: &str) -> Self {
+        let profile = std::env::temp_dir().join(format!(
+            "cagents-pane-host-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&profile);
+        let (ours, theirs) = Channel::pair().unwrap();
+        let theirs = transport::above_stdio(theirs.into()).unwrap();
+        let number = theirs.as_raw_fd();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cagents-browser"));
+        command
+            .env(wire::SOCKET_ENV, number.to_string())
+            .env("CAGENTS_BROWSER_PROFILE", &profile)
+            .env(wire::FRAMES_ENV, wire::SOFTWARE_FRAMES)
+            .env(wire::HEADLESS_ENV, "1")
+            .env("HOME", profile.join("home"))
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove(wire::ROLE_ENV)
+            .env_remove(wire::DEVTOOLS_ENV)
+            .stdin(Stdio::null())
+            .process_group(0);
+        // SAFETY: only clears close-on-exec on the inherited socket.
+        unsafe {
+            command.pre_exec(move || {
+                let fd = std::os::fd::BorrowedFd::borrow_raw(number);
+                rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("start the pane host");
+        drop(theirs);
+        let host = Self {
+            channel: ours,
+            child,
+            profile,
+        };
+        host.send(Request::Hello {
+            protocol: wire::PROTOCOL_VERSION,
+            display: None,
+        });
+        host.until(|event| matches!(event, Event::Ready { .. }).then_some(()));
+        host
+    }
+
+    pub fn open(&self, url: String, profile: Option<agent::Profile>) {
+        self.open_as(PANE, url, profile, false);
+    }
+
+    pub fn open_in(&self, pane: PaneId, url: String, profile: Option<agent::Profile>) {
+        self.open_as(pane, url, profile, false);
+    }
+
+    /// Opens a pane an agent drives.
+    pub fn open_driven(&self, url: String, profile: agent::Profile) {
+        self.open_as(PANE, url, Some(profile), true);
+    }
+
+    fn open_as(&self, pane: PaneId, url: String, profile: Option<agent::Profile>, driven: bool) {
+        self.send(Request::Open {
+            pane,
+            url,
+            size: Size::new(400, 300),
+            scale: 1.0,
+            hidden: false,
+            focused: false,
+            profile,
+            driven,
+            software: true,
+            scroll: None,
+        });
+    }
+
+    pub fn send(&self, request: Request) {
+        self.channel.send(&request, &[]).unwrap();
+    }
+
+    /// The first event from now that `wanted` picks something from.
+    pub fn until<T>(&self, wanted: impl FnMut(&Event) -> Option<T>) -> T {
+        self.within(Duration::from_secs(30), wanted)
+            .expect("the pane host didn't say it")
+    }
+
+    /// As [`Host::until`], or nothing once `time` has passed.
+    pub fn within<T>(
+        &self,
+        time: Duration,
+        mut wanted: impl FnMut(&Event) -> Option<T>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + time;
+        loop {
+            match self.channel.try_recv::<Event>() {
+                Ok(Some(received)) => {
+                    if let Some(found) = wanted(&received.message) {
+                        return Some(found);
+                    }
+                }
+                Ok(None) => panic!("the pane host closed its socket"),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("reading the pane host: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.channel.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !matches!(self.child.try_wait(), Ok(Some(_))) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}

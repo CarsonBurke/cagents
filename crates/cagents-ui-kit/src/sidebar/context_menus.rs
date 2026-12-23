@@ -109,6 +109,8 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
 pub(super) struct ProjectMenus<'a> {
     pub(super) editors: &'a [SidebarEditor],
     pub(super) device: Option<&'a str>,
+    /// The row is the project's main checkout, which can't be deleted.
+    pub(super) primary: bool,
 }
 
 /// The commands a device window's menu offers for a project row
@@ -130,6 +132,7 @@ pub fn device_menu_commands(
                 ProjectMenus {
                     editors: &[],
                     device: Some(device),
+                    primary: false,
                 },
                 selection_count,
             )
@@ -215,7 +218,7 @@ pub(super) fn project_menu_commands(
     if selection_count != Some(1) {
         commands.clear();
     }
-    if let Some(count) = selection_count {
+    if let Some(count) = selection_count.filter(|count| *count > 1 || !menus.primary) {
         // Every row names its own kind, so one label covers both counts.
         let (row, command) = match worktree_id {
             Some(worktree_id) => (
@@ -280,6 +283,7 @@ pub(super) fn context_controls_with_display<'a>(
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
+    let primary = menus.primary;
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -292,6 +296,7 @@ pub(super) fn context_controls_with_display<'a>(
             ProjectMenus {
                 editors: &editors,
                 device: device.as_deref(),
+                primary,
             },
             selection_count,
         );

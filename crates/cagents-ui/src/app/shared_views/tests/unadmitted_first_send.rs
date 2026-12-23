@@ -487,7 +487,9 @@ fn a_held_message_waits_out_the_removal_of_its_worktree() {
         crate::app::project_ui::Action::Deleted {
             target: deleting,
             capture: Box::new(capture),
-            result: Err("the worktree has changes".into()),
+            result: Err(crate::app::worktree_deletion::Failure::retry(
+                "the worktree has changes",
+            )),
         },
     )));
     assert!(window.app.deleting_card_reason(window.card).is_none());

@@ -8,9 +8,13 @@ mod branch_ui;
 #[cfg(target_os = "linux")]
 mod browser_clipboard;
 #[cfg(target_os = "linux")]
+mod browser_dialog;
+#[cfg(target_os = "linux")]
 mod browser_import_ui;
 #[cfg(target_os = "linux")]
 mod browser_menu;
+#[cfg(target_os = "linux")]
+mod browser_view;
 mod browser_window;
 mod candidates_pane;
 mod card_index;
@@ -194,6 +198,7 @@ mod worktrees_pane;
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
 mod workspace_switcher;
+mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
 mod worktree_ui;
@@ -2431,7 +2436,7 @@ impl Application for Cagents {
         let surface = crate::file_drop::surface(surface, self.core.scale_factor());
         let surface = crate::reorder::channel_scope(
             surface,
-            widget::Id::new("workspace.tabs"),
+            chrome_ui::tabs_id(),
             self.workspace_view_generation,
             !self.workspace_inputs_blocked(),
             |card, channel| {
@@ -2705,7 +2710,7 @@ fn spawn_browser(
             driven,
             agent_connected: false,
             opener: None,
-            address_focused: false,
+            typing: None,
             address_error: false,
             cursor: None,
             handle,
@@ -2721,6 +2726,9 @@ fn spawn_browser(
             ),
             load_state: None,
             document: None,
+            find: None,
+            zoom: cagents_browser::zoom::FULL,
+            dialog: None,
         })
         .map_err(|error| error.to_string())
 }

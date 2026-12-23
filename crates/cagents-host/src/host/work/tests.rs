@@ -972,6 +972,25 @@ fn signals_keep_a_notification_sent_before_the_wait() {
 }
 
 #[test]
+fn a_pause_outlasts_notifications_but_not_a_stop() {
+    let signal = Signal::default();
+    signal.notify();
+    let until = Instant::now() + Duration::from_millis(50);
+    std::thread::scope(|scope| {
+        scope.spawn(|| signal.notify());
+        signal.pause_until(until);
+    });
+    assert!(Instant::now() >= until);
+
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| signal.stop());
+        signal.pause_until(started + Duration::from_secs(60));
+    });
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
 fn watchers_keep_only_the_latest_pending_board_revision() {
     let host = super::super::service::test_host();
     let board = |generated_at_unix_ms, stale_after_days| Board {

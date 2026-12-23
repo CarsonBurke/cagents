@@ -158,6 +158,17 @@ pub(crate) struct Legacy {
     pub(crate) settled: Vec<Settled>,
 }
 
+/// Whether the automation `id` is started by permission prompts.
+pub(super) fn answers_prompts(db: &rusqlite::Connection, id: Uuid) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automations
+         WHERE id = ?1 AND json_type(record, '$.definition.permission_prompt') IS NOT NULL)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn encode(value: &impl serde::Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }
@@ -267,29 +278,27 @@ impl Registry {
         settle_in(&self.db, session, request, at_ms)
     }
 
-    /// The prompts settled within `retention_ms` of `now_ms`.
+    /// The prompts settled within `retention_ms` of `now_ms`, and whether
+    /// that is all of them: false when one kept can't be read.
     pub(crate) fn settled_prompts(
         &self,
         now_ms: u64,
         retention_ms: u64,
-    ) -> Result<Vec<Settled>, String> {
+    ) -> Result<(Vec<Settled>, bool), String> {
         let oldest = now_ms.saturating_sub(retention_ms) as i64;
-        self.db
-            .execute(
-                "DELETE FROM automation_prompt_settled WHERE at_ms <= ?1",
-                [oldest],
-            )
-            .map_err(|error| error.to_string())?;
         let rows: Vec<(String, i64, String)> = self
             .db
-            .prepare_cached("SELECT session, at_ms, record FROM automation_prompt_settled")
+            .prepare_cached(
+                "SELECT session, at_ms, record FROM automation_prompt_settled WHERE at_ms > ?1",
+            )
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .query_map([oldest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
-        Ok(rows
+        let kept = rows.len();
+        let settled: Vec<Settled> = rows
             .into_iter()
             .filter_map(|(session, at_ms, record)| {
                 Some(Settled {
@@ -298,7 +307,9 @@ impl Registry {
                     at_ms: u64::try_from(at_ms).ok()?,
                 })
             })
-            .collect())
+            .collect();
+        let complete = settled.len() == kept;
+        Ok((settled, complete))
     }
 
     pub(crate) fn prompt_opt_outs(&self) -> Result<Vec<TerminalId>, String> {

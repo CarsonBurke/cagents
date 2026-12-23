@@ -1,16 +1,8 @@
 package dev.cagents.mobile.android.ui
 
-import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.provider.Settings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,11 +23,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowDropUp
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.DropdownMenu
@@ -48,37 +37,25 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.busyModes
 import dev.cagents.mobile.client.photoHint
@@ -136,29 +113,7 @@ internal fun Composer(
     val focus = remember { FocusRequester() }
     LaunchedEffect(watch.focusRequests) { if (watch.focusRequests > 0) runCatching { focus.requestFocus() } }
 
-    val context = LocalContext.current
-    val dictation = remember(watch) { Dictation(context.applicationContext, { watch.input }) { watch.input = it } }
-    DisposableEffect(dictation) { onDispose { dictation.stop() } }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { dictation.stop() }
-    var micRefused by rememberSaveable(session) { mutableStateOf(false) }
-    val askForMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        micRefused = !granted
-        if (granted) {
-            dictation.start()
-        } else {
-            // Android asks again only while it would show why; after that, only Settings can allow it.
-            val asksAgain = context.findActivity()?.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) == true
-            dictation.tell(if (asksAgain) "Dictation needs the microphone." else "Dictation needs the microphone. Allow it in the app’s settings.")
-        }
-    }
-    val dictate = {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            micRefused = false
-            dictation.start()
-        } else {
-            askForMic.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
+    val dictating = rememberDictating(watch, { watch.input }) { watch.input = it }
 
     val busy = state.busy
     val hasDraft = text.isNotBlank() || images.isNotEmpty()
@@ -175,7 +130,7 @@ internal fun Composer(
 
     fun send(how: SendMode) {
         // What was heard so far goes with it, as on the desktop.
-        dictation.stop()
+        dictating.stop()
         stopArmed = false
         lastSend++
         watch.send(how) { delivered ->
@@ -237,15 +192,7 @@ internal fun Composer(
             Hint(if (images.size == 1) "This conversation can’t take a photo now. Remove it to send." else "This conversation can’t take photos now. Remove them to send.")
         }
         watch.imageError?.let { Note(it, error = true, onDismiss = watch::dismissImageError) }
-        dictation.note?.let { note ->
-            Note(
-                note,
-                action = "Settings".takeIf { micRefused },
-                onAction = { context.openAppSettings() },
-                onDismiss = { dictation.tell(null) },
-            )
-        }
-        if (dictation.on) DictationStrip(dictation)
+        DictationStatus(dictating)
         Row(verticalAlignment = Alignment.Bottom) {
             if (more) {
                 IconButton(onClick = { watch.sheet = SheetFrom.Composer }, enabled = !sending) {
@@ -262,39 +209,19 @@ internal fun Composer(
             } else {
                 Spacer(Modifier.width(8.dp))
             }
-            val focusManager = LocalFocusManager.current
-            TextField(
+            MessageField(
                 value = watch.input,
-                onValueChange = {
-                    dictation.edited(it)
-                    watch.input = it
+                onValueChange = { watch.input = it },
+                placeholder = when {
+                    !connected -> "Waiting for the connection…"
+                    waiting -> "Reply without deciding"
+                    busy -> sendModeHint(mode)
+                    !state.ready -> "Starting…"
+                    else -> "Message"
                 },
+                dictating = dictating,
                 readOnly = !watch.restored,
-                placeholder = {
-                    Text(
-                        when {
-                            !connected -> "Waiting for the connection…"
-                            waiting -> "Reply without deciding"
-                            busy -> sendModeHint(mode)
-                            !state.ready -> "Starting…"
-                            else -> "Message"
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                trailingIcon = if (dictation.available && watch.restored) ({ MicButton(dictation, dictate) }) else null,
-                maxLines = 6,
-                shape = RoundedCornerShape(24.dp),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    disabledIndicatorColor = Color.Transparent,
-                ),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp).focusRequester(focus).escapeLeavesField(focusManager),
+                modifier = Modifier.weight(1f).focusRequester(focus),
             )
             Spacer(Modifier.width(6.dp))
             if (busy && !hasDraft && !waiting) {
@@ -330,7 +257,7 @@ private fun sendIcon(mode: SendMode): ImageVector =
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SendButton(mode: SendMode, enabled: Boolean, others: List<SendMode>, onStop: (() -> Unit)?, onSend: (SendMode) -> Unit) {
+internal fun SendButton(mode: SendMode, enabled: Boolean, others: List<SendMode>, onStop: (() -> Unit)?, onSend: (SendMode) -> Unit) {
     var open by remember { mutableStateOf(false) }
     // Stop is offered here too, so a turn can be stopped without clearing what is written.
     val choices = others.isNotEmpty() || onStop != null
@@ -396,90 +323,8 @@ private fun SendButton(mode: SendMode, enabled: Boolean, others: List<SendMode>,
     }
 }
 
-/** The microphone in the field: Dictate, or, while listening, Stop dictating. */
-@Composable
-private fun MicButton(dictation: Dictation, start: () -> Unit) {
-    if (dictation.on) {
-        IconButton(
-            onClick = dictation::finish,
-            colors = IconButtonDefaults.iconButtonColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            ),
-        ) { Icon(Icons.Filled.Mic, "Stop dictating") }
-    } else {
-        IconButton(onClick = start) { Icon(Icons.Outlined.Mic, "Dictate") }
-    }
-}
-
-/** While dictating, as the desktop's strip above the draft: how it is listening, and Discard and Done. */
-@Composable
-private fun DictationStrip(dictation: Dictation) {
-    val level by animateFloatAsState(dictation.level, label = "level")
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(start = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-            Box(
-                Modifier
-                    .size(10.dp)
-                    .scale(1f + level)
-                    .background(MaterialTheme.colorScheme.primary, CircleShape),
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        Text(
-            when (dictation.phase) {
-                Dictation.Phase.Opening -> "Opening the microphone…"
-                Dictation.Phase.Finishing -> "Finishing…"
-                else -> "Listening…"
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f),
-        )
-        TextButton(onClick = dictation::discard) { Text("Discard") }
-        TextButton(onClick = dictation::finish, enabled = dictation.phase != Dictation.Phase.Finishing) { Text("Done") }
-    }
-}
-
-@Composable
-private fun Hint(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
-    )
-}
-
-/** Why something the person asked for didn't happen, until they dismiss it or try again. */
-@Composable
-private fun Note(text: String, error: Boolean = false, action: String? = null, onAction: () -> Unit = {}, onDismiss: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f),
-        )
-        action?.let { TextButton(onClick = onAction) { Text(it) } }
-        IconButton(onClick = onDismiss) { Icon(Icons.Outlined.Close, "Dismiss", Modifier.size(18.dp)) }
-    }
-}
-
 internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
-}
-
-private fun Context.openAppSettings() {
-    runCatching {
-        startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
-    }
 }

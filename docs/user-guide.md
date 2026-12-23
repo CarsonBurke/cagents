@@ -153,7 +153,7 @@ determine which models and permission modes are available.
   program. Other shell keys reach the program unless you bind them to
   workspace actions.
   **Ctrl+F** finds in the focused terminal,
-  chat transcript or editor, and otherwise searches projects. The
+  chat transcript, editor or web page, in settings, and on a board. The
   review chords act in pull request and local diff panes.
   `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
   also belong to the workspace.
@@ -262,7 +262,8 @@ remembers the order and which sections are expanded.
 The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
-  file names.
+  file names. Files with uncommitted changes carry their Git status, and a
+  folder has a dot when something in it changed; hover either to read it.
 - **Source control** provides diffs, staging, commits, push/publish, and history. Its
   views are **Changes** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
@@ -1086,15 +1087,24 @@ and when that project closes it moves to another open one and keeps answering.
 It turns off only when you close the last open project, and moves to the next
 project you open, still off until you turn it on.
 
-They never race you. If you answer first, the automation's answer is dropped,
-and a prompt it hasn't decided within about a minute stays for you, as does
-whatever was already waiting when you turned it on. Each decision appears in the
-session's transcript, such as "Approved by Permission reviewer: …", and under
-**Decisions** on the automation's page, where selecting one opens its
-session. A waiting prompt says whether an automation is still deciding it or has
-left it for you, and offers **Turn off for this session**, which holds for the
-sessions that resume it; the session's permissions menu has the same switch.
-Only you can change these settings; an agent's request is refused.
+They never race you. You can answer a prompt at any time, and if you answer
+first, the automation's answer is dropped. A prompt has no time limit: when many
+arrive at once, they wait their turn. One is left for you when the automation
+can't tell what you'd want, and when it was already waiting as you turned the
+automation on. When a run fails, or is ended because it made no progress for six
+minutes, its prompts wait a minute and are then tried one at a time in a new
+conversation, taking turns with new prompts. While runs keep failing, as in an
+outage, the wait grows to 25 minutes and stays there until one works; you are
+notified of the first failure only. A prompt whose runs keep failing while
+others are decided is left for you. Prompts still undecided when cagents
+restarts are decided afterwards. Each decision appears in the session's
+transcript, such as "Approved by Permission reviewer: …", and under
+**Decisions** on the automation's page, where selecting one opens its session. A
+waiting prompt says whether an automation is deciding it, will decide it, will
+try it again or has left it for you, and offers **Turn off for this session**,
+which holds for the sessions that resume it; the session's permissions menu has
+the same switch. Only you can change these settings; an agent's request is
+refused.
 
 ```sh
 cagents automation session SESSION_ID off
@@ -1330,6 +1340,18 @@ The address bar keeps the complete URL and accepts local addresses such as
 **Ctrl+L** focuses the address bar; **Ctrl+R** or **F5** reloads, and **Alt+Left**
 and **Alt+Right** navigate history. The loading indicator reserves its space,
 and Stop cancels navigation. Search input uses the configured search URL.
+
+**Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
+and previous match, and **Escape** closes the find bar with the match still
+selected. Reloading the page or opening another also closes the bar.
+**Ctrl++** and **Ctrl+-** zoom the page and **Ctrl+0** puts it back to its own
+size, as does the percentage the toolbar shows while a page is zoomed. Each
+site keeps its zoom.
+
+A page that asks something, with a dialog of its own or before you leave it with
+unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
+**Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
+rest until it loads again. Closing the pane doesn't ask.
 
 ## Native agent chat
 

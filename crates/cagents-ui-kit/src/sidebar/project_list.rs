@@ -182,6 +182,7 @@ impl SidebarProjectsProps {
         ProjectMenus {
             editors: &self.external_editors,
             device: self.device.as_deref(),
+            primary: false,
         }
     }
 
@@ -4681,7 +4682,7 @@ pub(super) fn worktree_view(
             true,
             worktree.branch.is_some(),
             github_ready,
-            menus,
+            ProjectMenus { primary, ..menus },
             selection_count,
             row_state.unfinished.is_some(),
         ),
