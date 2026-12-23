@@ -2018,8 +2018,23 @@ pub(in crate::host) fn process_wire_request(
         super::fixture_hold::hold_from_switch(&gate);
         let until = Instant::now() + ACCOUNT_SWITCH_PATIENCE;
         let withdrawn = || stream.is_some_and(|stream| request_abandoned(stream, true));
-        let shared = gate.shared_until_while_connected(until, withdrawn)?;
-        admission(&request, || admit_shared_request(host, client_id, &request))?;
+        let admit = || -> Result<_, WireFailure> {
+            let shared = gate.shared_until_while_connected(until, withdrawn)?;
+            admission(&request, || admit_shared_request(host, client_id, &request))?;
+            Ok(shared)
+        };
+        // A move the daemon began by itself yields to this one, and needs the
+        // gate to do so.
+        drop(admit()?);
+        super::agent_execution::continuation::yields_to_switch(host, source.id, until, withdrawn)
+            .map_err(|failure| {
+            if withdrawn() {
+                WireFailure::Abandoned
+            } else {
+                failure.into()
+            }
+        })?;
+        let shared = admit()?;
         let response = super::chat::recover_account(
             host,
             client_id,

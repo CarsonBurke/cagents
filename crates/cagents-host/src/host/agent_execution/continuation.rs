@@ -37,7 +37,7 @@ use crate::{
     host::{chat::Availability, model::HeldRun},
     model::{RunId, TerminalId},
     moment::{Calendar, timestamp_ms},
-    terminal_ipc::{ProtocolErrorCode, ServerResponse},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerResponse},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -101,6 +101,9 @@ struct State {
     /// which can allow more.
     modes: BTreeMap<String, String>,
     moving: Option<Moving>,
+    /// The process each moved conversation runs in, by the ones it had
+    /// before. A close can still name one of those.
+    arrived: BTreeMap<TerminalId, TerminalId>,
 }
 
 /// A turn of a conversation, in the process that ran it: a process counts its
@@ -188,7 +191,7 @@ enum Ending {
 
 /// The end of a move, for a close that waits for it.
 #[derive(Default)]
-pub(in crate::host) struct Done {
+struct Done {
     /// The conversation's process once the move has ended: `Some(None)` where
     /// it is still the original.
     ended: Mutex<Option<Option<chat::Session>>>,
@@ -203,7 +206,7 @@ impl Done {
 
     /// The process the conversation moved to, once the move has ended. `None`
     /// where it did not move.
-    pub(in crate::host) fn wait(&self) -> Result<Option<chat::Session>, String> {
+    fn wait(&self) -> Result<Option<chat::Session>, String> {
         let ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
         let (ended, _) = self
             .changed
@@ -212,6 +215,22 @@ impl Done {
         ended.clone().ok_or_else(|| {
             "The conversation is still moving to another account. Try again when it has.".into()
         })
+    }
+}
+
+/// Where a conversation is to be closed that moved, or is moving, by itself.
+pub(in crate::host) struct Whereabouts {
+    /// Where an earlier move took it.
+    arrived: Option<chat::Session>,
+    moving: Option<Arc<Done>>,
+}
+
+impl Whereabouts {
+    /// The process to close instead of the one the close named, once no move
+    /// is under way. `None` where that is still the one.
+    pub(in crate::host) fn settled(self) -> Result<Option<chat::Session>, String> {
+        let moved = self.moving.map_or(Ok(None), |moving| moving.wait())?;
+        Ok(moved.or(self.arrived))
     }
 }
 
@@ -263,6 +282,11 @@ impl Continuations {
             state.ended.insert(source, carried);
         }
         Some(done)
+    }
+
+    /// Where a move that has ended took `chat`.
+    fn arrived(&self, chat: TerminalId) -> Option<TerminalId> {
+        self.state().arrived.get(&chat).copied()
     }
 
     /// The person writes to `chat`. Returns whether it is on its way to
@@ -482,6 +506,9 @@ impl Continuations {
         state
             .written
             .retain(|id, _| presentation.handle(*id).is_some());
+        state
+            .arrived
+            .retain(|_, id| presentation.handle(*id).is_some());
         for accounts in state.left.values_mut() {
             accounts.retain(|_, back| *back > now);
         }
@@ -687,9 +714,19 @@ impl Continuations {
     }
 
     /// Ends the move. Returns whether a close left the conversation's next
-    /// process to it. One that comes later finds that process itself.
+    /// process to it. One that comes later is told of that process.
     fn finish(&self, chat: TerminalId, stop: Stop, outcome: &Outcome) -> bool {
         let mut state = self.state();
+        if let Some(successor) = &outcome.successor
+            && successor.id != chat
+        {
+            for earlier in state.arrived.values_mut() {
+                if *earlier == chat {
+                    *earlier = successor.id;
+                }
+            }
+            state.arrived.insert(chat, successor.id);
+        }
         let closes = state.moving.take().is_some_and(|moving| moving.ends);
         if let Some(followed) = state
             .stops
@@ -1327,13 +1364,38 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
     }
 }
 
-/// The person closes `chat`. Returns the move to wait for before the close, if
-/// the conversation is on its way to another account.
-pub(in crate::host) fn closed(host: &SharedHost, chat: TerminalId) -> Option<Arc<Done>> {
+/// The person closes `chat`. Returns where to close it, if it is on its way to
+/// another account or has arrived there since the close was asked for.
+pub(in crate::host) fn closed(host: &SharedHost, chat: TerminalId) -> Option<Whereabouts> {
     let courier = host.services().mailbox()?;
-    courier
-        .continuations()
-        .end(chat, Turn::of(host, chat), Ending::Close)
+    let continuations = courier.continuations();
+    let end = |chat| continuations.end(chat, Turn::of(host, chat), Ending::Close);
+    // A move says where it went as it ends, so one looked for first can't be
+    // missed in between.
+    if let Some(moving) = end(chat) {
+        return Some(Whereabouts {
+            arrived: None,
+            moving: Some(moving),
+        });
+    }
+    let presentation = host.chat_presentation();
+    if presentation
+        .handle(chat)
+        .is_some_and(|handle| !handle.is_completed())
+    {
+        return None;
+    }
+    let arrived = continuations.arrived(chat)?;
+    // It can have run out there too, and be on its way again.
+    let moving = end(arrived);
+    let session = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.chats.get(&arrived)?.current_session()
+    };
+    Some(Whereabouts {
+        arrived: Some(session),
+        moving,
+    })
 }
 
 /// The person closes `chat` and doesn't wait for a move it is on, which then
@@ -1374,6 +1436,45 @@ pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
     host.services()
         .mailbox()
         .is_some_and(|courier| courier.continuations().write(chat, Turn::of(host, chat)))
+}
+
+/// The person moves `chat` to an account themselves, with a message for it. A
+/// move of its own yields to that as it does to a message, and this waits
+/// while it does.
+pub(in crate::host) fn yields_to_switch(
+    host: &SharedHost,
+    chat: TerminalId,
+    until: Instant,
+    withdrawn: impl Fn() -> bool,
+) -> Result<(), ProtocolError> {
+    if !wrote(host, chat) {
+        return Ok(());
+    }
+    loop {
+        {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            // One that hasn't reserved the conversation no longer can.
+            if !state.account_moves.contains_key(&chat) {
+                return Ok(());
+            }
+            if state
+                .chats
+                .get(&chat)
+                .is_none_or(|record| record.handle().is_completed())
+                || Instant::now() >= until
+            {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::NotAdmitted,
+                    super::CHANGING_ACCOUNTS,
+                    true,
+                ));
+            }
+        }
+        if withdrawn() {
+            return Err(super::super::control_gate::withdrawn());
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// Whether `chat` is where a conversation goes on, not yet given the settings

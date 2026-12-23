@@ -7005,6 +7005,63 @@ fn start_stale_codex_routing(
     )
 }
 
+/// From Send on, the daemon asks the conversation nothing ahead of a message
+/// that waits for an account, or that found none.
+#[test]
+fn a_message_that_waits_for_an_account_is_reported_as_held() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = live_automatic_codex_chat(&mut app, "Keep this message");
+    assert!(!chat_runtime(&app, card).holds_messages());
+    let (target, _) = start_stale_codex_routing(&mut app, card, &backup);
+    assert!(chat_runtime(&app, card).holds_messages());
+    drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+    assert!(!chat_runtime(&app, card).holds_messages());
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let receipt = Arc::clone(&app.chat_ui.routing_sends[&target].receipt);
+    app.chat_ui.routing_sends.get_mut(&target).unwrap().deadline = Instant::now();
+    drop(app.update(Message::ChatUi(Action::RoutingUsageTimedOut(
+        target, receipt,
+    ))));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.send_waits);
+    runtime.usage_limit = Some(crate::agent_execution::directory::UsageLimit {
+        summary: "Codex usage limit reached".into(),
+        reset: None,
+        resets_at: i64::try_from(crate::chat::now_ms().unwrap() / 1000 + 3600).ok(),
+    });
+    assert!(runtime.holds_messages(), "it found no account");
+    runtime.replace_draft(text_editor::Content::new());
+    assert!(!runtime.holds_messages());
+}
+
+/// The conversation can move by itself while the check runs. The message then
+/// stays, and the composer says to send it again.
+#[test]
+fn a_message_whose_conversation_moved_during_the_usage_check_says_so() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = live_automatic_codex_chat(&mut app, "Keep this message");
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    chat_runtime_mut(&mut app, card).target.generation += 1;
+    finish_codex_backup_probe(&mut app, &backup);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.send_waits);
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text.contains("The conversation changed while checking usage"))
+    );
+}
+
 fn finish_codex_backup_probe(app: &mut Cagents, backup: &AccountId) {
     let request = app
         .account_ui

@@ -347,10 +347,11 @@ fn close_owned(
         {
             continue;
         }
-        // One on its way to another account closes where it arrives. The move
-        // needs the control gate to get there.
+        // One that is on its way to another account, or got there while the
+        // others closed, closes where it arrives. The move needs the control
+        // gate to get there.
         if let Some(moving) = continuation::closed(host, session.id)
-            && let Some(arrived) = moving.wait().map_err(refusal)?
+            && let Some(arrived) = moving.settled().map_err(refusal)?
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             (session, target) = capture(&state, arrived);

@@ -65,7 +65,7 @@ impl MovingChat {
         switch: &mut AutomaticSwitch<'_, '_>,
     ) -> Result<(Self, crate::account::handoff::Staged), ProtocolError> {
         require_movable(host, source, replacement)?;
-        let moving = Self::reserve(host, source, replacement)?;
+        let moving = Self::reserve(host, source, replacement, switch.withdrawn)?;
         let (until, withdrawn) = (switch.until, switch.withdrawn);
         let history = outside(
             host,
@@ -89,8 +89,14 @@ impl MovingChat {
         host: &SharedHost,
         source: &Session,
         replacement: &Session,
+        withdrawn: &dyn Fn() -> bool,
     ) -> Result<Self, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // Under the same lock as the reservation, so whoever takes the switch
+        // back and then finds the conversation unreserved can have it.
+        if withdrawn() {
+            return Err(control_gate::withdrawn());
+        }
         validate_proof(source.proof.as_ref(), state.proof())?;
         let record = state.chats.get(&source.id).ok_or_else(|| {
             error(

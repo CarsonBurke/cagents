@@ -240,10 +240,11 @@ it; a chat whose own provider keeps a wakeup or job stays where it is, since
 the move would cancel it.
 
 Sending a message or closing the chat keeps it from being asked to finish, and
-once it works again Stop stops it as usual. If its process has already ended by
-then, the chat still arrives under the other account and waits for you there,
-or is closed there; a message sent in that moment is refused and stays in the
-composer. The chat does not return to an account before that account's usage
+once it works again Stop stops it as usual. The message goes to an account with
+usage left, and takes the chat there. If the chat's process has already ended
+by then, the chat still arrives under the other account and waits for you
+there, or is closed there; a message sent in that moment is refused and stays
+in the composer. The chat does not return to an account before that account's usage
 does. All of this happens within ten minutes of the chat coming to rest, with
 its turn and its subagents finished and its questions answered: one that still
 waits then, or has found no account with usage left, is left to you.

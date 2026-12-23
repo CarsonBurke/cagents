@@ -4008,6 +4008,8 @@ pub(super) struct Runtime {
     /// Whether the last Send was refused, so what it was to send is still in
     /// the composer.
     send_refused: bool,
+    /// Whether a Send waits for the usage of other accounts to be read.
+    send_waits: bool,
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,

@@ -387,6 +387,34 @@ fn a_move_needs_no_second_slot() {
     chat.assert_moved(response);
 }
 
+/// Whoever takes a switch back can use the conversation at once, so one taken
+/// back in time never reserves it.
+#[test]
+fn a_switch_taken_back_before_it_starts_reserves_nothing() {
+    let chat = AccountMove::new(false);
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    let reached = Rc::clone(&steps);
+    REACHED.set(Some(Box::new(move |step| reached.borrow_mut().push(step))));
+    let refused = recover_account(
+        &chat.host,
+        1,
+        chat.source.clone(),
+        chat.replacement.clone(),
+        Some(AutomaticSwitch {
+            generation: chat.generation,
+            shared: None,
+            until: Instant::now() + Duration::from_secs(5),
+            withdrawn: &|| true,
+        }),
+        Default::default(),
+    )
+    .unwrap_err();
+    REACHED.set(None);
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted);
+    assert_eq!(*steps.borrow(), []);
+    chat.assert_untouched();
+}
+
 /// Between its two processes a conversation has no live owner that would keep
 /// another one out.
 #[test]

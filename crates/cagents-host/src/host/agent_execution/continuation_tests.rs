@@ -14,9 +14,12 @@ use crate::{
         Accepted, Authority, Control, Destination, Operation, Reply, Run, Start, State as RunState,
         Submit,
     },
-    host::client::process_request,
+    host::{
+        chat::background_close::{Journal, WriteRetry},
+        client::process_request,
+    },
     model::{AgentId, LaunchRecipe},
-    terminal_ipc::ClientRequest,
+    terminal_ipc::{ChatCloseOutcome, ClientRequest},
     test_timing::eventually,
 };
 use std::{
@@ -305,10 +308,79 @@ impl Limited {
         courier
     }
 
+    /// The conversation as `chat` runs it, as a window that shows it knows it.
+    fn session(&self, chat: TerminalId) -> chat::Session {
+        self.host.lock().unwrap().chats[&chat].current_session()
+    }
+
+    /// The person sends a message on an account with room, which moves the
+    /// conversation there first.
+    fn switch(&self) -> Result<TerminalId, ProtocolError> {
+        let source = self.session(self.chat.id);
+        let generation = self.handle(self.chat.id).snapshot(None).unwrap().generation;
+        let mut replacement = source.account_successor();
+        self.accounts
+            .other
+            .bind_launch(&mut replacement.launch.recipe)
+            .unwrap();
+        let request = ClientRequest::ChatRecoverAccount {
+            source,
+            replacement,
+            idle_generation: Some(generation),
+            execution_environment: Default::default(),
+        };
+        process_request(&self.host, WINDOW, request).map(|(response, _, _)| match response {
+            ServerResponse::ChatAttached { session, .. } => session.id,
+            _ => panic!("the conversation was not opened on the other account"),
+        })
+    }
+
+    /// Keeps receipts of closed panes, as a serving daemon does.
+    fn keep_receipts(&self) -> (Arc<Journal>, WriteRetry) {
+        let gate = Arc::clone(&self.host.lock().unwrap().control_gate);
+        let (journal, retry) = Journal::start(self.root.join("receipts"), gate);
+        self.host
+            .services()
+            .set_background_chat_closes(Some(Arc::clone(&journal)));
+        (journal, retry)
+    }
+
+    /// The person closes the pane that shows `session`.
+    fn close_pane(&self, session: chat::Session) -> uuid::Uuid {
+        let receipt = uuid::Uuid::new_v4();
+        process_request(
+            &self.host,
+            WINDOW,
+            ClientRequest::BeginChatClose { receipt, session },
+        )
+        .unwrap();
+        receipt
+    }
+
+    /// A conversation on its way, whose original has ended and whose next
+    /// process does not open it until [`Self::arrive`].
+    fn between_processes() -> Self {
+        let chat = Self::held("1", |accounts, _| {
+            let home = accounts.other.resolved_home().unwrap();
+            std::fs::write(home.join("hold-initialize"), "").unwrap();
+        });
+        chat.run_out();
+        let original = chat.handle(chat.chat.id);
+        eventually("the original ending", || {
+            chat.scan_unless_moving();
+            original.is_completed()
+        });
+        chat
+    }
+
+    fn arrive(&self) {
+        std::fs::write(self.root.join("initialize-release"), "").unwrap();
+    }
+
     /// Shows the window the process the conversation moved to, as its pane
     /// does once that names it.
     fn show(&self, successor: TerminalId) {
-        let session = self.host.lock().unwrap().chats[&successor].current_session();
+        let session = self.session(successor);
         process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }).unwrap();
     }
 }
@@ -585,33 +657,110 @@ fn a_conversation_whose_provider_keeps_its_wakeup_stays() {
     chat.assert_stays(1);
 }
 
-/// A close that finds the conversation between its two processes closes both,
-/// and nothing is asked of either.
+/// A pane closed while its conversation is between its two processes closes
+/// both, and nothing is asked of either.
 #[test]
 fn a_close_during_the_move_closes_where_the_conversation_arrives() {
     if isolated("host::agent_execution::continuation::tests::a_close_during_the_move_closes_where_the_conversation_arrives").is_some() {
         return;
     }
-    let chat = Limited::held("1", |accounts, _| {
-        let home = accounts.other.resolved_home().unwrap();
-        std::fs::write(home.join("hold-initialize"), "").unwrap();
+    let chat = Limited::between_processes();
+    let (journal, _retry) = chat.keep_receipts();
+    let receipt = chat.close_pane(chat.session(chat.chat.id));
+    chat.arrive();
+    eventually("the close ending", || {
+        journal.read(receipt).unwrap() == ChatCloseOutcome::Finished(Ok(()))
     });
-    chat.run_out();
-    let original = chat.handle(chat.chat.id);
-    eventually("the original ending", || {
-        chat.scan_unless_moving();
-        original.is_completed()
-    });
-    let done = closed(&chat.host, chat.chat.id).expect("the conversation is moving");
-    std::fs::write(chat.root.join("initialize-release"), "").unwrap();
-    let successor = done.wait().unwrap().expect("it arrived");
-    assert_ne!(successor.id, chat.chat.id);
+    assert_eq!(chat.running(), []);
     chat.settled();
     assert_eq!(
         chat.prompts().len(),
         1,
         "a closed conversation is asked nothing"
     );
+}
+
+/// The window can close the pane before it learns that the conversation has
+/// already gone on in another process.
+#[test]
+fn a_close_that_names_the_process_a_conversation_left_closes_the_one_it_has() {
+    if isolated("host::agent_execution::continuation::tests::a_close_that_names_the_process_a_conversation_left_closes_the_one_it_has").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    let (journal, _retry) = chat.keep_receipts();
+    chat.hold(true);
+    chat.run_out();
+    let shown = chat.session(chat.chat.id);
+    chat.hold(false);
+    let successor = chat.assert_moved();
+    assert_ne!(successor, chat.chat.id);
+    let receipt = chat.close_pane(shown);
+    eventually("the close ending", || {
+        journal.read(receipt).unwrap() == ChatCloseOutcome::Finished(Ok(()))
+    });
+    assert_eq!(chat.running(), []);
+}
+
+/// Closing a worktree's sessions leaves none of its conversations running
+/// under another account.
+#[test]
+fn closing_a_worktrees_sessions_closes_one_that_is_moving() {
+    if isolated("host::agent_execution::continuation::tests::closing_a_worktrees_sessions_closes_one_that_is_moving").is_some() {
+        return;
+    }
+    let chat = Limited::between_processes();
+    let path = chat.chat.launch.recipe.working_directory.clone();
+    std::thread::scope(|scope| {
+        let closed = scope.spawn(|| {
+            process_request(
+                &chat.host,
+                WINDOW,
+                ClientRequest::DeviceOperation {
+                    operation: crate::device_service::Operation::CloseSessions(
+                        crate::device_service::SessionCloseScope::Worktree { path },
+                    ),
+                },
+            )
+            .map(drop)
+        });
+        eventually("the close waiting for the move", || {
+            chat.continuations()
+                .continuations()
+                .state()
+                .moving
+                .as_ref()
+                .is_some_and(|moving| moving.closed)
+        });
+        chat.arrive();
+        closed.join().unwrap().unwrap();
+    });
+    assert_eq!(chat.running(), []);
+    assert_eq!(chat.prompts().len(), 1);
+}
+
+/// A close the daemon refuses leaves the conversation as it was, so its work
+/// still goes on.
+#[test]
+fn a_refused_close_leaves_the_conversation_to_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_refused_close_leaves_the_conversation_to_go_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    let (journal, _retry) = chat.keep_receipts();
+    chat.hold(true);
+    chat.run_out();
+    let gate = Arc::clone(&chat.host.lock().unwrap().control_gate);
+    let admission = gate.shared().retain(Arc::clone(&gate));
+    let session = chat.session(chat.chat.id);
+    journal
+        .begin(&chat.host, uuid::Uuid::new_v4(), session, admission, || {
+            true
+        })
+        .expect_err("its window is gone");
+    chat.hold(false);
+    chat.assert_moved();
+    assert_eq!(chat.prompts().len(), 2, "it is asked to go on");
 }
 
 /// Not every close waits for the move. The process the conversation arrives
@@ -892,6 +1041,66 @@ fn a_message_waits_for_the_move_it_takes_back() {
         chat.host.lock().unwrap().account_moves.remove(&id);
         sent.join().unwrap().unwrap().finish(false);
     });
+}
+
+/// A window sends to a conversation whose account is out by moving it itself.
+/// That takes a move of its own back as well.
+#[test]
+fn a_message_sent_on_another_account_takes_the_move_back() {
+    if isolated("host::agent_execution::continuation::tests::a_message_sent_on_another_account_takes_the_move_back").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    let id = chat.chat.id;
+    chat.hold(true);
+    chat.run_out();
+    let courier = chat.continuations();
+    courier.continuations().state().moving = Some(Moving {
+        source: id,
+        turn: Turn::of(&chat.host, id).unwrap(),
+        successor: None,
+        closed: false,
+        ends: false,
+        wrote: false,
+        done: Arc::default(),
+    });
+    let mut state = chat.host.lock().unwrap();
+    state.account_moves.insert(id, TerminalId::new());
+    drop(state);
+    let successor = std::thread::scope(|scope| {
+        let switched = scope.spawn(|| chat.switch());
+        eventually("the move being taken back", || {
+            let state = courier.continuations().state();
+            state.moving.as_ref().is_some_and(|moving| moving.wrote)
+        });
+        assert!(!switched.is_finished());
+        chat.host.lock().unwrap().account_moves.remove(&id);
+        courier.continuations().state().moving = None;
+        switched.join().unwrap().unwrap()
+    });
+    chat.scan();
+    let home = chat.accounts.other.resolved_home().unwrap();
+    assert_eq!(
+        chat.running(),
+        [(successor, home.to_str().unwrap().to_owned())]
+    );
+    assert_eq!(chat.prompts().len(), 1, "the next word is the person's");
+}
+
+/// Once the original has closed, the window's own switch comes too late. It
+/// keeps the message, and the conversation waits for it where it arrives.
+#[test]
+fn a_message_sent_on_another_account_between_the_two_processes_comes_first() {
+    if isolated("host::agent_execution::continuation::tests::a_message_sent_on_another_account_between_the_two_processes_comes_first").is_some() {
+        return;
+    }
+    let chat = Limited::between_processes();
+    let refused = chat.switch().expect_err("its process has ended");
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted);
+    assert_eq!(refused.message, super::super::CHANGING_ACCOUNTS);
+    chat.arrive();
+    chat.assert_moved();
+    assert_eq!(chat.prompts().len(), 1, "it is asked nothing else");
 }
 
 /// The settings that count are those the conversation has when it moves.

@@ -164,14 +164,6 @@ impl Journal {
             ));
         }
 
-        // Capture the admitted resident attachment before the window is told
-        // it can leave. No work subsequently follows a reused session ID.
-        // One on its way to another account closes where it arrives.
-        let moving = super::super::agent_execution::continuation::closed(host, session.id);
-        let target = match moving {
-            Some(_) => Ok(None),
-            None => capture(host, &session),
-        };
         // The next window can read a missing receipt as soon as the old
         // socket goes away. Check that socket under the same lock as the
         // read, before creating a receipt or doing any provider work.
@@ -187,6 +179,15 @@ impl Journal {
         if let Err(error) = sync_directory(&self.directory) {
             tracing::warn!(%id, %error, "could not sync the pending chat close receipt");
         }
+        // Capture the admitted resident attachment before the window is told
+        // it can leave. No work subsequently follows a reused session ID.
+        // One on its way to another account closes where it arrives. A close
+        // refused above leaves its move alone.
+        let moving = super::super::agent_execution::continuation::closed(host, session.id);
+        let target = match moving {
+            Some(_) => Ok(None),
+            None => capture(host, &session),
+        };
         state.running.insert(id, chat);
         self.changed.notify_all();
 
@@ -207,7 +208,7 @@ impl Journal {
                     // The move needs the control gate this close was admitted
                     // at, so the close enters again after it.
                     admission = None;
-                    let session = moving.wait()?.unwrap_or(session);
+                    let session = moving.settled()?.unwrap_or(session);
                     entered = gate.shared_or_exit();
                     if entered.is_none() {
                         return Err("The daemon closed before it closed this chat.".into());
