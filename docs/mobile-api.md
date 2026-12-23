@@ -1317,14 +1317,16 @@ doesn't wait, or is about to go on. It has:
 | `until`, `back` | When it can go on, when known, and whether that has passed. |
 | `own` | It goes on only with its own account. |
 | `account` | The person's name for the account it waits for. |
-| `ready` | The accounts read as having usage left: started now, it goes on with one of these. |
 
-`account` and `ready` are left out for a phone that may not start work.
+`account` is left out for a phone that may not start work.
 
 `limit.change` does what the desktop's buttons do, and needs the phone to be
-paired to start work. With `start`, the computer picks an account with usage
-left, moves the conversation there and asks its agent to go on from where it
-stopped. Say so before you send it: it spends that account's usage. A change
+paired to start work. With `start`, the computer reads usage again, picks an
+account with some left, moves the conversation there and asks its agent to go
+on from where it stopped. Where none has any, the agent is asked on the
+account it has. Which it will be isn't known before, so don't name one; say
+that it spends that account's usage. A conversation that moves goes on as a
+new session with the same `lineage`: follow it there. A change
 the conversation no longer needs is refused with the reason. After
 `outcome_unknown`, the agent may have been asked already: read `limit` and the
 conversation again, and don't repeat the change unless the person asks again.

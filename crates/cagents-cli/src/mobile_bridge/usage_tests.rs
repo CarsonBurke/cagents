@@ -32,7 +32,8 @@ fn reading(status: UsageStatus, windows: Vec<UsageWindow>) -> Entry {
 }
 
 /// The daemon's Accounts: Claude's own login, kept in `home`, and one linked
-/// account called Side, each with its reading. Codex isn't installed.
+/// account called Side, each with its reading. Neither Codex nor
+/// Antigravity is installed.
 fn computer(home: &Path, registry: &mut Registry, own: &Entry, side: &Entry) -> Accounts {
     let key = uuid::Uuid::new_v4();
     let folder = home.join("side");
@@ -44,7 +45,7 @@ fn computer(home: &Path, registry: &mut Registry, own: &Entry, side: &Entry) -> 
     let own_id = Account::system(Provider::Claude).id().to_string();
     let side_id = linked.id().to_string();
     Accounts::of(&json!({
-        "installed": {"Claude": true, "Codex": false},
+        "installed": {"Claude": true, "Codex": false, "Antigravity": false},
         "registry": registry,
         "homes": null,
         "system_homes": {"Claude": home, "Codex": home, "Muse": home.join("never")},
@@ -138,30 +139,6 @@ fn an_account_never_read_or_not_readable_says_so_and_an_old_reading_is_stale() {
 }
 
 #[test]
-fn a_conversation_can_go_on_only_with_accounts_read_as_having_room() {
-    let home = tempfile::tempdir().unwrap();
-    let spent = reading(
-        UsageStatus::Limited,
-        vec![window(WindowKind::Weekly, "Weekly", 1.0, NOW + HOUR)],
-    );
-    let fine = reading(
-        UsageStatus::Ok,
-        vec![window(WindowKind::Weekly, "Weekly", 0.2, NOW + HOUR)],
-    );
-    let accounts = computer(home.path(), &mut Registry::default(), &spent, &fine);
-    assert_eq!(
-        with_room(&accounts, Provider::Claude, NOW).unwrap(),
-        ["Side"]
-    );
-    // An old reading promises nothing.
-    assert!(
-        with_room(&accounts, Provider::Claude, NOW + HOUR)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
 fn a_phone_that_cant_start_work_isnt_told_whose_account_a_conversation_waits_for() {
     let wait = LimitWaitView {
         chat: TerminalId::new(),
@@ -171,10 +148,9 @@ fn a_phone_that_cant_start_work_isnt_told_whose_account_a_conversation_waits_for
         own: false,
         account: Some("Work".into()),
     };
-    let told = limit_wait(wait.clone(), true, vec!["Side".into()]);
+    let told = limit_wait(wait.clone(), true);
     assert_eq!(told.account.as_deref(), Some("Work"));
-    assert_eq!(told.ready, ["Side"]);
-    let told = limit_wait(wait, false, Vec::new());
+    let told = limit_wait(wait, false);
     assert_eq!(told.account, None);
     assert_eq!(told.until, Some(NOW + HOUR));
 }

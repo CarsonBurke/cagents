@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
+import dev.cagents.mobile.client.ChannelPlace
 import kotlinx.serialization.Serializable
 
 /** The app's four places, in the order the navigation bar lists them. */
@@ -254,6 +255,25 @@ class Navigator(
             else -> return false
         }
         return true
+    }
+
+    /** Session [from] goes on as [to]: wherever it is open, [to] is now. */
+    fun follow(from: String, to: String) {
+        fun next(session: String?) = if (session == from) to else session
+        for (stack in stacks.values) {
+            stack.forEachIndexed { index, key ->
+                val now = when (key) {
+                    is ConversationRoute -> if (key.session == from) key.copy(session = to) else key
+                    is ChannelRoute -> key.copy(
+                        place = if (key.place == ChannelPlace.sessionKey(from)) ChannelPlace.sessionKey(to) else key.place,
+                        tab = next(key.tab),
+                        shown = next(key.shown),
+                    )
+                    else -> key
+                }
+                if (now != key) stack[index] = now
+            }
+        }
     }
 
     /** Removes what [predicate] matches from every stack, keeping each destination's top. */

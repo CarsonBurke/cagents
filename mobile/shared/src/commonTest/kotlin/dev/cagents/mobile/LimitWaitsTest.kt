@@ -26,7 +26,7 @@ import kotlin.time.Duration.Companion.minutes
 /** Following a conversation that ran out of usage, and having it go on. */
 @OptIn(ExperimentalCoroutinesApi::class) // runCurrent, advanceTimeBy, testTimeSource
 class LimitWaitsTest {
-    private var now: LimitWait? = LimitWait(LimitWaitState.Ended, ready = listOf("Home"))
+    private var now: LimitWait? = LimitWait(LimitWaitState.Ended)
     private var reads = 0
     private val decided = mutableListOf<Pair<LimitWaitChange, CompletableDeferred<LimitWait?>>>()
 
@@ -73,7 +73,7 @@ class LimitWaitsTest {
     fun aLostAnswerIsShownAsUnknownAndNeverRepeated() = runTest {
         for (lost in listOf(ConnectionLost("gone"), RequestFailed(RemoteError(ErrorCode.OutcomeUnknown, "lost")))) {
             decided.clear()
-            now = LimitWait(LimitWaitState.Ended, ready = listOf("Home"))
+            now = LimitWait(LimitWaitState.Ended)
             val waits = waits()
             waits.read()
             runCurrent()

@@ -115,6 +115,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    private val _moved = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** Sessions that went on under another id while the app ran, oldest first: from the old one to the new. */
+    internal val moved: StateFlow<Map<String, String>> = _moved.asStateFlow()
+
+    /** Follows sessions to their new ids, each with the draft written to it. */
+    private suspend fun followMoves() {
+        val moves = SessionMoves()
+        var computer = remote.value.computerChanges
+        remote.map { it.sessions to it.computerChanges }.distinctUntilChanged().collect { (sessions, changes) ->
+            if (changes != computer) {
+                computer = changes
+                moves.clear()
+                _moved.value = emptyMap()
+            }
+            val gone = moves.follow(sessions ?: return@collect)
+            gone.forEach { (from, to) -> drafts.move(settings.value.computer, from, to) }
+            if (gone.isNotEmpty()) _moved.update { it + gone }
+        }
+    }
+
     private val settledRequests = SettledRequests(
         PreferencesTextStore(app.getSharedPreferences("settled", android.content.Context.MODE_PRIVATE)),
         settings.value.computer,
@@ -212,6 +233,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch { followMoves() }
         // However the computer changes, by hand or by pairing, its own
         // groups and Attention show once its sessions do.
         remote

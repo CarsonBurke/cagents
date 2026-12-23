@@ -94,6 +94,8 @@ internal fun LimitNoticeBar(
 
     var confirming by rememberSaveable { mutableStateOf(false) }
     val start = notice.offers.firstOrNull { it.change == LimitWaitChange.Start }
+    // Nothing left to start: it doesn't open by itself for a later limit.
+    LaunchedEffect(start == null) { if (start == null) confirming = false }
     if (confirming && wait != null && start != null) {
         AlertDialog(
             onDismissRequest = { confirming = false },

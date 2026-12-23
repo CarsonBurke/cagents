@@ -263,22 +263,14 @@ fn reply(
     wait: Option<LimitWaitView>,
     named: bool,
 ) -> api::Reply {
-    let limit = wait.map(|wait| {
-        // What can't be read only leaves the phone without names to show.
-        let ready = if named && !wait.own {
-            ready(control, session).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Box::new(limit_wait(wait, named, ready))
-    });
+    let limit = wait.map(|wait| Box::new(limit_wait(wait, named)));
     api::Reply {
         limit,
         ..api::Reply::default()
     }
 }
 
-fn limit_wait(wait: LimitWaitView, named: bool, ready: Vec<String>) -> api::LimitWait {
+fn limit_wait(wait: LimitWaitView, named: bool) -> api::LimitWait {
     api::LimitWait {
         state: match wait.state {
             LimitWaitState::Waiting => api::LimitWaitState::Waiting,
@@ -290,45 +282,7 @@ fn limit_wait(wait: LimitWaitView, named: bool, ready: Vec<String>) -> api::Limi
         back: wait.back,
         own: wait.own,
         account: wait.account.filter(|_| named),
-        ready,
     }
-}
-
-/// The accounts `session` could go on with, which the daemon chooses among.
-fn ready(control: &mut ControlClient, session: TerminalId) -> Option<Vec<String>> {
-    let provider = control
-        .mobile_sessions()
-        .ok()?
-        .into_iter()
-        .find(|member| member.session.id == session)?
-        .session
-        .provider?;
-    with_room(&Accounts::answered(control)?, provider, now_ms()?)
-}
-
-/// The accounts of `provider` last read as able to take work.
-fn with_room(accounts: &Accounts, provider: Provider, now: u64) -> Option<Vec<String>> {
-    let (registry, _) = accounts.registry.as_ref()?;
-    let view = AccountView {
-        registry,
-        entries: &accounts.entries,
-        now,
-    };
-    // Named among all the provider's, as the list of accounts names them.
-    let present = present(accounts, provider);
-    Some(
-        view.names(&present)
-            .into_iter()
-            .zip(&present)
-            .filter(|(_, account)| {
-                accounts
-                    .entries
-                    .get(&account.id())
-                    .is_some_and(|entry| routing::available(&entry.snapshot, now))
-            })
-            .map(|(name, _)| name)
-            .collect(),
-    )
 }
 
 fn now_ms() -> Option<u64> {

@@ -81,13 +81,11 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
     val moment = until?.let(clock::inSentence)
     val out = when {
         wait.own -> "${wait.account ?: "This conversation’s account"} is out of usage."
-        wait.ready.isNotEmpty() -> "This conversation ran out of usage. ${listed(wait.ready, "and")} ${if (wait.ready.size == 1) "has" else "have"} usage left."
-        // Without the accounts' names it isn't known whether one has room.
-        !allowed -> "This conversation ran out of usage."
+        // Only while it waits has the computer looked for one with room.
+        !allowed || wait.state != LimitWaitState.Waiting -> "This conversation ran out of usage."
         else -> "Every $provider account is out of usage."
     }
-    val carryOn = wait.ready.singleOrNull()?.takeUnless { wait.own }?.let { "Carry on with $it" }
-    fun start(label: String) = LimitOffer(carryOn ?: label, LimitWaitChange.Start)
+    fun start(label: String) = LimitOffer(label, LimitWaitChange.Start)
     val stop = LimitOffer("Don’t continue", LimitWaitChange.Stop)
     val (text, offers) = when (wait.state) {
         LimitWaitState.Waiting -> if (back) {
@@ -105,9 +103,9 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
             "Usage is due back. This conversation stays stopped until you start it." to listOf(start("Start now"))
         } else {
             val again = LimitOffer("Continue by itself again", LimitWaitChange.Again)
-            val resets = moment?.takeIf { wait.ready.isEmpty() }?.let { " Usage resets $it." }.orEmpty()
+            val resets = moment?.let { " Usage resets $it." }.orEmpty()
             "$out$resets This conversation won’t continue by itself." to
-                if (wait.ready.isEmpty() || wait.own) listOf(again) else listOf(start("Start now"), again)
+                listOf(again, start("Try now"))
         }
         LimitWaitState.Overdue -> {
             val since = moment?.let { "Usage came back $it" } ?: "Usage has been back for more than a day"
@@ -124,19 +122,16 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
 /** What starting [title] now does, said before it is asked for; [unsure] when an earlier start may have been carried out. */
 fun startWarning(wait: LimitWait, title: String, provider: String, unsure: Boolean = false): String {
     val chat = "“$title”"
-    val place = when {
-        wait.own -> "$chat goes on with ${wait.account ?: "its own account"}."
-        wait.ready.size == 1 -> "$chat moves to ${wait.ready.single()}, and the same conversation goes on there."
-        wait.ready.isEmpty() -> "cagents looks for a $provider account with usage left. If one has some, $chat goes on there."
-        else -> "cagents picks an account with usage left: ${listed(wait.ready, "or")}. $chat moves there, and the same conversation goes on."
+    // Which account it is, the computer decides as it starts, from usage read
+    // then, so none is named here.
+    val place = if (wait.own) {
+        "$chat goes on with ${wait.account ?: "its own account"}, even if that is still out of usage."
+    } else {
+        "cagents looks for a $provider account with usage left and goes on with $chat there. If none has any, it goes on with the account it has."
     }
-    val asked = "Its agent is asked to finish what it was doing, which uses that account’s usage."
+    val asked = "Its agent is asked to finish what it was doing, which uses that account’s usage, or paid extra usage if you turned that on."
     val twice = "It may already have been asked to: look at its last messages first.".takeIf { unsure || wait.state == LimitWaitState.Unsure }
     return listOfNotNull(place, asked, twice).joinToString(" ")
 }
-
-/** [names] in a sentence: "Home", "Home or Work", "Home, Side or Work". */
-private fun listed(names: List<String>, last: String): String =
-    if (names.size < 2) names.joinToString() else "${names.dropLast(1).joinToString()} $last ${names.last()}"
 
 private const val DAY_MS = 24 * 60 * 60 * 1_000L

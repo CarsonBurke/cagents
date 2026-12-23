@@ -105,21 +105,21 @@ class UsageWordsTest {
     }
 
     @Test
-    fun aStoppedConversationOffersTheOneAccountWithUsageLeftByName() {
+    fun startingAStoppedConversationNamesNoAccountTheComputerMayNotPick() {
         val clock = clock("2026-11-30T09:00:00Z")
-        val wait = LimitWait(LimitWaitState.Ended, until = at("2026-11-30T11:05:00Z"), account = "Work", ready = listOf("Home"))
+        val wait = LimitWait(LimitWaitState.Ended, until = at("2026-11-30T11:05:00Z"), account = "Work")
         val notice = limitNotice(wait, "Claude Code", allowed = true, clock)
-        assertEquals("This conversation ran out of usage. Home has usage left. This conversation won’t continue by itself.", notice.text)
-        assertEquals(listOf("Carry on with Home", "Continue by itself again"), notice.offers.map { it.label })
-        assertEquals(LimitWaitChange.Start, notice.offers.first().change)
+        // Nothing has looked at the other accounts since it was stopped, so nothing is said of them.
+        assertEquals("This conversation ran out of usage. Usage resets today at 11:05. This conversation won’t continue by itself.", notice.text)
+        assertEquals(listOf(LimitWaitChange.Again, LimitWaitChange.Start), notice.offers.map { it.change })
         val warning = startWarning(wait, "Fix the totals", "Claude Code")
-        assertTrue(warning.startsWith("“Fix the totals” moves to Home, and the same conversation goes on there."), warning)
+        assertFalse("Work" in warning, warning)
+        assertTrue("If none has any, it goes on with the account it has." in warning, warning)
+        assertTrue("paid extra usage" in warning, warning)
         assertFalse("already" in warning)
         assertTrue("already" in startWarning(wait, "Fix the totals", "Claude Code", unsure = true))
-        // Several are for the computer to choose among, so none is promised.
-        val two = wait.copy(ready = listOf("Home", "Side"))
-        assertEquals("Start now", limitNotice(two, "Claude Code", allowed = true, clock).offers.first().label)
-        assertTrue("Home or Side" in startWarning(two, "Fix the totals", "Claude Code"))
+        // One kept on its account goes nowhere else.
+        assertTrue(startWarning(wait.copy(own = true), "Fix the totals", "Claude Code").startsWith("“Fix the totals” goes on with Work, even if"))
     }
 
     @Test

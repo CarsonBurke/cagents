@@ -127,11 +127,6 @@ pub struct LimitWait {
     /// Only for a phone allowed to start work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// The accounts last read as having usage left, by
-    /// [`AccountUsage::name`]: it goes on with one of these when it is started
-    /// now. Only for a phone allowed to start work.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ready: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +153,8 @@ pub enum LimitWaitChange {
     Stop,
     /// It goes on by itself again.
     Again,
-    /// It goes on now, on an account with usage left.
+    /// It goes on now, on an account the computer finds with usage left, or on
+    /// its own where none has any.
     Start,
     /// A change from a newer client; the server refuses it rather than guess.
     #[serde(other)]

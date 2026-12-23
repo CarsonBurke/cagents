@@ -60,6 +60,11 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
         vm.messages.collectLatest { snackbar.showSnackbar(it) }
     }
 
+    // A chat that moves to another account goes on under another id: stay with it.
+    LaunchedEffect(vm, navigator) {
+        vm.moved.collect { moved -> moved.forEach { (from, to) -> navigator.follow(from, to) } }
+    }
+
     val pairingOffer by vm.pairingOffer.collectAsStateWithLifecycle()
     LaunchedEffect(pairingOffer) {
         val offer = pairingOffer ?: return@LaunchedEffect

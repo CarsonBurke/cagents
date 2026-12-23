@@ -246,7 +246,7 @@ class RecordedMessagesTest {
         assertEquals("Muse didn't answer in time", muse.accounts.single().detail)
 
         assertEquals(
-            LimitWait(LimitWaitState.Ended, until = 1_700_009_000_000, account = "Work", ready = listOf("person@example.com")),
+            LimitWait(LimitWaitState.Ended, until = 1_700_009_000_000, account = "Work"),
             assertIs<ServerLine.Ok>(server("ok limit")).limit,
         )
         assertEquals(

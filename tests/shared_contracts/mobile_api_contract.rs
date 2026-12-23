@@ -2596,7 +2596,6 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         back: false,
                         own: false,
                         account: Some("Work".into()),
-                        ready: vec!["person@example.com".into()],
                     })),
                     ..Reply::default()
                 },
@@ -2613,7 +2612,6 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         back: true,
                         own: true,
                         account: None,
-                        ready: Vec::new(),
                     })),
                     ..Reply::default()
                 },

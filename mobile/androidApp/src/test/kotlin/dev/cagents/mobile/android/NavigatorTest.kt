@@ -52,6 +52,22 @@ class NavigatorTest {
     }
 
     @Test
+    fun aSessionThatGoesOnUnderAnotherIdStaysOpen() {
+        val nav = navigator()
+        nav.openConversation("s1")
+        nav.select(Destination.Attention)
+        nav.openChannel("channel/c", "s1")
+        nav.showTab(Destination.Attention, "channel/c", "s1")
+        nav.select(Destination.Work)
+        nav.openChannel("session/s1", "s1")
+        nav.follow("s1", "s2")
+        assertEquals(ConversationRoute("s2"), nav.stacks.getValue(Destination.Projects).last())
+        val channel = nav.stacks.getValue(Destination.Attention).last() as ChannelRoute
+        assertEquals(listOf<String?>("channel/c", "s2", "s2"), listOf(channel.place, channel.tab, channel.shown))
+        assertEquals("session/s2", (nav.top as ChannelRoute).place)
+    }
+
+    @Test
     fun openingAnotherConversationReplacesTheOneBesideTheList() {
         val nav = navigator()
         nav.openConversation("s1")

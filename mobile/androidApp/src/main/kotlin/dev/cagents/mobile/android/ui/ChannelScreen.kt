@@ -305,11 +305,16 @@ private fun Tabs(
         }
     }
     // Shows the current tab as tabs open and close, or another is asked for;
-    // a gone one gives way to the tab now in its place.
+    // one that goes on under another id is followed there, and a gone one
+    // gives way to the tab now in its place.
     LaunchedEffect(current, tabs.map { it.id }) {
         val index = indexOf(current)
         when {
-            index < 0 -> current = latestTabs[pager.currentPage.coerceAtMost(latestTabs.lastIndex)].id
+            index < 0 -> {
+                val next = vm.moved.value[current]?.takeIf { indexOf(it) >= 0 }
+                current = next ?: latestTabs[pager.currentPage.coerceAtMost(latestTabs.lastIndex)].id
+                if (current !in visited) visited = visited + current
+            }
             pager.currentPage != index && !pager.isScrollInProgress -> pager.scrollToPage(index)
         }
     }

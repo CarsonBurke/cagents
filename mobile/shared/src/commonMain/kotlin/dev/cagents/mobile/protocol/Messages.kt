@@ -1308,11 +1308,6 @@ data class LimitWait(
     val own: Boolean = false,
     /** The account it waits for, where the person named it and this phone may start work. */
     val account: String? = null,
-    /**
-     * The accounts last read as having usage left: started now, it goes on
-     * with one of these. Only for a phone allowed to start work.
-     */
-    val ready: List<String> = emptyList(),
 )
 
 @Serializable(with = LimitWaitState.Serializer::class)
