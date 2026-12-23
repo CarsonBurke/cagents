@@ -1,0 +1,140 @@
+# Throwaway: runs lanes at one pushed commit on hosted runners. Never merged.
+name: Rust lane trial
+on:
+  push:
+    branches: ["ci/trial-*"]
+permissions:
+  contents: read
+jobs:
+  lane:
+    name: Trial ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ["ui","host"]
+    env:
+      SHA: "c1a82640162387192fa69174cf2f65c381511378"
+      LANE: ${{ matrix.lane }}
+      # `check` compiles and lints every target and runs nothing; `test` tests.
+      MODE: "test"
+      # Tests to run, by part of their names; empty for all.
+      FILTERS: ""
+      RUSTUP_TOOLCHAIN: 1.93.0
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "4"
+      # No debug information at all: less to keep in memory and to link.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: "c1a82640162387192fa69174cf2f65c381511378"
+          persist-credentials: false
+      - name: Commit before
+        run: |
+          echo "tested commit: $(git rev-parse HEAD)"; test "$(git rev-parse HEAD)" = "$SHA"
+          test -z "$(git status --porcelain)"
+      - name: Prepare
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends bubblewrap libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libgbm-dev libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev ninja-build xdg-utils gnome-keyring libsecret-tools >/dev/null
+          # Ubuntu's fish 3.7 leaves a job running in a new home, which some tests take for work; the build host has 4.6.
+          curl --proto '=https' -fsSL https://github.com/fish-shell/fish-shell/releases/download/4.6.0/fish-4.6.0-linux-x86_64.tar.xz -o "$RUNNER_TEMP/fish.tar.xz"
+          echo "497c9c4e3fb3c006fe9d2c9a5a5447c1c90490b6b4ce6bfaf75e53b495c82f36  $RUNNER_TEMP/fish.tar.xz" | sha256sum -c --strict
+          sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
+          sudo usermod -s /usr/bin/fish "$USER"; git --version; fish --version; jq --version; systemctl --version | head -1; id -nG
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          runtime=/run/user/$(id -u)
+          for _ in $(seq 40); do [ -S "$runtime/bus" ] && break; sleep 0.5; done
+          test -S "$runtime/bus"
+          sudo install -d -m 755 -o "$USER" /var/tmp/ct; install -d -m 700 /var/tmp/ct/t
+          printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" "RUSTC_WORKSPACE_WRAPPER=$(rustc --print sysroot)/bin/clippy-driver" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/out"
+          cat > "$RUNNER_TEMP/watch" <<'WATCH'
+          #!/bin/bash
+          # Prints what the machine has left while the command runs, so a job the machine kills still says.
+          (while sleep 15; do free -m | awk '/Mem/{m=$3} /Swap/{s=$3} END{printf "MEMORY used %d MiB swap %d MiB\n",m,s}'; done) & watcher=$!
+          trap 'kill $watcher' EXIT
+          "$@"
+          WATCH
+          chmod +x "$RUNNER_TEMP/watch"
+      - name: Zig
+        if: startsWith(matrix.lane, 'host')
+        run: |
+          curl --proto '=https' -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c --strict
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Fonts
+        if: startsWith(matrix.lane, 'ui')
+        run: |
+          sudo apt-get -qq install -y --no-install-recommends fonts-noto-core fonts-noto-mono fonts-noto-color-emoji fonts-open-sans >/dev/null
+          install -d ~/.config/fontconfig
+          cat > ~/.config/fontconfig/fonts.conf <<'FONTS'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <alias binding="same"><family>sans-serif</family><prefer><family>Noto Sans</family></prefer></alias>
+            <alias binding="same"><family>monospace</family><prefer><family>Noto Sans Mono</family></prefer></alias>
+          </fontconfig>
+          FONTS
+          fc-cache -f; fc-match sans-serif; fc-match monospace; fc-match "Open Sans"
+      - run: cargo fetch --locked
+      - name: Selection
+        run: |
+          selection=$(python3 -I -c 'import sys,tomllib; print(tomllib.load(open("mise.toml","rb"))["vars"][sys.argv[1]])' "$LANE")
+          case $LANE in
+            host) selection="$selection --features cagents-host/qualification" ;;
+            ui) selection="$selection --features cagents-ui/measurements,cagents-ui/browser-protocol-fixture"; echo CARGO_BUILD_JOBS=3 >> "$GITHUB_ENV" ;;
+          esac
+          echo "SELECTION=$selection --all-targets" >> "$GITHUB_ENV"
+      - name: Helper
+        id: helper
+        if: matrix.lane == 'host' && env.MODE == 'test'
+        run: |
+          helper=$("$RUNNER_TEMP/watch" python3 -I -B scripts/cargo-host-test-helper.py cargo test $SELECTION | grep -v ^MEMORY)
+          test -x "$helper"; echo "CAGENTS_TEST_RETAINED_ACTOR_HELPER=$helper" >> "$GITHUB_ENV"
+      - name: Compile and lint
+        if: env.MODE == 'check'
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/watch" scripts/cargo-lane --gate cargo check --keep-going $SELECTION 2>&1 | tee "$RUNNER_TEMP/out/check.log"
+      - name: Build
+        id: build
+        if: env.MODE == 'test'
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/watch" scripts/cargo-lane --allow-warnings --gate cargo test --no-fail-fast $SELECTION --no-run --timings 2>&1 | tee "$RUNNER_TEMP/out/build.log"
+      # Cargo stops building at the first crate that fails; this names every error.
+      - name: Every compile error
+        if: failure() && (steps.helper.outcome == 'failure' || steps.build.outcome == 'failure')
+        run: scripts/cargo-lane --allow-warnings --gate cargo check --keep-going $SELECTION 2>&1 | tee "$RUNNER_TEMP/out/check.log" | grep -vE '^ *(Compiling|Checking) '
+      - name: Test
+        if: env.MODE == 'test'
+        run: |
+          set -o pipefail
+          export TMPDIR=/var/tmp/ct/t; ulimit -n "$(ulimit -Hn)"
+          # As a unit of the user's systemd manager, as on the build host: a test may move a
+          # process between cgroups only below one its own user holds.
+          systemd-run --user --scope --quiet --collect --expand-environment=no \
+            "$RUNNER_TEMP/watch" scripts/cargo-lane --gate cargo test --no-fail-fast $SELECTION -- --show-output $FILTERS 2>&1 | tee "$RUNNER_TEMP/out/test.log"
+      - name: Commit after and totals
+        if: always()
+        run: |
+          touch "$RUNNER_TEMP/out/test.log"
+          # A passing test's own output may hold another harness's result, so only each harness's last counts.
+          awk '/^ +Running /{p+=a;f+=b;i+=c;a=b=c=0} /^test result: /{a=$4;b=$6;c=$8} END{print "TOTALS passed",p+a,"failed",f+b,"ignored",i+c}' "$RUNNER_TEMP/out/test.log"
+          grep -E '^test .* \.\.\. FAILED' "$RUNNER_TEMP/out/test.log" | sed 's/^/FAILED /' || true
+          df -h / | tail -1; cp -r target/cargo-timings "$RUNNER_TEMP/out/" || true
+          echo "tested commit: $(git rev-parse HEAD)"; test "$(git rev-parse HEAD)" = "$SHA"
+          git status --porcelain; test -z "$(git status --porcelain)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trial-${{ matrix.lane }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 3
