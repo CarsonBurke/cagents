@@ -330,6 +330,17 @@ while IFS= read -r frame; do
         # Refuses the turn as Claude does when the account is out of usage.
         *USAGE_LIMIT*)
           case "$frame" in
+            # Works until it is told to run out.
+            *LIMIT_ONCE_RELEASED*)
+              printf '{"type":"assistant","uuid":"before-limit-%s","message":{"id":"before-limit-%s","role":"assistant","content":[{"type":"text","text":"WORK_BEFORE_THE_LIMIT"}],"usage":{"input_tokens":5,"output_tokens":2}}}\n' "$n" "$n"
+              : > "$HOME/../turn-open"
+              attempts=0
+              while [ ! -e "$HOME/../limit-release" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              ;;
             # A subagent goes on in the background until it is released.
             # A wakeup the provider keeps itself is an hour away.
             *LIMIT_BEFORE_WAKEUP*)
