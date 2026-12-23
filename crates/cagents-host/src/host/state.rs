@@ -3066,17 +3066,30 @@ impl HostState {
         &self,
         id: TerminalId,
     ) -> Result<TerminalSession, String> {
+        if self
+            .terminals
+            .get(&id)
+            .is_some_and(|terminal| terminal.handle.is_completed())
+        {
+            return Err("The native console worker completed".into());
+        }
+        self.cleanup_terminal_projection(id)
+    }
+
+    /// [`Self::native_terminal_projection`] for a cleanup, whose worker may
+    /// have completed. The caller proves by its holder's receipt that it did.
+    pub(super) fn cleanup_terminal_projection(
+        &self,
+        id: TerminalId,
+    ) -> Result<TerminalSession, String> {
         let terminal = self
             .terminals
             .get(&id)
             .ok_or("The native console worker is unavailable")?;
-        if terminal.handle.is_completed() || !self.proof().is_complete() {
-            return Err(
-                "The native console worker completed or its current ownership is unavailable"
-                    .into(),
-            );
-        }
         let proof = self.proof();
+        if !proof.is_complete() {
+            return Err("The native console worker's current ownership is unavailable".into());
+        }
         let mut current = terminal.session.clone();
         current.continuity = TerminalContinuity::Live {
             host_session_id: proof.host_session_id.clone(),

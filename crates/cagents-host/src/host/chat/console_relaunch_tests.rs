@@ -976,6 +976,8 @@ while True:
         .unwrap();
     } else if way_out == WayOut::ReopenLinked {
         use crate::terminal_ipc::named::{RecoverTerminal, TerminalRecoveryOpen};
+        // Recovery checks that this daemon still serves its public socket.
+        let _public = crate::descriptor::bind(&paths.socket).unwrap();
         let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let serving = Arc::clone(&successor);
         let server = thread::spawn(move || {

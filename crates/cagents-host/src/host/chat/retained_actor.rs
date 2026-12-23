@@ -2052,6 +2052,29 @@ fn paired_view_proved_closed(
     crate::terminal::holder::cleanup::confirmed_owner_with_role(pair, proof, role.as_ref())
 }
 
+/// Proves that `issued`'s paired CLI view ended if its worker here completed,
+/// by the exact close receipt of its holder. Without one the cleanup is
+/// refused here, before it ends anything of the conversation.
+fn prove_completed_view_closed(
+    host: &SharedHost,
+    issued: &Session,
+    proof: &HostSessionProof,
+) -> Result<(), String> {
+    let Some(terminal) = &issued.terminal else {
+        return Ok(());
+    };
+    let completed = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminals
+        .get(&terminal.id)
+        .filter(|record| record.handle.is_completed())
+        .map(|record| (record.handle.clone(), record.session.clone()));
+    completed.map_or(Ok(()), |(worker, view)| {
+        worker.close_with_receipt(&view, proof)
+    })
+}
+
 /// An ordinary exit ends a retained actor's paired CLI view with it. Closing
 /// the view through its holder leaves the close receipt a later resume needs
 /// to prove the view released the conversation; the terminal shutdown that
@@ -2450,6 +2473,17 @@ fn restore_actor_inner(
             proof,
         )
         .map_err(SetupError::Unavailable)?;
+    if !publish_snapshot {
+        prove_completed_view_closed(host, &inspection.source, proof)
+            .map_err(SetupError::Unavailable)?;
+    }
+    let project = |state: &HostState, id| {
+        if publish_snapshot {
+            state.native_terminal_projection(id)
+        } else {
+            state.cleanup_terminal_projection(id)
+        }
+    };
     let paired = if let Some(replacement) = &replacement {
         Some(replacement.handle.clone())
     } else {
@@ -2486,9 +2520,7 @@ fn restore_actor_inner(
                 {
                     return Err("The retained Claude console's exact worker could not be recovered; provider ownership was preserved".into());
                 }
-                **terminal = state
-                    .native_terminal_projection(terminal.id)
-                    .map_err(SetupError::Unavailable)?;
+                **terminal = project(&state, terminal.id).map_err(SetupError::Unavailable)?;
                 if terminal.continuity.live_proof().as_ref() != Some(proof) {
                     return Err(SetupError::Unavailable(
                         "The retained Claude console belongs to a different daemon owner".into(),
@@ -2594,7 +2626,7 @@ fn restore_actor_inner(
         (Some(terminal), Some(handle)) => {
             state.terminals.get(&terminal.id).is_some_and(|current| {
                 current.handle.same_worker(handle)
-                    && state.native_terminal_projection(terminal.id).as_ref() == Ok(terminal)
+                    && project(&state, terminal.id).as_ref() == Ok(terminal)
             })
         }
         _ => false,
