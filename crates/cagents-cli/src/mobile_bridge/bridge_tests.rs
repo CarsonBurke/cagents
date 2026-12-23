@@ -79,6 +79,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "answer_unwatched",
             "history",
             "limit_waits",
+            "attach_files",
         ])
     );
 }
