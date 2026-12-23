@@ -81,9 +81,7 @@ pub(super) fn launch_description<'a>(
                     .unwrap_or_else(|_| "Invalid schedule".into()),
                 schedule.timezone
             ),
-            When::PermissionPrompt { scope }
-            | When::PullRequestMerged { scope }
-            | When::CandidateSteward { scope } => format!(
+            When::PermissionPrompt { scope } | When::PullRequestMerged { scope } => format!(
                 "Starts: {} ({})",
                 definition.when.event_summary().unwrap_or_default(),
                 scope.label().to_lowercase()
@@ -412,9 +410,9 @@ pub fn when_description(when: &When, calendar: &Calendar) -> String {
             jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
             calendar,
         ),
-        When::PermissionPrompt { .. }
-        | When::PullRequestMerged { .. }
-        | When::CandidateSteward { .. } => when.event_summary().unwrap_or_default().to_owned(),
+        When::PermissionPrompt { .. } | When::PullRequestMerged { .. } => {
+            when.event_summary().unwrap_or_default().to_owned()
+        }
     }
 }
 
