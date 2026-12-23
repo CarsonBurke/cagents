@@ -775,7 +775,7 @@ fn carry_out(
     settings: &work::LoadSettings,
 ) -> Result<api::Reply, api::Error> {
     let _change = request
-        .changes()
+        .takes_turns()
         .then(|| work::ChangeLock::take(socket))
         .transpose()?;
     Ok(request.run(control, &settings()?)?.reply())

@@ -235,7 +235,7 @@ fun WorkItemScreen(
                 ) {
                     Page(
                         vm, item, reading,
-                        gone = listed == null && work.work != null,
+                        gone = listed == null && work.work?.projects?.any { it.id == item.project && !it.reading && it.problem == null } == true,
                         sessions = remember(agents, item.sessions) { agents?.tree?.sessions.orEmpty().filter { it.id in item.sessions } },
                         bottom = padding.calculateBottomPadding(),
                         onOpenSession = onOpenSession,
@@ -269,7 +269,7 @@ private fun Page(
     vm: MainViewModel,
     item: WorkItem,
     reading: WorkReading,
-    /** It has left the computer's list since. */
+    /** It has left the computer's list since, and not because its project was closed or couldn't be read. */
     gone: Boolean,
     sessions: List<Session>,
     bottom: Dp,

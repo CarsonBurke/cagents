@@ -221,10 +221,21 @@ impl Request {
         })
     }
 
-    /// Whether it changes the computer, which one bridge at a time may do
-    /// ([`ChangeLock`]); reading the options or the histories doesn't.
+    /// Whether it changes the computer; reading the options or the histories
+    /// doesn't.
     pub fn changes(&self) -> bool {
         !matches!(self, Self::Options { .. } | Self::SearchHistory(_))
+    }
+
+    /// Whether one bridge at a time may do it ([`ChangeLock`]). Going on with
+    /// a conversation needs no turn: the daemon itself lets one agent have
+    /// it, and it may take a while to find.
+    pub fn takes_turns(&self) -> bool {
+        self.changes()
+            && !matches!(
+                self,
+                Self::ReopenConversation(_) | Self::ResumeConversation(_)
+            )
     }
 
     /// Carries the request out over `control`, as the person, and says what

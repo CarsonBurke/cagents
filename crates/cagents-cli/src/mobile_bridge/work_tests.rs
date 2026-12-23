@@ -1641,6 +1641,17 @@ fn one_change_at_a_time_across_every_bridge() {
         "{}",
         error.message
     );
+
+    // Nor does going on with a conversation, which the daemon guards itself.
+    let (told, _) = answer(
+        3,
+        "history.reopen",
+        json!({"session": TerminalId::new().to_string()}),
+    );
+    let api::ServerLine::Error { error, .. } = told else {
+        panic!("{told:?}");
+    };
+    assert_eq!(error.code, api::ErrorCode::NotFound, "{}", error.message);
     assert!(asked.is_empty(), "{asked:?}");
     drop(bridge);
     assert!(main.join().unwrap().is_empty());
