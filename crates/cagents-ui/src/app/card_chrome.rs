@@ -1795,8 +1795,6 @@ pub(super) enum FailedPaneLead {
 /// Where a browser pane's Retry goes when there is no embedded browser.
 const SYSTEM_BROWSER_RETRY: &str = "Open in system browser";
 
-/// The label of a failed pane's Retry: a browser pane without the embedded
-/// browser opens the page in the system browser instead.
 /// The window's name outside the application: how many agents wait for the
 /// user, the device shown when it is not this one, what the window shows, and
 /// the application.
@@ -1830,6 +1828,8 @@ fn the_window_title_leads_with_how_many_agents_wait() {
     );
 }
 
+/// The label of a failed pane's Retry: a browser pane without the embedded
+/// browser opens the page in the system browser instead.
 pub(super) fn retry_label(browser: bool) -> &'static str {
     if cfg!(not(target_os = "linux")) && browser {
         SYSTEM_BROWSER_RETRY

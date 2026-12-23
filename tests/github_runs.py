@@ -1,0 +1,284 @@
+#!/usr/bin/python3
+"""Contracts for scripts/github_runs.py, with a stand-in for gh and disposable Git history."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.dont_write_bytecode = True
+import github_runs  # noqa: E402
+
+REPOSITORY = "fixture/repository"
+RUST, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/script-contracts.yml"
+LIST = "actions/runs?"
+
+# Answers each request from a file of [part of the path, status, headers, body].
+GH = r"""#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["GITHUB_RUNS_FIXTURE"])
+arguments = sys.argv[1:]
+with (root / "asked").open("a") as asked:
+    asked.write(json.dumps(arguments) + "\n")
+assert arguments[:3] == ["api", "--include", "--allow-escape-sequences"], arguments
+for part, status, headers, body in json.loads((root / "answers").read_text()):
+    if part in arguments[-1]:
+        if f"If-None-Match: {headers.get('Etag')}" in arguments:
+            status, body = 304, ""
+        sys.stdout.write(f"HTTP/2.0 {status} Said\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n" + body)
+        sys.exit(0 if status == 200 else 1)
+print("could not resolve host", file=sys.stderr)
+sys.exit(1)
+"""
+
+
+def stamped(text):
+    return "".join(f"2026-12-23T01:08:20.9284101Z {line}\n" for line in text.splitlines())
+
+
+RUST_LOG = stamped("""##[group]Run python3 -I -B scripts/rust-ci test cli
+\x1b[31mtest one::breaks ... FAILED\x1b[0m
+##[error]Process completed with exit code 101.
+##[group]Run python3 -I -B scripts/rust-ci verdict cli
+{"sha": "abc", "lane": "cli", "result": "failed", "step": "tests", "diagnostics": [{"level": "warning", "message": "unused", "path": "src/a.rs", "line": 3}], "failed_tests": [{"target": "-p cagents --lib", "test": "one::breaks"}], "failed_targets": ["-p cagents --lib", "--test crashed"], "skipped_tests": [], "hidden_scripts": []}""")
+
+
+class Reading(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="github-runs-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repo, self.state = self.root / "repository", self.root / "state"
+        self.state.mkdir()
+        self.git("init", "-q", "-b", "main", str(self.repo))
+        self.commits = [self.commit(f"change {index}") for index in range(5)]
+        gh = self.root / "gh"
+        gh.write_text(GH)
+        gh.chmod(0o755)
+        environment = patch.dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", GITHUB_RUNS_FIXTURE=str(self.root))
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.now, self.runs, self.answers = 1_000_000, [], []
+        clock = patch.object(github_runs.time, "time", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def git(self, *arguments):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+                               *arguments], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", message)
+        return self.git("-C", str(self.repo), "rev-parse", "HEAD")
+
+    def run_at(self, number, conclusion, path=RUST, attempt=1, **more):
+        """GitHub's listing gains run NUMBER of PATH, or its new ATTEMPT."""
+        self.runs = [run for run in self.runs if (run["path"], run["run_number"]) != (path, number)]
+        self.runs.append({"id": 100 + number, "path": path, "run_number": number, "run_attempt": attempt, "event": "push",
+                          "head_branch": "main", "head_sha": self.commits[number], "status": "completed",
+                          "conclusion": conclusion, "html_url": f"https://github.example/runs/{100 + number}",
+                          "head_repository": {"full_name": REPOSITORY}} | more)
+
+    def job(self, number, name="Rust cli", log=RUST_LOG, conclusion="failure", step="Test", status=200, headers=None):
+        """What run NUMBER's one job is, and its log."""
+        self.answers[:0] = [
+            [f"runs/{100 + number}/jobs", 200, {}, json.dumps({"jobs": [
+                {"id": 7000 + number, "name": name, "conclusion": conclusion, "steps": [
+                    {"name": "Check out", "conclusion": "success"}, {"name": step, "conclusion": conclusion}]},
+                {"id": 1, "name": "Another", "conclusion": "success", "steps": []}]})],
+            [f"jobs/{7000 + number}/logs", status, headers or {}, log]]
+
+    def read(self, wait=github_runs.INTERVAL, **options):
+        """Reads after WAIT seconds; returns what is known and the paths asked for."""
+        self.now += wait
+        body = json.dumps({"workflow_runs": self.runs})
+        answers = [*self.answers, [LIST, 200, {"Etag": f'W/"{hash(body)}"'}, body]]
+        (self.root / "answers").write_text(json.dumps(answers))
+        (self.root / "asked").write_text("")
+        with contextlib.redirect_stderr(io.StringIO()) as self.said:
+            known = github_runs.read(self.repo, self.state, REPOSITORY, **options)
+        return known, [json.loads(line)[-1].split("/", 3)[-1] for line in (self.root / "asked").read_text().splitlines()]
+
+    def test_a_failed_run_says_what_failed_and_what_changed_since_the_last_pass(self):
+        self.run_at(0, "success")
+        self.run_at(1, "success")
+        self.run_at(2, "cancelled")
+        self.run_at(3, "failure")
+        self.job(3)
+        known, asked = self.read()
+        self.assertEqual(len(asked), 3, asked)
+        entry = known[RUST]
+        self.assertIn(f"[Rust run 3](https://github.example/runs/103) of main failed at `{self.commits[3]}`", entry["opening"])
+        self.assertIn(f"/compare/{self.commits[1]}...{self.commits[3]}", entry["opening"])
+        self.assertEqual(entry["detail"].splitlines()[2:], [
+            "Rust cli: failed in Test",
+            "  test one::breaks in -p cagents --lib",
+            "  harness --test crashed",
+            "",
+            f"Commits since {self.commits[1][:12]}, which passed:",
+            f"  {self.git('-C', str(self.repo), 'log', '-1', '--format=%h', self.commits[3])} change 3",
+            f"  {self.git('-C', str(self.repo), 'log', '-1', '--format=%h', self.commits[2])} change 2"])
+        # Read once: the same list costs one request without a body.
+        self.assertEqual(self.read(), (known, asked[:1]))
+        # Until a later run passes, which needs no more than the list.
+        self.run_at(4, "success")
+        known, asked = self.read()
+        self.assertEqual(len(asked), 1)
+        self.assertIsNone(known[RUST]["detail"])
+        self.assertIn(self.commits[4], known[RUST]["recovery"])
+        self.assertEqual(known[RUST]["opening"], entry["opening"])
+
+    def test_the_last_pass_is_remembered_once_it_leaves_the_list(self):
+        self.run_at(0, "success")
+        self.read()
+        self.runs = []
+        self.run_at(2, "failure")
+        self.job(2)
+        self.assertIn(f"Commits since {self.commits[0][:12]}", self.read()[0][RUST]["detail"])
+
+    def test_without_an_earlier_pass_it_says_so(self):
+        self.run_at(2, "failure")
+        self.job(2)
+        entry = self.read()[0][RUST]
+        self.assertIn("No earlier run is known to have passed.", entry["detail"])
+        self.assertNotIn("compare", entry["opening"])
+
+    def test_a_cancelled_replaced_or_foreign_run_says_nothing(self):
+        self.run_at(1, "failure")
+        self.job(1)
+        before = self.read()[0][RUST]
+        self.run_at(2, "cancelled")
+        self.run_at(3, "success", event="workflow_dispatch")
+        self.run_at(4, "success", head_repository={"full_name": "someone/fork"})
+        self.run_at(4, "success", path=".github/workflows/pages.yml")
+        self.assertEqual(self.read()[0], {RUST: before})
+
+    def test_a_run_going_again_neither_clears_nor_repeats_its_failure(self):
+        self.run_at(1, "success")
+        self.run_at(2, "failure")
+        self.job(2)
+        failed = self.read()[0][RUST]
+        self.runs = [run for run in self.runs if run["run_number"] == 1]
+        self.assertEqual(self.read()[0][RUST], failed)
+        self.run_at(2, "success", attempt=2)
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+
+    def test_each_workflow_is_judged_by_its_own_runs(self):
+        self.run_at(1, "success")
+        self.run_at(2, "failure", path=SCRIPTS)
+        self.job(2, name="Script contracts 1", step="Run this job's suites", log=stamped("""##[group]Run exec run --units
+##[group]a passing suite
+error: printed by a fixture
+##[endgroup]
+##[group]a suite 1/2
+======
+FAIL: test_a (__main__.Case.test_a)
+ERROR: test_b (__main__.Case.test_b)
+##[endgroup]
+a suite 1/2: FAIL (exit 1)
+Started another
+##[group]release signatures
+OK
+##[endgroup]
+release signatures: FAIL (exit 3)
+release signatures reads install.sh, which its entry does not declare
+##[error]Process completed with exit code 3.
+Post job cleanup."""))
+        known, _ = self.read()
+        self.assertIsNone(known[RUST]["detail"])
+        self.assertEqual(known[SCRIPTS]["detail"].splitlines()[2:8], [
+            "Script contracts 1: failed in Run this job's suites",
+            "  a suite 1/2: FAIL (exit 1)",
+            "    FAIL: test_a (__main__.Case.test_a)",
+            "    ERROR: test_b (__main__.Case.test_b)",
+            "  release signatures: FAIL (exit 3)",
+            "    release signatures reads install.sh, which its entry does not declare"])
+
+    def test_it_asks_at_most_once_an_interval_and_not_before_it_may(self):
+        self.run_at(1, "success")
+        self.assertEqual(len(self.read()[1]), 1)
+        self.assertEqual(self.read(wait=github_runs.INTERVAL - 1)[1], [])
+        self.assertEqual(self.read(wait=10, not_before=self.now + 60)[1], [])
+        self.assertEqual(len(self.read(wait=60)[1]), 1)
+
+    def test_a_limited_request_waits_as_long_as_github_says(self):
+        self.run_at(1, "failure")
+        limits = (({"Retry-After": "900"}, "", 900),
+                  ({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "{reset}"}, "", 1800),
+                  ({}, "You have exceeded a secondary rate limit", github_runs.LIMITED))
+        for headers, body, wait in limits:
+            with self.subTest(headers=headers):
+                self.answers = []
+                start = self.now + github_runs.INTERVAL
+                headers = {name: value.format(reset=start + wait) for name, value in headers.items()}
+                # Refused at the log, so the whole failure is read again later.
+                self.job(1, log=body, status=403, headers=headers)
+                known, asked = self.read()
+                self.assertEqual((known, len(asked)), ({}, 3))
+                self.assertIn("HTTP 403", self.said.getvalue())
+                self.assertEqual(self.read(wait=wait - 1)[1], [])
+                self.now += 1
+        self.answers = []
+        self.job(1)
+        self.assertIn("test one::breaks", self.read(wait=0)[0][RUST]["detail"])
+
+    def test_a_log_that_is_gone_still_leaves_the_job_and_step(self):
+        self.run_at(1, "failure")
+        self.job(1, status=410, log="")
+        self.assertIn("Rust cli: failed in Test\n  its log could not be read: HTTP 410", self.read()[0][RUST]["detail"])
+
+    def test_no_answer_keeps_what_is_known(self):
+        self.run_at(1, "success")
+        known, _ = self.read()
+        with patch.object(github_runs, "ask", side_effect=github_runs.Refused("no network")):
+            self.assertEqual(self.read()[0], known)
+        self.assertIn("no network", self.said.getvalue())
+
+
+class Failures(unittest.TestCase):
+    def test_a_lane_nobody_judged_is_not_blamed_on_the_code(self):
+        verdict = {"sha": "a", "lane": "ui", "result": "none", "step": "setup"}
+        self.assertEqual(github_runs.failure_lines(stamped(json.dumps(verdict))),
+                         ["not judged: it stopped in setup, for a reason outside the code"])
+
+    def test_compile_errors_come_without_the_warnings_beside_them(self):
+        verdict = {"sha": "a", "lane": "ui", "result": "failed", "step": "build", "failed_tests": [], "failed_targets": [],
+                   "diagnostics": [{"level": level, "message": "said", "path": "a.rs", "line": 1} for level in ("warning", "error")]}
+        self.assertEqual(github_runs.failure_lines(stamped(json.dumps(verdict))), ["a.rs:1: error: said"])
+        verdict["step"] = "lint"
+        self.assertEqual(len(github_runs.failure_lines(stamped(json.dumps(verdict)))), 2)
+
+    def test_a_gradle_failure_names_the_task_and_the_error(self):
+        self.assertEqual(github_runs.failure_lines(stamped("""##[group]Run ./gradlew
+> Task :shared:jvmTest
+> Task :androidApp:compileDebugKotlin FAILED
+e: file:///mobile/Sheet.kt:1185:52 Unresolved reference 'namesRule'.
+BUILD FAILED in 1m
+##[error]Process completed with exit code 1.
+Post job cleanup.""")), ["> Task :androidApp:compileDebugKotlin FAILED",
+                         "e: file:///mobile/Sheet.kt:1185:52 Unresolved reference 'namesRule'."])
+
+    def test_any_other_step_ends_with_what_it_printed_last(self):
+        lines = "\n".join(f"line {index}" for index in range(100))
+        found = github_runs.failure_lines(stamped(f"##[group]Run earlier\nfine\n##[group]Run it\n{lines}\n##[error]Out of time"))
+        self.assertEqual(found[-1], "and 1 more lines")
+        self.assertEqual(found[0], "line 75")
+
+    def test_every_workflow_it_watches_runs_on_main(self):
+        for path, name in github_runs.WORKFLOWS.items():
+            text = (ROOT / path).read_text()
+            self.assertRegex(text, rf"(?m)^name: {re.escape(name)}$")
+            self.assertRegex(text, r"(?m)^  push:\n    branches:\n      - main$")
+
+
+if __name__ == "__main__":
+    unittest.main()

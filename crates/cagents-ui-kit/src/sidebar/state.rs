@@ -1810,6 +1810,45 @@ impl SidebarState {
         self.discard.as_ref()
     }
 
+    /// The latest discard in this worktree that can still be undone.
+    pub fn discard_undo(&self, key: &ActiveWorktreeKey) -> Option<&SavedDiscard> {
+        self.discard_undos.get(key)?.last()
+    }
+
+    /// Offers to undo a finished discard. An earlier one is offered again
+    /// once this one is undone or dismissed.
+    pub fn offer_discard_undo(&mut self, key: &ActiveWorktreeKey, undo: SavedDiscard) {
+        let undos = self.discard_undos.entry(key.clone()).or_default();
+        undos.retain(|offered| offered.recovery != undo.recovery);
+        undos.push(undo);
+    }
+
+    /// Records what undoing the discard `recovery` names put back. What it
+    /// refused stays on offer while its copies are kept.
+    pub fn settle_discard_undo(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        recovery: &str,
+        undone: &Discarded,
+    ) {
+        let Some(undos) = self.discard_undos.get_mut(key) else {
+            return;
+        };
+        if undone.recovery.is_none() {
+            undos.retain(|undo| undo.recovery != recovery);
+        } else if let Some(undo) = undos.iter_mut().find(|undo| undo.recovery == recovery) {
+            let restored = undone
+                .outcome
+                .applied_paths()
+                .iter()
+                .collect::<HashSet<_>>();
+            undo.paths.retain(|path| !restored.contains(path));
+        }
+        if undos.is_empty() {
+            self.discard_undos.remove(key);
+        }
+    }
+
     /// The Git command awaiting confirmation, which the application mounts
     /// with [`git_confirmation_dialog`].
     pub fn pending_git_confirmation(&self) -> Option<&GitConfirmation> {
@@ -1921,6 +1960,11 @@ impl SidebarState {
         {
             return;
         }
+        if source.operation.is_some() {
+            // Read for an amend, which isn't on offer now. The next commit is
+            // the operation's.
+            self.release_amended_message(&source.key);
+        }
         let prepared = source
             .operation
             .as_ref()
@@ -1943,6 +1987,81 @@ impl SidebarState {
             self.fill_commit_draft(prepared);
             self.commit_draft.adopted = Some((prepared.to_owned(), self.commit_draft.revision));
         }
+    }
+
+    /// The commit whose message the draft for `source` now needs, once per
+    /// commit: Amend is ticked and nothing was typed. A message taken from an
+    /// earlier commit, and not edited since, makes way for the new one's. One
+    /// the user wrote stays that earlier commit's; see
+    /// [`Self::amends_another_commit`].
+    pub fn wants_amended_message(&mut self, source: &SourceControlModel) -> Option<String> {
+        if source.operation.is_some() {
+            self.release_amended_message(&source.key);
+            return None;
+        }
+        // The draft being committed is settled first. A read that sees the
+        // new commit before then must not touch it.
+        let head = source.head_oid.as_deref()?;
+        let draft = self.commit_draft_for(&source.key);
+        if !draft.amend || source.mutation == Some(MutationKind::Commit) {
+            return None;
+        }
+        if let Some(amended) = &draft.amended {
+            let written = !draft.message.is_empty() && amended.revision != Some(draft.revision);
+            if written || amended.head == head && !amended.unread {
+                return None;
+            }
+        }
+        self.drop_amended_message(&source.key);
+        let draft = self.commit_draft_mut_for(&source.key);
+        draft.amended = Some(AmendedCommit {
+            head: head.to_owned(),
+            revision: None,
+            unread: false,
+        });
+        draft.message.is_empty().then(|| head.to_owned())
+    }
+
+    /// The commit the draft for `key` was written to amend.
+    pub fn amended_commit(&self, key: &ActiveWorktreeKey) -> Option<&str> {
+        let draft = self.commit_draft_for(key);
+        let amended = draft.amended.as_ref().filter(|_| draft.amend)?;
+        Some(&amended.head)
+    }
+
+    /// Whether the message in the box was written to amend a commit that is
+    /// no longer the last one.
+    pub(super) fn amends_another_commit(&self, source: &SourceControlModel) -> bool {
+        source.operation.is_none()
+            && source.head_oid.is_some()
+            && source.mutation != Some(MutationKind::Commit)
+            && self
+                .amended_commit(&source.key)
+                .is_some_and(|amended| source.head_oid.as_deref() != Some(amended))
+    }
+
+    /// Lets go of the last commit when its message isn't the user's own, for
+    /// the message of the operation in progress.
+    fn release_amended_message(&mut self, key: &ActiveWorktreeKey) {
+        let draft = self.commit_draft_for(key);
+        if draft.amended.as_ref().is_some_and(|amended| {
+            draft.message.is_empty() || amended.revision == Some(draft.revision)
+        }) {
+            self.drop_amended_message(key);
+        }
+    }
+
+    /// Clears a message that was read from the last commit and is still as
+    /// it was read. One the user edited is theirs, and stays.
+    fn drop_amended_message(&mut self, key: &ActiveWorktreeKey) {
+        let draft = self.commit_draft_for(key);
+        let Some(amended) = &draft.amended else {
+            return;
+        };
+        if amended.revision == Some(draft.revision) {
+            self.fill_commit_draft_for(key, "");
+        }
+        self.commit_draft_mut_for(key).amended = None;
     }
 
     /// Rebinds the source-control panel after a focus or model change.
@@ -2327,8 +2446,38 @@ impl SidebarState {
             }
             SidebarAction::AmendChanged { key, amend } => {
                 if self.commit_draft_for(key).amend != *amend {
+                    if !*amend {
+                        self.drop_amended_message(key);
+                    }
                     self.revise_commit_draft_for(key);
                     self.commit_draft_mut_for(key).amend = *amend;
+                }
+            }
+            SidebarAction::AmendedMessageRead { key, head, message } => {
+                let draft = self.commit_draft_for(key);
+                let wanted = draft.amend
+                    && draft.message.is_empty()
+                    && draft
+                        .amended
+                        .as_ref()
+                        .is_some_and(|amended| amended.head == *head && amended.revision.is_none());
+                match message {
+                    Some(message) if wanted => {
+                        self.fill_commit_draft_for(key, message);
+                        let draft = self.commit_draft_mut_for(key);
+                        draft.amended = Some(AmendedCommit {
+                            head: head.clone(),
+                            revision: Some(draft.revision),
+                            unread: false,
+                        });
+                    }
+                    // The next read of the worktree asks for it again.
+                    None if wanted => {
+                        if let Some(amended) = &mut self.commit_draft_mut_for(key).amended {
+                            amended.unread = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             SidebarAction::ChangePage { scope, page, .. } => {
@@ -2342,6 +2491,11 @@ impl SidebarState {
             }
             SidebarAction::ConfirmDiscard { .. } | SidebarAction::CancelDiscard => {
                 self.discard = None;
+            }
+            SidebarAction::DismissDiscardUndo { key } => {
+                if let Some(undos) = self.discard_undos.get_mut(key) {
+                    undos.pop();
+                }
             }
             SidebarAction::RequestStageConflictMarkers {
                 key,
@@ -2439,6 +2593,7 @@ impl SidebarState {
             | SidebarAction::Stage { .. }
             | SidebarAction::ContinueOperation { .. }
             | SidebarAction::SkipOperation { .. }
+            | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }

@@ -9,7 +9,7 @@ use crate::chat::{
     self, Command, Snapshot,
     protocol::{Adapter, ProcessSpec, Step},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone)]
 pub struct Handle(Owner);
 
@@ -274,7 +274,7 @@ impl Handle {
     /// Recognize older inline frames the helper projects as plain text.
     pub fn open_retained_mailbox(
         &self,
-        recognizer: std::sync::Arc<crate::agent_execution::mailbox::Recognizer>,
+        recognizer: Arc<crate::agent_execution::mailbox::Recognizer>,
     ) {
         if let Owner::Remote(remote) = &self.0 {
             remote.open_mailbox_frames(recognizer);
@@ -464,17 +464,24 @@ impl Handle {
     /// Delivers work through the daemon's ledger, which outlives this owner.
     /// The callback starts only on a fresh attempt and reports whether the
     /// work was accepted or may already have reached the provider.
-    pub fn deliver<F: FnOnce(bool)>(
+    ///
+    /// Returns once the provider has the work, which may be before it
+    /// answers. A caller that settles the delivery `aside`, rather than here,
+    /// is not kept waiting for an earlier sending's answer either.
+    pub fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
-        deliveries: &super::Deliveries,
+        deliveries: &Arc<super::Deliveries>,
         chat: crate::model::TerminalId,
         command: Command,
         key: chat::DeliveryKey,
+        aside: bool,
         begin_work: impl FnOnce() -> Result<F, Rejection>,
-    ) -> Result<(), Rejection> {
+    ) -> super::Delivery {
         match &self.0 {
-            Owner::Local(local) => local.deliver(deliveries, chat, command, key, begin_work),
-            Owner::Remote(remote) => remote.deliver(deliveries, chat, command, key, begin_work),
+            Owner::Local(local) => local.deliver(deliveries, chat, command, key, aside, begin_work),
+            Owner::Remote(remote) => {
+                remote.deliver(deliveries, chat, command, key, aside, begin_work)
+            }
         }
     }
     /// Gives the courier's prompt to the conversation as `entry` says: to
@@ -544,7 +551,7 @@ impl Handle {
 
     pub fn compaction_owner(&self) -> CompactionOwner {
         CompactionOwner(match &self.0 {
-            Owner::Local(local) => WeakOwner::Local(std::sync::Arc::downgrade(&local.0)),
+            Owner::Local(local) => WeakOwner::Local(Arc::downgrade(&local.0)),
             Owner::Remote(remote) => WeakOwner::Remote(remote.downgrade()),
         })
     }

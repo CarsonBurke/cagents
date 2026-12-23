@@ -85,6 +85,7 @@ impl Default for QuestionIds {
 pub use cagents::review_cache as cache;
 pub mod checkout;
 pub mod checkout_ui;
+mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
@@ -324,6 +325,18 @@ pub enum Action {
     CatchUp,
     /// Back to the list, forgetting the target.
     Close,
+    /// Shows what a pull request does rather than one of its files. This and
+    /// the two after it may follow an open at once: they apply once the
+    /// review has loaded, and only to the pull request with that number.
+    ShowDescription(u64),
+    /// Shows a pull request's changes: the open file while it isn't viewed,
+    /// or else the first that isn't.
+    ReviewChanges(u64),
+    /// Shows the file a pull request's review was left on.
+    ResumeReview(u64),
+    Description(crate::github_markdown::Action),
+    /// Opens every section of a description, or folds them.
+    SetDescriptionsOpen(bool),
     SelectFile(RepoPath),
     ToggleDirectory(RepoPath),
     NextFile,
@@ -378,7 +391,7 @@ impl Action {
                         | discussion_ui::Action::Finished { .. }
                         | discussion_ui::Action::Reanchored { .. }
                 )
-        )
+        ) || matches!(self, Self::Description(action) if action.is_completion())
     }
 }
 
@@ -403,6 +416,9 @@ pub enum Effect {
     /// A discussion of the whole file opened above the first diff row, so
     /// the diff scrolls back to it.
     RevealFileDiscussion,
+    /// Descriptions are to be shown with every section open, or folded, from
+    /// now on.
+    DescriptionsOpen(bool),
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -780,10 +796,17 @@ pub struct State {
     cache_dirty: bool,
     cache_order: u64,
     cache_owner: String,
-    cache_save_error: bool,
+    /// Why the draft couldn't be saved, until a later save succeeds or is
+    /// tried.
+    cache_save_error: Option<String>,
     cache_loading: bool,
     cached_viewer: Option<String>,
     restore_selection: Option<RepoPath>,
+    /// What the review goes on to by itself, until it has or the person goes
+    /// elsewhere.
+    landing: Option<description::Landing>,
+    /// The description, in shells that show one while no file is open.
+    description: Option<description::Description>,
     git: ReviewGit,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
@@ -902,6 +925,9 @@ impl State {
     pub fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
         self.syntax_theme = theme;
         self.discussion.restyle(theme);
+        if let Some(description) = &mut self.description {
+            description.restyle(theme);
+        }
     }
 
     fn adopt_cache(&mut self, snapshot: cache::Snapshot) {
@@ -916,6 +942,13 @@ impl State {
         }
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         self.restore_selection = snapshot.selected.clone();
+        // The row the review was opened from may have come without it.
+        if let Some(target) = &mut self.target
+            && target.pull_request.body.is_none()
+            && let Some(body) = &snapshot.pull_request.body
+        {
+            Arc::make_mut(&mut target.pull_request).body = Some(body.clone());
+        }
         // A browser row may already know a newer head. Keep only the path
         // preference in that case; cached marks belong to the old head.
         if target.pull_request.head_ref_oid != snapshot.range.head.as_str() {
@@ -944,9 +977,7 @@ impl State {
             .collect();
         self.rebuild_rows();
         self.load = LoadState::Ready;
-        if let Some(path) = self.restore_selection.take() {
-            self.select_file(path);
-        }
+        self.land();
     }
 
     fn persist_cache(&mut self) -> ActionTask {
@@ -1053,10 +1084,12 @@ impl State {
             cache_dirty: false,
             cache_order: 0,
             cache_owner: uuid::Uuid::new_v4().to_string(),
-            cache_save_error: false,
+            cache_save_error: None,
             cache_loading: false,
             cached_viewer: None,
             restore_selection: None,
+            landing: None,
+            description: None,
             git,
             source: None,
             list: ListState::Idle,
@@ -1419,6 +1452,9 @@ pub struct AppliedRepositoryEffects {
     pub open_checkout: Option<PathBuf>,
     /// Updated selected PR number for shells that persist selection (last wins).
     pub selection_changed: Option<Option<u64>>,
+    /// Whether descriptions are to be shown with their sections open, for
+    /// shells that show and remember it (last wins).
+    pub descriptions_open: Option<bool>,
 }
 
 impl State {
@@ -1442,6 +1478,7 @@ impl State {
             checkout: None,
             open_checkout: None,
             selection_changed: None,
+            descriptions_open: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1473,6 +1510,7 @@ impl State {
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
+                Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
             }
         }
         applied
@@ -1542,6 +1580,7 @@ impl State {
         ActionTask::batch([
             task,
             reveal,
+            self.describe(),
             self.load_file_page(false),
             self.persist_cache(),
         ])
@@ -1574,20 +1613,17 @@ impl State {
                 if generation == self.generation && order == self.cache_order {
                     match result {
                         Ok(()) => {
-                            self.cache_save_error = false;
+                            self.cache_save_error = None;
                             self.drafts_cache_saved(draft_version);
                         }
-                        Err(error) => {
-                            self.cache_save_error = true;
-                            self.notice = Some(format!("Could not save review draft: {error}"))
-                        }
+                        Err(error) => self.cache_save_error = Some(error),
                     }
                 }
                 ActionTask::none()
             }
             Action::RetryCacheSave => {
                 self.cache_dirty = true;
-                self.cache_save_error = false;
+                self.cache_save_error = None;
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -1737,7 +1773,12 @@ impl State {
                     return ActionTask::none();
                 }
                 match result {
-                    Ok(target) => self.open(target),
+                    Ok(target) => {
+                        let landing = self.landing;
+                        let task = self.open(target);
+                        self.landing = landing;
+                        task
+                    }
                     Err(message) => {
                         self.opening = None;
                         self.open_error = Some((number, message));
@@ -1815,6 +1856,27 @@ impl State {
                 self.refresh_if_due(now)
             }
             Action::Close => self.close(),
+            Action::ShowDescription(number) => {
+                self.show_description(number);
+                ActionTask::none()
+            }
+            Action::ReviewChanges(number) => {
+                self.go_on_to(number, description::Landing::Changes);
+                ActionTask::none()
+            }
+            Action::ResumeReview(number) => {
+                self.go_on_to(number, description::Landing::LastFile);
+                ActionTask::none()
+            }
+            Action::Description(action) => {
+                self.update_description(action);
+                ActionTask::none()
+            }
+            Action::SetDescriptionsOpen(open) => {
+                self.set_descriptions_open(open);
+                self.effects.push(Effect::DescriptionsOpen(open));
+                ActionTask::none()
+            }
             Action::SelectFile(path) => {
                 self.select_file(path);
                 ActionTask::none()
@@ -2028,8 +2090,8 @@ impl State {
         if self.opening == Some(number) {
             return ActionTask::none();
         }
-        if self.keeps_open(&source.repository, &source.worktree, number) {
-            return self.read_again_if_stale();
+        if self.reviews(&source.repository, &source.worktree, number) {
+            return self.reopen(None);
         }
         if self.block_discussion_navigation() {
             return ActionTask::none();
@@ -2389,29 +2451,6 @@ impl State {
         .discard()
     }
 
-    /// Whether pull request `number` of `repository` is already open from
-    /// `worktree`. Asked for again it keeps its place, however much newer the
-    /// pane's own copy of it is than the one a list holds. One that couldn't
-    /// be read is opened anew.
-    fn keeps_open(&self, repository: &GitHubRepoKey, worktree: &Path, number: u64) -> bool {
-        !matches!(self.load, LoadState::Failed(_))
-            && self.target.as_ref().is_some_and(|target| {
-                target.pull_request.number == number
-                    && target.worktree == worktree
-                    && target.repository.same_repository(repository)
-            })
-    }
-
-    /// Reads the open review again when its last read failed, as asking for
-    /// it again asks, unless GitHub's limit would only refuse that too.
-    fn read_again_if_stale(&mut self) -> ActionTask {
-        if self.read_error.is_some() && !self.refreshing && !self.read_is_limited() {
-            self.refresh()
-        } else {
-            ActionTask::none()
-        }
-    }
-
     /// Why pull request `number` didn't open when asked for: the review that
     /// is open has work it can't leave yet.
     pub fn refused(&self, number: u64) -> Option<&str> {
@@ -2422,17 +2461,14 @@ impl State {
     }
 
     fn open(&mut self, target: ReviewTarget) -> ActionTask {
-        if self.keeps_open(
-            &target.repository,
-            &target.worktree,
-            target.pull_request.number,
-        ) {
-            return self.read_again_if_stale();
+        let number = target.pull_request.number;
+        if self.reviews(&target.repository, &target.worktree, number) {
+            // The row may know of a commit the review has yet to read.
+            return self.reopen(Some(&target.pull_request.head_ref_oid));
         }
         if self.block_discussion_navigation() {
             return ActionTask::none();
         }
-        let number = target.pull_request.number;
         self.reset_target();
         self.open_error = None;
         if let Some(index) = self.parked_discussions.iter().position(|(saved, _)| {
@@ -2468,6 +2504,34 @@ impl State {
         self.start_load()
     }
 
+    /// Whether pull request `number` is open here already, from that
+    /// repository's `worktree`.
+    fn reviews(&self, repository: &GitHubRepoKey, worktree: &Path, number: u64) -> bool {
+        self.target.as_ref().is_some_and(|open| {
+            open.repository.same_repository(repository)
+                && open.worktree == worktree
+                && open.pull_request.number == number
+        })
+    }
+
+    /// Opens the review that is open already, which keeps its place. It reads
+    /// GitHub again only if it couldn't before, or knows another `head`.
+    fn reopen(&mut self, head: Option<&str>) -> ActionTask {
+        let behind = head.is_some_and(|head| {
+            self.target
+                .as_ref()
+                .is_some_and(|open| open.pull_request.head_ref_oid != head)
+        });
+        let stale = self.read_error.is_some() && !self.read_is_limited();
+        let failed = matches!(self.load, LoadState::Failed(_));
+        if ((behind || stale) && !self.refreshing) || failed {
+            // Asking again for what failed is the user's own retry.
+            self.refresh_mode(stale || failed)
+        } else {
+            ActionTask::none()
+        }
+    }
+
     fn close(&mut self) -> ActionTask {
         if self.block_discussion_navigation() {
             return ActionTask::none();
@@ -2484,9 +2548,16 @@ impl State {
         self.existing_checkout.reset();
         self.cache_loading = false;
         self.cache_dirty = false;
-        self.cache_save_error = false;
+        self.cache_save_error = None;
         self.cached_viewer = None;
         self.restore_selection = None;
+        if let Some(description) = &mut self.description {
+            description.clear();
+        }
+        self.landing = self
+            .description
+            .is_none()
+            .then_some(description::Landing::LastFile);
         let discussion = std::mem::take(&mut self.discussion);
         if discussion.has_local_work()
             && let Some(target) = self.target.clone()
@@ -2845,11 +2916,7 @@ impl State {
         self.range = Some(loaded.range.clone());
         self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
-        if self.selected.is_none()
-            && let Some(path) = self.restore_selection.take()
-        {
-            self.select_file(path);
-        }
+        self.land();
         if self.files_truncated {
             self.notice = Some(
                 "GitHub listed only part of this pull request; viewed marks past that point are not shown."
@@ -2884,32 +2951,41 @@ impl State {
         }
     }
 
-    /// Wrap once through the displayed ordering, including collapsed folders.
     fn next_unviewed(&mut self) {
-        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         let start = self
             .selected
             .as_ref()
             .and_then(|path| {
-                files
+                self.rows
                     .iter()
-                    .position(|index| self.files[*index].entry.path == *path)
+                    .filter_map(|row| row.file)
+                    .position(|index| self.files[index].entry.path == *path)
             })
             .map_or(0, |index| index + 1);
+        self.select_unviewed(start);
+    }
+
+    /// Selects the first file not viewed yet, from the one at `start` in the
+    /// displayed ordering, collapsed folders included, and around once. Where
+    /// it depends on marks not read yet it asks for those instead. False when
+    /// every file is viewed.
+    fn select_unviewed(&mut self, start: usize) -> bool {
+        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         let next = (0..files.len())
             .map(|offset| files[(start + offset) % files.len()])
             .find(|index| !self.files[*index].viewed);
-        if let Some(index) = next {
-            if self.files[index].sync == ViewedSync::Unknown {
-                self.pages.wanted = Some(self.files[index].entry.path.clone());
-                self.pages.seek_unviewed = true;
-            } else {
-                self.select_file(self.files[index].entry.path.clone());
-            }
-        } else {
+        let Some(index) = next else {
             self.pages.seek_unviewed = false;
             self.pages.wanted = None;
+            return false;
+        };
+        if self.files[index].sync == ViewedSync::Unknown {
+            self.pages.wanted = Some(self.files[index].entry.path.clone());
+            self.pages.seek_unviewed = true;
+        } else {
+            self.select_file(self.files[index].entry.path.clone());
         }
+        true
     }
 
     /// Files under a directory, in tree order.
@@ -2937,6 +3013,7 @@ impl State {
             .retain(|directory| !path.as_path().starts_with(directory.as_path()));
         self.pages.seek_unviewed = false;
         self.pages.wanted = None;
+        self.landing = None;
         self.selected = Some(path);
         self.reveal_selected_file();
         self.cache_dirty = true;
@@ -2970,8 +3047,12 @@ impl State {
     }
 
     /// Moves the selection through the tree's file rows. With nothing
-    /// selected, forward selects the first file and backward the last.
+    /// selected, forward selects the first file and backward the last, unless
+    /// that is the description, which comes before the first.
     fn step_file(&mut self, direction: isize) {
+        if direction < 0 && self.shows_description() {
+            return;
+        }
         let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         if files.is_empty() {
             return;
@@ -2994,6 +3075,9 @@ impl State {
                 .find(visible)
         };
         let Some(&index) = next else {
+            if direction < 0 && self.description.is_some() {
+                self.leave_file();
+            }
             return;
         };
         if self.selected.as_ref() == Some(&self.files[index].entry.path) {
@@ -3150,6 +3234,16 @@ impl State {
     /// up, only its number shows here, and it can be closed or opened on
     /// GitHub.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
+        self.header_with(None, modal_open, preparing_checkout)
+    }
+
+    /// [`Self::header`] with `first` ahead of its controls.
+    pub fn header_with<'a>(
+        &'a self,
+        first: Option<Element<'a, Action>>,
+        modal_open: bool,
+        preparing_checkout: bool,
+    ) -> Element<'a, Action> {
         let Some((repository, number)) = self.subject() else {
             return widget::Space::new().into();
         };
@@ -3209,7 +3303,8 @@ impl State {
                 .then(|| self.fenced(Action::Checkout)),
             ),
         };
-        let mut controls: Vec<Element<'_, Action>> = vec![
+        let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
+        controls.extend([
             checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(Icon::PopOut, "Open on GitHub")
                 .on_press_maybe(
@@ -3225,8 +3320,8 @@ impl State {
             icon_button(Icon::Close, "Close review")
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
-        ];
-        if self.cache_save_error && self.drafts_need_save() {
+        ]);
+        if self.unsaved_draft_reason().is_some() {
             controls.insert(
                 0,
                 crate::ui_controls::button::secondary("Retry saving draft")
@@ -3339,71 +3434,49 @@ impl State {
     /// beneath it are named, and a notice that appeared as a new child would
     /// shift them by an index under a click already in flight.
     pub fn notice(&self, modal_open: bool) -> Element<'_, Action> {
-        let notice = self.pane_notice(modal_open);
-        match self.discussion_notice(modal_open) {
-            Some(discussion) => widget::column::with_children(vec![discussion, notice])
-                .width(Length::Fill)
-                .into(),
-            None => notice,
-        }
+        widget::column::with_capacity(3)
+            .push_maybe(self.discussion_notice(modal_open))
+            .push_maybe(self.unsaved_draft_reason().map(|reason| {
+                Self::notice_row(
+                    Cow::Owned(format!("Your review draft couldn't be saved. {reason}")),
+                    widget::Space::new(),
+                )
+            }))
+            .push(self.pane_notice(modal_open))
+            .width(Length::Fill)
+            .into()
     }
 
-    /// What the pane's main area says of a pull request that is still
-    /// opening, or that didn't, before any of its files can be shown there.
-    /// The side panel says why a read failed, so this does only while the
-    /// panel is hidden. `None` when there is nothing to say, as once the
-    /// files are listed.
+    /// What the pane's main area says of a pull request that is still being
+    /// looked up, or that couldn't be. The side panel says why a lookup
+    /// failed, so this does only while the panel is hidden. `None` when there
+    /// is nothing to say.
     pub fn opening_page(
         &self,
         panel_hidden: bool,
         modal_open: bool,
     ) -> Option<Element<'_, Action>> {
         let page = |title: String| crate::ui_controls::placeholder(title).icon(Icon::PullRequest);
-        let failed = |title: String, reason: &str, retry: Option<Action>, url: Option<Url>| {
-            let ready = |action: Option<Action>| action.filter(|_| !modal_open);
-            let ways_out = widget::row::with_capacity(2)
-                .spacing(space::S)
-                .push_maybe(retry.map(|retry| {
-                    crate::ui_controls::button::secondary("Try again")
-                        .on_press_maybe(ready(Some(retry)))
-                }))
-                .push_maybe(url.map(|url| {
-                    crate::ui_controls::button::quiet("Open on GitHub")
-                        .on_press_maybe(ready(Some(Action::OpenUrl(url))))
-                }));
-            page(title).detail(reason.to_owned()).action(ways_out)
-        };
-        if let Some(target) = &self.target {
-            let number = target.pull_request.number;
-            return match &self.load {
-                _ if !panel_hidden => None,
-                LoadState::Loading if self.files.is_empty() => {
-                    Some(page(format!("Loading #{number}")).into())
-                }
-                LoadState::Failed(reason) => Some(
-                    failed(
-                        format!("Couldn’t load #{number}"),
-                        reason,
-                        (!self.read_is_limited()).then_some(Action::Refresh),
-                        Some(target.pull_request.url.clone()),
-                    )
-                    .into(),
-                ),
-                _ => None,
-            };
-        }
         if let Some(number) = self.opening {
             return Some(page(format!("Loading #{number}")).into());
         }
         let (number, reason) = self.open_error.as_ref().filter(|_| panel_hidden)?;
-        Some(
-            failed(
-                format!("Couldn’t open #{number}"),
-                reason,
-                Some(self.open_again(*number)),
-                self.page_of(*number),
+        let ready = |action: Action| (!modal_open).then_some(action);
+        let ways_out = widget::row::with_capacity(2)
+            .spacing(space::S)
+            .push(
+                crate::ui_controls::button::secondary("Try again")
+                    .on_press_maybe(ready(self.open_again(*number))),
             )
-            .into(),
+            .push_maybe(self.page_of(*number).map(|url| {
+                crate::ui_controls::button::quiet("Open on GitHub")
+                    .on_press_maybe(ready(Action::OpenUrl(url)))
+            }));
+        Some(
+            page(format!("Couldn’t open #{number}"))
+                .detail(reason.clone())
+                .action(ways_out)
+                .into(),
         )
     }
 
@@ -3590,14 +3663,14 @@ impl State {
                     .into(),
             );
         }
-        widget::column::with_children(vec![
-            toolbar.into(),
-            widget::container(widget::column::with_children(status)).into(),
-            list,
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        widget::column::with_capacity(4)
+            .push_maybe(self.description_row(modal_open))
+            .push(toolbar)
+            .push(widget::container(widget::column::with_children(status)))
+            .push(list)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn clamp_file_viewport(&mut self) {
@@ -3638,6 +3711,7 @@ impl State {
         let mut rows: Vec<crate::sticky_tree::Row<'_, Action>> = Vec::new();
         let displayed = self.displayed_file_rows(&tallies);
         let window = file_pages::window_rows(&self.rows, &displayed, self.pages.offset, height);
+        let draft = self.draft_path();
         let mut previous = 0;
         for position in window {
             let index = displayed[position];
@@ -3655,7 +3729,13 @@ impl State {
             }
             previous = position + 1;
             let element = match row.file {
-                Some(file) => self.file_row(row, &self.files[file], modal_open, toggle_viewed),
+                Some(file) => self.file_row(
+                    row,
+                    &self.files[file],
+                    draft.is_some() && draft == row.path.as_path().to_str(),
+                    modal_open,
+                    toggle_viewed,
+                ),
                 None => {
                     let (viewed, total, unknown) = tallies[index];
                     self.directory_row(row, viewed, total, unknown, modal_open)
@@ -3722,12 +3802,23 @@ impl State {
         &'a self,
         row: &'a Row,
         file: &'a ReviewFile,
+        draft: bool,
         modal_open: bool,
         toggle_viewed: Option<&str>,
     ) -> Element<'a, Action> {
         let selected = self.selected.as_ref() == Some(&row.path);
         let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+        if draft {
+            trailing.push(
+                widget::tooltip(
+                    design::caption("Draft"),
+                    design::caption("Your comment here isn't sent yet"),
+                    widget::tooltip::Position::Top,
+                )
+                .into(),
+            );
+        }
         if let Some(letter) = change_letter(&file.entry.kind) {
             trailing.push(
                 design::caption(letter)

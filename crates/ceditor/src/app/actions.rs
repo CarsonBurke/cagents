@@ -2243,6 +2243,39 @@ impl Editor {
         Some(root)
     }
 
+    /// Finishes a discard or its undo, which wrote `paths` in the worktree.
+    pub(super) fn reload_changed_files(
+        &mut self,
+        id: CardId,
+        paths: &[RepoPath],
+        result: Result<MutationOutcome, String>,
+    ) -> Task<Message> {
+        // Status refresh deliberately preserves buffers. Discard is
+        // different: the selected files were restored or removed on
+        // disk, so reload their clean buffers in every sibling tab.
+        // Do this even for an uncertain outcome; disk is authoritative.
+        let root = self
+            .tab(id)
+            .map(|tab| tab.runtime.descriptor.worktree.clone());
+        let affected =
+            self.tabs
+                .iter()
+                .filter(|tab| {
+                    Some(&tab.runtime.descriptor.worktree) == root.as_ref()
+                        && !tab.runtime.blocks_navigation()
+                        && tab.runtime.selected_path().is_some_and(|selected| {
+                            paths.iter().any(|path| path.as_path() == selected)
+                        })
+                })
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>();
+        let mut tasks = vec![self.update(Message::Mutation(id, result))];
+        for id in affected {
+            tasks.push(self.update(Message::Repository(RepositoryAction::Reload { card: id })));
+        }
+        Task::batch(tasks)
+    }
+
     pub(super) fn finish_mutation(&mut self, id: CardId, notice: Option<String>) -> Task<Message> {
         self.notice = notice;
         let Some(root) = self
@@ -2356,14 +2389,12 @@ impl Editor {
         })
     }
 
-    pub(super) fn git_command_reporting(
+    pub(super) fn git_command_reporting<T: Send + 'static>(
         &mut self,
         id: CardId,
         kind: MutationKind,
-        run: impl FnOnce(&RepositoryService, &Path) -> Result<MutationOutcome, RepositoryError>
-        + Send
-        + 'static,
-        report: impl FnOnce(Result<MutationOutcome, String>) -> Message + Send + 'static,
+        run: impl FnOnce(&RepositoryService, &Path) -> Result<T, RepositoryError> + Send + 'static,
+        report: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
     ) -> Task<Message> {
         let Some(root) = self.begin_mutation(id, kind) else {
             return Task::none();

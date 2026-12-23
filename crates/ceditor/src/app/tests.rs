@@ -1260,19 +1260,22 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
             .iter()
             .all(|tab| tab.mutation == Some(MutationKind::Discard))
     );
-    drop(
-        app.update(Message::Repository(RepositoryAction::EditorAction {
-            card: file,
-            action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(Arc::new(
-                "racing edit".into(),
-            ))),
-        })),
-    );
-    assert!(!app.tab(file).unwrap().runtime.is_dirty());
+    let racing_edit = |app: &mut Editor| {
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card: file,
+                action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(
+                    Arc::new("racing edit".into()),
+                )),
+            })),
+        );
+        assert!(!app.tab(file).unwrap().runtime.is_dirty());
+    };
+    racing_edit(&mut app);
     sidebar_action(
         &mut app,
         SidebarAction::Stage {
-            key,
+            key: key.clone(),
             selection: vec![PathSelection::new(RepoPath::parse("tracked.txt").unwrap())],
         },
     );
@@ -1299,6 +1302,25 @@ fn git_actions_discard_serializes_sibling_tabs_and_refreshes_their_buffers() {
             .iter()
             .all(|tab| !tab.sidebar.source_control.as_ref().unwrap().has_changes())
     );
+
+    // Undoing it writes the file too.
+    app.active = Some(folder);
+    let undo = SidebarAction::UndoDiscard { key: key.clone() };
+    let task = app.update(Message::Sidebar(undo));
+    assert!(
+        app.tabs
+            .iter()
+            .all(|tab| tab.mutation == Some(MutationKind::RestoreDiscarded))
+    );
+    racing_edit(&mut app);
+    run_tasks(&mut app, task);
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert_eq!(
+        app.tab(file).unwrap().runtime.editor_text().as_deref(),
+        Some("changed\n")
+    );
+    let offered = &app.tab(folder).unwrap().navigation;
+    assert!(offered.discard_undo(&key).is_none());
 }
 
 fn editor() -> Editor {

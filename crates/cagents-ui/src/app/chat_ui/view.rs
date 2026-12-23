@@ -4726,7 +4726,7 @@ pub(super) fn linked_runtime_for_test(turns: usize) -> Runtime {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod prepared_disclosure_tests {
