@@ -187,6 +187,7 @@ impl Fixture {
 
     /// Brings the next look at the held run forward.
     fn due(&self) {
+        self.looked();
         self.handle
             .0
             .registry
@@ -204,9 +205,18 @@ impl Fixture {
 
     /// Has the courier look at every held run now.
     fn look(&self) {
+        self.looked();
         let mailbox = self.host.services().mailbox().unwrap();
         mailbox.continuations().look_now();
         self.courier.as_ref().unwrap().wake_and_wait_for_scan();
+        self.looked();
+    }
+
+    /// Waits until no look is under way: its end decides when the next is.
+    fn looked(&self) {
+        eventually("the look at a held run ending", || {
+            !agent_execution::continuation::moving(&self.host)
+        });
     }
 
     /// Whether `firing`'s run waits to be sent by its scheduler.
