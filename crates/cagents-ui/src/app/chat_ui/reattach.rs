@@ -2495,6 +2495,11 @@ mod tests {
         let mut app = test_app();
         let card = live_chat(&mut app, Some("thread"));
         attach_only(&mut app, card);
+        // A shown pane's failures follow at once; a hidden one's when it is
+        // shown.
+        chat_runtime(&app, card)
+            .visible
+            .store(true, Ordering::Relaxed);
         lose(&mut app, card, Instant::now());
         for _ in 0..=DELAYS.len() {
             make_attempt(&mut app, card);
@@ -2551,8 +2556,8 @@ mod tests {
     /// What dropped the connection, and why an attempt to make it again
     /// failed, is the pane's card to say while the window is still making
     /// it (#7245): the transcript shows no raw "Daemon disconnected" row and
-    /// the status no error. Once the window gives up, the last reason is the
-    /// reader's to see again.
+    /// the status no error. Once the window gives up, the pane's line
+    /// discloses the last reason under Details, and nothing repeats it.
     #[test]
     fn a_lost_connection_is_no_transcript_failure_while_the_window_rejoins_it() {
         let mut app = test_app();
@@ -2586,10 +2591,13 @@ mod tests {
         assert!(app.chat_ui.reattach.gave_up(card));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.rejoin, Rejoin::Left);
-        assert_eq!(
-            runtime.reported_errors().collect::<Vec<_>>(),
-            ["fixture: the daemon refused"]
-        );
+        assert_eq!(runtime.reported_errors().next(), None);
         assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        assert_eq!(
+            runtime
+                .connection_failure()
+                .map(|incident| incident.summary.as_str()),
+            Some("fixture: the daemon refused")
+        );
     }
 }

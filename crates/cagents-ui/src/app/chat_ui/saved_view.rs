@@ -362,6 +362,7 @@ mod tests {
         live_app_for, text, texts, visible_text,
     };
     use super::*;
+    use crate::workspace_widget::WorkspaceViewportEvent;
 
     const THREAD: &str = "019c7714-3b77-74d1-9866-e1f484aae2ab";
     const REASON: &str = "fixture: no authenticated history attachment was available";
@@ -369,6 +370,15 @@ mod tests {
     /// A chat a new window could not reach, on screen.
     fn unconnected(provider: Provider) -> (Cagents, CardId, Target) {
         let (mut app, card, _) = live_app_for(provider, Some(THREAD));
+        // No pane is on screen until the window has a size.
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
         let session = chat_runtime(&app, card).session.clone();
         app.chat_forget(card);
         app.cards.insert(card, CardRuntime::Loading);
@@ -440,6 +450,7 @@ mod tests {
 
             let handle = saved(&app, card, page("The shed is tidy."));
             answer(&mut app, view, Ok(handle));
+            preparation::drain_fixture(chat_runtime_mut(&mut app, card));
             let runtime = chat_runtime(&app, card);
             assert!(runtime.disconnected);
             assert_eq!(runtime.snapshot.items.len(), 2);
