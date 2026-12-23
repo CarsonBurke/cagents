@@ -48,6 +48,8 @@ pub(super) fn watch(
     presence: crate::notifications::Presence,
 ) -> Result<RequestOutcome, ProtocolError> {
     admit_window(host, &presence)?;
+    // Watch and subsequent focus reports share the same live window
+    // identity, even though short control requests use another stream.
     let notifications = host.services().notifications();
     let (previous, activation) =
         host.watchers()
@@ -74,6 +76,8 @@ pub(super) fn report_presence(
     presence: crate::notifications::Presence,
 ) -> Result<RequestOutcome, ProtocolError> {
     admit_window(host, &presence)?;
+    // Watch and subsequent focus reports share the same live window
+    // identity, even though short control requests use another stream.
     let notifications = host.services().notifications();
     let dropped = host
         .watchers()
@@ -85,9 +89,6 @@ pub(super) fn report_presence(
 }
 
 /// Checks what a window says it shows, and pins the terminals it claims.
-///
-/// Watch and subsequent focus reports share the same live window
-/// identity, even though short control requests use another stream.
 fn admit_window(
     host: &SharedHost,
     presence: &crate::notifications::Presence,

@@ -724,11 +724,10 @@ fn worktree_sessions_close_in_one_user_request_without_attaching() {
     worker.shutdown().unwrap();
 }
 
-/// Closing a worktree's sessions handles one request inside another, so it
-/// needs the most stack of any request. An unoptimized build reserves room for
-/// every local of every match arm it passes through: when the arms were part
-/// of the dispatchers themselves, this took more than half of a thread's 2 MB
-/// before doing any work.
+/// Closing a worktree's sessions handles one request inside another. An
+/// unoptimized build reserves stack for every local of every match arm in a
+/// function, so while the arms were part of the dispatcher, this took more
+/// than half of a thread's 2 MB before doing any work.
 #[test]
 fn a_request_inside_another_fits_a_small_stack() {
     use crate::device_service::SessionCloseScope;
