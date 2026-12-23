@@ -1123,7 +1123,7 @@ pub(super) struct Consent {
     /// Open chats and terminals among them.
     conversations: usize,
     /// Editors whose work exists nowhere else yet, by the name shown for them.
-    unsaved: Vec<(CardId, String)>,
+    pub(super) unsaved: Vec<(CardId, String)>,
 }
 
 impl Consent {
