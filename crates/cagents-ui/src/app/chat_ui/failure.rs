@@ -261,6 +261,12 @@ impl Incident {
             .any(|source| matches!(source, Source::Snapshot | Source::Local(_)))
     }
 
+    /// This failure as of its latest attempt, each of which is a reason to
+    /// read the account again.
+    fn occurrence(&self) -> (String, Option<String>) {
+        (format!("{}\0{}", self.key, self.attempts), None)
+    }
+
     /// What happened, and that it has happened to each message sent since.
     pub(super) fn headline(&self) -> String {
         if self.attempts > 1 {
@@ -277,7 +283,8 @@ impl Incident {
 /// thing. Attempts that failed the same way with nothing done in between
 /// share the first one's scope, so they read as one failure that still holds
 /// rather than as a copy for each. Any work, or a different failure, starts
-/// afresh.
+/// afresh. So does each refusal for a usage limit: whether a reset lifted one
+/// is told from the refusals that came after it.
 #[derive(Default)]
 struct Exchanges {
     list: Vec<Exchange>,
@@ -293,7 +300,16 @@ struct Exchange {
     failures: std::collections::BTreeSet<String>,
     /// What reported them.
     sources: Vec<Source>,
-    worked: bool,
+    /// Whether it can't be one attempt more at the same thing: the agent did
+    /// something for it, or it met a usage limit.
+    apart: bool,
+}
+
+impl Exchange {
+    fn fail(&mut self, meta: Metadata) {
+        self.apart |= meta.kind == Some(FailureKind::AccountLimit);
+        self.failures.insert(meta.identity);
+    }
 }
 
 impl Exchanges {
@@ -314,7 +330,7 @@ impl Exchanges {
                         first: exchanges.list.len(),
                         failures: Default::default(),
                         sources: Vec::new(),
-                        worked: false,
+                        apart: false,
                     });
                     exchanges.list.len() - 1
                 }
@@ -324,14 +340,14 @@ impl Exchanges {
                 let source = Source::Item(item.id.clone());
                 if let Some(meta) = State::metadata_for_item(runtime, item, &source, scope) {
                     failed += usize::from(exchange.failures.is_empty());
-                    exchange.failures.insert(meta.identity);
+                    exchange.fail(meta);
                     exchange.sources.push(source);
                 }
             } else if (item.role != chat::Role::User
                 || matches!(item.content, ItemContent::Delivery { .. }))
                 && turn::renders(&item.content)
             {
-                exchange.worked = true;
+                exchange.apart = true;
             }
         }
         let mut report = |scope: Option<&str>, text: &str, source: Option<Source>| {
@@ -344,7 +360,7 @@ impl Exchanges {
                 && let Some(meta) = State::metadata(provider, text, false, "")
             {
                 failed += usize::from(exchange.failures.is_empty());
-                exchange.failures.insert(meta.identity);
+                exchange.fail(meta);
                 exchange.sources.extend(source);
             }
         };
@@ -370,8 +386,8 @@ impl Exchanges {
                 let [previous, exchange] = &mut exchanges.list[place - 1..=place] else {
                     unreachable!("a window of two")
                 };
-                if !previous.worked
-                    && !exchange.worked
+                if !previous.apart
+                    && !exchange.apart
                     && !exchange.failures.is_empty()
                     && previous.failures == exchange.failures
                 {
@@ -799,9 +815,11 @@ impl State {
             // One failure reported twice, as an item and as its adapter's
             // report, reads as whichever says what it was: only the report
             // may carry the code that does. Where both say, as of refused
-            // credentials, the code tells whose they were.
-            let reported = !matches!(incident.sources.last(), Some(Source::Item(_)))
-                && incident.kind == meta.kind;
+            // credentials, the code tells whose they were, and the latest
+            // attempt how the login stands.
+            let reported = incident.kind == meta.kind
+                && (meta.kind == Some(FailureKind::Authentication)
+                    || !matches!(incident.sources.last(), Some(Source::Item(_))));
             if meta.kind.is_some() && (incident.kind.is_none() || reported) {
                 incident.summary = meta.summary;
                 incident.guidance = meta.guidance;
@@ -945,7 +963,7 @@ impl State {
                     Some(FailureKind::Authentication | FailureKind::NoAllowance)
                 ) && incident.current()
             })
-            .map(|incident| (incident.key.clone(), None))
+            .map(Incident::occurrence)
             .collect::<Vec<_>>();
         (!episode.is_empty()).then_some(episode)
     }
@@ -958,7 +976,7 @@ impl State {
             .filter(|incident| {
                 incident.kind == Some(FailureKind::Authentication) && incident.current()
             })
-            .map(|incident| (incident.key.clone(), None))
+            .map(Incident::occurrence)
             .collect();
         (!episode.is_empty()).then_some(episode)
     }

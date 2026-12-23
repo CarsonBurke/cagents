@@ -11,5 +11,10 @@
   {"login": "Refused", "text": "Failed to authenticate. API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"OAuth token has expired\"}}"},
   {"login": "External", "text": "Invalid API key · Fix external API key"},
   {"login": "External", "text": "Failed to authenticate: OAuth token revoked. Set CLAUDE_CODE_OAUTH_TOKEN to a new token from `claude setup-token`, or unset it and run `claude auth login`."},
-  {"login": "Unrenewed", "text": "OAuth access token could not be refreshed: the keychain is locked"}
+  {"login": "Unrenewed", "text": "OAuth access token could not be refreshed: the keychain is locked"},
+  {"login": "Unrenewed", "text": "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh. This is usually transient; retry in a minute, and if it persists close other Claude Code processes"},
+  {"login": "Unrenewed", "text": "Failed to refresh OAuth token: the disk that holds the Claude Code config directory (~/.claude by default), or your disk quota on it, is full. Delete files you no longer need on that disk and retry; signing in again won't help"},
+  {"login": "Unrenewed", "text": "Failed to refresh OAuth token: can't save to the Keychain. If locked, run `security unlock-keychain`. If sandboxed, use `claude setup-token`. Otherwise, retry, then `claude auth login`"},
+  {"login": "Unrenewed", "text": "Could not refresh your login because another Claude Code process is refreshing it (or exited mid-refresh)"},
+  {"login": "Unrenewed", "text": "Could not refresh your login: can't save to the Keychain"}
 ]

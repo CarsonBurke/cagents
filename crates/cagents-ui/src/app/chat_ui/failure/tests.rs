@@ -593,7 +593,10 @@ fn multipart_prompt_failure_shows_one_notice() {
         );
         let key = incident.key.clone();
         assert_eq!(runtime.failure_details(&key).as_deref(), Some(raw));
-        assert!(notice_visible(&mut runtime, &key));
+        // A sign-in the chat can mend is drawn with its recovery instead.
+        let mends = provider == Provider::Claude;
+        assert_eq!(incident.active_recovery, mends);
+        assert_eq!(notice_visible(&mut runtime, &key), !mends);
 
         let revision = runtime.failure_ui.revision;
         runtime.refresh();
@@ -629,18 +632,22 @@ fn attempts_that_fail_the_same_way_read_as_one_notice() {
         panic!("one notice");
     };
     assert_eq!(incident.attempts, 3);
-    assert_eq!(incident.headline(), "Claude sign-in expired · 3 attempts");
+    // The latest attempt says how the login stands.
+    assert_eq!(incident.headline(), "Claude isn't signed in · 3 attempts");
     let details = runtime.failure_details(&incident.key).unwrap();
     assert!(details.contains(expired) && details.contains(signed_out));
 
     // The history alone, as after a restart, reads the same, and the notice
     // is drawn with the latest attempt.
-    let items = (1..=3).flat_map(|index| attempt(index, expired)).collect();
+    let items = [(1, expired), (2, expired), (3, signed_out)]
+        .into_iter()
+        .flat_map(|(index, words)| attempt(index, words))
+        .collect();
     let (runtime, _) = live_runtime(provider, items);
     let [incident] = &runtime.failure_ui.incidents[..] else {
         panic!("one notice");
     };
-    assert_eq!(incident.attempts, 3);
+    assert_eq!(incident.headline(), "Claude isn't signed in · 3 attempts");
     let latest = runtime.turns.last().unwrap();
     assert_eq!(runtime.placed_turn_notices(latest).len(), 1);
 }
@@ -1194,10 +1201,14 @@ fn distinct_messages_and_children_keep_identical_errors_separate() {
         ],
     );
     publish_error(&mut runtime, &handle, raw);
-    assert_eq!(runtime.failure_ui.incidents.len(), 2);
+    let [parent] = &runtime.failure_ui.incidents[..] else {
+        panic!("two attempts at one failure");
+    };
+    assert_eq!(parent.attempts, 2);
 
     // Child failures reporting the same body after the multipart prompt
-    // stay scoped to each child rather than merging into the parent.
+    // stay scoped to each child rather than merging into the parent. Starting
+    // them was work, so the second message's failure is its own again.
     publish_runtime(&mut runtime, &handle, |next| {
         for id in ["child-a", "child-b"] {
             let mut call = text(id, chat::Role::Assistant, "");
@@ -1582,7 +1593,10 @@ fn opaque_item_id_does_not_alias_a_message_with_the_same_spelling() {
             provider_error(provider, "error-message:0", raw),
         ],
     );
-    assert_eq!(runtime.failure_ui.incidents.len(), 2);
+    let [incident] = &runtime.failure_ui.incidents[..] else {
+        panic!("two attempts at one failure");
+    };
+    assert_eq!(incident.attempts, 2, "each message is an attempt");
 }
 
 #[test]
@@ -1617,7 +1631,7 @@ fn error_is_attributed_to_the_incoming_message_within_a_shared_turn() {
             Some(runtime.turns[0].key.as_str())
         );
 
-        // A later message reporting the same diagnostic is a new incident.
+        // A later message reporting the same diagnostic is another attempt.
         publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items.push(Arc::new(text(
@@ -1629,7 +1643,13 @@ fn error_is_attributed_to_the_incoming_message_within_a_shared_turn() {
         });
         publish_error(&mut runtime, &handle, raw);
         assert_eq!(runtime.failures.len(), 2);
-        assert_eq!(runtime.failure_ui.incidents.len(), 2);
+        let [incident] = &runtime.failure_ui.incidents[..] else {
+            panic!("one failure that still holds: {provider:?}");
+        };
+        assert_eq!(incident.attempts, 2);
+        for source in [Source::Note(0), Source::Note(1), Source::Snapshot] {
+            assert!(incident.sources.contains(&source));
+        }
     }
 }
 

@@ -35,6 +35,12 @@ fn expired() -> (
     account::AccountId,
 ) {
     let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    // Only a chat on screen asks whether its sign-in works again.
+    app.workspace.resize_viewport(1_600.0);
+    assert_eq!(
+        app.workspace.visibility(card),
+        Some(VisibilityClass::Visible)
+    );
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.has_earlier = false;
         snapshot.turn_generation = 1;
@@ -61,6 +67,21 @@ fn checking(app: &Cagents, card: CardId) -> bool {
         expected: app.expected_account_login(&Account::system(Provider::Claude)),
     };
     chat_runtime(app, card).commands.repeats(&check)
+}
+
+/// Whether the notice of an unanswered message offers to send it again. The
+/// transcript it stands in exposes nothing until it has been revealed.
+fn offers_to_send_again(app: &Cagents, card: CardId) -> bool {
+    use super::super::test_support::{button_bounds, laid_out};
+    let mut notice = chat_runtime(app, card).unanswered_notice().unwrap();
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, node) = laid_out(&mut notice, &renderer, iced::Size::new(640.0, 400.0));
+    let nodes = notice.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    button_bounds(&nodes, "Send your last message again").is_some()
 }
 
 fn labels(app: &Cagents, card: CardId) -> Vec<String> {
@@ -144,16 +165,13 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
     );
     assert!(!said.contains("Sign in again"), "{said}");
     assert!(!said.contains("Finished"), "{said}");
-    assert!(
-        labels(&app, card)
-            .iter()
-            .any(|label| label.starts_with("Send your last message"))
-    );
+    assert!(offers_to_send_again(&app, card));
 
     // A draft is the reader's: it is not set aside for the old message.
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("Something else"));
+    assert!(!offers_to_send_again(&app, card));
     drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     assert_eq!(
         chat_runtime(&app, card).composer.text().trim(),

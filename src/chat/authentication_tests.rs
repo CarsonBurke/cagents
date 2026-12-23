@@ -77,6 +77,12 @@ fn claude_needs_sign_in_only_where_signing_in_replaces_what_was_refused() {
             assert_eq!(shown.summary, login.summary(), "{text}");
             assert!(!shown.action.contains('`'), "no commands: {}", shown.action);
         }
+        // Asked whether it works again, a login Claude couldn't renew just
+        // then is neither accepted nor refused.
+        if login == Unrenewed {
+            let answer = crate::account::claude::login_accepted(Err(message));
+            assert_eq!(answer, None, "{message}");
+        }
     }
 }
 

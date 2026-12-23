@@ -28,7 +28,7 @@ pub enum ClaudeLogin {
     /// A key, token or gateway from Claude's environment was refused.
     External,
     /// Claude couldn't renew its saved login on this computer, as when the
-    /// keychain is locked or the disk is full.
+    /// keychain is locked, the disk is full or another Claude is renewing it.
     Unrenewed,
 }
 
@@ -135,6 +135,8 @@ const KNOWN: &[(&str, ClaudeLogin)] = &[
         "oauth access token could not be refreshed:",
         ClaudeLogin::Unrenewed,
     ),
+    ("failed to refresh oauth token:", ClaudeLogin::Unrenewed),
+    ("could not refresh your login", ClaudeLogin::Unrenewed),
 ];
 
 /// How a report opens that says only that the credentials were refused.
