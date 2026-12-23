@@ -15,6 +15,17 @@ if [ "${1:-}" = --version ]; then
     exit 0
 fi
 config=$fixture_home_resolved
+# While this file has a line, the account's sign-in is refused, in that line's
+# words: every prompt, usage request and account check says so, until
+# `auth login` signs in again.
+refused_login=$config/fixture-login-refused
+if [ "${1:-}" = auth ] && [ "${2:-}" = login ]; then
+    printf '%s\n' 'Opening the browser to sign in…'
+    sleep "$(cat "$config/fixture-login-seconds" 2>/dev/null || echo 2)"
+    rm -f "$refused_login"
+    printf '%s\n' 'Login successful.'
+    exit 0
+fi
 if [ "${1:-}" = auth ]; then
     if [ -f "$config/fixture-auth-status.json" ]; then
         cat "$config/fixture-auth-status.json"
@@ -1125,6 +1136,10 @@ handle_control() {
     fi
     response=$(jq -cn --arg id "$id" --argjson metadata "$metadata" \
         '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}')
+    if [ "$subtype" = get_usage ] && [ -s "$refused_login" ]; then
+        response=$(jq -cn --arg id "$id" --rawfile error "$refused_login" \
+            '{type:"control_response",response:{subtype:"error",request_id:$id,error:($error | sub("\\s+$"; ""))}}')
+    fi
     [ -n "$late" ] || printf '%s\n' "$response"
     case $subtype in
         cancel_async_message)
@@ -1497,6 +1512,18 @@ while next_frame; do
                     + (if $send_now == 1 then {capabilities:["interrupt_send_now_v1"]} else {} end)'
                 if [ -n "$task_scene" ]; then
                     task_receipt_turn
+                    end_turn
+                    continue
+                fi
+                # A refused sign-in, as Claude Code reports one: a message
+                # marked with the error's code, which the transcript keeps,
+                # and the result that repeats its text.
+                if [ -s "$refused_login" ]; then
+                    refusal=$(jq -Rs 'sub("\\s+$"; "")' "$refused_login")
+                    emit_record "$(jq -cn --arg uuid "$uuid" --argjson text "$refusal" \
+                        '{type:"assistant",uuid:("fixture-refused-"+$uuid),error:"authentication_failed",isApiErrorMessage:true,message:{id:("fixture-refused-"+$uuid),model:"<synthetic>",role:"assistant",content:[{type:"text",text:$text}]}}')"
+                    jq -cn --arg session "$session" --arg uuid "$uuid" --argjson text "$refusal" \
+                        '{type:"result",uuid:("fixture-result-"+$uuid),subtype:"success",is_error:true,result:$text,session_id:$session}'
                     end_turn
                     continue
                 fi

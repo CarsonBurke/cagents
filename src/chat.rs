@@ -4,6 +4,7 @@ use crate::agent::{ActivityState, Provider};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
+pub mod claude_login;
 pub mod command_reading;
 pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
@@ -119,6 +120,10 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
     // protocol's own `auth_required` error.
     if provider.speaks_acp() {
         return message.starts_with(ACP_SIGN_IN_PREFIX);
+    }
+    if provider == Provider::Claude {
+        return claude_login::ClaudeLogin::parse(message)
+            .is_some_and(claude_login::ClaudeLogin::renewed_by_sign_in);
     }
     if provider != Provider::Codex {
         return false;
