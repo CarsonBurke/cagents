@@ -2,6 +2,7 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RowState
+import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WaitsOn
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
@@ -28,10 +29,11 @@ class WorkStepsTest {
     private val commit = WorkNext(commit = CommitOffer("one"))
     private val push = WorkNext(push = BranchPush("two"))
     private val call = Call.CommitWork("i", "one", "Say it")
+    private fun problem(text: String) = StepProblem(WorkStep.Commit, text)
     private val shown = mutableListOf<WorkSteps>()
 
     private suspend fun take(take: suspend () -> WorkDone, next: suspend () -> WorkNext) =
-        takeStep(WorkStep.Commit, call, WorkSteps(commit, problem = "before"), { assertEquals(call, it); take() }, next, { it.message.orEmpty() }) { shown += it }
+        takeStep(WorkStep.Commit, call, WorkSteps(commit, problem = problem("before")), { assertEquals(call, it); take() }, next, { problem(it.message.orEmpty()) }) { shown += it }
 
     @Test
     fun aStepTakenLeadsToTheNext() = runTest {
@@ -44,14 +46,14 @@ class WorkStepsTest {
     fun aRefusedStepShowsTheWorkAsItIsNow() = runTest {
         val now = WorkNext(commit = CommitOffer("three"))
         assertNull(take({ throw IllegalStateException("It changed.") }, { now }))
-        assertEquals(WorkSteps(now, problem = "It changed."), shown.last())
+        assertEquals(WorkSteps(now, problem = problem("It changed.")), shown.last())
     }
 
     @Test
     fun aLostAnswerOffersNothingUntilTheComputerIsBack() = runTest {
         val lost: suspend () -> Nothing = { throw ConnectionLost("Lost.") }
         assertNull(take(lost, lost))
-        assertEquals(WorkSteps(next = null, problem = "Lost."), shown.last())
+        assertEquals(WorkSteps(next = null, problem = problem("Lost.")), shown.last())
     }
 
     private val open = WorkPullRequest(12, state = PullRequestState.Open)

@@ -140,6 +140,12 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
     /** The step whose sheet is open. */
     var open: WorkStep? by mutableStateOf(null)
 
+    /** What the person has typed for a commit, kept while its sheet is closed or the computer is away. */
+    internal var commitDraft by mutableStateOf(CommitDraft())
+
+    /** As [commitDraft], for a pull request; null until something is changed. */
+    internal var pullRequestDraft: PullRequestDraft? by mutableStateOf(null)
+
     /** How many steps were tried: after each, its sheet shows the work as it is by then. */
     var tries by mutableIntStateOf(0)
         private set
@@ -193,10 +199,11 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
         val item = item ?: return
         if (_steps.value.taking != null) return
         viewModelScope.launch {
-            val done = takeStep(step, call, _steps.value, vm::takeStep, { vm.workNext(item.id) }, vm::stepFailure) { _steps.value = it }
+            val done = takeStep(step, call, _steps.value, vm::takeStep, { vm.workNext(item.id) }, { vm.stepFailure(step, it) }) { _steps.value = it }
             tries++
             if (done != null) {
                 open = null
+                if (step == WorkStep.Commit) commitDraft = CommitDraft() else if (step == WorkStep.OpenPullRequest) pullRequestDraft = null
                 vm.tell(done.text)
                 // The list may say the same of it as before.
                 changesAs = null

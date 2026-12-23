@@ -43,7 +43,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -62,6 +61,12 @@ import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.CommitOffer
 import dev.cagents.mobile.protocol.PullRequestOffer
 import dev.cagents.mobile.protocol.WorkNext
+
+/** What the person has typed for a commit. */
+internal data class CommitDraft(val message: TextFieldValue = TextFieldValue(), val stagedOnly: Boolean = false)
+
+/** A pull request as the person has it so far. */
+internal data class PullRequestDraft(val title: String, val body: String, val notReady: Boolean = false)
 
 /** What a button that takes a step says: how much it takes, when that is known. */
 internal fun stepLabel(step: WorkStep, next: WorkNext): String = when (step) {
@@ -127,15 +132,27 @@ internal fun StepSheet(item: String, model: WorkItemModel, steps: WorkSteps, wor
             val commit = next?.commit
             val push = next?.push
             val pullRequest = next?.pullRequest
-            val problem = steps.problem.takeIf { !busy }
+            val failed = steps.problem?.takeIf { !busy && it.step == step }
+            val problem = failed?.let {
+                when {
+                    !it.lost -> it.text
+                    next == null -> "${it.text} You will see here once the computer answers."
+                    else -> "${it.text} This is the work as it is now."
+                }
+            }
             when {
-                step == WorkStep.Commit && commit != null -> CommitSheet(commit, working, busy, live, problem) { message, staged ->
+                step == WorkStep.Commit && commit != null -> CommitSheet(commit, model.commitDraft, { model.commitDraft = it }, working, busy, live, problem) { message, staged ->
                     model.take(step, Call.CommitWork(item, commit.seen, message, staged))
                 }
                 step == WorkStep.Push && push != null -> PushSheet(push, stepLabel(step, next), busy, live, problem) {
                     model.take(step, Call.PushWork(item, push.seen))
                 }
-                step == WorkStep.OpenPullRequest && pullRequest != null -> PullRequestSheet(pullRequest, busy, live, problem) { title, body, draft ->
+                step == WorkStep.OpenPullRequest && pullRequest != null -> PullRequestSheet(
+                    pullRequest,
+                    model.pullRequestDraft ?: PullRequestDraft(pullRequest.title, pullRequest.body),
+                    { model.pullRequestDraft = it },
+                    busy, live, problem,
+                ) { title, body, draft ->
                     model.take(step, Call.OpenPullRequest(item, pullRequest.seen, title, body, draft))
                 }
                 else -> {
@@ -164,6 +181,8 @@ private fun Heading(text: String) =
 @Composable
 private fun ColumnScope.CommitSheet(
     offer: CommitOffer,
+    draft: CommitDraft,
+    onDraft: (CommitDraft) -> Unit,
     /** An agent is at work in the checkout. */
     working: Boolean,
     busy: Boolean,
@@ -171,10 +190,11 @@ private fun ColumnScope.CommitSheet(
     problem: String?,
     onCommit: (message: String, stagedOnly: Boolean) -> Unit,
 ) {
-    var message by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
-    var stagedOnly by rememberSaveable { mutableStateOf(false) }
-    val staged = stagedOnly && offer.staged.isNotEmpty()
-    val dictating = rememberDictating(Unit, { message }) { message = it }
+    val message = draft.message
+    val latest by rememberUpdatedState(draft)
+    val write: (TextFieldValue) -> Unit = { onDraft(latest.copy(message = it)) }
+    val staged = draft.stagedOnly && offer.staged.isNotEmpty()
+    val dictating = rememberDictating(Unit, { latest.message }, write)
     Heading("Commit to ${offer.branch}")
     if (working) {
         Text(
@@ -189,7 +209,7 @@ private fun ColumnScope.CommitSheet(
             listOf("Everything ${offer.everyFile}", "Only staged ${offer.staged.size}").forEachIndexed { index, label ->
                 SegmentedButton(
                     selected = staged == (index == 1),
-                    onClick = { stagedOnly = index == 1 },
+                    onClick = { onDraft(draft.copy(stagedOnly = index == 1)) },
                     shape = SegmentedButtonDefaults.itemShape(index, 2),
                     enabled = !busy,
                     icon = {},
@@ -206,7 +226,7 @@ private fun ColumnScope.CommitSheet(
     DictationStatus(dictating)
     MessageField(
         value = message,
-        onValueChange = { message = it },
+        onValueChange = write,
         placeholder = "What does it change?",
         dictating = dictating,
         enabled = !busy,
@@ -246,32 +266,31 @@ private fun ColumnScope.PushSheet(offer: BranchPush, label: String, busy: Boolea
 @Composable
 private fun ColumnScope.PullRequestSheet(
     offer: PullRequestOffer,
+    draft: PullRequestDraft,
+    onDraft: (PullRequestDraft) -> Unit,
     busy: Boolean,
     live: Boolean,
     problem: String?,
     onOpen: (title: String, body: String, draft: Boolean) -> Unit,
 ) {
-    var title by rememberSaveable { mutableStateOf(offer.title) }
-    var body by rememberSaveable { mutableStateOf(offer.body) }
-    var draft by rememberSaveable { mutableStateOf(false) }
     Heading("Open a pull request")
     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
         Fact("In", offer.repository.removePrefix("github.com/"))
         Fact("Merges", "${offer.head} into ${offer.base}")
         val sentences = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
         val field = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 8.dp)
-        OutlinedTextField(title, { title = it.replace('\n', ' ') }, field, enabled = !busy, label = { Text("Title") }, keyboardOptions = sentences, maxLines = 3)
-        OutlinedTextField(body, { body = it }, field, enabled = !busy, label = { Text("Description") }, keyboardOptions = sentences, minLines = 3, maxLines = 10)
+        OutlinedTextField(draft.title, { onDraft(draft.copy(title = it.replace('\n', ' '))) }, field, enabled = !busy, label = { Text("Title") }, keyboardOptions = sentences, maxLines = 3)
+        OutlinedTextField(draft.body, { onDraft(draft.copy(body = it)) }, field, enabled = !busy, label = { Text("Description") }, keyboardOptions = sentences, minLines = 3, maxLines = 10)
         ListItem(
             headlineContent = { Text("Draft") },
             supportingContent = { Text("Not ready for review yet") },
-            trailingContent = { Switch(checked = draft, onCheckedChange = null, enabled = !busy) },
+            trailingContent = { Switch(checked = draft.notReady, onCheckedChange = null, enabled = !busy) },
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-            modifier = Modifier.toggleable(draft, enabled = !busy, role = Role.Switch) { draft = it },
+            modifier = Modifier.toggleable(draft.notReady, enabled = !busy, role = Role.Switch) { onDraft(draft.copy(notReady = it)) },
         )
     }
     problem?.let { SheetProblem(it) }
-    GoOnButton("Open pull request", "Opening…", busy, enabled = live && title.isNotBlank()) { onOpen(title.trim(), body, draft) }
+    GoOnButton("Open pull request", "Opening…", busy, enabled = live && draft.title.isNotBlank()) { onOpen(draft.title.trim(), draft.body, draft.notReady) }
 }
 
 /** One thing a step does, by what it is called. */

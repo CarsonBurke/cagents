@@ -26,8 +26,11 @@ data class WorkSteps(
     val next: WorkNext? = null,
     val taking: WorkStep? = null,
     /** Why the last step wasn't taken, or may not have been. */
-    val problem: String? = null,
+    val problem: StepProblem? = null,
 )
+
+/** Why [step] wasn't taken; or, its answer [lost], that it may have been. */
+data class StepProblem(val step: WorkStep, val text: String, val lost: Boolean = false)
 
 /**
  * Takes a [step] by [call], then reads what can be done next, whatever came of
@@ -42,11 +45,11 @@ suspend fun takeStep(
     held: WorkSteps,
     take: suspend (Call) -> WorkDone,
     readNext: suspend () -> WorkNext,
-    explain: (Exception) -> String,
+    explain: (Exception) -> StepProblem,
     show: (WorkSteps) -> Unit,
 ): WorkDone? {
     show(held.copy(taking = step, problem = null))
-    var problem: String? = null
+    var problem: StepProblem? = null
     val done = try {
         take(call)
     } catch (e: CancellationException) {
