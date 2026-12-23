@@ -1436,6 +1436,53 @@ fn a_start_while_another_is_under_way_waits_its_turn() {
 }
 
 #[test]
+fn going_on_with_a_conversation_and_starting_other_work_do_not_wait_for_each_other() {
+    use super::super::{Bridge, Outbox, Outgoing};
+    let computer = Computer::new();
+    let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
+    let main = computer.daemon(daemon_end);
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    let (outbox, lines) = Outbox::new();
+    // Nothing listens here, so one that gets its turn fails for that instead.
+    let root = tempfile::tempdir().unwrap();
+    let mut bridge = Bridge::new(root.path().join("daemon"), ALL, control, outbox, None);
+    let refused_for_its_turn = |bridge: &mut Bridge, op: &str, params: &serde_json::Value| {
+        let line = json!({"type": "request", "id": 1, "op": op, "params": params}).to_string();
+        assert_eq!(bridge.handle(line.as_bytes()), None);
+        let Outgoing::Line(api::ServerLine::Error { error, .. }) = lines
+            .outgoing
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+        else {
+            panic!("expected an error for the phone");
+        };
+        error.message.contains("still being")
+    };
+    let start = start_params(ChannelId::new(), "claude");
+    let reopen = json!({"session": TerminalId::new().to_string()});
+
+    let resuming = bridge.resume_slot.clone();
+    assert!(refused_for_its_turn(
+        &mut bridge,
+        "history.resume",
+        &history::resume_params()
+    ));
+    assert!(refused_for_its_turn(&mut bridge, "history.reopen", &reopen));
+    assert!(!refused_for_its_turn(&mut bridge, "session.start", &start));
+    drop(resuming);
+
+    let _starting = bridge.work_slot.clone();
+    assert!(refused_for_its_turn(&mut bridge, "session.start", &start));
+    assert!(!refused_for_its_turn(
+        &mut bridge,
+        "history.reopen",
+        &reopen
+    ));
+    drop(bridge);
+    assert!(main.join().unwrap().is_empty());
+}
+
+#[test]
 fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
     use super::super::{Bridge, Outbox, Outgoing, Scope};
     let computer = Computer::new();

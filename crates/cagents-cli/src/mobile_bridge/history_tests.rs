@@ -405,6 +405,34 @@ fn a_conversation_a_pane_has_is_opened_there_and_reopened_when_it_stopped() {
 }
 
 #[test]
+fn a_conversation_open_in_a_closed_project_says_where_instead_of_offering_to_go_on() {
+    let mut computer = Computer::new();
+    computer
+        .model
+        .projects
+        .retain(|project| project.repository != Path::new(CLOSED));
+    open_pane(&mut computer, Path::new(CLOSED));
+    computer.histories = vec![found(vec![hit(&computer.checkout.main, 0)])];
+    let (done, _) = computer.ask("history.search", json!({}));
+    let Ok(Done::Saved(saved)) = done else {
+        panic!("{done:?}");
+    };
+    let [listed] = saved.conversations.try_into().unwrap();
+    assert_eq!(listed.session, None);
+    let reason = listed.unavailable.expect("why it can't go on");
+    assert!(reason.contains("Open project there"), "{reason}");
+
+    // Asked all the same, as by a list from before it was opened there.
+    let (done, asked) = computer.ask("history.resume", resume_params());
+    let error = done.expect_err("a conversation open elsewhere");
+    assert_eq!(
+        (error.code, error.message),
+        (api::ErrorCode::BadRequest, reason)
+    );
+    assert!(submitted(&asked).is_none());
+}
+
+#[test]
 fn a_conversation_in_a_terminal_opens_there_and_goes_on_there_once_it_stopped() {
     let mut computer = Computer::new();
     let repository = computer.checkout.repository.clone();
