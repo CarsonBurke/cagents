@@ -27,6 +27,9 @@ EVIDENCE = 'unfinished.json'
 # Plain words, so that OCR reads them the same in every window.
 UNSENT = {'main': ('named-chat', 'Harbour lanterns before midnight'),
           'second': ('codex-chat', 'Orchard ladders after breakfast')}
+# What an empty composer says, idle and while a turn runs.
+COMPOSER = re.compile(r'\b(?:message|steer this turn)\b', re.IGNORECASE)
+SIDEBAR = 260
 FRAMES = 'home/.claude/fixture-frames.jsonl'
 CLAUDE_AGENT, CLAUDE_PROMPT = 'claude-approval', 'Wait for an approval'
 # rehearsal-codex.py's PERMISSION_PROMPT asks to run the tests and waits.
@@ -207,15 +210,16 @@ def type_unsent(rehearsal, visible, *, codex=True):
         deadline = time.monotonic()+20
         while True:
             observation = rehearsal.observe_window(window)
-            composers = [run['ref'] for run in (observation or {}).get('runs', ()) if run.get('enabled', True)
-                         and re.match(r'^(?:message|send a message)\b', run.get('text', '').casefold())]
+            composers = [run for run in (observation or {}).get('runs', ()) if run.get('x', 0) > SIDEBAR
+                         and COMPOSER.search(run.get('text', ''))]
             if composers:
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError(f'the {slot} window shows no composer to leave text in')
             time.sleep(.2)
-        # The composer is the lowest: a conversation above it can start a line with the same word.
-        rehearsal.call('drive', 'click', '--stale-ok', composers[-1], timeout=30)
+        # The composer is the lowest: a conversation above it can hold the same words.
+        composer = max(composers, key=lambda run: run.get('y', 0))
+        rehearsal.call('drive', 'click', '--stale-ok', composer['ref'], timeout=30)
         rehearsal.call('drive', 'type', text, timeout=30)
         found, observation = painted(rehearsal, window, text, visible)
         if observation is not None:
