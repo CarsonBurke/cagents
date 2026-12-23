@@ -1,8 +1,5 @@
 //! `chats.sqlite3`: what is remembered per chat across the daemon's own end.
-use std::{
-    collections::BTreeMap,
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
