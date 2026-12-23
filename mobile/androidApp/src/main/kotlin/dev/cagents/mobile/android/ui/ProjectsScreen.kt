@@ -7,14 +7,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -100,6 +103,7 @@ import kotlinx.coroutines.launch
  * project and channel, and what is searched for is found among the
  * conversations the computer keeps too, beneath.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProjectsScreen(
     vm: MainViewModel,
@@ -194,8 +198,8 @@ fun ProjectsScreen(
                 onDismiss = { chosen = null },
             )
         }
-        // With something open beside the list, back closes that first.
-        BackHandler(enabled = finding.active && selected == null) { finding.look("", null, list) }
+        // The keyboard closes first, and so does what is open beside the list.
+        BackHandler(enabled = finding.active && selected == null && !WindowInsets.isImeVisible) { finding.look("", null, list) }
         if (seeking) AskForMore(list, results, search::more)
 
         val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, shown.dismissed, state, shown.states)
