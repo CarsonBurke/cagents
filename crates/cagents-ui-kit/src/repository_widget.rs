@@ -818,6 +818,14 @@ pub enum RepositoryAction {
         request: u64,
         content: Box<RenderedDiff>,
     },
+    /// The colours of the comparison `request` has already shown plain; `None`
+    /// when they could not be worked out.
+    DiffColored {
+        identity: AsyncIdentity,
+        basis: DiffBasis,
+        request: u64,
+        content: Option<Box<RenderedDiff>>,
+    },
     WorkingDiffDue {
         card: CardId,
         ticket: u64,
@@ -1270,6 +1278,7 @@ impl RepositoryAction {
             | Self::FileLoadedAt { identity, .. }
             | Self::DiagramsRendered { identity, .. }
             | Self::DiffLoaded { identity, .. }
+            | Self::DiffColored { identity, .. }
             | Self::WorkingDiffLoaded { identity, .. }
             | Self::DiskComparisonLoaded { identity, .. }
             | Self::DiffBasisResolved { identity, .. }
@@ -1303,6 +1312,7 @@ impl RepositoryAction {
                 | Self::DocumentChanged { .. }
                 | Self::DocumentReloaded { .. }
                 | Self::DiffLoaded { .. }
+                | Self::DiffColored { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
                 | Self::SaveFinished { .. }
@@ -3373,6 +3383,9 @@ fn pdf_page_task(
     })
 }
 
+/// How long a comparison waits for its colours before it is shown plain.
+const DIFF_COLOR_GRACE: Duration = Duration::from_millis(100);
+
 #[allow(clippy::too_many_arguments)]
 fn diff_task(
     host: FileHost,
@@ -3384,32 +3397,77 @@ fn diff_task(
     pathspec: PathBuf,
     syntax_theme: crate::settings::SyntaxTheme,
     font: Font,
+    plain_first: bool,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
-    let worktree = identity.worktree.clone();
-    let requested = basis.clone();
-    cosmic::task::future(async move {
-        let content = tokio::task::spawn_blocking(move || {
-            host.diff(
-                git.as_ref(),
-                &worktree,
-                &pathspec,
-                &requested,
-                old_path.as_deref(),
-                syntax_theme,
-                font,
-                &cancellation,
-            )
-        })
-        .await
-        .unwrap_or_else(|error| RenderedDiff::Error(format!("diff worker failed: {error}")));
-        RepositoryAction::DiffLoaded {
-            identity,
-            basis,
-            request,
-            content: Box::new(content),
-        }
-    })
+    use cosmic::iced::futures::{SinkExt, channel::mpsc};
+    cosmic::task::stream(cosmic::iced::stream::channel(
+        1,
+        async move |mut output: mpsc::Sender<RepositoryAction>| {
+            let worktree = identity.worktree.clone();
+            let requested = basis.clone();
+            let path = pathspec.clone();
+            let replaced = cancellation.clone();
+            let plain = tokio::task::spawn_blocking(move || {
+                match host.diff(
+                    git.as_ref(),
+                    &worktree,
+                    &pathspec,
+                    &requested,
+                    old_path.as_deref(),
+                    &cancellation,
+                ) {
+                    Ok(content) => RenderedDiff::plain(content, syntax_theme, font, &cancellation),
+                    Err(error) => RenderedDiff::Error(error),
+                }
+            })
+            .await
+            .unwrap_or_else(|error| RenderedDiff::Error(format!("diff worker failed: {error}")));
+            let loaded = |content| RepositoryAction::DiffLoaded {
+                identity: identity.clone(),
+                basis: basis.clone(),
+                request,
+                content: Box::new(content),
+            };
+            if !matches!(plain, RenderedDiff::Text { .. }) {
+                let _ = output.send(loaded(plain)).await;
+                return;
+            }
+            let unwanted = if plain_first {
+                CancellationToken::new()
+            } else {
+                replaced
+            };
+            let mut coloring = tokio::task::spawn_blocking({
+                let (plain, unwanted) = (plain.clone(), unwanted.clone());
+                move || plain.colored(&path, font, &unwanted)
+            });
+            // An ordinary file is coloured before anyone could see it plain.
+            let colored = if plain_first {
+                tokio::time::timeout(DIFF_COLOR_GRACE, &mut coloring).await
+            } else {
+                Ok((&mut coloring).await)
+            };
+            if let Ok(colored) = colored {
+                let content = colored.ok().flatten().unwrap_or(plain);
+                let _ = output.send(loaded(content)).await;
+                return;
+            }
+            let plain = plain.awaiting_colors(request, unwanted);
+            if output.send(loaded(plain)).await.is_err() {
+                return;
+            }
+            let content = coloring.await.ok().flatten().map(Box::new);
+            let _ = output
+                .send(RepositoryAction::DiffColored {
+                    identity,
+                    basis,
+                    request,
+                    content,
+                })
+                .await;
+        },
+    ))
 }
 
 fn basis_task(
