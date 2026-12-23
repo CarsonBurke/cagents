@@ -236,8 +236,8 @@ cmd_many() {
         query-plans tax-regions empty-states request-logs image-uploads)
     local titles=('Search chores' 'Billing chores' 'Token audit' 'Proxy audit' 'Editor chores')
     ensure_projects
-    # The daemon stops older idle chats at its limit, which the view then
-    # doesn't list.
+    # The daemon stops older idle chats at its limit, which would then not be
+    # the running ones this scene is for.
     evidence cli chat capacity set $((count + 64)) >/dev/null
     close_window
     for n in "${!names[@]}"; do
