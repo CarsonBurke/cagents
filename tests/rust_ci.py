@@ -391,13 +391,11 @@ class Running(unittest.TestCase):
         commands = []
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
                 mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), mock.patch.object(ci, "lane_environment", lambda lane: {}), \
-                mock.patch.object(ci, "run", lambda command, log, environment: commands.append((log.name, command)) or 7):
+                mock.patch.object(ci, "run", lambda command, log, environment: commands.append((log.name, command)) or 7), \
+                mock.patch.object(ci, "side_by_side", lambda *asked: ci.run(*asked)):
             self.assertEqual([ci.main([step, "cli"]) for step in ("build", "test")], [7, 7])
         (build_log, build), (test_log, test) = commands
         self.assertEqual((build_log, test_log), ("build.log", "test.log"))
-        # The tests, and not the build, run below the user's own systemd manager.
-        self.assertEqual(test[:len(ci.USER_SCOPE)], list(ci.USER_SCOPE))
-        test = test[len(ci.USER_SCOPE):]
         self.assertEqual(test[-2:], ["--", "--show-output"])
         test = test[:-2]
         self.assertEqual(test, ci.lane_command(ROOT, "cli"))
@@ -417,17 +415,65 @@ class Running(unittest.TestCase):
                 return 0
 
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), mock.patch.object(ci, "run", run), \
+                    mock.patch.object(ci, "side_by_side", run), \
                     mock.patch.object(ci, "lane_environment", lambda lane: {}), \
                     contextlib.redirect_stderr(io.StringIO()) as error:
                 self.assertEqual([ci.main([step, "host"]) for step in ("build", "test")], [0, 0])
                 tests = ci.lane_command(ROOT, "host")
                 self.assertEqual(runs[1], ([sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
                                             *tests[tests.index("cargo"):]], "build.log", None))
-                self.assertEqual(runs[2], ([*ci.USER_SCOPE, *tests, "--", "--show-output"], "test.log", sys.executable))
+                self.assertEqual(runs[2], ([*tests, "--", "--show-output"], "test.log", sys.executable))
                 # Without it those tests would start whatever daemon they find.
                 (out / "host-helper").write_text("")
                 self.assertEqual((ci.main(["test", "host"]), len(runs)), (2, 3))
                 self.assertIn("no daemon for the tests to start", error.getvalue())
+
+    def test_test_programs_run_side_by_side_and_report_as_cargo_would_have(self):
+        # A Cargo that runs three programs through its runner, each from its own folder.
+        cargo = """
+import os, shlex, subprocess, sys
+for name in ("waits", "fails", "crashes"):
+    print("Running", name, flush=True)
+    status = subprocess.run([*shlex.split(os.environ[RUNNER]), HERE + "/" + name, "--show-output"],
+                            cwd=HERE + "/in", env={**os.environ, "CARGO_PKG_NAME": name}).returncode
+    print("ended", status, flush=True)
+"""
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, mock.patch.object(ci, "USER_SCOPE", ()), \
+                contextlib.redirect_stdout(mock.Mock(buffer=io.BytesIO())):
+            Path(home, "in").mkdir()
+            Path(home, "cargo").write_text(f"#!{sys.executable}\nRUNNER, HERE = {ci.RUNNER!r}, {home!r}{cargo}")
+            # `waits` ends only once the others have started.
+            for name, does in (("waits", 'until [ -e fails ] && [ -e crashes ]; do sleep 0.1; done'),
+                               ("fails", ": > fails; exit 101"), ("crashes", ": > crashes; kill -ABRT $$")):
+                Path(home, name).write_text(f'#!/bin/sh\n{does}\n'.replace("; exit", '; echo "$CARGO_PKG_NAME $1 ${%s-none}"; exit'
+                                                                             % ci.RUNNER))
+            for name in ("cargo", "waits", "fails", "crashes"):
+                Path(home, name).chmod(0o755)
+            log = Path(home, "test.log")
+            started, run = [], ci.subprocess.run
+            with mock.patch.object(ci.subprocess, "run", lambda *asked, **how: (
+                    started.append(log.with_suffix(".exit").exists()), run(*asked, **how))[1]):
+                status = ci.side_by_side([f"{home}/cargo", "test"], log, dict(os.environ))
+            # A job stopped while they run must not leave an exit status, which would be a verdict.
+            self.assertEqual(started, [False] * 3)
+            self.assertEqual((status, log.read_text()), (0, "Running waits\nended 0\nRunning fails\nfails --show-output none\n"
+                                                            "ended 101\nRunning crashes\nended -6\n"))
+            self.assertFalse(Path(home, "programs").exists())
+
+    def test_a_test_program_that_did_not_run_fails(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(ci.main(["program", home, "/bin/x", "--show-output"]), 0)
+            self.assertEqual(len(list(Path(home).glob("*.json"))), 1)
+            Path(home, "ran").touch()
+            self.assertEqual(ci.main(["program", home, "/bin/x", "--show-output"]), 101)
+            self.assertIn("/bin/x was not among the programs that ran", shown.getvalue())
+
+    def test_when_the_programs_cannot_be_named_cargo_runs_them_itself(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, \
+                mock.patch.object(ci, "run", side_effect=[101, 7]) as run:
+            log = Path(home, "test.log")
+            self.assertEqual(ci.side_by_side(["lane", "test"], log, {"A": "b"}), 7)
+            self.assertEqual(run.call_args, mock.call(["lane", "test"], log, {"A": "b"}))
 
     def test_a_command_that_answers_adds_the_rest_to_the_log(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.object(sys, "stdout", mock.Mock()):

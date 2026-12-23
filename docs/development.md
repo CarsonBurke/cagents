@@ -2626,7 +2626,9 @@ for integration targets, broader suites and explicit ignored-test workflows.
 and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
-runs, so it also fails on a warning from the workspace's crates.
+runs, so it also fails on a warning from the workspace's crates. It runs four of
+the lane's test programs at once, though, each in a systemd scope of its own, so
+two programs' tests must not share a port, a fixed path or other machine state.
 
 A pull request runs `cli` and `editor`, each when its merge result changes
 something in that lane by the rule `scripts/land-pr` uses, and both when it
