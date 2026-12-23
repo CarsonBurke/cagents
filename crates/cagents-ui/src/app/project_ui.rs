@@ -3413,16 +3413,14 @@ fn close_sessions_in_scope(
         {
             continue;
         }
-        let id = session.id;
-        if let Err(error) = client.close_chat(session) {
+        let (closing, closed) = super::channel_ui::close_followed(&mut client, &socket, session);
+        if let Err(error) = closed {
             client = crate::control::ControlClient::connect(&socket)
                 .map_err(|reconnect| format!("Could not check that a chat closed: {reconnect}"))?;
-            if client
+            let live = client
                 .list_chats()
-                .map_err(|list| format!("Could not check that a chat closed: {list}"))?
-                .iter()
-                .any(|live| live.id == id)
-            {
+                .map_err(|list| format!("Could not check that a chat closed: {list}"))?;
+            if closing.still_runs(&live) {
                 return Err(format!("Could not close a chat: {error}"));
             }
         }

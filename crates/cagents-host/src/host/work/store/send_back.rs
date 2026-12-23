@@ -1,22 +1,18 @@
 //! Which agents the person handed work to, and which problems with their
 //! pull requests were sent back to them. A send is written down before its
-//! message is, under the ID the message will have, so a daemon that stopped
-//! in between posts that message again rather than another.
+//! message is, under the ID the message will have, so after a daemon stopped
+//! in between the mailbox tells whether it was sent.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use super::{Store, failed, millis, placeholders, stored};
-use crate::{
-    agent_execution::Lineage,
-    model::{AgentId, MessageId, TerminalId},
-};
+use crate::model::{AgentId, MessageId};
 
 pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS handed_over (
          agent TEXT PRIMARY KEY, at_unix_ms INTEGER NOT NULL) WITHOUT ROWID;
      CREATE TABLE IF NOT EXISTS sent_back (
          message TEXT PRIMARY KEY, pull_request TEXT NOT NULL, repository TEXT NOT NULL,
-         recipient TEXT NOT NULL, head TEXT NOT NULL, body TEXT NOT NULL,
          at_unix_ms INTEGER NOT NULL, posted INTEGER NOT NULL) WITHOUT ROWID;
      CREATE TABLE IF NOT EXISTS sent_back_causes (
          pull_request TEXT NOT NULL, cause TEXT NOT NULL, head TEXT NOT NULL,
@@ -34,11 +30,9 @@ pub(in crate::host::work) struct Sending {
     pub message: MessageId,
     pub pull_request: String,
     pub repository: String,
-    pub recipient: Lineage,
     /// The commit it is about.
     pub head: String,
     pub causes: BTreeSet<String>,
-    pub body: String,
     pub at_unix_ms: u64,
 }
 
@@ -154,16 +148,13 @@ impl Store {
         let tx = self.0.transaction().map_err(failed)?;
         let written = tx
             .execute(
-                "INSERT OR IGNORE INTO sent_back (message, pull_request, repository, recipient,
-                     head, body, at_unix_ms, posted)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                "INSERT OR IGNORE INTO sent_back
+                     (message, pull_request, repository, at_unix_ms, posted)
+                 VALUES (?1, ?2, ?3, ?4, 0)",
                 params![
                     send.message.to_string(),
                     send.pull_request,
                     send.repository,
-                    send.recipient.to_string(),
-                    send.head,
-                    send.body,
                     stored(send.at_unix_ms),
                 ],
             )
@@ -205,44 +196,21 @@ impl Store {
     }
 
     /// The sends the mailbox may not have, as when the daemon stopped while
-    /// posting one. A damaged one is skipped.
-    pub(in crate::host::work) fn unposted(&mut self) -> Result<Vec<Sending>, String> {
+    /// posting one. A damaged row is skipped.
+    pub(in crate::host::work) fn unposted(&mut self) -> Result<Vec<MessageId>, String> {
         let mut statement = self
             .0
-            .prepare_cached(
-                "SELECT message, pull_request, repository, recipient, head, body, at_unix_ms
-                 FROM sent_back WHERE posted = 0 ORDER BY at_unix_ms",
-            )
+            .prepare_cached("SELECT message FROM sent_back WHERE posted = 0 ORDER BY at_unix_ms")
             .map_err(failed)?;
         let rows = statement
-            .query_map([], |row| {
-                let (message, recipient): (String, String) = (row.get(0)?, row.get(3)?);
-                let Some((message, recipient)) = message
-                    .parse::<MessageId>()
-                    .ok()
-                    .zip(recipient.parse::<TerminalId>().ok())
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(Sending {
-                    message,
-                    pull_request: row.get(1)?,
-                    repository: row.get(2)?,
-                    recipient: Lineage(recipient),
-                    head: row.get(4)?,
-                    causes: BTreeSet::new(),
-                    body: row.get(5)?,
-                    at_unix_ms: millis(row.get(6)?),
-                }))
-            })
+            .query_map([], |row| Ok(row.get::<_, String>(0)?.parse().ok()))
             .map_err(failed)?;
         rows.filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()
             .map_err(failed)
     }
 
-    /// `message` was never posted and is out of date: its agent was told of
-    /// nothing.
+    /// `message` was never posted: its agent was told of nothing.
     pub(in crate::host::work) fn withdraw(&mut self, message: MessageId) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
         for table in ["sent_back", "sent_back_causes"] {
@@ -322,10 +290,8 @@ mod tests {
             message: MessageId::new(),
             pull_request: PULL_REQUEST.into(),
             repository: "github.com/me/repo".into(),
-            recipient: Lineage(TerminalId::new()),
             head: head.into(),
             causes: causes.iter().map(|cause| (*cause).to_owned()).collect(),
-            body: "Pull request #7 conflicts".into(),
             at_unix_ms,
         }
     }
@@ -346,12 +312,7 @@ mod tests {
         assert!(!store.was_told(PULL_REQUEST, "check:CI/test").unwrap());
 
         // Its message may not have been posted before the daemon stopped.
-        let waiting = store.unposted().unwrap();
-        assert_eq!(waiting.len(), 1);
-        assert_eq!(
-            (waiting[0].message, &waiting[0].body, waiting[0].recipient),
-            (first.message, &first.body, first.recipient)
-        );
+        assert_eq!(store.unposted().unwrap(), [first.message]);
         store.posted(first.message).unwrap();
         assert!(store.unposted().unwrap().is_empty());
 

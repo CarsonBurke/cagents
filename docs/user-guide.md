@@ -924,11 +924,13 @@ started in the window, a saved command and an automation are not work handed ove
 
 The message is marked as from cagents, never as yours, names the problem and the
 commit, and changes nothing the agent may do. It never repeats what a review
-says. It goes once the agent, and any agent that started it, has finished its
+says: it links to that review and tells the agent to act on no other, since
+anyone can comment on a public pull request. Nothing is sent about a draft. The
+message goes once the agent, and any agent that started it, has finished its
 turn:
 
-- For a conflict, once GitHub is sure of it, and not for a draft. When one merge
-  puts several branches in conflict, their agents are told two minutes apart.
+- For a conflict, once GitHub is sure of it. When one merge puts several
+  branches in conflict, their agents are told two minutes apart.
 - For a failed check, once every check has finished, and not when the check's
   newest finished run on the base branch failed too. The row then says so, and the
   agent is told if it still fails after the base passes again.
@@ -939,13 +941,20 @@ An agent hears of a problem once at each commit. After two tries at the same
 problem, or six messages about one pull request within 24 hours, it needs you.
 A message of yours waiting for the agent goes first, and so does a question it
 asked you. An agent at its usage limit is told once the limit is over. One you
-closed or stopped is left as it is, and so is one that runs in a terminal. When
-cagents can't tell for certain which agent a pull request belongs to, it tells
-nobody.
+closed is left as it is, one you stopped is left until it works again, as when
+you write to it, and one that runs in a terminal is never told. When cagents
+can't tell for certain which agent a pull request belongs to, it tells nobody.
+Each computer counts its own messages, so two computers with agents on the same
+pull request can each send that many.
 
-`cagents work` says beside the pull request how it stands, such as "Sent back to
-its agent" or "Needs you: `test` still fails after two tries". To stop all of it,
-turn off **Settings → General → Pull requests → Send problems back to the agent**.
+The Work board and `cagents work` say with the pull request how it stands, such as
+"Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
+you closed the agent, **Start an agent** on the board drafts a chat about the pull
+request in its worktree, or in a new channel of its project when it has none.
+Nothing starts until you send it, and as a chat started in the window, it is not
+told of later problems.
+
+To stop all of it, turn off **Settings → General → Pull requests → Send problems back to the agent**.
 
 ### How the board stays current
 
@@ -1017,8 +1026,9 @@ and removes, how many files it changes and how its checks went. When an agent
 there waits for you, or something keeps the work from landing, such as a
 failing check or a merge conflict, that takes the description's place. A branch
 counts its commits since it left the default branch; hover its marks to see how
-much is not committed yet. Work nobody touched for as long as makes a card
-**Stale** waits behind one line at the end of the list.
+much is not committed yet, or that GitHub is still checking for merge
+conflicts. Work nobody touched for as long as makes a card **Stale** waits
+behind one line at the end of the list.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. `Space` selects the row, holding `Shift` selects

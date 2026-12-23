@@ -771,7 +771,7 @@ fn settings_category_controls<'a>(
             .keywords("co-author coauthor attribution trailer git commit");
             let send_back = settings_widgets::toggle(
                 "Send problems back to the agent",
-                "When a pull request you handed over conflicts with its base branch, fails a check or is refused by a reviewer, its agent is told and carries on. This uses your allowance.",
+                "When a pull request you handed over conflicts with its base branch, fails a check or is refused by a reviewer, its agent is told and carries on. This uses your allowance. You hand work over by starting an agent with `cagents agent spawn` or from your phone, not by starting a chat in this window.",
                 draft.send_problems_back,
                 |enabled| Action::SettingsChanged {
                     field: SettingsField::SendProblemsBack,

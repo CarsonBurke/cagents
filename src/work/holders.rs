@@ -74,7 +74,7 @@ pub enum SendBack {
     Fails { check: String, tries: u32 },
     /// Its agent finished without pushing what a review asks for.
     Refused,
-    /// Its agent was told so often in a day.
+    /// Its agent was told so often within 24 hours.
     TooOften { times: u32 },
     /// The person closed its agent.
     AgentClosed,
@@ -112,7 +112,7 @@ impl SendBack {
                 format!("Needs you: `{check}` still fails{}", after(*tries))
             }
             Self::Refused => "Needs you: a reviewer still asks for changes".to_owned(),
-            Self::TooOften { times } => format!("Needs you: sent back {times} times today"),
+            Self::TooOften { times } => format!("Needs you: sent back {times} times in 24 hours"),
             Self::AgentClosed => "Needs you: its agent is closed".to_owned(),
             Self::AgentStopped => "Needs you: you stopped its agent".to_owned(),
             Self::AgentCutOff => "Needs you: its agent was cut off".to_owned(),
@@ -384,7 +384,7 @@ mod tests {
             ),
             (
                 SendBack::TooOften { times: 6 },
-                "Needs you: sent back 6 times today",
+                "Needs you: sent back 6 times in 24 hours",
                 true,
             ),
             (

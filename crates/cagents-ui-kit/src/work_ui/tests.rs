@@ -1159,7 +1159,11 @@ fn a_card_says_what_became_of_its_pull_requests_problems() {
     told(&mut state, SendBack::Sent);
     for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
         assert!(texts.iter().any(|text| text == "Sent back to its agent"));
-        assert!(names.iter().any(|name| name.ends_with(". Sent back to its agent")));
+        assert!(
+            names
+                .iter()
+                .any(|name| name.ends_with(". Sent back to its agent"))
+        );
         assert!(!texts.iter().any(|text| text == "Start an agent"));
     }
     let (texts, _) = card_words(&state, &other);
@@ -1168,7 +1172,11 @@ fn a_card_says_what_became_of_its_pull_requests_problems() {
 
     told(&mut state, SendBack::AgentClosed);
     for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
-        assert!(texts.iter().any(|text| text == "Needs you: its agent is closed"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Needs you: its agent is closed")
+        );
         assert!(names.iter().any(|name| name == "Start an agent for #42"));
     }
     assert!(matches!(
@@ -1176,8 +1184,16 @@ fn a_card_says_what_became_of_its_pull_requests_problems() {
         Some(Effect::StartAgent { project, number: 42, worktree: Some(worktree) })
             if project == card.project && Some(&worktree) == card.worktree.as_ref().map(|at| &at.path)
     ));
-    assert!(state.update(Action::StartAgent(CardRef::of(&card), 7)).is_none());
-    assert!(state.update(Action::StartAgent(CardRef::of(&other), 42)).is_none());
+    assert!(
+        state
+            .update(Action::StartAgent(CardRef::of(&card), 7))
+            .is_none()
+    );
+    assert!(
+        state
+            .update(Action::StartAgent(CardRef::of(&other), 42))
+            .is_none()
+    );
 
     let mut merged = card.clone();
     merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
@@ -1186,7 +1202,10 @@ fn a_card_says_what_became_of_its_pull_requests_problems() {
     let stale = state.watch_generation();
     state.reconnect();
     state.update(Action::Watched(stale, Watch::SentBack(Vec::new())));
-    assert!(state.send_back(&card).is_some(), "an old watch says nothing");
+    assert!(
+        state.send_back(&card).is_some(),
+        "an old watch says nothing"
+    );
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::SentBack(Vec::new()),

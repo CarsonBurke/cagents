@@ -2,7 +2,7 @@
 //! loaded window starts after that prompt, as a long conversation's does.
 //!
 //! A snapshot only names a channel from history it shows from the start (see
-//! `snapshot_channel_name`). A channel whose automatic name was lost, or one a
+//! `snapshot_opening`). A channel whose automatic name was lost, or one a
 //! long conversation was resumed into, keeps "New channel" until its provider
 //! reports a title. Opening its chat reads
 //! the head of the conversation's transcript off the window's thread,

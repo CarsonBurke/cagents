@@ -19,6 +19,10 @@
 //! starts, the person settles it, or the provider's end leaves something
 //! worse to say.
 //!
+//! That the person interrupted a chat is remembered too, until it starts
+//! another turn, so that cagents sets none to work by itself that was told to
+//! stop. An update that suspends one is no such interruption.
+//!
 //! # Lock order
 //!
 //! The record's mutex is a leaf: it is taken under `HostMutex<HostState>` or
@@ -147,6 +151,14 @@ struct Record {
     /// The turn each chat was in when last asked to stop. How it ended can
     /// be told after the chat came to rest, and then it was no failure.
     stopped: BTreeMap<TerminalId, u64>,
+    /// Chats the person interrupted that have started no other turn since, and
+    /// the turn it was, if whatever counted that still drives the chat.
+    /// Unlike the rest this outlives the daemon however the chat came to
+    /// rest, and even the chat's leaving the list: until it goes on, nothing
+    /// may set it to work by itself.
+    halted: BTreeMap<TerminalId, Option<u64>>,
+    /// Chats whose place in `halted` is to be written.
+    unwritten_halts: BTreeSet<TerminalId>,
     /// The daemon is on its way out: what happens to a chat from here on is
     /// its doing, and what was at work stays remembered.
     exiting: bool,
@@ -345,6 +357,35 @@ impl Record {
         true
     }
 
+    /// The person interrupted the chat, in `turn` where that is known.
+    fn halt(&mut self, id: TerminalId, turn: Option<u64>) {
+        if self.halted.insert(id, turn).is_none() {
+            self.unwritten_halts.insert(id);
+        }
+    }
+
+    fn not_halted(&mut self, id: TerminalId) {
+        if self.halted.remove(&id).is_some() {
+            self.unwritten_halts.insert(id);
+        }
+    }
+
+    /// The chat started `turn`, and with it the conversation of the sessions
+    /// it succeeded went on.
+    fn goes_on(&mut self, id: TerminalId, turn: u64, predecessors: &BTreeSet<TerminalId>) {
+        for &earlier in predecessors {
+            self.not_halted(earlier);
+        }
+        // It can be told after the person has stopped that same turn.
+        if self
+            .halted
+            .get(&id)
+            .is_some_and(|halted| halted.is_none_or(|halted| halted < turn))
+        {
+            self.not_halted(id);
+        }
+    }
+
     /// Someone asked the chat to stop what it is doing, in `turn`. Says
     /// whether that is news.
     fn stop(&mut self, id: TerminalId, turn: u64) -> bool {
@@ -506,11 +547,13 @@ impl Handle {
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
         let mut store = store::Store::open(path)?;
         let entries = store.load(now())?;
+        let halted = store.load_halted()?;
         let latest = latest::Exchanges::restored(store.load_latest(now())?);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {
                     entries,
+                    halted: halted.into_iter().map(|id| (id, None)).collect(),
                     ..Record::default()
                 },
                 latest,
@@ -538,7 +581,7 @@ impl Handle {
 
     fn write_loop(&self, mut store: store::Store) {
         loop {
-            let (changes, latest, closed) = {
+            let (changes, halts, latest, closed) = {
                 let mut inner = self
                     .0
                     .changed
@@ -553,11 +596,15 @@ impl Handle {
                         (id, entry.cloned())
                     })
                     .collect();
+                let halts: Vec<_> = std::mem::take(&mut record.unwritten_halts)
+                    .into_iter()
+                    .map(|id| (id, record.halted.contains_key(&id)))
+                    .collect();
                 let latest = inner.latest.take_unwritten();
-                (changes, latest, inner.closed)
+                (changes, halts, latest, inner.closed)
             };
-            if !(changes.is_empty() && latest.is_empty())
-                && let Err(error) = store.write(&changes, &latest, now())
+            if !(changes.is_empty() && halts.is_empty() && latest.is_empty())
+                && let Err(error) = store.write(&changes, &halts, &latest, now())
             {
                 tracing::warn!(%error, "could not remember what chats are doing");
                 // Tried again with the next change.
@@ -566,6 +613,10 @@ impl Handle {
                     .record
                     .unwritten
                     .extend(changes.into_iter().map(|(id, _)| id));
+                inner
+                    .record
+                    .unwritten_halts
+                    .extend(halts.into_iter().map(|(id, _)| id));
                 inner
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
@@ -579,7 +630,7 @@ impl Handle {
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
         let mut inner = self.lock();
         let changed = change(&mut inner.record);
-        if !inner.record.unwritten.is_empty() {
+        if !(inner.record.unwritten.is_empty() && inner.record.unwritten_halts.is_empty()) {
             inner.pending = true;
             drop(inner);
             self.0.changed.notify_one();
@@ -620,10 +671,18 @@ impl Handle {
         self.change(|record| record.stop(id, turn))
     }
 
-    /// Whether the chat's last turn ended because someone asked it to stop.
-    /// Not known of what was stopped before this daemon started.
-    pub(super) fn was_stopped(&self, id: TerminalId) -> bool {
-        self.lock().record.stopped.contains_key(&id)
+    /// Whether the person interrupted any of `sessions`, those of one
+    /// conversation, and it has not gone on since.
+    pub(super) fn is_halted(&self, sessions: &BTreeSet<TerminalId>) -> bool {
+        let inner = self.lock();
+        sessions
+            .iter()
+            .any(|id| inner.record.halted.contains_key(id))
+    }
+
+    /// The person interrupted the chat, in `turn` where that is known.
+    fn halt(&self, id: TerminalId, turn: Option<u64>) {
+        self.change(|record| record.halt(id, turn));
     }
 
     /// The chat's last turn failed.
@@ -635,8 +694,16 @@ impl Handle {
 
     /// The chat started a new turn.
     #[must_use = "a change is announced to the windows"]
-    fn turn_started(&self, id: TerminalId, turn: u64) -> bool {
-        self.change_chat(id, |record| record.turn_started(id, turn))
+    pub(super) fn turn_started(
+        &self,
+        id: TerminalId,
+        turn: u64,
+        predecessors: &BTreeSet<TerminalId>,
+    ) -> bool {
+        self.change_chat(id, |record| {
+            record.goes_on(id, turn, predecessors);
+            record.turn_started(id, turn)
+        })
     }
 
     /// The stop asked of the chat failed.
@@ -791,10 +858,16 @@ pub(super) fn failed(host: &HostLock, session: &Session) {
 }
 
 /// A chat started `turn`, by its provider's
-/// [count](crate::chat::runtime::Handle::turn_generation).
-pub(super) fn turn_started(host: &HostLock, id: TerminalId, turn: u64) {
+/// [count](crate::chat::runtime::Handle::turn_generation). `predecessors` are
+/// the sessions whose conversation it carries on.
+pub(super) fn turn_started(
+    host: &HostLock,
+    id: TerminalId,
+    turn: u64,
+    predecessors: &BTreeSet<TerminalId>,
+) {
     if let Some(unfinished) = host.services().unfinished()
-        && unfinished.turn_started(id, turn)
+        && unfinished.turn_started(id, turn, predecessors)
     {
         host.watchers().notifications_changed();
     }
@@ -815,6 +888,18 @@ pub(super) fn named(host: &HostLock, id: TerminalId, conversation: Option<String
         && unfinished.change(|record| record.named(id, conversation))
     {
         host.watchers().notifications_changed();
+    }
+}
+
+/// The person interrupts `chat`, whether it is at work or waits to go on.
+/// Nothing sets it to work by itself until it goes on.
+pub(super) fn interrupted(host: &HostLock, chat: TerminalId) {
+    if let Some(unfinished) = host.services().unfinished() {
+        let turn = host
+            .chat_presentation()
+            .handle(chat)
+            .map(|handle| handle.turn_generation());
+        unfinished.halt(chat, turn);
     }
 }
 
@@ -849,7 +934,12 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
         return;
     };
     // Turns are counted anew by whatever drives the chat from here.
-    unfinished.change(|record| record.stopped.remove(&id));
+    unfinished.change(|record| {
+        record.stopped.remove(&id);
+        if let Some(turn) = record.halted.get_mut(&id) {
+            *turn = None;
+        }
+    });
     let handle = record.handle();
     unfinished.latest(id, &handle.latest());
     if handle.is_ending() || handle.is_read_only_history() {

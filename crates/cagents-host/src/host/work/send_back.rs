@@ -242,6 +242,7 @@ impl<E: ProcessExecutor> Watcher<E> {
         host: &SharedHost,
         now_unix_ms: u64,
     ) -> Result<Option<Duration>, String> {
+        settle_sends(work, host)?;
         let handed_over = if (self.enabled)()? {
             work.store(|store| store.handed_over())
                 .ok_or("what was handed over could not be read")?
@@ -276,7 +277,6 @@ impl<E: ProcessExecutor> Watcher<E> {
         self.at_rest
             .retain(|lineage, _| agents.clone().any(|(known, _)| known == lineage));
         self.note_rest(host, &registry, &sessions, agents, now_unix_ms)?;
-        post_left(work, host, &registry, &candidates)?;
         let mut shown = Shown::new();
         let mut next = None;
         for candidate in &candidates {
@@ -335,7 +335,7 @@ impl<E: ProcessExecutor> Watcher<E> {
         if read
             .problems
             .iter()
-            .any(|problem| !matches!(problem, Problem::Review(_)))
+            .any(|problem| !matches!(problem, Problem::Review { .. }))
             || on_base.is_some()
         {
             // The base may pass again, and GitHub may have changed its mind.
@@ -562,18 +562,22 @@ impl<E: ProcessExecutor> Watcher<E> {
             }
             None => return Ok(Readiness::Wait(None)),
         };
-        if host
-            .services()
-            .unfinished()
-            .is_some_and(|unfinished| unfinished.was_stopped(session))
-        {
+        // Without that record nothing says whether the person stopped it.
+        let Some(unfinished) = host.services().unfinished() else {
+            return Ok(Readiness::Wait(None));
+        };
+        let (mut sessions_of_it, is_unverified) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                registry.notice_predecessors(session)?,
+                registry.agent_has_unverified_run(agent.id)?,
+            )
+        };
+        sessions_of_it.insert(session);
+        if unfinished.is_halted(&sessions_of_it) {
             return Ok(Readiness::NeedsYou(SendBack::AgentStopped));
         }
-        if registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_has_unverified_run(agent.id)?
-        {
+        if is_unverified {
             return Ok(Readiness::NeedsYou(SendBack::AgentCutOff));
         }
         // An older helper would show the message as the person's.
@@ -629,7 +633,10 @@ impl<E: ProcessExecutor> Watcher<E> {
         if now.state.0 != "OPEN" || now.head_ref_oid != *head {
             return Ok(Attempt::Later);
         }
-        let objections = if problems.iter().any(|one| matches!(one, Problem::Review(_))) {
+        let objections = if problems
+            .iter()
+            .any(|one| matches!(one, Problem::Review { .. }))
+        {
             let read = self.github.objections(key, cancellation);
             Some(read.map_err(|error| error.to_string())?)
         } else {
@@ -670,14 +677,25 @@ impl<E: ProcessExecutor> Watcher<E> {
             Readiness::Wait(_) => return Ok(Attempt::Later),
             Readiness::NeedsYou(why) => return Ok(Attempt::NeedsYou(why)),
         }
+        let message = Message {
+            id: message_id(&candidate.name(), head, &problems),
+            from: Party::cagents(),
+            to: Party {
+                lineage: Some(*recipient),
+                ..Party::user()
+            },
+            reply_to: None,
+            body: body(&problems, key, head, &now.base_ref_name),
+            wait_until_ms: None,
+            state: MessageState::Pending,
+            created_ms: now_unix_ms,
+        };
         let sending = Sending {
-            message: message_id(&candidate.name(), head, &problems),
+            message: message.id,
             pull_request: candidate.name(),
             repository: key.repository.gh_selector(),
-            recipient: *recipient,
             head: head.clone(),
             causes: problems.iter().map(Problem::key).collect(),
-            body: body(&problems, key.number, head, &now.base_ref_name),
             at_unix_ms: now_unix_ms,
         };
         let takes_runs = registry
@@ -698,7 +716,7 @@ impl<E: ProcessExecutor> Watcher<E> {
                 .store(|store| store.begin_send(&sending))
                 .ok_or("a send could not be written down")?;
             if begun {
-                post(work, host, registry, &sending)?;
+                post(work, host, registry, &message)?;
             }
             Ok(Attempt::Sent)
         })
@@ -706,66 +724,48 @@ impl<E: ProcessExecutor> Watcher<E> {
     }
 }
 
-/// Posts what `sending` tells its agent, unless the mailbox has it already.
+/// Posts `message`, which was written down, unless the mailbox has it already.
 fn post(
     work: &Handle,
     host: &SharedHost,
     registry: &SharedRegistry,
-    sending: &Sending,
+    message: &Message,
 ) -> Result<(), String> {
-    let message = Message {
-        id: sending.message,
-        from: Party::cagents(),
-        to: Party {
-            lineage: Some(sending.recipient),
-            ..Party::user()
-        },
-        reply_to: None,
-        body: sending.body.clone(),
-        wait_until_ms: None,
-        state: MessageState::Pending,
-        created_ms: sending.at_unix_ms,
-    };
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .keep_relayed_message(&message)
+        .keep_relayed_message(message)
         .map_err(|error| error.to_string())?;
-    work.store(|store| store.posted(sending.message));
+    work.store(|store| store.posted(message.id));
     mailbox::wake(host);
     Ok(())
 }
 
-/// Posts what an earlier daemon wrote down and stopped before posting, if it
-/// still holds. What it was to say of another commit is withdrawn.
-fn post_left(
-    work: &Handle,
-    host: &SharedHost,
-    registry: &SharedRegistry,
-    candidates: &[Candidate],
-) -> Result<(), String> {
+/// Finds out what became of sends that were written down and then cut short,
+/// as by a restart. One the mailbox has was sent. Any other told nobody, so it
+/// is taken back, and its problem decided about like any other from there.
+fn settle_sends(work: &Handle, host: &SharedHost) -> Result<(), String> {
     let left = work
         .store(|store| store.unposted())
         .ok_or("what was not posted could not be read")?;
-    for sending in left {
-        let Some(candidate) = candidates
-            .iter()
-            .find(|candidate| candidate.name() == sending.pull_request)
-        else {
-            continue;
-        };
-        let holds = candidate.pull_request.head_ref_oid == sending.head
-            && candidate
-                .chain
-                .first()
-                .is_some_and(|(holder, agent)| *holder == sending.recipient && !agent.closed);
-        if !holds {
-            work.store(|store| store.withdraw(sending.message));
-        } else if let Some(Err(error)) =
-            mailbox::with_control(host, || post(work, host, registry, &sending))
-        {
-            tracing::warn!(%error, "what was to be sent back could not be posted");
-        }
+    if left.is_empty() {
+        return Ok(());
+    }
+    let registry = agent_execution::registry(host)?;
+    for message in left {
+        let kept = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .message(message)?
+            .is_some();
+        work.store(|store| {
+            if kept {
+                store.posted(message)
+            } else {
+                store.withdraw(message)
+            }
+        })
+        .ok_or("what became of a send could not be written down")?;
     }
     Ok(())
 }
@@ -787,7 +787,7 @@ fn message_id(pull_request: &str, head: &str, problems: &BTreeSet<Problem>) -> M
     MessageId::from_uuid(uuid::Builder::from_custom_bytes(bytes).into_uuid())
 }
 
-/// The open pull requests whose holder is certain and works for the person on
+/// The open pull requests, without drafts, whose holder is certain and works for the person on
 /// something they handed over.
 fn candidates(
     work: &Handle,
@@ -806,7 +806,7 @@ fn candidates(
         };
         let open: Vec<_> = known
             .listed()
-            .filter(|pull_request| pull_request.state.0 == "OPEN")
+            .filter(|pull_request| pull_request.state.0 == "OPEN" && !pull_request.is_draft)
             .collect();
         let holders = work.surely_held(host, &project.repository, known, &open)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());

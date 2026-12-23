@@ -90,6 +90,7 @@ cagents-chat-host = { path = "../cagents-chat-host", default-features = false, f
 cagents-git-watch = { path = "../cagents-git-watch", features = ["test-support"] }
 cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

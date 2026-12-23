@@ -1864,9 +1864,7 @@ impl State {
             .pull_request
             .as_ref()
             .filter(|pull_request| pull_request.state == PullRequestState::Open)?;
-        self.sent_back
-            .get(&item.project)?
-            .get(&pull_request.number)
+        self.sent_back.get(&item.project)?.get(&pull_request.number)
     }
 
     /// The line that says so, whole on a card, which `wraps` it, and the
