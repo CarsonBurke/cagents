@@ -1771,6 +1771,12 @@ struct StartingAgain {
     handle: Handle,
 }
 
+/// A window opening a pane, and the daemon's side of its connection.
+type OpeningWindow = (
+    std::thread::JoinHandle<Result<chat::client::ClientHandle, chat::StartFailure>>,
+    std::thread::JoinHandle<()>,
+);
+
 impl StartingAgain {
     fn new(root: &Path) -> Self {
         let (host, _, source, reopened, handle) = restarted_beside_its_agent(
@@ -1794,15 +1800,8 @@ impl StartingAgain {
     }
 
     /// Opens the pane as a window does, over the daemon's own connection
-    /// handling, and returns once the daemon has the connection.
-    fn open(
-        &self,
-        client: u64,
-        intent: chat::Intent,
-    ) -> (
-        std::thread::JoinHandle<Result<chat::client::ClientHandle, chat::StartFailure>>,
-        std::thread::JoinHandle<()>,
-    ) {
+    /// handling.
+    fn open(&self, client: u64, intent: chat::Intent) -> OpeningWindow {
         let (window, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let host = self.host.clone();
         let server = std::thread::spawn(move || {
@@ -1812,6 +1811,13 @@ impl StartingAgain {
         let window = std::thread::spawn(move || {
             chat::client::ClientHandle::fixture_connect(window, source, intent, None)
         });
+        (window, server)
+    }
+
+    /// Opens the pane from a window that has to wait for its start, and
+    /// returns once the daemon has it waiting.
+    fn open_waiting(&self, client: u64, intent: chat::Intent) -> OpeningWindow {
+        let opened = self.open(client, intent);
         crate::test_timing::wait_for("the window to reach the daemon", || {
             self.host
                 .lock()
@@ -1823,7 +1829,7 @@ impl StartingAgain {
         // Long enough for its request to arrive and be refused, were it not
         // waiting for the start.
         std::thread::sleep(Duration::from_millis(300));
-        (window, server)
+        opened
     }
 }
 
@@ -1835,7 +1841,7 @@ fn a_window_opening_a_pane_waits_for_the_start_already_running_for_it() {
     ] {
         let directory = tempfile::tempdir().unwrap();
         let starting = StartingAgain::new(directory.path());
-        let (window, server) = starting.open(client, intent);
+        let (window, server) = starting.open_waiting(client, intent);
         assert!(
             !window.is_finished(),
             "{intent:?} answered before the start"
@@ -1877,7 +1883,7 @@ fn a_window_opening_a_pane_waits_for_the_start_already_running_for_it() {
 fn a_window_waiting_for_a_start_that_fails_is_told_so_and_starts_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let starting = StartingAgain::new(directory.path());
-    let (window, server) = starting.open(17, chat::Intent::RestoreExisting);
+    let (window, server) = starting.open_waiting(17, chat::Intent::RestoreExisting);
     assert!(!window.is_finished());
     starting
         .host
