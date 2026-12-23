@@ -229,8 +229,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod cancellation_tests {
-    use super::*;
-}

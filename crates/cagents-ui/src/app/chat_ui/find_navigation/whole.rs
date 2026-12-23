@@ -147,7 +147,7 @@ impl Whole {
             ..Self::default()
         };
     }
-    pub(super) fn clear(&mut self) {
+    pub(in crate::app::chat_ui) fn clear(&mut self) {
         *self = Self {
             asked: self.asked,
             ..Self::default()

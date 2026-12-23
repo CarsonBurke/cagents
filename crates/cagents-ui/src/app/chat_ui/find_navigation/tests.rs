@@ -4,11 +4,17 @@ use super::*;
 /// provider sent: the command's quotes match, their escapes don't.
 #[test]
 fn a_tool_input_is_found_as_its_detail_reads() {
-    let tool = ItemContent::Tool {
-        name: "cagents".into(),
-        input: r#"{"command":"reply 67218a1b \"lead: noted\""}"#.into(),
-        output: String::new(),
-        status: chat::ToolStatus::Failed,
+    let tool = chat::Item {
+        id: "tool".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: "cagents".into(),
+            input: r#"{"command":"reply 67218a1b \"lead: noted\""}"#.into(),
+            output: String::new(),
+            status: chat::ToolStatus::Failed,
+        },
+        at: None,
+        started_at: None,
     };
     let found = |query: &str| {
         let pattern = find::Pattern::prepare(query, &|| true).unwrap();
