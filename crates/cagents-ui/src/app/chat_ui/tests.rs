@@ -21393,13 +21393,13 @@ fn sent_followups_leave_the_saved_draft_when_the_provider_takes_them() {
             .followups
             .contains(&0)
     );
-    // Until the provider takes it, the follow-up is saved with the draft.
+    // With the daemon, which may deliver it after this window is gone, the
+    // follow-up is saved as a message to ask about, apart from the draft.
+    let saved = app.persistent_workspace();
+    assert_eq!(saved.chat_unconfirmed[&card][0].text, "first task");
     assert_eq!(
-        app.persistent_workspace()
-            .chat_drafts
-            .get(&card)
-            .map(|draft| draft.trim()),
-        Some("first task\nstill typing")
+        saved.chat_drafts.get(&card).map(|draft| draft.trim()),
+        Some("still typing")
     );
     let saves = crate::app::terminal_output_tests::persists();
     settle(&mut app, card, Ok(()));
