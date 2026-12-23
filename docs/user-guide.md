@@ -1757,8 +1757,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   An entry that can't be used says why beneath its name.
 - **Ask an agent** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder, after anything already written there. With
-  no such chat it opens a new one. Nothing is sent until you send it.
+  diff that work in the same folder. With no such chat it opens a new one. They
+  stand folded above what you write, each quote as one chip: press it to see the
+  lines, and its **×** or Delete to take it off. Several can go in one message,
+  and so can lines without a question. Nothing is sent until you send it, and
+  the agent gets the lines in full. The sent message shows the same chips.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
