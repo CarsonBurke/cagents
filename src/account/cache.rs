@@ -189,7 +189,18 @@ impl CatalogObservation {
         incoming: Self,
         now: u64,
     ) -> bool {
-        match catalogs.entry(provider) {
+        Self::record_at(catalogs, provider, provider, incoming, now)
+    }
+
+    /// [`Self::record`] for lists of `provider` kept by another key.
+    pub fn record_at<K: Ord>(
+        catalogs: &mut BTreeMap<K, Self>,
+        key: K,
+        provider: Provider,
+        incoming: Self,
+        now: u64,
+    ) -> bool {
+        match catalogs.entry(key) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 entry.get_mut().replace(provider, incoming, now)
             }
@@ -200,8 +211,51 @@ impl CatalogObservation {
         }
     }
 
+    /// Update every list of `provider`'s accounts from what a conversation
+    /// on one of them reported. Which models are listed, and which is the
+    /// default, belongs to an account; the reasoning levels an ACP model
+    /// takes belong to the model.
+    pub fn learn_reasoning<'a>(
+        accounts: impl IntoIterator<Item = &'a mut Self>,
+        provider: Provider,
+        reported: &Self,
+        now: u64,
+    ) -> bool {
+        provider.speaks_acp()
+            && accounts.into_iter().fold(false, |changed, catalog| {
+                catalog.merge_reasoning(reported, now) || changed
+            })
+    }
+
+    /// Records what a probe of the account at `key` listed among `accounts`.
+    /// A probe can't always say which reasoning levels an ACP model takes,
+    /// so what conversations of the provider reported, in `known`, stands.
+    pub fn record_account<K: Ord>(
+        accounts: &mut BTreeMap<K, Self>,
+        key: K,
+        provider: Provider,
+        known: Option<&Self>,
+        mut incoming: Self,
+        now: u64,
+    ) -> bool {
+        if let Some(known) = known.filter(|_| provider.speaks_acp()) {
+            incoming.merge_reasoning(known, now);
+        }
+        Self::record_at(accounts, key, provider, incoming, now)
+    }
+
     fn replace(&mut self, provider: Provider, mut incoming: Self, now: u64) -> bool {
-        if supersedes(self.observed_at, incoming.observed_at, now) {
+        if self.holds_against(&incoming) && self.observed_at <= now.saturating_add(CLOCK_SLACK) {
+            let mut learned = self.catalog.clone();
+            learned.inherit_defaults(&incoming);
+            let defaults = learned != self.catalog;
+            self.catalog = learned;
+            return provider.speaks_acp() && self.merge_reasoning(&incoming, now) || defaults;
+        }
+        // Equally, a probed list replaces a conversation's whatever their
+        // stamps say.
+        if self.probed == incoming.probed && supersedes(self.observed_at, incoming.observed_at, now)
+        {
             // The model list and its reasoning reports can arrive out of
             // order. An older list may contain a later report for a model
             // the newer list still offers.
@@ -211,8 +265,11 @@ impl CatalogObservation {
             incoming.merge_reasoning(self, now);
         }
         incoming.catalog.inherit_defaults(self);
+        // Muse's list keeps its file's age, so reading it again finds the
+        // same one, which isn't worth saving.
+        let changed = *self != incoming;
         *self = incoming;
-        true
+        changed
     }
 
     /// Merge newer reasoning reports into the chosen model list. A window
@@ -283,6 +340,25 @@ struct Document {
     /// build that predates it reads the rest, and drops it when it writes.
     #[serde(default, deserialize_with = "readable_catalogs")]
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    /// The models each account's CLI listed to a probe, by account key. One
+    /// provider's accounts can be offered different models and defaults, so
+    /// `catalogs`, whichever account's list came last, only stands in for an
+    /// account that has none here.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "readable_account_catalogs"
+    )]
+    account_catalogs: BTreeMap<String, CatalogObservation>,
+    /// The CLI that gave each list in `account_catalogs`, by account key, as
+    /// [`super::probe::program_fingerprint`] identifies it. Another CLI in
+    /// its place can list other models.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "readable_programs"
+    )]
+    programs: BTreeMap<String, String>,
     /// The installed version that produced the cached Claude model list.
     /// Replacing that list through another writer invalidates this receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,11 +474,54 @@ impl Document {
         catalog: CatalogObservation,
         now: u64,
     ) -> bool {
+        let prefix = format!("{}:", provider.executable());
+        let learned = CatalogObservation::learn_reasoning(
+            self.account_catalogs
+                .iter_mut()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .map(|(_, listed)| listed),
+            provider,
+            &catalog,
+            now,
+        );
         let changed = CatalogObservation::record(&mut self.catalogs, provider, catalog, now);
         if changed && provider == Provider::Claude {
             self.managed_claude_catalog_version = None;
         }
-        changed
+        changed || learned
+    }
+
+    /// Records what a probe of the account at `key` listed when it ran
+    /// `program`, for that account and as its provider's latest.
+    fn record_probed_catalog(
+        &mut self,
+        key: &str,
+        provider: Provider,
+        program: Option<&str>,
+        catalog: CatalogObservation,
+        now: u64,
+    ) -> bool {
+        let mut account = CatalogObservation::record_account(
+            &mut self.account_catalogs,
+            key.to_owned(),
+            provider,
+            self.catalogs.get(&provider),
+            catalog.clone(),
+            now,
+        );
+        // A probe that lost to a newer one says nothing about that one's CLI.
+        // One that found the same list again does.
+        let stands = self.account_catalogs.get(key).is_some_and(|listed| {
+            listed.probed == catalog.probed && listed.observed_at == catalog.observed_at
+        });
+        if stands {
+            let previous = match program {
+                Some(program) => self.programs.insert(key.to_owned(), program.to_owned()),
+                None => self.programs.remove(key),
+            };
+            account |= previous.as_deref() != program;
+        }
+        self.record_catalog(provider, catalog, now) || account
     }
 }
 
@@ -563,6 +682,34 @@ fn readable_catalogs<'de, D: serde::Deserializer<'de>>(
                 Provider::deserialize(serde_json::Value::String(provider)).ok()?,
                 CatalogObservation::deserialize(catalog).ok()?,
             ))
+        })
+        .collect())
+}
+
+/// Each account's list is read on its own, as each provider's is.
+fn readable_account_catalogs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, CatalogObservation>, D::Error> {
+    let serde_json::Value::Object(catalogs) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(catalogs
+        .into_iter()
+        .filter_map(|(key, catalog)| Some((key, CatalogObservation::deserialize(catalog).ok()?)))
+        .collect())
+}
+
+fn readable_programs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let serde_json::Value::Object(programs) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(programs
+        .into_iter()
+        .filter_map(|(key, program)| match program {
+            serde_json::Value::String(program) if program.len() <= 128 => Some((key, program)),
+            _ => None,
         })
         .collect())
 }
@@ -732,14 +879,16 @@ impl Cache {
         self.publish(|document, now| document.record_entry(key, entry, fingerprint, now))
     }
 
-    /// Publishes the figures and models from one probe. On a write failure,
-    /// try each observation on its own so an oversized one cannot discard
-    /// the other.
+    /// Publishes the figures and models from one probe, and the `program` it
+    /// ran. On a write failure, try each observation on its own so an
+    /// oversized one cannot discard the other.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn store_probe(
         &self,
         key: &str,
         entry: Entry,
         fingerprint: Option<String>,
+        program: Option<&str>,
         account: &Account,
         catalog: Option<CatalogObservation>,
         complete_antigravity_quota: Option<CompleteAntigravityQuota>,
@@ -772,14 +921,15 @@ impl Cache {
         };
         let result = self.publish_for(diagnostics, |document, now| {
             let entry_changed = record_entry(document, entry.clone(), fingerprint.clone(), now);
-            let catalog_changed = document.record_catalog(provider, catalog.clone(), now);
+            let catalog_changed =
+                document.record_probed_catalog(key, provider, program, catalog.clone(), now);
             entry_changed || catalog_changed
         });
         if result.is_err() {
             let _ = self.publish_for(diagnostics, |document, now| {
                 record_entry(document, entry, fingerprint, now)
             });
-            let _ = self.store_catalog(provider, catalog);
+            let _ = self.store_account_catalog(key, provider, program, catalog);
         }
     }
 
@@ -790,6 +940,7 @@ impl Cache {
         key: &str,
         observed_at: u64,
         plan: Option<String>,
+        program: Option<&str>,
         catalog: Option<CatalogObservation>,
     ) -> bool {
         let has_quota = |entry: &Entry, now: u64| {
@@ -823,7 +974,13 @@ impl Cache {
                 changed |= document.complete_antigravity_quota.remove(key).is_some();
             }
             if let Some(catalog) = catalog.clone() {
-                changed |= document.record_catalog(Provider::Antigravity, catalog, now);
+                changed |= document.record_probed_catalog(
+                    key,
+                    Provider::Antigravity,
+                    program,
+                    catalog,
+                    now,
+                );
             }
             changed
         });
@@ -837,7 +994,7 @@ impl Cache {
             && result.is_err()
             && let Some(catalog) = catalog
         {
-            let _ = self.store_catalog(Provider::Antigravity, catalog);
+            let _ = self.store_account_catalog(key, Provider::Antigravity, program, catalog);
         }
         retained
     }
@@ -888,6 +1045,51 @@ impl Cache {
             .unwrap_or_default()
     }
 
+    /// The models each account's CLI last listed to a probe, by account key,
+    /// as of `now`.
+    pub fn account_catalogs(&self, now: u64) -> BTreeMap<String, CatalogObservation> {
+        read_document(&self.path())
+            .map(|document| {
+                document
+                    .account_catalogs
+                    .into_iter()
+                    .filter(|(_, catalog)| catalog.observed_at <= now.saturating_add(CLOCK_SLACK))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The account's list, if `program` is the CLI that gave it and did so
+    /// less than `within` ago.
+    pub(super) fn current_models(
+        &self,
+        key: &str,
+        program: &str,
+        now: u64,
+        within: u64,
+    ) -> Option<CatalogObservation> {
+        let mut document = self.current_document(now);
+        let catalog = document.account_catalogs.remove(key)?;
+        (document.programs.get(key).is_some_and(|ran| ran == program)
+            && catalog.observed_at <= now.saturating_add(CLOCK_SLACK)
+            && now.saturating_sub(catalog.observed_at) < within)
+            .then_some(catalog)
+    }
+
+    /// Remembers what a read of the account at `key` listed when it ran
+    /// `program`.
+    pub(super) fn store_account_catalog(
+        &self,
+        key: &str,
+        provider: Provider,
+        program: Option<&str>,
+        catalog: CatalogObservation,
+    ) -> io::Result<()> {
+        self.publish(|document, now| {
+            document.record_probed_catalog(key, provider, program, catalog, now)
+        })
+    }
+
     /// Remembers what `provider` listed, unless another window has written
     /// a newer list meanwhile - the same rule [`Cache::store`] keeps.
     pub fn store_catalog(
@@ -921,12 +1123,19 @@ impl Cache {
     #[cfg(feature = "host")]
     pub(crate) fn store_managed_claude_catalog(
         &self,
+        key: Option<&str>,
+        program: Option<&str>,
         catalog: CatalogObservation,
         version: &str,
     ) -> io::Result<()> {
         let mut stored = false;
         self.publish(|document, now| {
-            stored = document.record_catalog(Provider::Claude, catalog, now);
+            stored = match key {
+                Some(key) => {
+                    document.record_probed_catalog(key, Provider::Claude, program, catalog, now)
+                }
+                None => document.record_catalog(Provider::Claude, catalog, now),
+            };
             if stored {
                 document.managed_claude_catalog_version = Some(version.into());
             }
@@ -1203,6 +1412,11 @@ impl Cache {
                     .settled
                     .keys()
                     .any(|key| !keep.contains(key) && !document.entries.contains_key(key))
+                || document
+                    .account_catalogs
+                    .keys()
+                    .chain(document.programs.keys())
+                    .any(|key| !keep.contains(key) && !document.entries.contains_key(key))
                 || document.plan_profiles.iter().any(|(key, profile)| {
                     !keep.contains(key)
                         && (profile.observed_at > now.saturating_add(CLOCK_SLACK)
@@ -1222,6 +1436,12 @@ impl Cache {
         let entries = &document.entries;
         document
             .settled
+            .retain(|key, _| keep.contains(key) || entries.contains_key(key));
+        document
+            .account_catalogs
+            .retain(|key, _| keep.contains(key) || entries.contains_key(key));
+        document
+            .programs
             .retain(|key, _| keep.contains(key) || entries.contains_key(key));
         document.inputs.retain(|key, _| entries.contains_key(key));
         document
@@ -1382,7 +1602,7 @@ fn read_document(path: &Path) -> Option<Document> {
 mod tests {
     use super::super::UsageSnapshot;
     use super::*;
-    use crate::account::{UsageSource, UsageStatus};
+    use crate::account::{UsageSource, UsageStatus, observations::PROBED_HOLDS};
     use crate::chat::Model;
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -2073,11 +2293,26 @@ mod tests {
             key,
             usage,
             fingerprint,
+            None,
             &Account::system(Provider::Codex),
             Some(models.into()),
             None,
         );
 
+        // Only a probe says which account's list it is.
+        assert_eq!(
+            combined
+                .account_catalogs(u64::MAX)
+                .keys()
+                .collect::<Vec<_>>(),
+            [key]
+        );
+        combined
+            .publish(|document, _| {
+                document.account_catalogs.clear();
+                true
+            })
+            .unwrap();
         assert_eq!(
             fs::read(separate.path()).unwrap(),
             fs::read(combined.path()).unwrap()
@@ -2099,6 +2334,7 @@ mod tests {
             key,
             usage.clone(),
             Some("current".into()),
+            None,
             &Account::system(Provider::Codex),
             Some(known.into()),
             None,
@@ -2107,6 +2343,7 @@ mod tests {
             key,
             entry(20, "older usage"),
             Some("older".into()),
+            None,
             &Account::system(Provider::Codex),
             Some(catalog(40, "model").into()),
             None,
@@ -2122,6 +2359,7 @@ mod tests {
             key,
             usage.clone(),
             Some("newer".into()),
+            None,
             &Account::system(Provider::Codex),
             Some(catalog(20, "older model").into()),
             None,
@@ -2143,6 +2381,7 @@ mod tests {
             key,
             usage.clone(),
             None,
+            None,
             &Account::system(Provider::Codex),
             Some(models.into()),
             None,
@@ -2154,6 +2393,7 @@ mod tests {
         cache.store_probe(
             key,
             entry(20, &oversized),
+            None,
             None,
             &Account::system(Provider::Codex),
             Some(models.clone().into()),
@@ -2240,6 +2480,7 @@ mod tests {
             CatalogObservation {
                 catalog,
                 reasoning_observed_at: Some(observations.into()),
+                probed: false,
             }
         };
         let read = || cache.catalog_observations(100).remove(&provider).unwrap();
@@ -2304,6 +2545,7 @@ mod tests {
                 CatalogObservation {
                     catalog: latest,
                     reasoning_observed_at: Some(BTreeMap::from([("wonder".into(), 30)]).into()),
+                    probed: false,
                 },
             )
             .unwrap();
@@ -2320,6 +2562,7 @@ mod tests {
                     reasoning_observed_at: Some(
                         BTreeMap::from([("spark".into(), 20), ("removed".into(), 20)]).into(),
                     ),
+                    probed: false,
                 },
             )
             .unwrap();
@@ -2370,6 +2613,173 @@ mod tests {
     }
 
     #[test]
+    fn each_account_keeps_the_list_its_own_cli_gave() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path());
+        let now = crate::chat::now_ms().unwrap();
+        let probed = |at, id: &str| CatalogObservation {
+            probed: true,
+            ..catalog(at, id).into()
+        };
+        let store = |key: &str, program: &str, list| {
+            cache.store_probe(
+                key,
+                entry(now, "usage"),
+                None,
+                Some(program),
+                &Account::system(Provider::Codex),
+                Some(list),
+                None,
+            );
+        };
+        store("codex:/a", "cli-1", probed(now - 20, "a"));
+        store("codex:/b", "cli-1", probed(now - 10, "b"));
+        let lists = cache.account_catalogs(now);
+        assert_eq!(lists["codex:/a"], probed(now - 20, "a"));
+        assert_eq!(lists["codex:/b"], probed(now - 10, "b"));
+        assert_eq!(cache.catalogs(now)[&Provider::Codex].models[0].id, "b");
+
+        // A conversation's report is stamped when it arrives, not when its
+        // CLI read the list.
+        cache
+            .store_catalog(Provider::Codex, catalog(now, "from-last-week"))
+            .unwrap();
+        assert_eq!(cache.catalogs(now)[&Provider::Codex].models[0].id, "b");
+
+        // The list serves while it is recent and from the installed CLI.
+        let current = |program, at| {
+            cache
+                .current_models("codex:/a", program, at, 1_000)
+                .map(|listed| listed.models[0].id.clone())
+        };
+        assert_eq!(current("cli-1", now).as_deref(), Some("a"));
+        assert_eq!(current("cli-2", now), None, "the CLI was replaced");
+        assert_eq!(current("cli-1", now + 1_000), None, "the list is old");
+        store("codex:/a", "cli-2", probed(now, "a2"));
+        assert_eq!(current("cli-2", now).as_deref(), Some("a2"));
+
+        // A removed account's list goes once its figures do.
+        cache
+            .prune(&BTreeSet::from(["codex:/b".into()]), now + 2 * ORPHAN_AFTER)
+            .unwrap();
+        assert_eq!(
+            cache.account_catalogs(u64::MAX).keys().collect::<Vec<_>>(),
+            ["codex:/b"]
+        );
+    }
+
+    #[test]
+    fn a_probe_replaces_a_conversations_list_whatever_its_stamp() {
+        let now = 100;
+        let probed = CatalogObservation {
+            probed: true,
+            ..catalog(10, "probed").into()
+        };
+        let mut lists = BTreeMap::from([(Provider::Claude, catalog(50, "reported").into())]);
+        assert!(CatalogObservation::record(
+            &mut lists,
+            Provider::Claude,
+            probed,
+            now
+        ));
+        assert_eq!(lists[&Provider::Claude].models[0].id, "probed");
+    }
+
+    /// Muse's list is as old as its file, so reading the file again finds
+    /// the same list, by a CLI that may have been replaced since.
+    #[test]
+    fn reading_the_same_list_again_changes_only_the_cli_it_came_from() {
+        let mut document = Document::default();
+        let mut read = |program: &str| {
+            document.record_probed_catalog(
+                "muse:/a",
+                Provider::Muse,
+                Some(program),
+                catalog(10, "spark").into(),
+                100,
+            )
+        };
+        assert!(read("cli-1"));
+        assert!(!read("cli-1"));
+        assert!(read("cli-2"));
+        assert!(!read("cli-2"));
+    }
+
+    #[test]
+    fn a_list_no_probe_renews_gives_way_to_a_conversations() {
+        let now = 10 * PROBED_HOLDS;
+        let probed = |at| CatalogObservation {
+            probed: true,
+            ..catalog(at, "probed").into()
+        };
+        let reported = CatalogObservation::from(catalog(now, "reported"));
+        for (at, offered) in [
+            (now - PROBED_HOLDS + 1, "probed"),
+            (now - PROBED_HOLDS, "reported"),
+        ] {
+            let own = probed(at);
+            let shown = CatalogObservation::for_account(Some(&own), Some(&reported)).unwrap();
+            assert_eq!(shown.models[0].id, offered);
+            let mut latest = BTreeMap::from([(Provider::Claude, own)]);
+            CatalogObservation::record(&mut latest, Provider::Claude, reported.clone(), now);
+            assert_eq!(latest[&Provider::Claude].models[0].id, offered);
+        }
+        // Another account's probed list says nothing about this one's.
+        let (own, latest) = (probed(1), probed(now));
+        let shown = CatalogObservation::for_account(Some(&own), Some(&latest));
+        assert_eq!(shown, Some(&own));
+    }
+
+    #[test]
+    fn a_conversation_teaches_every_account_what_an_acp_model_takes() {
+        let provider = Provider::Muse;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path());
+        let now = crate::chat::now_ms().unwrap();
+        let mut listed = catalog(now - 10, "spark");
+        listed.models[0].reasoning.clear();
+        cache.store_probe(
+            "muse:/a",
+            entry(now, "usage"),
+            None,
+            None,
+            &Account::system(provider),
+            Some(CatalogObservation {
+                probed: true,
+                ..listed.into()
+            }),
+            None,
+        );
+        cache
+            .store_catalog(
+                provider,
+                CatalogObservation {
+                    reasoning_observed_at: Some(BTreeMap::from([("spark".into(), now)]).into()),
+                    ..catalog(now, "spark").into()
+                },
+            )
+            .unwrap();
+        let levels = |key: &str| cache.account_catalogs(now)[key].models[0].reasoning.clone();
+        assert_eq!(levels("muse:/a"), ["high"]);
+        // A list first read later starts with what is already known.
+        let mut later = catalog(now, "spark");
+        later.models[0].reasoning.clear();
+        cache
+            .store_account_catalog(
+                "muse:/b",
+                provider,
+                None,
+                CatalogObservation {
+                    reasoning_observed_at: Some(Default::default()),
+                    probed: true,
+                    ..later.into()
+                },
+            )
+            .unwrap();
+        assert_eq!(levels("muse:/b"), ["high"]);
+    }
+
+    #[test]
     fn delayed_catalog_write_preserves_newer_models_and_other_cached_data() {
         let directory = tempfile::tempdir().unwrap();
         let cache = Cache::at(directory.path());
@@ -2401,7 +2811,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cache = Cache::at(directory.path());
         cache
-            .store_managed_claude_catalog(catalog(20, "managed").into(), "2.0.0")
+            .store_managed_claude_catalog(None, None, catalog(20, "managed").into(), "2.0.0")
             .unwrap();
         cache
             .store_catalog(Provider::Claude, catalog(10, "delayed"))
@@ -2418,7 +2828,12 @@ mod tests {
         assert!(!cache.managed_claude_catalog_is_current("2.0.0"));
         assert!(
             cache
-                .store_managed_claude_catalog(catalog(25, "delayed-managed").into(), "2.0.0")
+                .store_managed_claude_catalog(
+                    None,
+                    None,
+                    catalog(25, "delayed-managed").into(),
+                    "2.0.0"
+                )
                 .is_err()
         );
         assert!(!cache.managed_claude_catalog_is_current("2.0.0"));

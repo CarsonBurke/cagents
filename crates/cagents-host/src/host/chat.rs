@@ -1,10 +1,12 @@
 use super::{
-    control_gate::Shared,
+    control_gate::{self, ControlGate, Shared},
     lock::HostGuard,
     state::{ClientId, HostLock, HostState, SharedHost},
 };
 #[cfg(test)]
 mod account_isolation_tests;
+#[cfg(test)]
+mod account_move_tests;
 #[cfg(test)]
 mod account_recovery_target_tests;
 pub(super) mod background_close;
@@ -19,8 +21,8 @@ mod account_recovery;
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
 pub(in crate::host) use account_recovery::{
-    DirectResume, can_resume_parked_direct, can_resume_stopped_login, reopened_unnamed_login,
-    resume_direct,
+    AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
+    recover_account, reopened_unnamed_login, resume_direct,
 };
 mod lost_execution;
 pub(in crate::host) use lost_execution::lost_processes;
@@ -48,6 +50,8 @@ mod console_relaunch_tests;
 #[cfg(test)]
 mod failed_upgrade_stop_tests;
 pub(super) mod floor_history;
+#[cfg(test)]
+mod hidden_observation_tests;
 pub(super) mod history_retirement;
 #[cfg(test)]
 mod lost_agent_close_tests;
@@ -1010,6 +1014,7 @@ fn changed_for_instance(
         chats,
         clients,
         claude_settings,
+        unconfirmed_deliberate_closes,
         ..
     } = &mut *state;
     let Some(record) = chats.get_mut(&id) else {
@@ -1069,14 +1074,24 @@ fn changed_for_instance(
         // An old producer callback can consume the shared rearm after an ACK
         // but arrive here with a pre-ACK generation. Keep waiting subscribers
         // armed; only successful delivery in their own epoch coalesces future
-        // output.
-        if stream.subscribers.iter().any(|(client, visible)| {
+        // output. The daemon's own subscription has no delivery to coalesce
+        // into, and would otherwise rearm after every update of an agent's
+        // conversation for as long as it works. A close whose outcome is
+        // unknown waits for a newer generation the same way.
+        let unsettled = unconfirmed_deliberate_closes.get(&id).is_some_and(
+            |&(recorded_instance, recorded_gen)| {
+                recorded_instance == stream.execution_instance && *generation <= recorded_gen
+            },
+        );
+        let waiting = stream.subscribers.iter().any(|(client, visible)| {
             !visible
+                && clients.contains_key(client)
                 && stream
                     .observations
                     .get(client)
                     .is_none_or(|observation| !observation.notified)
-        }) {
+        });
+        if unsettled || waiting {
             stream.handle.observe_next_update();
         }
     }
@@ -1329,7 +1344,7 @@ fn resolve_source(
         let message = match provider {
         // Only a CLI view of a thread this daemon serves can switch, and the
         // window doesn't offer it otherwise; this answers one that asks anyway.
-        Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex, close this tab, and open the conversation from Resume conversation.",
+        Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.",
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
         // Antigravity holds its conversation from the first message on, which

@@ -531,43 +531,6 @@ class ThroughAMiseShim(unittest.TestCase):
         self.assertEqual(result.stdout, "1\n", result.stderr)
 
 
-class ScriptsNameTheirPython(unittest.TestCase):
-    """`python3` found on PATH can be a shim, which can re-execute forever or stop to ask."""
-
-    # What cargo-offload starts over SSH on the build host, under that host's own
-    # HOME: no moved HOME there, and its path to Python isn't this host's to name.
-    on_the_build_host = {
-        ("cargo-offload", 'return ["python3", "-c", BOOTSTRAP, encoded]'),
-        ("cargo-offload", 'RUNNER = ["python3", "-c",'),
-    }
-    # Text that names the language rather than running it, such as the code
-    # samples scripts/fixture-workspace writes into generated conversations.
-    language_names = {
-        ("content.py", '"python": """def {name}(rows, *, batch=500):'),
-    }
-    bare = re.compile(r"(?<![\w/.-])python3?(?:\.\d+)?(?![\w.-])")
-
-    def test_no_script_finds_python_on_path(self):
-        found = []
-        for script in sorted((ROOT / "scripts").rglob("*")):
-            if not script.is_file():
-                continue
-            try:
-                lines = script.read_text().splitlines()
-            except UnicodeDecodeError:
-                continue
-            if lines and lines[0].startswith("#!") and "python" in lines[0] and not lines[0].startswith("#!/usr/bin/python3"):
-                found.append(f"{script.name}:1: {lines[0]}")
-            for number, line in enumerate(lines, 1):
-                text = line.strip()
-                if (text.startswith("#") or (script.name, text) in self.on_the_build_host
-                        or (script.name, text) in self.language_names):
-                    continue
-                if self.bare.search(line):
-                    found.append(f"{script.name}:{number}: {text}")
-        self.assertEqual(found, [], "name /usr/bin/python3; see docs/development.md, Scripts and mise shims")
-
-
 class InstalledGateSync(unittest.TestCase):
     """A gate change merged into main is installed by the next gate run."""
 

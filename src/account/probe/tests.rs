@@ -1626,7 +1626,7 @@ fn a_failed_quota_read_keeps_earlier_figures_and_publishes_the_new_plan_and_cata
     let key = "agy:fixture";
     let now = now_ms();
     let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
-    assert!(!cache.retain_antigravity_quota(key, now, None, None));
+    assert!(!cache.retain_antigravity_quota(key, now, None, None, None));
     snapshot.windows.push(crate::account::UsageWindow {
         key: "agy:Gemini Models:gemini-5h".into(),
         kind: crate::account::WindowKind::Scoped,
@@ -1658,6 +1658,7 @@ fn a_failed_quota_read_keeps_earlier_figures_and_publishes_the_new_plan_and_cata
         key,
         now + 1,
         Some("Fixture Plan".into()),
+        None,
         Some(catalog.clone().into())
     ));
     entry.snapshot.plan_display_name = Some("Fixture Plan".into());
@@ -1983,4 +1984,105 @@ async fn a_prepared_probe_command_keeps_its_selected_executable_and_path_togethe
             .any(|(key, _)| key == OsStr::new("PATH")),
         "a missing captured path never substitutes a later published shell path"
     );
+}
+
+/// Replacing the CLI, as an update outside cagents does, makes the next
+/// draft ask the new one what it lists; until then the recent list serves.
+#[test]
+fn a_replaced_cli_is_asked_for_its_models_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let bin = directory.path().join("bin");
+    let home = directory.path().join("home");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let install = |contents: &str| {
+        let staged = bin.join("staged");
+        std::fs::write(&staged, contents).unwrap();
+        make_executable(&staged);
+        std::fs::rename(&staged, bin.join("claude")).unwrap();
+    };
+    install("#!/bin/sh\n");
+    let path = Some(bin.as_os_str());
+    let account = Account::linked(Provider::Claude, uuid::Uuid::new_v4(), home);
+    let cache = Cache::at(directory.path().join("cache"));
+    let now = now_ms();
+    let read = || models::prepare(&account, Some(&cache), now, path).unwrap();
+    let asks = || matches!(read(), models::Setup::Read(_));
+    assert!(asks(), "nothing is known yet");
+    let listed = CatalogObservation {
+        probed: true,
+        ..Catalog {
+            models: vec![Model {
+                id: "opus".into(),
+                label: "Opus".into(),
+                reasoning: Vec::new(),
+            }],
+            observed_at: now,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        }
+        .into()
+    };
+    // Another reader has the account until its list is cached.
+    let key = account.cache_key();
+    let held = cache
+        .try_account_probe_lock(&account, key.as_deref())
+        .unwrap();
+    assert!(matches!(read(), models::Setup::Busy));
+    cache
+        .store_account_catalog(
+            key.as_deref().unwrap(),
+            Provider::Claude,
+            program_fingerprint(&bin.join("claude")).as_deref(),
+            listed.clone(),
+        )
+        .unwrap();
+    assert!(matches!(read(), models::Setup::Listed(current) if current == listed));
+    drop(held);
+    assert!(matches!(read(), models::Setup::Listed(_)));
+    install("#!/bin/sh\n# a newer version\n");
+    let reading = read();
+    assert!(matches!(reading, models::Setup::Read(_)));
+    assert!(matches!(read(), models::Setup::Busy), "one read at a time");
+    assert!(
+        cache
+            .try_account_probe_lock(&account, key.as_deref())
+            .unwrap()
+            .is_some(),
+        "a usage probe need not wait for it"
+    );
+}
+
+/// A provider that won't report usage just now still lists its models.
+#[tokio::test]
+async fn models_are_read_without_asking_for_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("claude");
+    let asked = directory.path().join("asked");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nwhile read -r line; do\n\
+             printf '%s\\n' \"$line\" >>'{}'\n\
+             printf '%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\
+             \"request_id\":\"cagents-usage-initialize\",\"response\":{{\"models\":[{{\"value\":\"opus\",\
+             \"displayName\":\"Opus\"}}]}}}}}}'\ndone\n",
+            asked.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&program);
+    let account = Account::linked(
+        Provider::Claude,
+        uuid::Uuid::new_v4(),
+        directory.path().to_owned(),
+    );
+    let listed = models::claude(&account, &program, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.models[0].id, "opus");
+    let asked = std::fs::read_to_string(asked).unwrap();
+    assert_eq!(asked.lines().count(), 1, "{asked}");
+    assert!(asked.contains("initialize"));
 }

@@ -731,7 +731,10 @@ fi
 mkdir "$WORK_DIR/bridges"
 for ((generation = 1; generation < GENERATION; generation++)); do
     name=$(metadata_name "$generation")
-    bridge=$(tags_of_generation "$((generation + 1))" | head -n1)
+    # Not `| head -n1`, which may exit before the rest is written: that ends
+    # this script on SIGPIPE, saying nothing.
+    bridge=$(tags_of_generation "$((generation + 1))")
+    bridge=${bridge%%$'\n'*}
     if [[ -z $bridge ]]; then
         # This release begins its generation, so builds of the one before
         # read its own metadata, which must then be signed the way they read.

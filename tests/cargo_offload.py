@@ -1008,8 +1008,10 @@ class StandInHost(unittest.TestCase):
         """))
         (self.crate / "src/main.rs").write_text('fn main() { println!("probe"); }\n')
         (self.crate / ".gitignore").write_text("/target\n")
-        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR.
-        shutil.copy2(ROOT / "rust-toolchain.toml", self.crate)
+        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR. Only
+        # its channel: the stand-in host's rustup would download a component
+        # that is missing into the toolchain other tests are using.
+        (self.crate / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{TOOLCHAIN}"\n')
         self.scope.run(["git", "init", "-q"], cwd=self.crate, check=True)
         home = Path.home()
         # rustup's proxies, which find the toolchains through RUSTUP_HOME.
@@ -2756,6 +2758,9 @@ class RemoteRun(unittest.TestCase):
             cargo.write_text(f"#!/bin/sh\ntest \"$1\" = metadata\necho >>'{described}'\n"
                              f"printf '%s\\n' '{json.dumps(metadata)}'\n")
             cargo.chmod(0o755)
+            # The description depends on these homes, which others change.
+            homes = {"HOME": scope.name, "CARGO_HOME": str(Path(scope.name, "cargo-home")),
+                     "RUSTUP_HOME": str(Path(scope.name, "rustup-home"))}
             host = ("import json, os\n"
                     f"assert os.environ['CAGENTS_BUILD_OFFLOAD_BUILD_DIR'] == {str(target)!r}\n"
                     "assert json.loads(os.environ['CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS']) == "
@@ -2764,7 +2769,7 @@ class RemoteRun(unittest.TestCase):
             def run(manifests, environment=None):
                 agent = self.agent(scope, "run", str(slot), ".", str(cargo), "check",
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                request = {"environment": environment or {}, "tools": {"build-host": host},
+                request = {"environment": homes | (environment or {}), "tools": {"build-host": host},
                            "metadata": [[], []], "manifests": manifests, "report_directories": True}
                 agent.stdin.write(json.dumps(request).encode() + b"\n")
                 agent.stdin.flush()

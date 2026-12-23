@@ -59,15 +59,8 @@ impl Draft {
         let work = widget::column::with_children(vec![
             input("Name", &self.name, Field::Name),
             crate::design::caption("Project / working directory").into(),
-            crate::ui_controls::field::select(
-                self.targets
-                    .iter()
-                    .map(|target| target.label.clone())
-                    .collect::<Vec<_>>(),
-                self.target,
-                Action::Target,
-            )
-            .into(),
+            crate::ui_controls::field::select(self.targets.as_slice(), self.target, Action::Target)
+                .into(),
             crate::design::caption("Provider").into(),
             crate::ui_controls::field::select(
                 offered

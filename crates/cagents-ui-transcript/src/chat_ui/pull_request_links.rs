@@ -24,18 +24,22 @@
 //! confirming it, and the link then keeps its title without a glyph rather
 //! than show a state that may since have changed. Merged is final.
 //!
-//! An agent also names pull requests by number, as `#20` or
-//! `acme/tools#20`, the way GitHub's own text does. Such a reference, a whole
-//! token in a message's prose, opens a pull request the window knows by that
-//! number in the chat's repository, or in the one it names, and shows its
-//! state glyph, but keeps its words: the number is part of the author's
-//! sentence, as on GitHub, and the title is in its tip. Issues and pull
-//! requests share their numbers, so a known pull request is the only thing
-//! the reference can mean. One the window does not know stays as written,
-//! with no glyph and no link: it may be an issue. A reference in code, or in
-//! a link's own words, is the author's literal text, and so is a count: a
-//! bare `#1` and `#2`, and the `#3` … that follow them, number the message's
-//! own points (see [`Scope::counts`]). Copy gives back the reference as written.
+//! An agent also names pull requests by number, as `#20` or `acme/tools#20`,
+//! the way GitHub's own text does. Such a reference, a whole token in a
+//! message's prose, opens a pull request the window knows by that number in
+//! the chat's repository, or in the one it names, and shows its state glyph,
+//! but keeps its words: the number is part of the author's sentence, as on
+//! GitHub, and the title is in its tip. Issues and pull requests share their
+//! numbers, so a known pull request is the only thing the reference can mean.
+//! GitHub gives the numbers out in order, so one the window does not know, but
+//! no later than the newest pull request a project lists there, was given out
+//! too. It links, without a glyph, to its issue address, which GitHub sends on
+//! to the pull request when it is one, and nothing is asked to find out which.
+//! A bare number below 100 is as likely a step or an option, so it links only
+//! when known. Any other number stays as written. A reference in code, or in a
+//! link's own words, is the author's literal text, and so is a count: a bare
+//! `#1` and `#2`, and the `#3` … that follow them, number the message's own
+//! points (see [`Scope::counts`]). Copy gives back the reference as written.
 //!
 //! A bare `#20` means the chat's repository's only while nothing the agent
 //! wrote points elsewhere. Providers say nothing about which repository a
@@ -166,6 +170,8 @@ pub struct Labels {
     repository: Option<Repository>,
     /// What each of the window's projects lists, shared by every chat.
     board: Arc<[Arc<Facts>]>,
+    /// The newest pull request each repository's projects list.
+    newest: Arc<Newest>,
     /// What the inspector last listed for this conversation, which also
     /// holds pull requests no project lists.
     conversation: Arc<Facts>,
@@ -187,6 +193,38 @@ pub struct Labels {
     window: card::Shared,
     /// Where the chat's link tips read these labels' successors.
     live: Live,
+}
+
+/// The newest pull request listed in each repository. Every number up to it
+/// has been given out, nearly always to an issue or a pull request.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Newest(HashMap<Repository, PullRequestKey>);
+
+impl Newest {
+    fn listed(facts: &[Arc<Facts>]) -> Self {
+        let mut newest = HashMap::<Repository, PullRequestKey>::new();
+        for (id, fact) in facts.iter().flat_map(|facts| &facts.0) {
+            if newest
+                .get(&id.repository)
+                .is_none_or(|known| known.number < id.number)
+                && let Some((key, _)) = addressed(&fact.address)
+            {
+                newest.insert(id.repository.clone(), key);
+            }
+        }
+        Self(newest)
+    }
+
+    /// The issue or pull request `id` is, when its number was given out.
+    fn issued(&self, id: &Id) -> Option<PullRequestKey> {
+        let newest = self.0.get(&id.repository)?;
+        (1..=newest.number)
+            .contains(&id.number)
+            .then(|| PullRequestKey {
+                repository: newest.repository.clone(),
+                number: id.number,
+            })
+    }
 }
 
 /// Each number a conversation names a pull request by, with the
@@ -244,6 +282,10 @@ impl Numbered {
         }
     }
 }
+
+/// The least bare number linked without a source that knows it. Prose counts
+/// options, steps and priorities by smaller ones, as in "option #2".
+const UNCONFIRMED_NUMBER: u64 = 100;
 
 /// Recent settled rows to remember across transcript publications. This
 /// covers several history pages and is shared by the chat and its agents.
@@ -692,13 +734,14 @@ pub fn conversation_evidence_at(row: &ConversationPullRequest) -> Option<u64> {
 
 /// The window's index of what its projects list of pull requests, which every
 /// chat labels its links from. A project's part is rebuilt only when its list
-/// or repository changes, which comparing a revision per project detects, so
-/// one project's poll reads none of the others' pull requests.
+/// or repository changes, which comparing a revision per project detects.
 #[derive(Debug, Default)]
 pub struct Board {
     projects: Vec<Listed>,
     /// Each project's facts in sidebar order, shared by every chat's labels.
     facts: Arc<[Arc<Facts>]>,
+    /// The newest of them in each repository.
+    newest: Arc<Newest>,
     /// Each project's repository, in the same order, as the labels last read.
     repositories: Vec<(ProjectId, Option<Repository>)>,
     generation: u64,
@@ -858,6 +901,10 @@ impl Board {
             .iter()
             .map(|listed| listed.facts.clone())
             .collect();
+        let newest = Newest::listed(&self.facts);
+        if *self.newest != newest {
+            self.newest = Arc::new(newest);
+        }
         self.repositories = self
             .projects
             .iter()
@@ -952,6 +999,7 @@ impl Board {
             tooled: tooled.numbered(repository.as_ref()),
             repository,
             board: self.facts.clone(),
+            newest: self.newest.clone(),
             conversation: inspected.facts.clone(),
             watched,
             numbered: inspected.numbered.clone(),
@@ -1216,9 +1264,11 @@ impl Labels {
                 let (mine, theirs) = (self.id(reference), other.id(reference));
                 if mine != theirs {
                     // Another repository is meant: alike only while neither
-                    // knows the pull request, so both leave it as written.
+                    // can link it, so both leave it as written.
                     let known = |labels: &Self, id: Option<Id>| {
-                        id.is_some_and(|id| labels.fact(&id).is_some())
+                        id.is_some_and(|id| {
+                            labels.fact(&id).is_some() || labels.newest.issued(&id).is_some()
+                        })
                     };
                     return !known(self, mine) && !known(other, theirs);
                 }
@@ -1232,6 +1282,11 @@ impl Labels {
     fn id_reads_alike(&self, other: &Self, id: &Id) -> bool {
         if (self.repository.as_ref() == Some(&id.repository))
             != (other.repository.as_ref() == Some(&id.repository))
+        {
+            return false;
+        }
+        if !Arc::ptr_eq(&self.newest, &other.newest)
+            && self.newest.issued(id) != other.newest.issued(id)
         {
             return false;
         }
@@ -1300,6 +1355,12 @@ impl Labels {
             || self.on_github(&id.repository)
             || self.fact(&id).is_some())
         .then_some((key, kind))
+    }
+
+    /// Whether a source says what `key` is, rather than only that its number
+    /// was given out.
+    pub(crate) fn knows(&self, key: &PullRequestKey) -> bool {
+        self.fact(&Id::of(key)).is_some()
     }
 
     /// Whether no source lists any pull request, so no reference by number
@@ -1397,15 +1458,23 @@ impl Labels {
     }
 
     /// The pull request `reference` names in a message of `scope`, and its
-    /// address, when the window knows it; otherwise the reference stays as
-    /// written.
+    /// address, when the window knows it. Another number its repository has
+    /// given out opens at its issue address, which GitHub sends on to a pull
+    /// request. Otherwise the reference stays as written.
     pub(crate) fn resolve(
         &self,
         reference: &Reference,
         scope: &Scope,
     ) -> Option<(PullRequestKey, Arc<str>)> {
         let id = self.meant(reference, scope)?;
-        let address = self.fact(&id)?.address;
+        let Some(address) = self.fact(&id).map(|fact| fact.address) else {
+            if reference.repository.is_none() && id.number < UNCONFIRMED_NUMBER {
+                return None;
+            }
+            let key = self.newest.issued(&id)?;
+            let address = key.issue_url();
+            return Some((key, Arc::from(address)));
+        };
         let (key, _) = addressed(address).filter(|(key, _)| Id::of(key) == id)?;
         Some((key, Arc::from(address)))
     }
@@ -1432,9 +1501,9 @@ impl Labels {
 
     /// Keep the written reference and show its title in the tip. Add the
     /// repository name when a bare reference resolves outside the chat's.
-    /// Only a reference a source knows is resolved, so it says what it is.
+    /// One no source knows may be an issue or a pull request.
     pub(crate) fn reference_label(&self, key: &PullRequestKey, written: &str) -> Label {
-        self.label_for(key, Some(written), ReferenceKind::PullRequest)
+        self.label_for(key, Some(written), ReferenceKind::Numbered)
     }
 
     fn reference_text<'a>(&self, key: &PullRequestKey, written: &'a str) -> Cow<'a, str> {
@@ -1656,7 +1725,11 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
                     Some(read_already) => read.truncate(read.len() - read_already),
                     None => read.push_str(&text[at..range.start]),
                 }
-                let end = source_echo(text, range.end, &key, labels, &scope).unwrap_or(range.end);
+                let end = labels
+                    .knows(&key)
+                    .then(|| source_echo(text, range.end, &key, labels, &scope))
+                    .flatten()
+                    .unwrap_or(range.end);
                 let label = labels.reference_text(&key, &text[range.clone()]);
                 relabelled |= label.as_ref() != &text[range.start..end];
                 read.push_str(&label);
@@ -2032,6 +2105,7 @@ pub mod fixture {
         Labels {
             repository: list.repository.as_ref().map(Repository::of),
             board: Arc::default(),
+            newest: Arc::default(),
             conversation: Arc::new(Facts::of_conversation(list, 0)),
             watched: true,
             numbered: Arc::new(Numbered::of_conversation(list)),

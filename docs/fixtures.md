@@ -201,6 +201,12 @@ folds them.
 the pull requests, branches and edited directories the table names, with
 their relations.
 
+Add `--survey` for a chat that names many of other people's pull requests at
+once: the turn answers with a table of 20, some among the fifty newest, which
+the window lists itself, and some older, which link by number alone until
+the inspector's list names them. Every one should become a link, with the
+inspector open or closed.
+
 An Antigravity or Muse chat can replay the same turn. Start the session with
 `--acp`, run the script, then send the chat a prompt that contains the word
 `work`. The offline ACP agent reports each step the way Antigravity does: a
@@ -419,6 +425,10 @@ show the same fixture thread and transcript in the terminal and the restored cha
 scripts/native-evidence --remote fw16 --task /var/tmp/cev/codex-roundtrip pair \
     --before BEFORE_REVISION --after . --steps tests/fixtures/codex-terminal-roundtrip.sh --codex tool-rows
 ```
+
+For a terminal whose agent has already exited, the
+[ended-terminal steps](../tests/fixtures/ended-terminal-to-chat.sh) check that
+switching it to chat continues its conversation in the same place.
 
 ## Many projects on the Work board
 
@@ -1242,21 +1252,23 @@ reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
 If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 
-To make that switch meet a busy daemon, create `.cagents-fixture-hold-preflight`
-in the fixture `HOME` and run `cli daemon preflight`; its client gives up
-after a few seconds. A debug daemon whose `HOME` is inside a native-evidence
-task keeps that preflight in ordinary admission while the file exists, for at
-most two minutes, as a slow request would, so a switch sent meanwhile waits at
-the control gate for its deadline and is refused there. A marker reading
-`exclusive` holds the daemon as a long operation such as an update does, so
-even the switch's connection waits. Remove the file to
-free the daemon. Release builds and any other home ignore it.
+To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
+in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
+native-evidence task, a switch that arrives while the file exists finds the
+control gate held, as by a long operation such as an update, for at most two
+minutes: it waits there for its deadline and is refused. To have the daemon
+busy before the switch reaches it, so that even its connection waits, write
+`exclusive` to `.cagents-fixture-hold-preflight` instead and run `cli daemon
+preflight`; its client gives up after a few seconds, and the daemon keeps the
+gate held. Without that word the preflight is held as a slow ordinary request,
+which only requests that need the daemon to themselves wait for. Remove the
+file to free the daemon. Release builds and any other home ignore both.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
 daemon is free; see the script for its seed and the exit variant. With
 `CANCEL=1` the scene cancels the waiting send instead, checks that the message
 is still in the composer with nothing reported, frees the daemon and sends it
-again. With the `exclusive` marker that cancel lands before the switch reached
+again. With `VARIANT=exclusive` that cancel lands before the switch reached
 the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its
