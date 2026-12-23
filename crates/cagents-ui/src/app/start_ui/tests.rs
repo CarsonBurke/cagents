@@ -405,3 +405,27 @@ fn projects_with_none_chosen_are_offered_by_name() {
         assert!(text.contains(&"/repo/cagents".to_owned()), "{text:?}");
     }
 }
+
+/// A channel has no title until something is said in it.
+#[test]
+fn a_channel_without_a_title_is_headed_by_its_folder() {
+    let mut app = app_with(&[(Provider::Claude, UsageStatus::NeedsLogin)]);
+    app.active_workspace = Some("/fixture/storefront".into());
+    let channel = ProjectChannel {
+        id: crate::model::ChannelId::new(),
+        project_id: crate::model::ProjectId::new(),
+        title: String::new(),
+        title_source: Default::default(),
+        ordinal: 0,
+        checkout: None,
+        shared: false,
+        cards: Vec::new(),
+        focused: None,
+    };
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.active_channel = Some(channel.id);
+    durable.channels.push(channel);
+    let _ = app.sync_start_page();
+    let (_, text) = page(&app);
+    assert!(text.contains(&"storefront".to_owned()), "{text:?}");
+}

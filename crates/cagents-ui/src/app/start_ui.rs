@@ -523,6 +523,8 @@ impl Cagents {
                     .find(|channel| channel.id == id)
                     .map(|channel| channel.title.clone())
             })
+            // A channel is untitled until something is said in it.
+            .filter(|title| !title.trim().is_empty())
             .or_else(|| {
                 directory
                     .file_name()
