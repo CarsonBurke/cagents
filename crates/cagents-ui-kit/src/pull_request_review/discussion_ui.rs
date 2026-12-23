@@ -1134,7 +1134,7 @@ impl State {
         })
     }
 
-    fn pending_count(&self) -> u64 {
+    pub(super) fn pending_count(&self) -> u64 {
         self.context
             .as_ref()
             .and_then(|context| context.pending.as_ref())
