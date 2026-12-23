@@ -1,6 +1,6 @@
 ---
 name: cagents
-description: Use when working through the cagents CLI, for separate agent sessions, messaging other sessions, finding which session has a pull request, or Linear tickets. In any chat, end work the user asked for by saying in a sentence or two what is different now, with before and after pictures of a visible change (`![Before](/absolute/path.png)`), and what you didn't check.
+description: Use when working through the cagents CLI, for separate agent sessions, messaging other sessions, finding which session has a pull request, or Linear tickets. Also use before the last answer of work with a visible result, such as a changed screen, to show the user pictures of it in a cagents chat.
 ---
 
 - `cagents <command> --help` is the reference. Use `--json` when you will parse the output; on `ls`, `whoami`, `transcript`, `work` and `agent list`, `--fields id,state` returns only the fields you name, as JSON.
@@ -43,9 +43,9 @@ description: Use when working through the cagents CLI, for separate agent sessio
 
 ## The end of the work
 
-- When what the user asked for is done, your last answer shows it: in a sentence or two what is different for them now, then what you didn't check. Claim only what you saw work, and leave out how you got there.
+- When what the user asked for is done, your last answer shows it: in a sentence or two what is different for them now, then what you didn't check. Claim only what you saw work, and leave out how you got there. A form the user asked for comes first, and a small answer needs none of this.
 - If something visible changed, put `![Before](/absolute/before.png)` and `![After](/absolute/after.png)` in that answer, each on a line of its own and of the same state. Only a picture written this way shows in the chat; a path or a tool's output doesn't. Without a Before, show the After and don't stage one.
-- Save pictures where they outlast the work, such as `~/.local/share/cagents/pictures/`, under names of their own: a temporary folder is emptied and a worktree removed. Picture only what changed, with nothing private in view, and don't upload pictures to show them here.
+- Save pictures where they outlast the work, under names of their own: a temporary folder is emptied and a worktree removed. `.local/share/cagents/pictures/` in the home folder is one such place if you may write there without asking; name it by its full path, as `~` isn't read. Picture only what changed, with nothing private in view, and don't upload pictures to show them here.
 
 ## Pages in the conversation
 
