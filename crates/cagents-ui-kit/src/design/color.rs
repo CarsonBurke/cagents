@@ -4,6 +4,7 @@
 //! role takes. They are plain `fn(&Theme) -> Color` so a widget can name a
 //! tone when it is built and resolve it from the theme its `draw` is handed.
 
+use super::light::strengths;
 use cosmic::{
     Theme,
     iced::{Color, widget::text},
@@ -15,7 +16,6 @@ const DARK_MODAL_SCRIM_ALPHA: f32 = 0.72;
 /// The attention frame's stroke, as a share of the attention tone: enough to
 /// find the pane at a glance, short of a hard line.
 pub const ATTENTION_BORDER_ALPHA: f32 = 0.6;
-pub const DIFF_GUTTER_ALPHA: f32 = 0.48;
 pub const DIFF_DIVIDER_ALPHA: f32 = 0.16;
 
 /// A color resolved when a widget draws, rather than when a view is built.
@@ -300,12 +300,43 @@ pub fn control_surface_hover_fill(theme: &Theme) -> Color {
 
 /// Resting 1px border of a bordered form trigger.
 pub fn control_surface_border(theme: &Theme) -> Color {
+    control_edge(theme).unwrap_or_else(|| {
+        let on: Color = theme.current_container().on.into();
+        mix(
+            base(theme),
+            on,
+            if theme.cosmic().is_dark { 0.15 } else { 0.16 },
+        )
+    })
+}
+
+/// Resting 1px border of a field a person types in.
+pub fn field_edge(theme: &Theme) -> Color {
+    control_edge(theme).unwrap_or_else(|| hairline(theme))
+}
+
+/// [`field_edge`] under the pointer.
+pub fn field_edge_hovered(theme: &Theme) -> Color {
     let on: Color = theme.current_container().on.into();
-    mix(
-        base(theme),
-        on,
-        if theme.cosmic().is_dark { 0.15 } else { 0.16 },
-    )
+    match control_edge(theme) {
+        Some(edge) => mix(edge, on, 0.3),
+        None => mix(base(theme), on, 0.24),
+    }
+}
+
+/// The edge of a checkbox's empty tile, on a theme whose surfaces are too
+/// light for the tile's soft fill to show where it is. The tile has no
+/// outline by design (#8851), but on white its fill alone is at 1.3:1, and an
+/// empty checkbox that can't be found is worse than a line around it.
+pub fn tile_edge(theme: &Theme) -> Option<Color> {
+    control_edge(theme)
+}
+
+/// A control's edge at the 3:1 that finds it on the surface, where the theme
+/// draws its edges so.
+fn control_edge(theme: &Theme) -> Option<Color> {
+    let share = strengths(theme).control_edge?;
+    Some(mix(base(theme), theme.current_container().on.into(), share))
 }
 
 /// Accent-tinted wash for a count pill or inline tag inside a selected tab or
@@ -436,9 +467,12 @@ pub fn ink_tint(theme: &Theme, share: f32) -> Color {
     ink
 }
 
+/// How far a [`raised`] surface leans from its own toward the ink.
+pub(crate) const RAISED: f32 = 0.045;
+
 /// One step above the surface: a code block, a composer, a notice.
 pub fn raised(theme: &Theme) -> Color {
-    mix(base(theme), theme.current_container().on.into(), 0.045)
+    mix(base(theme), theme.current_container().on.into(), RAISED)
 }
 
 /// How far a [`soft_lift`] leans from the composer's surface toward the ink.
@@ -480,8 +514,9 @@ pub fn soft_lift_pressed(theme: &Theme) -> Color {
 }
 
 /// How strongly a checkbox's empty tile is tinted with its surface's ink. The
-/// tile has no outline, so this alone sets it apart: a step past the tint of
-/// a selected row, which it may lie on.
+/// tile has no outline outside the light theme (see [`tile_edge`]), so this
+/// alone sets it apart: a step past the tint of a selected row, which it may
+/// lie on.
 const TILE_TINT: f32 = 0.14;
 /// An empty tile under the pointer.
 const TILE_TINT_HOVERED: f32 = 0.26;
@@ -700,6 +735,19 @@ pub fn destructive_color(theme: &Theme) -> Color {
     theme.cosmic().destructive.base.into()
 }
 
+/// Landed work. COSMIC has no role for it, so it takes GitHub's purple, darker
+/// on a light surface so it keeps its contrast there.
+pub fn merged_color(theme: &Theme) -> Color {
+    let (r, g, b) = if theme.cosmic().is_dark {
+        (0xA3, 0x71, 0xF7)
+    } else if super::light::is_own(theme.cosmic()) {
+        super::light::MERGED
+    } else {
+        (0x82, 0x50, 0xDF)
+    };
+    Color::from_rgb8(r, g, b)
+}
+
 /// Secondary labels stay readable without competing with active content.
 ///
 /// The margin between this and full strength is deliberately small. At a
@@ -718,20 +766,45 @@ pub fn field_text_color(theme: &Theme) -> Color {
     theme.current_container().on.into()
 }
 
-/// A field's placeholder: halfway to the surface, clearly weaker than
+/// A field's placeholder: well on its way to the surface, clearly weaker than
 /// [`field_text_color`] so an empty field never looks filled in. A muted
 /// label is too strong for this; beside a field's own text it read as the
 /// stronger of the two.
 pub fn field_placeholder_color(theme: &Theme) -> Color {
     let container = theme.current_container();
-    mix(container.base.into(), container.on.into(), 0.5)
+    mix(
+        container.base.into(),
+        container.on.into(),
+        strengths(theme).placeholder,
+    )
 }
 
 /// The ink of a control that cannot be used now: mixed toward its surface
 /// rather than faded, so it stays legible yet reads apart from muted labels.
 pub fn disabled_color(theme: &Theme) -> Color {
     let container = theme.current_container();
-    mix(container.base.into(), container.on.into(), 0.42)
+    mix(
+        container.base.into(),
+        container.on.into(),
+        strengths(theme).disabled,
+    )
+}
+
+/// The glyph of an icon button that cannot be used now, on the component it
+/// sits in. A symbolic SVG takes no alpha, so it is mixed as well.
+pub fn disabled_icon_color(theme: &Theme) -> Color {
+    let component = &theme.current_container().component;
+    mix(
+        component.base.into(),
+        component.on.into(),
+        strengths(theme).disabled_icon,
+    )
+}
+
+/// The share of an editor's ink its Markdown marks and addresses are drawn
+/// at.
+pub fn markup_share(theme: &Theme) -> f32 {
+    strengths(theme).markup
 }
 
 fn ink(color: Color) -> text::Style {
@@ -750,7 +823,11 @@ pub fn muted_text(theme: &Theme) -> text::Style {
 /// surface rather than faded, so it stays legible on every theme.
 pub fn faint_color(theme: &Theme) -> Color {
     let container = theme.current_container();
-    mix(container.base.into(), container.on.into(), 0.62)
+    mix(
+        container.base.into(),
+        container.on.into(),
+        strengths(theme).faint,
+    )
 }
 
 pub fn faint_text(theme: &Theme) -> text::Style {
@@ -772,7 +849,11 @@ pub fn secondary_text(theme: &Theme) -> text::Style {
 /// margin, on the pane and for inline code on its chip; and they share the
 /// ink of the muted glyphs that lead them, so a row reads as one piece.
 pub fn timeline_color(theme: &Theme) -> Color {
-    mix(base(theme), theme.current_container().on.into(), 0.72)
+    mix(
+        base(theme),
+        theme.current_container().on.into(),
+        strengths(theme).secondary,
+    )
 }
 
 pub fn timeline_text(theme: &Theme) -> text::Style {
@@ -806,8 +887,14 @@ pub fn tone_text_color(theme: &Theme, tone: Color) -> Color {
 /// pill's fill.
 pub fn tone_text_color_on_wash(theme: &Theme, tone: Color, wash: f32) -> Color {
     let container = theme.current_container();
-    let grounds = [container.base.into(), container.component.base.into()]
-        .map(|surface: Color| luminance(mix(surface, tone, wash)));
+    let ink: Color = container.on.into();
+    let base: Color = container.base.into();
+    let deepest = strengths(theme)
+        .toned_text_ground
+        .map_or(container.component.base.into(), |share| {
+            mix(base, ink, share)
+        });
+    let grounds = [base, deepest].map(|surface| luminance(mix(surface, tone, wash)));
     let legible = |color: Color| {
         let color = luminance(color);
         grounds
@@ -817,7 +904,6 @@ pub fn tone_text_color_on_wash(theme: &Theme, tone: Color, wash: f32) -> Color {
     if legible(tone) {
         return tone;
     }
-    let ink: Color = container.on.into();
     // Contrast grows with the share of ink, so halving the interval ten
     // times finds the least share that reads to within 1/1024.
     let (mut short, mut enough) = (0.0, 1.0);
@@ -905,7 +991,11 @@ pub fn removed_text(theme: &Theme) -> text::Style {
 /// surface instead so muted navigation glyphs stay visibly quieter than text
 /// while still carrying most of the foreground's contrast.
 pub fn muted_icon_color(theme: &Theme) -> Color {
-    mix(base(theme), theme.current_container().on.into(), 0.72)
+    mix(
+        base(theme),
+        theme.current_container().on.into(),
+        strengths(theme).secondary,
+    )
 }
 
 /// A patch's added and removed lines, tinted rather than filled.
@@ -914,8 +1004,13 @@ pub fn muted_icon_color(theme: &Theme) -> Color {
 /// annotate, so each tone is mixed toward the surface it draws on: strong
 /// enough to read at a glance down the gutter, weak enough that the text on
 /// top keeps its contrast.
-fn diff_tone(theme: &Theme, accent: Color) -> Color {
-    mix(base(theme), accent, 0.22)
+pub fn diff_tone(theme: &Theme, accent: Color) -> Color {
+    mix(base(theme), accent, strengths(theme).diff_row)
+}
+
+/// The share of the ink a diff's line numbers are drawn at.
+pub fn diff_gutter_alpha(theme: &Theme) -> f32 {
+    strengths(theme).gutter
 }
 
 pub fn diff_added_color(theme: &Theme) -> Color {

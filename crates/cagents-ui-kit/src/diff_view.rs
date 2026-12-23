@@ -2716,10 +2716,6 @@ pub(crate) fn line_spans<'a, Link>(
     spans
 }
 
-/// How far toward its hue a version's row is tinted: as far as
-/// `design::diff_added_color` tints a change's.
-const VERSION_TONE: f32 = 0.22;
-
 /// The colours diff rows draw with, resolved from the theme once for a whole
 /// view rather than once per row.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2752,7 +2748,7 @@ impl DiffPalette {
         let palette = &theme.cosmic().palette;
         let added: cosmic::iced::Color = palette.accent_blue.into();
         let removed: cosmic::iced::Color = palette.accent_purple.into();
-        let tone = |hue| crate::design::mix(crate::design::base(theme), hue, VERSION_TONE);
+        let tone = |hue| crate::design::diff_tone(theme, hue);
         Self::toned(theme, tone(added), tone(removed), added, removed)
     }
 
@@ -2910,7 +2906,7 @@ pub fn diff_fold_background(theme: &cosmic::Theme) -> cosmic::iced::Color {
 /// A line number in a diff's gutter: the text colour, faded.
 pub fn diff_gutter_text(theme: &cosmic::Theme) -> cosmic::iced::widget::text::Style {
     let mut color: cosmic::iced::Color = theme.current_container().on.into();
-    color.a = crate::design::DIFF_GUTTER_ALPHA;
+    color.a = crate::design::diff_gutter_alpha(theme);
     cosmic::iced::widget::text::Style {
         color: Some(color),
         ..Default::default()

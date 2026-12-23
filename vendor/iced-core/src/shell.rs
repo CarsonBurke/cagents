@@ -2,6 +2,8 @@ use crate::InputMethod;
 use crate::event;
 use crate::window;
 
+use std::panic::Location;
+
 /// A connection to the state of a shell.
 ///
 /// A [`Widget`] can leverage a [`Shell`] to trigger changes in an application,
@@ -15,7 +17,7 @@ pub struct Shell<'a, Message> {
     redraw_request: window::RedrawRequest,
     animation_request: window::AnimationRequest,
     input_method: InputMethod,
-    is_layout_invalid: bool,
+    layout_invalidation: Option<&'static Location<'static>>,
     are_widgets_invalid: bool,
 }
 
@@ -27,7 +29,7 @@ impl<'a, Message> Shell<'a, Message> {
             event_status: event::Status::Ignored,
             redraw_request: window::RedrawRequest::Wait,
             animation_request: window::AnimationRequest::None,
-            is_layout_invalid: false,
+            layout_invalidation: None,
             are_widgets_invalid: false,
             input_method: InputMethod::Disabled,
         }
@@ -141,22 +143,27 @@ impl<'a, Message> Shell<'a, Message> {
     /// Returns whether the current layout is invalid or not.
     #[must_use]
     pub fn is_layout_invalid(&self) -> bool {
-        self.is_layout_invalid
+        self.layout_invalidation.is_some()
+    }
+
+    /// Returns where the current layout was first invalidated, if it was.
+    #[must_use]
+    pub fn layout_invalidation(&self) -> Option<&'static Location<'static>> {
+        self.layout_invalidation
     }
 
     /// Invalidates the current application layout.
     ///
     /// The shell will relayout the application widgets.
+    #[track_caller]
     pub fn invalidate_layout(&mut self) {
-        self.is_layout_invalid = true;
+        let _ = self.layout_invalidation.get_or_insert(Location::caller());
     }
 
     /// Triggers the given function if the layout is invalid, cleaning it in the
     /// process.
     pub fn revalidate_layout(&mut self, f: impl FnOnce()) {
-        if self.is_layout_invalid {
-            self.is_layout_invalid = false;
-
+        if self.layout_invalidation.take().is_some() {
             f();
         }
     }
@@ -164,10 +171,10 @@ impl<'a, Message> Shell<'a, Message> {
     /// Runs `f` and reports whether `f` invalidated layout, preserving any
     /// earlier layout invalidation on `self`.
     pub fn track_layout_invalidation(&mut self, f: impl FnOnce(&mut Self)) -> bool {
-        let earlier = std::mem::replace(&mut self.is_layout_invalid, false);
+        let earlier = self.layout_invalidation.take();
         f(self);
-        let invalidated = self.is_layout_invalid;
-        self.is_layout_invalid |= earlier;
+        let invalidated = self.is_layout_invalid();
+        self.layout_invalidation = earlier.or(self.layout_invalidation);
         invalidated
     }
 
@@ -192,8 +199,8 @@ impl<'a, Message> Shell<'a, Message> {
     pub fn merge<B>(&mut self, other: Shell<'_, B>, f: impl Fn(B) -> Message) {
         self.messages.extend(other.messages.drain(..).map(f));
 
-        self.is_layout_invalid =
-            self.is_layout_invalid || other.is_layout_invalid;
+        self.layout_invalidation =
+            self.layout_invalidation.or(other.layout_invalidation);
 
         self.are_widgets_invalid =
             self.are_widgets_invalid || other.are_widgets_invalid;

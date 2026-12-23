@@ -27,16 +27,6 @@ pub enum WorktreePullRequestState {
     Merged,
 }
 
-/// Merged has no COSMIC role, so it takes GitHub's purple, darker on a light
-/// surface so it keeps its contrast there.
-fn merged_color(theme: &cosmic::Theme) -> Color {
-    if theme.cosmic().is_dark {
-        Color::from_rgb8(163, 113, 247)
-    } else {
-        Color::from_rgb8(130, 80, 223)
-    }
-}
-
 impl WorktreePullRequestState {
     pub fn from_work(pull_request: &crate::work::PullRequest) -> Self {
         match pull_request.state {
@@ -81,7 +71,7 @@ impl WorktreePullRequestState {
         match self {
             Self::Open => design::success_color,
             Self::Draft => design::muted_icon_color,
-            Self::Merged => merged_color,
+            Self::Merged => design::merged_color,
             Self::Closed => design::destructive_color,
         }
     }
@@ -174,7 +164,7 @@ impl ReferenceState {
         match self {
             Self::PullRequest(state) => state.tone(),
             Self::Issue(IssueState::Open) => design::success_color,
-            Self::Issue(IssueState::Completed) => merged_color,
+            Self::Issue(IssueState::Completed) => design::merged_color,
             Self::Issue(IssueState::NotPlanned | IssueState::Duplicate) => design::muted_icon_color,
         }
     }

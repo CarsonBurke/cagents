@@ -5,7 +5,8 @@
 //! in `view`, `subscription`, and the window content's layout, draw, event
 //! handling, tree diff, operations, accessibility tree and overlay
 //! collection. A [`region`] of the view breaks its share of those out beneath
-//! the totals. Each window also gives the work and pacing of the frames the
+//! the totals. It also counts what made the window lay itself out again after
+//! an event, by the code that invalidated the layout. Each window also gives the work and pacing of the frames the
 //! shell presented, from the vendored runtime's frame hook. It also logs each
 //! call over [`SLOW`] as it returns, and, through [`latency_to_next_frame`],
 //! how long an input took to reach the screen. Times are
@@ -21,6 +22,7 @@ use cosmic::{Element, Renderer, Theme};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Write as _};
+use std::panic::Location;
 use std::time::{Duration, Instant};
 
 /// A single call this long is logged as it returns.
@@ -298,6 +300,9 @@ struct Recorder {
     started: Instant,
     phases: HashMap<Phase, Stat>,
     labels: HashMap<(Phase, Box<str>), Stat>,
+    /// Events after which the window lays itself out again, by the code that
+    /// first invalidated the layout and the event's kind.
+    relayouts: HashMap<(&'static Location<'static>, Box<str>), u64>,
     /// The shell's work for each frame it presented.
     frames: Vec<Duration>,
     /// The time between consecutive presented frames.
@@ -404,6 +409,7 @@ impl Recorder {
             started: Instant::now(),
             phases: HashMap::new(),
             labels: HashMap::new(),
+            relayouts: HashMap::new(),
             frames: Vec::new(),
             intervals: Vec::new(),
             #[cfg(feature = "development")]
@@ -474,6 +480,11 @@ impl Recorder {
         }
         #[cfg(feature = "development")]
         self.report_presents();
+        let mut relayouts: Vec<_> = self.relayouts.iter().collect();
+        relayouts.sort_by_key(|(source, count)| (std::cmp::Reverse(**count), *source));
+        for ((source, event), count) in relayouts {
+            eprintln!("ui-trace   Relayout n={count} by {source} on {event}");
+        }
         let mut labels: Vec<_> = self.labels.iter().collect();
         labels.sort_by_key(|((phase, _), stat)| (*phase, std::cmp::Reverse(stat.total)));
         let mut shown = HashMap::<Phase, usize>::new();
@@ -696,6 +707,16 @@ impl<Message> Widget<Message, Theme, Renderer> for Region<'_, Message> {
             shell,
             viewport,
         );
+        if self.label.is_empty()
+            && let Some(source) = shell.layout_invalidation()
+        {
+            RECORDER.with_borrow_mut(|recorder| {
+                *recorder
+                    .relayouts
+                    .entry((source, label(event)))
+                    .or_default() += 1;
+            });
+        }
     }
 
     fn mouse_interaction(

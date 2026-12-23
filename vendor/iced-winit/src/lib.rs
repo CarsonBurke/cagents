@@ -1404,9 +1404,15 @@ async fn run_instance<P>(
                         }
 
                         if redraw_count >= 2 {
+                            let cause = state
+                                .layout_invalidation()
+                                .map_or_else(
+                                    || "a message".to_owned(),
+                                    ToString::to_string,
+                                );
                             log::warn!(
                                 "More than 3 consecutive RedrawRequested events \
-                                        produced layout invalidation"
+                                        produced layout invalidation, last by {cause}"
                             );
 
                             break state;
@@ -3213,8 +3219,8 @@ where
     false
 }
 
-/// Materializes one window's deferred [`UserInterface`] when it was parked
-/// while occluded or hidden. Returns `Some(true)` if freshly built,
+/// Materializes one window's deferred [`UserInterface`] when an application
+/// update left it parked. Returns `Some(true)` if freshly built,
 /// `Some(false)` if already present, or `None` if neither map owns `id`.
 fn ensure_window_interface<'a, P: Program, C>(
     id: window::Id,
@@ -3281,9 +3287,10 @@ fn ensure_all_window_interfaces<'a, P: Program, C>(
     );
 }
 
-/// Build the user interface for every visible window, parking occluded or
-/// hidden windows' caches in `ui_caches` until they become visible again or an
-/// operation/event needs their widget tree.
+/// Leaves each window's user interface to the frame that shows it, parking its
+/// cache in `ui_caches` until then or until an operation or event needs its
+/// widget tree. The windows that [`visibility::Visibility::defers_interface`]
+/// excludes are built at once.
 fn build_user_interfaces_with_deferral<'a, P: Program, C>(
     program: &'a program::Instance<P>,
     window_manager: &mut WindowManager<P, C>,
@@ -3305,14 +3312,14 @@ where
             .and_then(|window| theme::Base::palette(window.state.theme()))
     });
 
-    visibility::rebuild_visible_interfaces(
+    visibility::rebuild_interfaces(
         cached_user_interfaces.drain(),
         ui_caches,
         |id, cache| {
             let Some(window) = window_manager.get_mut(id) else {
                 return visibility::InterfaceDecision::Closed;
             };
-            if window.visibility.skips_frames() {
+            if window.visibility.defers_interface(window.resize_enabled) {
                 window.needs_draw = true;
                 visibility::InterfaceDecision::Deferred(cache)
             } else {
