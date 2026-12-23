@@ -224,7 +224,7 @@ impl Cagents {
         let explicit = match change {
             NewChatsAction::StartWith(start_with) => {
                 let fixes = start_with == StartWith::Fixed && !before.are_set();
-                self.settings.new_agents.start_with = start_with;
+                self.settings.set_new_agents_start_with(start_with);
                 let mut kept = Vec::new();
                 if fixes {
                     // The agent the settings mark is the one that is kept.
@@ -268,9 +268,7 @@ impl Cagents {
                         self.settings.set_chat_permission_mode(provider, &mode);
                     }
                     None => {
-                        self.settings
-                            .chat_permission_modes
-                            .remove(provider.executable());
+                        self.settings.clear_chat_permission_mode(provider);
                     }
                 }
                 vec![ChatPreference::PermissionMode(provider)]
@@ -298,9 +296,7 @@ impl Cagents {
         unchecked
             .into_iter()
             .map(|provider| {
-                self.settings
-                    .chat_permission_modes
-                    .remove(provider.executable());
+                self.settings.clear_chat_permission_mode(provider);
                 ChatPreference::PermissionMode(provider)
             })
             .collect()
