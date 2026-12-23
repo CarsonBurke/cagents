@@ -48,6 +48,11 @@ pub const STOPPED_WITH_UNSETTLED_WORK: &str = "Its provider stopped but may stil
 pub const PROVIDER_ENDED: &str =
     "Its provider already stopped. The saved conversation will reopen with a new provider process.";
 
+/// A conversation mid-turn whose review can offer both updates: once it is
+/// idle, and at once. It names the update that waits, so it stays true beside
+/// a button that interrupts the turn instead.
+pub(super) const FINISHING_TURN: &str = "Finishing its turn; updating when idle waits for it.";
+
 const BACKGROUND_WORK: &str = "Its turn finished, but background agents are still running. Review stopping them to continue the update.";
 const BACKGROUND_UNSTOPPABLE: &str = "Its provider cannot stop its background agents for an update, so the update waits for them to finish.";
 const RETURNING_TO_TERMINAL: &str =
@@ -463,7 +468,7 @@ impl SessionImpact {
                     let (keeps, them) = if one { ("keeps", "it") } else { ("keep", "them") };
                     format!("{subject} {keeps} running; the update waits for {them} to finish, then interrupts its turn if it is still running.")
                 } else if tasks == 0 {
-                    "Finishing its turn; the update waits.".into()
+                    FINISHING_TURN.into()
                 } else {
                     format!("Finishing its turn; interrupting now also stops {}{listed}; background work will not resume automatically.", its_background_tasks(tasks))
                 }
