@@ -105,7 +105,7 @@ fn addresses(item: &chat::Item) -> Vec<String> {
     if item.role != chat::Role::Assistant || !text.contains("![") {
         return Vec::new();
     }
-    let mut addresses = Vec::new();
+    let mut addresses: Vec<String> = Vec::new();
     for event in Parser::new_ext(text, TRANSCRIPT_OPTIONS) {
         if let Event::Start(Tag::Image { dest_url, .. }) = event
             && !addresses.iter().any(|held| **held == *dest_url)
