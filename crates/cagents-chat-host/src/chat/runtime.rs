@@ -5,8 +5,8 @@ use super::native_holder::NativeExit;
 use super::{
     AgentAddress, Command, Event, Item, ItemContent, Phase, Snapshot, Subagent, ToolStatus,
     protocol::{
-        Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, SetupError, Step,
-        TransportSpec,
+        Adapter, EmbeddedFrame, HeldPrompt, HeldStop, ProcessSpec, PromptAcknowledgement,
+        SetupError, Step, TransportSpec,
     },
 };
 use crate::account::LiveReport;
@@ -558,6 +558,12 @@ pub enum Update {
     /// in resident metadata, from which the host emits its own edge.
     #[serde(skip)]
     FailureChanged,
+    /// The provider ended holding messages it never took, which the handle's
+    /// `exited_recovery_queue` now gives. Sent before the exit shows
+    /// anywhere, for the daemon to save them first. A retained helper saves
+    /// its own.
+    #[serde(skip)]
+    QueueEnded,
     /// The provider has begun a real turn, even if the public activity state
     /// was already Working or the frame also recorded its completion.
     #[serde(skip)]
@@ -1092,6 +1098,8 @@ struct Actor {
     receipt_retries: ReceiptRetries,
     store: Arc<Mutex<Store>>,
     visible: Arc<AtomicBool>,
+    /// What the adapter was last told of `visible`.
+    adapter_visible: bool,
     observe_next: Arc<AtomicBool>,
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,

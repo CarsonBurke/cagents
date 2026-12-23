@@ -432,6 +432,7 @@ impl LocalHandle {
                     receipt_retries,
                     store,
                     visible,
+                    adapter_visible: false,
                     observe_next,
                     record_observer,
                     stop,
@@ -810,7 +811,15 @@ impl LocalHandle {
                     .usage
                     .clone();
                 let without_usage = actor.adapter.execution_without_usage_at_exit();
-                for (run, update) in actor.execution.ended(cancelled, exit, usage, without_usage) {
+                let last_error =
+                    super::execution::last_error_line(actor.stderr.make_contiguous());
+                for (run, update) in actor.execution.ended(
+                    cancelled,
+                    exit,
+                    last_error.as_deref(),
+                    usage,
+                    without_usage,
+                ) {
                     (actor.notify)(Update::Execution { run, update });
                 }
                 actor.publish_activity();

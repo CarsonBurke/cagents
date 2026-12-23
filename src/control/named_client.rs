@@ -115,6 +115,30 @@ impl ControlClient {
             .and_then(|reply| reply.0))
     }
 
+    /// The commands agents run in the background, which stopping the daemon
+    /// would end; see [`crate::chat::running_commands`]. Empty from a daemon
+    /// that predates it.
+    pub fn chat_running_commands(
+        &mut self,
+    ) -> Result<Vec<crate::chat::running_commands::Running>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatRunningCommands)?
+            .map(|reply| reply.0)
+            .unwrap_or_default())
+    }
+
+    /// What became of a message whose answer was lost, instead of sending it
+    /// again; see [`crate::chat::sent`]. A daemon that predates the question
+    /// cannot say.
+    pub fn chat_sent(
+        &mut self,
+        question: crate::chat::sent::Question,
+    ) -> Result<crate::chat::sent::Became, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatSent(question))?
+            .map_or(crate::chat::sent::Became::Unknown, |reply| reply.0))
+    }
+
     /// Arranges a pane, channel or project in every window; see
     /// [`crate::workspace_model::arrange`]. `Ok(None)` from a daemon that
     /// predates it.

@@ -63,6 +63,8 @@ pub enum Capability {
     ChatLatest,
     DeviceAccountModels,
     UsageReport,
+    ChatRunningCommands,
+    ChatSent,
     WorkHolders,
     WorkShow,
 }
@@ -119,6 +121,8 @@ impl Capability {
         Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::UsageReport,
+        Self::ChatRunningCommands,
+        Self::ChatSent,
         Self::WorkHolders,
         Self::WorkShow,
     ];
@@ -175,6 +179,8 @@ impl Capability {
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::UsageReport => "usage.report.v1",
+            Self::ChatRunningCommands => "chat.running_commands.v1",
+            Self::ChatSent => "chat.sent.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
         }

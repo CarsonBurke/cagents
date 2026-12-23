@@ -1684,10 +1684,10 @@ impl Runtime {
             .filter(|unconfirmed| !unconfirmed.outgoing.in_transcript())
         {
             let outgoing = &unconfirmed.outgoing;
-            let retry = self.can_retry(unconfirmed);
+            let standing = self.standing(unconfirmed);
             rows.push(QueueRow {
                 key: queue_row_key("outgoing", outgoing.delivery.as_bytes()),
-                timing: QueueTiming::Unconfirmed(retry),
+                timing: QueueTiming::Unconfirmed(standing),
                 text: outgoing.preview.as_str().into(),
                 full: outgoing.prompt.text(),
                 attachments: &outgoing.prompt.attachments,
@@ -1695,7 +1695,10 @@ impl Runtime {
                     outgoing.prompt.text(),
                     QueueCopy::Initial(Arc::downgrade(&outgoing.prompt.source)),
                 ),
-                controls: self.unconfirmed_queue_controls(outgoing.delivery, retry),
+                controls: self.unconfirmed_queue_controls(
+                    outgoing.delivery,
+                    standing == commands::Standing::Unknown(true),
+                ),
             });
         }
         // One the provider took goes when its own listing says; until that
@@ -1821,7 +1824,12 @@ impl Runtime {
         // the agent never confirmed waits for a retry or a dismissal.
         let unconfirmed = rows
             .iter()
-            .filter(|row| matches!(row.timing, QueueTiming::Unconfirmed(_)))
+            .filter(|row| {
+                matches!(
+                    row.timing,
+                    QueueTiming::Unconfirmed(commands::Standing::Unknown(_))
+                )
+            })
             .count();
         let status = match (collapsed && unconfirmed > 0, status) {
             (true, Some(status)) => Some(format!("{status} · {unconfirmed} not confirmed")),
@@ -2021,9 +2029,9 @@ impl Runtime {
     fn unconfirmed_queue_controls(&self, key: chat::DeliveryKey, retry: bool) -> Vec<QueueControl> {
         let again = retry.then(|| QueueControl {
             icon: Icon::Refresh,
-            label: "Retry. It won't arrive twice.",
-            entry: "Retry",
-            words: Some("Retry"),
+            label: "Send again. It could arrive twice.",
+            entry: "Send again",
+            words: Some("Send again"),
             action: Action::RetryUnconfirmed(self.target, key),
             enabled: true,
             disabled_reason: None,
@@ -2043,8 +2051,8 @@ impl Runtime {
     }
 
     /// What can be done about a message the agent never confirmed, sent
-    /// under `key`: send it again, which delivers it at most once, where
-    /// `retry` allows, or stop showing it.
+    /// under `key`: send a copy of it, where `retry` allows, or stop showing
+    /// it.
     pub(super) fn unconfirmed_controls<'a>(
         &self,
         key: chat::DeliveryKey,
@@ -2055,7 +2063,7 @@ impl Runtime {
             controls.push(
                 crate::ui_controls::icon_button(
                     Icon::Refresh,
-                    "Send again. It won't arrive twice.",
+                    "Send again. It could arrive twice.",
                 )
                 .compact()
                 .on_press(action(Action::RetryUnconfirmed(self.target, key)))
@@ -2208,19 +2216,35 @@ impl Runtime {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ],
-            LocalStatus::Unconfirmed(key, retry) => {
-                controls = self.unconfirmed_controls(key, retry);
+            LocalStatus::Unconfirmed(key, standing) => {
+                let unknown = matches!(standing, commands::Standing::Unknown(_));
+                controls =
+                    self.unconfirmed_controls(key, standing == commands::Standing::Unknown(true));
                 vec![crate::interaction::tooltip(
                     widget::row::with_children(vec![
-                        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
-                        design::caption(UNCONFIRMED_LABEL)
+                        if unknown {
+                            crate::ui_controls::passive_icon(
+                                Icon::Warning,
+                                design::COMPACT_ICON_SIZE,
+                            )
+                        } else {
+                            crate::ui_controls::activity_spinner(
+                                f32::from(design::COMPACT_ICON_SIZE),
+                                design::accent_color,
+                            )
+                        },
+                        design::caption(unconfirmed_words(standing))
                             .live(Live::Polite)
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
+                            .class(cosmic::theme::Text::Custom(if unknown {
+                                design::warning_text
+                            } else {
+                                design::muted_text
+                            }))
                             .into(),
                     ])
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
-                    unconfirmed_detail(retry),
+                    unconfirmed_detail(standing),
                 )]
             }
         };

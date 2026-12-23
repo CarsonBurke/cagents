@@ -16,14 +16,12 @@ use crate::chat::{
     Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode, Request, Role, Skill,
     SkillReach, SlashCommand, ToolStatus, Usage, clock_label,
 };
-use crate::fs_watch::{FileWatch, FileWatches};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    os::fd::AsFd,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -3772,9 +3770,9 @@ impl Claude {
             | "api_retry"
             // A side question's progress; its answer is the control response.
             | "control_request_progress"
-            | "thinking_tokens"
             | "vcs_state_changed"
             | "elicitation_complete" => {}
+            "thinking_tokens" => step.thinking_progress = true,
             other => self.warn_unknown("system", other),
         }
         Ok(())

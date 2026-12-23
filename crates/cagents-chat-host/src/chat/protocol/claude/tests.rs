@@ -89,6 +89,68 @@ fn embedded_frames_are_recognized_without_flagging_ordinary_text() {
     );
 }
 
+/// The daemon looks for new commands often after any frame but these.
+#[test]
+fn only_streamed_text_announces_no_command() {
+    // As a live agent's run: every frame then also names its session and run.
+    let mut adapter = Claude {
+        ready: true,
+        execution: Some(crate::model::RunId::new()),
+        ..Claude::default()
+    };
+    let mut announces = |mut frame: Value| {
+        frame["session_id"] = json!("11111111-2222-4333-8444-555555555555");
+        !adapter.receive(frame).unwrap().only_text()
+    };
+    let event = |event: Value| json!({"type":"stream_event","event":event});
+    assert!(announces(event(
+        json!({"type":"message_start","message":{"id":"m"}})
+    )));
+    for (index, block, delta) in [
+        (
+            0,
+            json!({"type":"thinking","thinking":""}),
+            json!({"type":"thinking_delta","thinking":"More"}),
+        ),
+        (
+            1,
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":"More"}),
+        ),
+    ] {
+        assert!(announces(event(
+            json!({"type":"content_block_start","index":index,"content_block":block})
+        )));
+        let hastened = (0..50)
+            .filter(|_| {
+                announces(event(
+                    json!({"type":"content_block_delta","index":index,"delta":delta}),
+                ))
+            })
+            .count();
+        assert_eq!(hastened, 0, "{delta}");
+        assert!(!announces(
+            json!({"type":"system","subtype":"thinking_tokens","estimated_tokens":50})
+        ));
+        assert!(announces(event(
+            json!({"type":"content_block_stop","index":index})
+        )));
+    }
+    for tool in [
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"Bash","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"make\"}"}}),
+        json!({"type":"content_block_stop","index":2}),
+    ] {
+        assert!(announces(event(tool.clone())), "{tool}");
+    }
+    assert!(announces(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"make"}}]}})
+    ));
+    assert!(announces(
+        json!({"type":"user","uuid":"u","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"done"}]}})
+    ));
+}
+
 #[test]
 fn a_reply_of_only_unknown_content_says_it_was_omitted() {
     let private = "private protocol payload";
@@ -1356,8 +1418,6 @@ fn child_user_quotations_are_not_provider_errors_and_followup_failures_keep_thei
 
 #[test]
 fn confirmed_claude_session_observes_saved_names_and_idle_updates() {
-    use std::os::fd::AsRawFd as _;
-
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().canonicalize().unwrap();
     let config = cwd.join("claude-config");
@@ -1429,16 +1489,8 @@ fn confirmed_claude_session_observes_saved_names_and_idle_updates() {
         json!({"type":"ai-title","sessionId":id,"aiTitle":"Generated encryption review"})
     )
     .unwrap();
-    let Some(watch) = adapter.metadata_wake().and_then(|wake| wake.watches[0]) else {
-        panic!("confirmed transcript is watched while idle");
-    };
-    let mut poll = libc::pollfd {
-        fd: watch.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: poll borrows the live watch for this call.
-    assert_eq!(unsafe { libc::poll(&mut poll, 1, 500) }, 1);
+    let wake = adapter.metadata_wake().expect("an idle chat checks again");
+    assert!(wake.at + wake.slack <= Instant::now() + Duration::from_secs(1));
     let generated = adapter.refresh_metadata().unwrap();
     assert!(generated.events.iter().any(|event| matches!(event,
         Event::Session { title: Some(title), .. } if title == "Generated encryption review")));
@@ -3588,7 +3640,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
         .events;
     assert!(!transcript_order(&events).iter().any(notice));
     // The adapter asks to be woken when the wait runs out, and not before.
-    let Some(at) = adapter.metadata_wake().and_then(|wake| wake.retry_at) else {
+    let Some(at) = adapter.metadata_wake().map(|wake| wake.at) else {
         panic!("a held stop must ask to be woken");
     };
     assert!(at > Instant::now() && at <= Instant::now() + HELD_STOP_NOTICE_WAIT);
@@ -3602,11 +3654,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
             .count(),
         1
     );
-    assert!(
-        adapter
-            .metadata_wake()
-            .is_none_or(|wake| wake.retry_at.is_none())
-    );
+    assert!(adapter.metadata_wake().is_none());
     // The answer comes late, saying the stopped turn took the message in.
     events.extend(
         adapter
@@ -3786,12 +3834,7 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
         assert!(adapter.held_stop_notice.is_some(), "{gone}");
         events.extend(adapter.receive(gone.clone()).unwrap().events);
         assert!(adapter.held_stop_notice.is_none(), "{gone}");
-        assert!(
-            adapter
-                .metadata_wake()
-                .is_none_or(|wake| wake.retry_at.is_none()),
-            "{gone}"
-        );
+        assert!(adapter.metadata_wake().is_none(), "{gone}");
         for frame in [
             json!({"type":"control_response","response":{"subtype":"success",
                 "request_id":request,"response":{"still_queued":[]}}}),
@@ -12906,6 +12949,48 @@ fn correlated_run_keeps_its_identity_when_interrupt_ack_follows_the_next_prompt(
             assert!(adapter.receive(second_result).unwrap().events.iter().any(|event| matches!(event,
                 Event::Execution { run, event: ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } } if *run == second)));
         }
+    }
+}
+
+#[test]
+fn a_result_that_names_an_error_fails_its_run_without_an_error_flag() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+
+    for (subtype, expected) in [
+        ("success", Kind::Succeeded),
+        ("error_during_execution", Kind::Failed),
+        ("error_max_turns", Kind::Failed),
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            ..Claude::default()
+        };
+        let run = crate::model::RunId::new();
+        adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Work".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let ended = adapter
+            .receive(json!({"type":"result","uuid":"end","subtype":subtype,"is_error":false}))
+            .unwrap();
+        let outcomes: Vec<_> = ended
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Execution {
+                    run: finished,
+                    event: ProviderEvent::Finished { outcome },
+                } if *finished == run => Some(*outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes, [expected], "{subtype}");
     }
 }
 
@@ -22469,4 +22554,19 @@ fn a_reopened_stop_follows_the_steer_it_came_after() {
         })
         .collect();
     assert_eq!(ids, ["prompt:0", "work:0", "steer:0", "saved-stop"]);
+}
+
+#[test]
+fn a_patient_check_does_not_delay_one_due_soon_after_it() {
+    use super::super::MetadataWake;
+    let now = Instant::now();
+    let patient = MetadataWake {
+        at: now,
+        slack: Duration::from_secs(200),
+    };
+    let soon = MetadataWake::retry(now + Duration::from_secs(1));
+    for wake in [patient.with(soon), soon.with(patient)] {
+        assert_eq!(wake.at, now);
+        assert_eq!(wake.at + wake.slack, soon.at + soon.slack);
+    }
 }

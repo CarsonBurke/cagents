@@ -1594,7 +1594,7 @@ Any verified reply restores the connection state. An idle subscription is not
 a failed request.
 
 For a local daemon, **Restart daemon** opens a confirmation describing the loss
-of active native turns and background subagents. It verifies and pins the exact
+of active native turns, background subagents and commands. It verifies and pins the exact
 process before enabling confirmation; a replacement daemon cannot inherit the
 approval. The confirmed process gets five seconds to stop gracefully before
 forced termination. Saved files and drafts remain; non-durable conversations

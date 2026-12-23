@@ -572,7 +572,7 @@ fn secret(key: &str) -> bool {
 /// a header at the end of the quoted argument holding it. A value whose end
 /// can't be found, such as an unclosed quote, takes the rest of the line
 /// with it.
-fn redact_credentials(line: &str) -> Option<String> {
+pub fn redact_credentials(line: &str) -> Option<String> {
     let name_char =
         |character: char| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.');
     let mut redacted = String::new();

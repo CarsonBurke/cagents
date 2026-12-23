@@ -61,13 +61,20 @@ impl Acp {
                 let step = match mode {
                     // What a stop or a refusal held in the queue was written
                     // first, so it goes first, in the same prompt.
-                    PromptMode::Send => {
+                    PromptMode::Send if self.queued.is_empty() => {
                         let mut step = Step::default();
-                        let (mut blocks, mut items) =
-                            self.take_queued(&mut step).unwrap_or_default();
-                        blocks.extend(prompt.blocks);
-                        items.extend(prompt.items);
-                        self.begin_turn(blocks, items, &mut step);
+                        self.begin_turn(prompt.blocks, prompt.items, &mut step);
+                        step
+                    }
+                    // The new message shares the drafts' frame, and is held
+                    // with them until it is written.
+                    PromptMode::Send => {
+                        let message =
+                            self.waiting_message(text, attachments, prompt.blocks, prompt.items)?;
+                        let mut queued = std::mem::take(&mut self.queued);
+                        queued.push(message);
+                        let mut step = Step::default();
+                        self.begin_held_turn(queued, &mut step);
                         step
                     }
                     PromptMode::Queue => {
@@ -360,8 +367,9 @@ impl Acp {
                     // turn of its own.
                     None => {
                         self.accepts_turn()?;
-                        if let Some((blocks, items)) = self.take_queued(&mut step) {
-                            self.begin_turn(blocks, items, &mut step);
+                        if !self.queued.is_empty() {
+                            let queued = std::mem::take(&mut self.queued);
+                            self.begin_held_turn(queued, &mut step);
                         }
                     }
                     Some(turn) if turn.phase == TurnPhase::Cancelling => {
@@ -408,8 +416,7 @@ impl Acp {
                 if between {
                     // Between turns, as a stop or a refusal leaves them, it
                     // starts the next turn, and the rest follow it.
-                    self.queue_changed(&mut step);
-                    self.begin_turn(queued.blocks, queued.items, &mut step);
+                    self.begin_held_turn(vec![queued], &mut step);
                 } else {
                     // During one, it goes first when the turn ends.
                     self.queued.insert(0, queued);
@@ -507,29 +514,22 @@ impl Adapter for Acp {
         }
         // Only this transition can consume the queue's admission reservation.
         self.check_turn_admission(self.activity.turn_is_busy())?;
-        let (mut blocks, mut items) = (Vec::new(), Vec::new());
-        let mut staged = StagedQueue {
-            inputs: Vec::with_capacity(self.queued.len()),
-            bytes: 0,
-        };
-        for queued in std::mem::take(&mut self.queued) {
-            blocks.extend(queued.blocks);
-            items.extend(queued.items);
-            staged.inputs.push(queued.input);
-            staged.bytes += queued.bytes;
-        }
+        let queued = std::mem::take(&mut self.queued);
         self.queued_turn_reserved = false;
 
         let mut step = Step::default();
-        self.queue_changed(&mut step);
-        let request = self.begin_turn(blocks, items, &mut step);
-        self.staged_queue.insert(request, staged);
+        self.begin_held_turn(queued, &mut step);
         self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, &mut step);
         Ok(step)
     }
 
     fn queued_turn_written(&mut self, request: u64) {
         self.staged_queue.remove(&request);
+        for steered in &mut self.steered {
+            if steered.request == request {
+                steered.written = true;
+            }
+        }
     }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
@@ -591,7 +591,7 @@ impl Adapter for Acp {
         self.first_model_deadline.is_some()
     }
 
-    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
+    fn metadata_wake(&self) -> Option<MetadataWake> {
         self.first_model_deadline.map(MetadataWake::retry)
     }
 
