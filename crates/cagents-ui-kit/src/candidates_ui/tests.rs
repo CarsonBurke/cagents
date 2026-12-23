@@ -557,7 +557,7 @@ fn accessible_nodes(state: &State) -> Vec<iced_accessibility::A11yNode> {
 /// With no project there is one thing to do, and its button is there.
 #[test]
 fn no_project_offers_a_folder_to_open() {
-    let nodes = accessible_nodes(&viewing(Vec::new(), Vec::new()));
+    let nodes = accessible_nodes(&viewing(board(&[], Vec::new()), Vec::new()));
     assert!(nodes.iter().any(|node| {
         node.node().role() == Role::Button && node.node().label() == Some("Open folder…")
     }));

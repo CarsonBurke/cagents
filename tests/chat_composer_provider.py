@@ -216,14 +216,17 @@ esac
         self.assertEqual(answer(output, "side-3"), {"subtype": "error", "request_id": "side-3",
                                                     "error": "Overloaded"})
 
+    def run_auth(self, *arguments, config=None):
+        environment = {"HOME": str(self.root / "home"),
+                       "CLAUDE_CONFIG_DIR": str(self.config if config is None else config),
+                       "PATH": "/usr/local/bin:/usr/bin:/bin"}
+        return subprocess.run(
+            [str(SCRIPT), *arguments], cwd=self.project,
+            capture_output=True, text=True, timeout=HANG_GUARD, env=environment)
+
     def test_auth_status_uses_each_accounts_explicit_config_with_the_fixture_default(self):
         def status(config=None):
-            environment = {"HOME": str(self.root / "home"),
-                           "CLAUDE_CONFIG_DIR": str(self.config if config is None else config),
-                           "PATH": "/usr/local/bin:/usr/bin:/bin"}
-            result = subprocess.run(
-                [str(SCRIPT), "auth", "status", "--json"], cwd=self.project,
-                capture_output=True, text=True, timeout=HANG_GUARD, env=environment)
+            result = self.run_auth("auth", "status", "--json", config=config)
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
@@ -244,6 +247,13 @@ esac
         # another account's identity from HOME/.claude.
         self.assertEqual(status(self.root / "unconfigured-account"), default)
         self.assertEqual(status(), system)
+        # A sign-in changes the answer only where a scene says who signs in.
+        login = ("auth", "login")
+        self.assertEqual(self.run_auth(*login).returncode, 0)
+        self.assertEqual(status(), system)
+        (self.config / "fixture-auth-after-login.json").write_text(json.dumps(default))
+        self.assertEqual(self.run_auth(*login).returncode, 0)
+        self.assertEqual(status(), default)
 
     def test_unconfirmed_model_keeps_catalog_and_turn_lifecycle_then_reports_on_next_turn(self):
         catalog = Path(__file__).resolve().parent.parent / "fixtures/accounts/claude-initialize-models.json"

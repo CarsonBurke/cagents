@@ -1150,7 +1150,7 @@ impl State {
                 .detail(
                     "Open a Git project and its worktrees, branches and pull requests appear here.",
                 )
-                .action(ui_controls::open_folder(
+                .action(crate::ui_controls::open_folder(
                     (!modal_open).then_some(Action::OpenFolder),
                 ))
                 .into(),

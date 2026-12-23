@@ -569,6 +569,12 @@ class FixtureDevice(Home):
         result = self.ssh_command("fixture-device", "printf '%s|' a 'b c'")
         self.assertEqual((result.returncode, result.stdout), (0, "a|b c|"), result.stderr)
 
+    def test_a_refused_login_says_only_what_ssh_would(self):
+        said = "me@fixture-device: Permission denied (publickey,password).\n"
+        (self.device / "refuses").write_text(said)
+        result = self.ssh_command("fixture-device", "true")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (255, "", said))
+
     def test_a_slow_link_paces_what_reaches_the_device(self):
         (self.device / "link-bytes-per-second").write_text("2000")
         sent = "x" * 1000
