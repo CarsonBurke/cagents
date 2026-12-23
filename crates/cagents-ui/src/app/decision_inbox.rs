@@ -1760,25 +1760,28 @@ mod tests {
     /// counts by its mark, and so does its going on.
     #[test]
     fn a_hidden_chat_that_waits_or_fails_is_counted_until_it_goes_on() {
-        for (state, counts) in [
-            (ActivityState::Waiting, (1, 0)),
-            (ActivityState::Failed, (0, 1)),
-        ] {
-            let mut app = super::super::tests::context_inspector_test_app(false);
-            let (chat, _, session) = add_live_chat(&mut app, "elsewhere");
-            show_chat(&mut app, chat, true);
-            publish_requests(&mut app, chat, Vec::new());
-            show_chat(&mut app, chat, false);
-            let counted = |app: &Cagents| {
-                let queue = &app.decision_inbox.cached_queue;
-                (queue.asking.len(), queue.failed.len())
-            };
-            report_activity(&mut app, chat, state);
-            assert_eq!(counted(&app), counts, "{state:?}");
-            report_activity(&mut app, chat, ActivityState::Working);
-            assert_eq!(counted(&app), (0, 0), "{state:?}");
-            assert!(!app.decision_inbox_outdated_by(chat, session), "{state:?}");
-        }
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (chat, _, session) = add_live_chat(&mut app, "elsewhere");
+        show_chat(&mut app, chat, true);
+        publish_requests(&mut app, chat, Vec::new());
+        show_chat(&mut app, chat, false);
+        let counted = |app: &Cagents| {
+            let queue = &app.decision_inbox.cached_queue;
+            (queue.asking.len(), queue.failed.len())
+        };
+        report_activity(&mut app, chat, ActivityState::Waiting);
+        assert_eq!(counted(&app), (1, 0));
+        report_activity(&mut app, chat, ActivityState::Working);
+        assert_eq!(counted(&app), (0, 0));
+
+        let failed = [(chat, crate::sidebar::Failure::Failed)];
+        app.sidebar_state.set_failures(failed.into());
+        app.sync_decision_inbox_for(chat, session);
+        assert_eq!(counted(&app), (0, 1));
+        app.sidebar_state.set_failures(Default::default());
+        app.sync_decision_inbox_for(chat, session);
+        assert_eq!(counted(&app), (0, 0));
+        assert!(!app.decision_inbox_outdated_by(chat, session));
     }
 
     /// A chat on screen says it waits before its request arrives, and leaves
