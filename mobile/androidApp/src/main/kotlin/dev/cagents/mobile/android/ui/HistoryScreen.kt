@@ -432,14 +432,16 @@ internal fun SavedConversationSheet(
             onDismiss()
         }
     }
+    // While it starts the sheet stays, to say how it went.
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy })
     ModalBottomSheet(
         onDismissRequest = dismiss,
-        // While it starts the sheet stays, to say how it went.
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy }),
+        sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
         Column(
             Modifier
+                .keepSheetInView(sheet)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
                 .padding(bottom = 16.dp),
