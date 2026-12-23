@@ -89,6 +89,7 @@ cagents-git-watch = { path = "../cagents-git-watch", features = ["test-support"]
 cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false, features = ["test-support"] }
 blake3.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 zstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

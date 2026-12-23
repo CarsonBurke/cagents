@@ -5,7 +5,7 @@
 use rusqlite::Transaction;
 
 /// Schema 65 added the checkout a firing ran in and the receipts of the
-/// attempts whose firings left the history. Schema 66 drops both with the
+/// attempts whose firings left the history. Schema 67 drops both with the
 /// feature, so going back from it adds them again, empty.
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
@@ -26,7 +26,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Schema 66 retires the feature, as an older daemon that never knew it is
+/// Schema 67 retires the feature, as an older daemon that never knew it is
 /// left without it: an automation it started is removed with its history kept,
 /// on a schedule it never runs on, and its runs read as started by hand.
 pub(super) fn remove(tx: &Transaction<'_>) -> Result<(), String> {

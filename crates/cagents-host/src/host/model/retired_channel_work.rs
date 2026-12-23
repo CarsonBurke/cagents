@@ -367,6 +367,7 @@ mod tests {
             "agent_run_update_suspensions",
             "agent_run_update_resumptions",
             "agent_run_update_forgone",
+            "agent_run_limits",
             "automation_auto_panes",
             "automation_detached_agents",
             "device_peer_lineages",

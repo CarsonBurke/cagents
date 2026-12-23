@@ -520,6 +520,9 @@ struct Presence {
     /// Whether the window holds follow-ups the person wrote for the chat's
     /// next turn, which the daemon's courier lets go first.
     holds_followups: AtomicBool,
+    /// Whether the person wrote to the chat since the worker last looked, so
+    /// the daemon hears of a message held behind an earlier one too.
+    wrote: AtomicBool,
 }
 
 impl Inner {
@@ -2459,6 +2462,8 @@ impl ClientHandle {
                     if !visibility_alive.load(Ordering::Acquire) {
                         break;
                     }
+                    // Read first: whoever sets it does so before the hold.
+                    let wrote = presence.wrote.swap(false, Ordering::AcqRel);
                     let held = presence.holds_followups.load(Ordering::Acquire);
                     let shown = presence.visibility.swap(false, Ordering::AcqRel).then(|| {
                         visibility_value.load(Ordering::Acquire) || visibility_reads.reads_ahead()
@@ -2476,7 +2481,7 @@ impl ClientHandle {
                         _ => {}
                     }
                     let requests = [
-                        (held != holds_followups)
+                        (held != holds_followups || wrote && held)
                             .then_some(ClientRequest::ChatHoldsFollowups { chat_id: id, held }),
                         shown.map(|visible| ClientRequest::ChatVisibility {
                             chat_id: id,
@@ -3521,6 +3526,13 @@ impl ClientHandle {
         }
         self.notify_presence()
     }
+    /// The person wrote a message for the chat that this window now holds.
+    /// The daemon hears of it even where one was held already. Call it before
+    /// [`Self::set_holds_followups`].
+    pub fn note_written(&self) -> Result<(), String> {
+        self.inner.presence.wrote.store(true, Ordering::Release);
+        self.notify_presence()
+    }
     fn notify_presence(&self) -> Result<(), String> {
         match self.inner.visibility_tx.try_send(()) {
             Ok(()) | Err(crossbeam_channel::TrySendError::Full(())) => Ok(()),
@@ -3679,6 +3691,18 @@ pub mod fixture {
         restore_with_lineage_on(session, resolved, false, answer)
     }
 
+    /// Restores through a peer that stays open and hands `seen` each
+    /// visibility and follow-up hold it is told.
+    pub fn restore_watched(
+        session: Session,
+        seen: std::sync::mpsc::Sender<ClientRequest>,
+        answer: impl FnOnce(ClientRequest) -> ServerMessage + Send + 'static,
+    ) -> Result<ClientHandle, StartFailure> {
+        restore_through(session, None, true, answer, move |request| {
+            let _ = seen.send(request.clone());
+        })
+    }
+
     /// Restores through a scripted peer. With `stay_open` the peer keeps the
     /// attachment open after the handshake, as a daemon does, until the
     /// handle closes its end; otherwise it closes. The open peer accepts only
@@ -3689,6 +3713,16 @@ pub mod fixture {
         resolved: Option<Session>,
         stay_open: bool,
         answer: impl FnOnce(ClientRequest) -> ServerMessage + Send + 'static,
+    ) -> Result<ClientHandle, StartFailure> {
+        restore_through(session, resolved, stay_open, answer, |_| {})
+    }
+
+    fn restore_through(
+        session: Session,
+        resolved: Option<Session>,
+        stay_open: bool,
+        answer: impl FnOnce(ClientRequest) -> ServerMessage + Send + 'static,
+        admitted: impl Fn(&ClientRequest) + Send + 'static,
     ) -> Result<ClientHandle, StartFailure> {
         use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
         let live = resolved
@@ -3771,6 +3805,7 @@ pub mod fixture {
                 ) {
                     continue;
                 }
+                admitted(&request.request);
                 let accepted = ServerEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id: Some(request.request_id),

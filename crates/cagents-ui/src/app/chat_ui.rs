@@ -4129,6 +4129,13 @@ pub(super) struct Runtime {
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
     followups: Vec<Followup>,
+    /// Whether the last Send was refused while the provider could take none,
+    /// so what it was to send is still in the composer and goes first. Judged
+    /// when Send is pressed: a draft from before a stop is not a message that
+    /// came after it.
+    send_refused: bool,
+    /// Whether a Send waits for the usage of other accounts to be read.
+    send_waits: bool,
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,

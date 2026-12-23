@@ -4725,6 +4725,42 @@ fn restore_against(
     restore_with_lineage(session, None, answer)
 }
 
+/// The daemon hears of each message the person writes, also while the window
+/// holds an earlier one, and of nothing where the window's state is the same.
+#[test]
+fn a_message_held_behind_another_is_told_to_the_daemon() {
+    let session = omp_card(Some(CONVERSATION), Some(host_proof("live")));
+    let (seen, requests) = std::sync::mpsc::channel();
+    let handle = super::fixture::restore_watched(session, seen, |request| {
+        let ClientRequest::ChatAttach { session } = request else {
+            panic!("a live conversation is attached: {request:?}");
+        };
+        let snapshot = Snapshot {
+            session_id: session.launch.session_id.clone(),
+            ready: true,
+            ..Default::default()
+        };
+        ServerMessage::Response {
+            response: ServerResponse::ChatAttached { session, snapshot },
+        }
+    })
+    .unwrap();
+    let next = || loop {
+        match requests.recv_timeout(Duration::from_secs(5)).unwrap() {
+            ClientRequest::ChatHoldsFollowups { held, .. } => break held,
+            ClientRequest::ChatVisibility { .. } => {}
+            request => panic!("{request:?}"),
+        }
+    };
+    handle.set_holds_followups(true).unwrap();
+    assert!(next());
+    handle.set_holds_followups(true).unwrap();
+    handle.note_written().unwrap();
+    assert!(next(), "the second message");
+    handle.set_holds_followups(false).unwrap();
+    assert!(!next(), "nothing in between");
+}
+
 #[test]
 fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() {
     let published = host_proof("published");
