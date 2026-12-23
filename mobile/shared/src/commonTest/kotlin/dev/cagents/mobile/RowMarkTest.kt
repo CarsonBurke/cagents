@@ -8,6 +8,7 @@ import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.WaitingFor
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -49,6 +50,18 @@ class RowMarkTest {
         assertEquals(RowState.Approval to "approval", mark(working, question, approval, plan).let { it.state to it.about?.id })
         assertTrue(mark(failed).needsYou)
         assertFalse(mark(working).needsYou)
+    }
+
+    @Test
+    fun aChatOutOfUsageWaitsForItRatherThanFailed() {
+        val limited = session("limited", failure = "Usage limit reached").copy(limit = SessionLimit(1_000))
+        assertEquals(RowState.Limited to "limited", mark(session("working", Activity.Working), limited).let { it.state to it.about?.id })
+        assertFalse(mark(limited).needsYou)
+        assertEquals(RowState.Failed, mark(limited, session("failed", failure = "Exited with 1")).state)
+        assertEquals(RowState.Working, mark(limited.copy(activity = Activity.Working)).state)
+        // It has nothing left to go on with.
+        assertEquals(RowState.Failed, mark(limited.copy(exited = true)).state)
+        assertNull(RowMark.of(listOf(SessionEntry(limited)), setOf(AttentionInbox.quietKey("limited"))).state)
     }
 
     @Test

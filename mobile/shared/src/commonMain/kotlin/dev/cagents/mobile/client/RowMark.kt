@@ -6,9 +6,22 @@ import dev.cagents.mobile.protocol.Session
 /**
  * The one state a sidebar row marks, most pressing first, as the desktop's
  * sidebar ranks them: a permission, then a plan to review, then a question,
- * then a wait no one named, then a failure, then work.
+ * then a wait no one named, then a failure, then a wait for usage, then work.
  */
-enum class RowState { Approval, Plan, Question, Waiting, Failed, Working }
+enum class RowState {
+    Approval,
+    Plan,
+    Question,
+    Waiting,
+    Failed,
+
+    /** A usage limit stopped it, which passes by itself, as the desktop's Work page tells it from a failure. */
+    Limited,
+    Working;
+
+    /** Whether it needs the person: a request to answer, or a failure. */
+    val needsYou: Boolean get() = this != Limited && this != Working
+}
 
 /**
  * What a channel's row, or a session's outside every channel, shows of the
@@ -18,7 +31,7 @@ enum class RowState { Approval, Plan, Question, Waiting, Failed, Working }
  */
 data class RowMark(
     val state: RowState?,
-    /** The session [state] is about, whose ask or failure the row says beneath its title. */
+    /** The session [state] is about, whose ask, failure or limit the row says beneath its title. */
     val about: Session?,
     /**
      * The session whose provider's mark leads the row: its first live agent
@@ -35,7 +48,7 @@ data class RowMark(
     val live: Int,
 ) {
     /** Whether its state needs the person: a request to answer, or a failure. */
-    val needsYou: Boolean get() = state != null && state != RowState.Working
+    val needsYou: Boolean get() = state?.needsYou == true
 
     companion object {
         val None = RowMark(state = null, about = null, lead = null, live = 0)
@@ -74,7 +87,7 @@ data class RowMark(
                     else -> RowState.Waiting
                 }
                 session.activity == Activity.Working -> RowState.Working
-                failed -> RowState.Failed
+                failed -> if (session.limit != null) RowState.Limited else RowState.Failed
                 else -> null
             }
         }

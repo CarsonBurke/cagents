@@ -86,11 +86,13 @@ import dev.cagents.mobile.client.WorkReading
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.committedCount
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.pairAgainToPublish
 import dev.cagents.mobile.client.readWork
 import dev.cagents.mobile.client.steps
 import dev.cagents.mobile.client.takeStep
+import dev.cagents.mobile.client.uncommittedCount
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.Check
@@ -790,19 +792,27 @@ private fun CommitRow(commit: WorkCommit, now: Long, open: Boolean, onToggle: ()
     }
 }
 
+/**
+ * What a part's heading says of its [files]: how many there are, [count]
+ * with those too many to list, and the lines they change where all are listed.
+ */
+internal fun filesSummary(files: List<WorkFile>, count: Long?): String {
+    val listed = files.size.toLong()
+    if (count != listed) return count?.toString() ?: "$listed+"
+    val size = WorkSize(files.sumOf { it.change.addedLines }, files.sumOf { it.change.removedLines }, listed)
+    return listOfNotNull(listed.toString(), lineCounts(size)).joinToString(" · ")
+}
+
 /** The files: what is not committed yet, then what the commits change. */
 private fun LazyListScope.files(changes: WorkChanges, onOpen: (WorkFile) -> Unit) {
-    fun part(key: String, title: String, files: List<WorkFile>) {
+    fun part(key: String, title: String, files: List<WorkFile>, count: Long?) {
         if (files.isEmpty()) return
-        item(key = key, contentType = "part") {
-            val size = WorkSize(files.sumOf { it.change.addedLines }, files.sumOf { it.change.removedLines }, files.size.toLong())
-            PartHeading(title, listOfNotNull(files.size.toString(), lineCounts(size)).joinToString(" · "))
-        }
+        item(key = key, contentType = "part") { PartHeading(title, filesSummary(files, count)) }
         items(files, key = { "$key/${it.change.path}" }, contentType = { "file" }) { file -> FileRow(file.change) { onOpen(file) } }
     }
     val (uncommitted, committed) = changes.everyFile.partition { it.range == null }
-    part("uncommitted", "Not committed", uncommitted)
-    part("files", "Files", committed)
+    part("uncommitted", "Not committed", uncommitted, changes.uncommittedCount)
+    part("files", "Files", committed, changes.committedCount)
     if (changes.moreFiles > 0) item(key = "more files") { Quiet("${count(changes.moreFiles.toLong(), "more file")} changed, too many to list") }
 }
 
