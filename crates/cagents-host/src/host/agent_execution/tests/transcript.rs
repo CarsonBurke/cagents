@@ -1428,9 +1428,10 @@ fn a_shell_keeps_a_conversation_its_agent_let_go_of_before_leaving() {
 
         say("/release");
         eventually(|| !shows(&conversation), "agy never let go");
-        assert!(
-            read(&host, &Authority::default(), query(&conversation, None, 10)).is_err(),
-            "agy still runs, and is not in it now"
+        // It still runs, and is not in it now.
+        eventually(
+            || read(&host, &Authority::default(), query(&conversation, None, 10)).is_err(),
+            "the conversation agy let go of still names it",
         );
 
         say("/exit");

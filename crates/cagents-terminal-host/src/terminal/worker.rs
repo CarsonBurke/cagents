@@ -1753,8 +1753,6 @@ struct Worker {
     launch: LaunchRecipe,
     resume_hint: Option<String>,
     conversation_reports: Option<conversation_reports::Reports>,
-    /// What the last look read its hint from, if it found one.
-    hint_source: Option<crate::model::agent_recovery::HintSource>,
     reported_session: Option<reports::ReportedSession>,
     resume_foreground: Option<libc::pid_t>,
     /// Current timer interval for foreground observation. Grows while the

@@ -566,7 +566,6 @@ impl Worker {
                 None
             },
             conversation_reports,
-            hint_source: None,
             reported_session: None,
             resume_foreground: None,
             foreground_poll: FOREGROUND_POLL_MIN,
@@ -1773,7 +1772,6 @@ impl Worker {
                 self.refresh_resume_hint(true);
                 let _ = sender.send(ForegroundObservation {
                     hint: self.resume_hint.clone(),
-                    hint_source: self.hint_source,
                     agent: self.agent_process.clone(),
                     reported_session: self.reported_session.clone(),
                 });
@@ -3411,21 +3409,20 @@ impl Worker {
                 // A group that moved mid-walk invalidates what the walk saw.
                 .filter(|_| self.foreground_group() == foreground)
         };
+        let (observation, source) = observation.unwrap_or_default();
         let ForegroundObservation {
             hint,
-            hint_source,
             agent,
             reported_session,
-        } = observation.unwrap_or_default();
+        } = observation;
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
-        self.hint_source = hint_source;
         self.published
             .last_agent
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .look(hint.as_deref().zip(hint_source));
+            .look(hint.as_deref().zip(source));
         // An exiting root stops being recognizable before its exit is
         // reported. Finding no agent then is the end of the conversation last
         // observed, not the agent leaving it for another, so it stays the one

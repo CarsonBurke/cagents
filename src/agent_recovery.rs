@@ -2021,7 +2021,7 @@ fn observed_half<T>(result: Result<Option<T>, ()>) -> Half<T> {
 #[cfg(feature = "host")]
 struct ForegroundEvidence {
     hint: Half<(Option<String>, Option<reports::ReportedSession>)>,
-    /// Means nothing without a hint.
+    /// Present when `hint` was found.
     hint_source: Option<HintSource>,
     agent: Half<AgentProcess>,
 }
@@ -2054,12 +2054,8 @@ impl ForegroundEvidence {
         self.hint.merge(child.hint);
         self.hint_source = match (self.hint_source, child.hint_source) {
             (Some(one), Some(other)) => Some(HintSource {
-                process: if other.process.start < one.process.start {
-                    other.process
-                } else {
-                    one.process
-                },
                 shown: one.shown || other.shown,
+                ..one
             }),
             (one, other) => one.or(other),
         };
@@ -2080,7 +2076,7 @@ fn foreground_group(pid: libc::pid_t) -> Option<i32> {
 #[cfg(feature = "host")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HintSource {
-    /// The agent, or the launcher that waits for it.
+    /// The agent, or the launcher that started it and waits for it.
     pub process: AgentProcessIdentity,
     /// The process showed the conversation the hint names, as by a file it
     /// holds. Otherwise only its command line may name one, which it can have
@@ -2094,8 +2090,6 @@ pub struct HintSource {
 pub struct ForegroundObservation {
     /// Recovery authority for the foreground conversation, if it has any.
     pub hint: Option<String>,
-    /// Present when `hint` is.
-    pub hint_source: Option<HintSource>,
     /// Raw executable/script/account identity of the foreground agent.
     pub agent: Option<AgentProcess>,
     pub reported_session: Option<reports::ReportedSession>,
@@ -2113,9 +2107,9 @@ pub fn foreground_observation(
     pid: libc::pid_t,
     base: &LaunchRecipe,
     reports: &[reports::Report],
-) -> ForegroundObservation {
+) -> (ForegroundObservation, Option<HintSource>) {
     let Some(group) = foreground_group(pid) else {
-        return ForegroundObservation::default();
+        return Default::default();
     };
     let evidence = walk_foreground(
         &ProcessView::native,
@@ -2129,12 +2123,13 @@ pub fn foreground_observation(
         },
     );
     let (hint, reported_session) = evidence.hint.resolve().ok().flatten().unwrap_or_default();
-    ForegroundObservation {
-        hint_source: hint.as_ref().and(evidence.hint_source),
+    let source = hint.as_ref().and(evidence.hint_source);
+    let observation = ForegroundObservation {
         hint,
         agent: evidence.agent.resolve().ok().flatten(),
         reported_session,
-    }
+    };
+    (observation, source)
 }
 
 /// The environment that decides which permission mode an agent CLI runs in,
@@ -2367,6 +2362,13 @@ fn walk_foreground(
     if launch.recognized.is_none() {
         return evidence;
     }
+    // It outlives the child, and is then recognized by itself.
+    if let Some(source) = &mut evidence.hint_source {
+        source.process = AgentProcessIdentity {
+            pid,
+            start: launch.start,
+        };
+    }
     // A half a child already answered is never re-observed here: the deepest
     // owner of the conversation still wins, exactly as before.
     let observe_hint = request.hint.is_some() && matches!(evidence.hint, Half::Missing);
@@ -2401,11 +2403,13 @@ fn walk_foreground(
                     runtime_environment,
                     reported.as_ref(),
                 );
-                evidence.hint_source = Some(HintSource {
+                let shown = matches!(hint, Ok(Some((_, true))));
+                let hint = recovery_evidence(hint.map(|hint| hint.map(|(hint, _)| hint)), reported);
+                evidence.hint_source = matches!(hint, Half::Found(_)).then_some(HintSource {
                     process: AgentProcessIdentity { pid, start },
-                    shown: matches!(hint, Ok(Some((_, true)))),
+                    shown,
                 });
-                recovery_evidence(hint.map(|hint| hint.map(|(hint, _)| hint)), reported)
+                hint
             }
             None => Half::Failed,
         };

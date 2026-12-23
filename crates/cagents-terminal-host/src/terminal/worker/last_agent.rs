@@ -40,12 +40,10 @@ impl LastAgent {
             Some(_) if shown => Evidence::Process,
             Some(_) => Evidence::CommandLine,
         };
-        // A launcher outlives the agent it started. Only what started later
-        // is another agent.
         if self
             .kept
             .as_ref()
-            .is_some_and(|kept| process.start <= kept.process.start && evidence < kept.evidence)
+            .is_some_and(|kept| process == kept.process && evidence < kept.evidence)
         {
             return;
         }
@@ -111,14 +109,10 @@ mod tests {
             assert_eq!(last.hint(true), Some(conversation.as_str()));
         }
 
-        // On its way out it shows none, and the launcher that started it goes
-        // last. While it is still here, it is in no conversation we know of.
-        for (left, source) in [
-            (&launched, source(7, 5, false)),
-            (&none, source(7, 5, false)),
-            (&none, source(6, 4, false)),
-        ] {
-            last.look(Some((left, source)));
+        // On its way out it shows none. While it is still here, it is in no
+        // conversation we know of.
+        for left in [&launched, &none] {
+            last.look(Some((left, source(7, 5, false))));
             assert_eq!(last.hint(false), Some(left.as_str()));
             assert_eq!(last.hint(true), Some(second.as_str()));
         }
@@ -129,5 +123,13 @@ mod tests {
         last.look(Some((&none, source(7, 9, false))));
         last.look(None);
         assert_eq!(last.hint(false), Some(none.as_str()));
+
+        // One that was suspended and comes back is the last one again, though
+        // the one in between started later and showed more.
+        last.look(Some((&second, source(8, 11, true))));
+        last.look(None);
+        last.look(Some((&launched, source(7, 9, false))));
+        last.look(None);
+        assert_eq!(last.hint(false), Some(launched.as_str()));
     }
 }

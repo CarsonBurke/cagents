@@ -67,9 +67,9 @@ pub(in crate::host) struct PresentationWorker {
     /// Settings-derived permission ceiling captured at launch, mirrored from
     /// `TerminalRecord::launched_ceiling`.
     pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
-    /// The last resume hint this terminal's record had, such as the one an
-    /// earlier daemon left. It is the last agent's until the worker sees one
-    /// itself; read it through [`Self::last_agent_hint`].
+    /// The last resume hint this terminal's record had. It can name a
+    /// conversation the worker can't see, such as one an earlier daemon saw or
+    /// a person confirmed; read it through [`Self::last_agent_hint`].
     recorded_hint: Option<String>,
     /// Latest provider-reported conversation title for terminal notifications,
     /// mirrored from `TerminalRecord::conversation_title`.
@@ -96,9 +96,16 @@ impl PresentationWorker {
     /// on, it outlives the agent: a shell the agent was typed into still shows
     /// its conversation. Nothing may resume an agent from it.
     fn last_agent_hint(&self) -> Option<String> {
-        self.handle
-            .last_agent_hint()
-            .or_else(|| self.recorded_hint.clone())
+        use crate::model::agent_recovery::recipe_from_hint;
+        let names_conversation = |hint: &String| recipe_from_hint(hint).is_some();
+        let seen = self.handle.last_agent_hint();
+        if seen.as_ref().is_some_and(names_conversation) {
+            return seen;
+        }
+        self.recorded_hint
+            .clone()
+            .filter(|recorded| seen.is_none() || names_conversation(recorded))
+            .or(seen)
     }
 }
 
