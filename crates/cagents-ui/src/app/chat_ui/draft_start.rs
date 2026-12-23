@@ -2006,13 +2006,19 @@ impl Cagents {
                 .collect();
             let message =
                 commands::Outgoing::new(text, attachments, PromptMode::Send, &runtime.snapshot);
-            return self.chat_send_step(
+            let task = self.chat_send_step(
                 target,
                 command,
                 Carrying::Followups(ids, message),
                 None,
                 LatestReader::Follow,
             );
+            // Saved to send on their own, they would go again from the next
+            // window, were this one to close before its next save.
+            if self.durable.chat_update_held.contains_key(&target.card) {
+                self.persist();
+            }
+            return task;
         }
         let provider = runtime.session.launch.provider;
         let Some(queued) = runtime.queued.as_mut() else {

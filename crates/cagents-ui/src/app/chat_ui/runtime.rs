@@ -1551,8 +1551,14 @@ impl Runtime {
         leaving: commands::Leaving,
         kept: impl Fn(&Followup) -> bool,
     ) -> (String, Vec<Attachment>) {
+        let kept = |followup: &Followup| {
+            kept(followup)
+                && !self
+                    .commands
+                    .followup_left_unconfirmed(followup.id, leaving)
+        };
         let followups =
-            self.followups.iter().any(&kept).then(|| {
+            self.followups.iter().any(kept).then(|| {
                 combine_followups(self.followups.iter().filter(|followup| kept(followup)))
             });
         let held = queued

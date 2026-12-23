@@ -214,6 +214,16 @@ impl PendingCommand {
         self.outgoing.as_ref().or(self.carried.as_ref())
     }
 
+    /// The message this command carries, where `leaving` saves it as not
+    /// confirmed: the reader's own, or the one held follow-ups make. A
+    /// draft's first message is saved with its draft.
+    fn left_unconfirmed(&self, leaving: Leaving) -> Option<&Outgoing> {
+        self.outgoing
+            .as_ref()
+            .or(self.carried.as_ref().filter(|_| !self.followups.is_empty()))
+            .filter(|outgoing| outgoing.leaves_unconfirmed(leaving))
+    }
+
     pub(super) fn has_fresh_unsent_prompt(&self) -> bool {
         self.outgoing
             .as_ref()
@@ -1408,8 +1418,9 @@ impl Commands {
 
     /// The messages the conversation may already have, to save as `leaving`
     /// lets go of them: those not confirmed, and those on their way that
-    /// [`Outgoing::leaves_unconfirmed`] says. A draft's first message and held
-    /// follow-ups are saved where they wait.
+    /// [`Outgoing::leaves_unconfirmed`] says. Held follow-ups on their way
+    /// are saved here as the one message they make, and not where they wait,
+    /// as [`Self::followup_left_unconfirmed`] says.
     pub(super) fn unconfirmed_to_save(&self, leaving: Leaving) -> Vec<UnconfirmedMessage> {
         let mut messages: Vec<_> = self
             .unconfirmed
@@ -1417,12 +1428,19 @@ impl Commands {
             .map(|unconfirmed| &unconfirmed.outgoing)
             .chain(
                 self.iter()
-                    .filter_map(|pending| pending.outgoing.as_ref())
-                    .filter(|outgoing| outgoing.leaves_unconfirmed(leaving)),
+                    .filter_map(|pending| pending.left_unconfirmed(leaving)),
             )
             .collect();
         messages.sort_by_key(|outgoing| outgoing.written);
         messages.into_iter().map(Outgoing::to_save).collect()
+    }
+
+    /// Whether [`Self::unconfirmed_to_save`] saves the held follow-up `id`, in
+    /// the message it went as.
+    pub(super) fn followup_left_unconfirmed(&self, id: u64, leaving: Leaving) -> bool {
+        self.iter().any(|pending| {
+            pending.followups.contains(&id) && pending.left_unconfirmed(leaving).is_some()
+        })
     }
 
     /// Takes messages an earlier window or runtime saved with
@@ -1831,7 +1849,7 @@ impl Runtime {
 mod tests {
     use super::super::tests::{
         KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, live_chat,
-        live_chat_for_provider, permission_key, settle, visible_text,
+        live_chat_for_provider, permission_key, settle, texts, visible_text,
     };
     use super::*;
 
@@ -3027,6 +3045,29 @@ mod tests {
         assert!(runtime.followups.is_empty());
         assert_eq!(runtime.commands.unconfirmed().len(), 1);
         assert!(runtime.composer.text().trim().is_empty());
+    }
+
+    /// A copy kept beside a pane that moved to another conversation shows the
+    /// message its own may have, which nothing else shows.
+    #[test]
+    fn a_kept_copy_shows_the_message_not_confirmed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        sending(&mut app, card, "Only once");
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::UNACKNOWLEDGED_INPUT.into()),
+        );
+        let runtime = chat_runtime(&app, card);
+        let said = texts(
+            runtime.pending_admission_view(0.0, pending_admission::PendingPane::Copy),
+            iced::Size::new(900.0, 980.0),
+        );
+        for words in [view::UNCONFIRMED_LABEL, "Only once"] {
+            assert!(said.iter().any(|line| line == words), "{said:?}");
+        }
+        assert!(!said.iter().any(|line| line == "Saved draft"), "{said:?}");
     }
 
     /// A message the provider took for its queue, or to steer the turn,

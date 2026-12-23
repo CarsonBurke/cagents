@@ -39518,11 +39518,16 @@ fn prompts_saved_by_an_update_go_once_their_conversation_reopens() {
         .in_flight()
         .expect("the saved prompt goes once nothing holds it");
     assert_eq!(pending.sent.as_deref(), Some("held over the update"));
-    assert_eq!(
-        app.persistent_workspace().chat_update_held[&card].len(),
-        1,
-        "on its way, it is still saved, as it may not arrive"
+    let saved = app.persistent_workspace();
+    assert!(
+        !saved.chat_update_held.contains_key(&card),
+        "with the daemon, it is not saved to send again"
     );
+    assert_eq!(
+        saved.chat_unconfirmed[&card][0].text, "held over the update",
+        "but as a message to ask about, as it may not arrive"
+    );
+    assert!(!saved.chat_drafts.contains_key(&card));
     settle(&mut app, card, Ok(()));
     assert!(chat_runtime(&app, card).followups.is_empty());
     assert!(
@@ -39786,11 +39791,10 @@ fn held_prompts_the_conversation_lacks_are_sent_once() {
         .expect("the conversation does not have them after where they were held");
     assert_eq!(pending.sent.as_deref(), Some("first\nsecond"));
     let saved = app.persistent_workspace();
-    assert!(
-        saved.chat_update_held[&card]
-            .iter()
-            .all(|prompt| prompt.anchor.is_some()),
-        "on their way, they are saved with where they were held"
+    assert!(!saved.chat_update_held.contains_key(&card));
+    assert_eq!(
+        saved.chat_unconfirmed[&card][0].text, "first\nsecond",
+        "on their way, they are saved as the message to ask about"
     );
     settle(&mut app, card, Ok(()));
     drop(app.dispatch_queued(target));

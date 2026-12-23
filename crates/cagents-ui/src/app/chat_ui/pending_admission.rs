@@ -252,6 +252,60 @@ pub(in crate::app) const RETAINED_COPY_TITLE: &str = "A copy of your unsent mess
 const RETAINED_COPY_EXPLANATION: &str =
     "Copy any text you still need, then close this copy. Closing it doesn't stop any agent.";
 
+/// `text` under `heading` in a pane that can't send it, with a control named
+/// `copy` and the names of what was `attached`.
+fn kept_words<'a>(
+    heading: &'static str,
+    copy: &'static str,
+    text: String,
+    attached: Vec<String>,
+) -> Vec<Element<'a, Message>> {
+    let copy = crate::ui_controls::icon_button(crate::ui_controls::Icon::Copy, copy)
+        .on_press_maybe(
+            (!text.is_empty()).then(|| Message::ChatUi(Action::CopyLiteral(text.clone()))),
+        )
+        .disabled_reason("The saved draft has no text to copy");
+    let mut children = vec![
+        widget::flex_row(vec![design::heading(heading).into(), copy.into()])
+            .align_items(Alignment::Center)
+            .spacing(space::M as u16)
+            .into(),
+    ];
+    // A long draft scrolls inside its card, so it fades into the card's
+    // own fill at the card's edges. The vertical inset scrolls with the
+    // text; the side inset keeps the fade clear of the rounded corners.
+    // The card hugs a short draft; the space it may grow into is laid
+    // out last, so the attachment caption below it keeps its room.
+    let card = widget::container(crate::interaction::overflow_fade_y(
+        widget::scrollable(
+            widget::container(view::body(text))
+                .width(Length::Fill)
+                .padding(design::with_vertical_rail(iced::Padding::from([
+                    space::M,
+                    0.0,
+                ]))),
+        ),
+        design::sunken,
+    ))
+    .width(Length::Fill)
+    .padding([0.0, space::M])
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_M; 4],
+        false,
+    ));
+    children.push(
+        widget::container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    );
+    if !attached.is_empty() {
+        children.push(design::caption(format!("Attached: {}", attached.join(", "))).into());
+    }
+    children
+}
+
 pub(super) struct ReopeningAttachment {
     scope: Scope,
     source: chat::Session,
@@ -399,54 +453,42 @@ impl Runtime {
                     .into(),
             );
         }
-        // A fenced pane may have nothing unsent; an empty saved draft would
-        // only look like something to copy.
-        if !fenced || !text.is_empty() || !attached.is_empty() {
-            let copy =
-                crate::ui_controls::icon_button(crate::ui_controls::Icon::Copy, "Copy saved draft")
-                    .on_press_maybe(
-                        (!text.is_empty())
-                            .then(|| Message::ChatUi(Action::CopyLiteral(text.clone()))),
+        // Messages the conversation may already have are the person's words
+        // too, and nothing else in this pane shows them.
+        let unconfirmed = self.commands.unconfirmed();
+        if !unconfirmed.is_empty() {
+            let (texts, attached): (Vec<_>, Vec<_>) = unconfirmed
+                .iter()
+                .map(|message| {
+                    let prompt = &message.outgoing.prompt;
+                    (
+                        prompt.text(),
+                        prompt.attachments.iter().map(Attachment::label),
                     )
-                    .disabled_reason("The saved draft has no text to copy");
-            children.push(
-                widget::flex_row(vec![design::heading("Saved draft").into(), copy.into()])
-                    .align_items(Alignment::Center)
-                    .spacing(space::M as u16)
-                    .into(),
-            );
-            // A long draft scrolls inside its card, so it fades into the card's
-            // own fill at the card's edges. The vertical inset scrolls with the
-            // text; the side inset keeps the fade clear of the rounded corners.
-            // The card hugs a short draft; the space it may grow into is laid
-            // out last, so the attachment caption below it keeps its room.
-            let card = widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::container(view::body(text))
-                        .width(Length::Fill)
-                        .padding(design::with_vertical_rail(iced::Padding::from([
-                            space::M,
-                            0.0,
-                        ]))),
-                ),
-                design::sunken,
-            ))
-            .width(Length::Fill)
-            .padding([0.0, space::M])
-            .class(design::surface(
-                Some(design::sunken),
-                [design::RADIUS_M; 4],
-                false,
+                })
+                .unzip();
+            children.extend(kept_words(
+                view::UNCONFIRMED_LABEL,
+                "Copy messages not confirmed",
+                texts.join("\n\n"),
+                attached.into_iter().flatten().collect(),
             ));
             children.push(
-                widget::container(card)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
+                design::caption(
+                    "This may have reached the agent. Check the chat before writing it again.",
+                )
+                .into(),
             );
-            if !attached.is_empty() {
-                children.push(design::caption(format!("Attached: {}", attached.join(", "))).into());
-            }
+        }
+        // An empty saved draft would only look like something to copy, where
+        // the pane may have nothing unsent.
+        if (!fenced && unconfirmed.is_empty()) || !text.is_empty() || !attached.is_empty() {
+            children.extend(kept_words(
+                "Saved draft",
+                "Copy saved draft",
+                text,
+                attached,
+            ));
         }
         let content = widget::column::with_children(children)
             .spacing(space::M)
