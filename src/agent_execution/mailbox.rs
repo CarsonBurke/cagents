@@ -450,6 +450,10 @@ const CHECK: &str = "check";
 /// bracket. Nobody reads an answer to one.
 const CAGENTS_FOOTER: &str =
     "[cagents sent this itself, not the person; nobody reads a reply to it";
+/// The same of cagents' question whether anything is left to do, whose answer
+/// it does read.
+const CHECK_FOOTER: &str =
+    "[cagents asked this itself, not the person; your answer is for it alone";
 /// Retained helpers with this capability open the frame of a message cagents
 /// itself sent ([`Party::cagents`]). An earlier one would show it whole, as
 /// the person's own prompt, so its conversation is not sent one.
@@ -503,7 +507,12 @@ fn framed(message: &Message, waiting: bool) -> String {
         heading.push_str("; they are waiting for your reply");
     }
     if message.from.is_cagents() {
-        return format!("{heading}]\n{}\n{CAGENTS_FOOTER}", message.body.trim_end());
+        let footer = if kind == CHECK {
+            CHECK_FOOTER
+        } else {
+            CAGENTS_FOOTER
+        };
+        return format!("{heading}]\n{}\n{footer}", message.body.trim_end());
     }
     format!(
         "{heading}]\n{}\n{REPLY}cagents reply {} \"…\"",
@@ -598,7 +607,10 @@ pub(crate) fn looks_like_delivery(text: &str) -> bool {
 fn looks_like_recorded(text: &str) -> bool {
     text.starts_with(OPENING)
         && text.lines().next_back().is_some_and(|line| {
-            if matches!(line.strip_suffix(']'), Some(OWNER_REPLY | CAGENTS_FOOTER)) {
+            if matches!(
+                line.strip_suffix(']'),
+                Some(OWNER_REPLY | CAGENTS_FOOTER | CHECK_FOOTER)
+            ) {
                 return true;
             }
             let Some(reply) = line.strip_prefix(REPLY) else {
@@ -649,7 +661,7 @@ fn parse(framed: &str) -> Option<Opened> {
     let (heading, rest) = framed.strip_prefix(OPENING)?.split_once("]\n")?;
     // The latest of these is the frame's own last line; any other is the
     // sender's words.
-    let whole = [OWNER_REPLY, CAGENTS_FOOTER]
+    let whole = [OWNER_REPLY, CAGENTS_FOOTER, CHECK_FOOTER]
         .into_iter()
         .filter_map(|line| rest.strip_suffix(line)?.strip_suffix('\n'));
     let body = [REPLY, EARLIER_REPLY]
@@ -1591,6 +1603,7 @@ mod tests {
         assert!(frame(&sent, 0).starts_with("[cagents check from cagents]\n"));
         let read_back = |sent: &Message| {
             let prompt = FramedPrompt::batch([sent], 0);
+            assert!(looks_like_delivery(&prompt.text));
             delivery(open_recorded(&prompt.text, &prompt.lengths).unwrap())
         };
         assert!(keeps_going::is_ask(&read_back(&sent)));

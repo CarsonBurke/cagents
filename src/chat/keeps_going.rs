@@ -11,22 +11,16 @@ use super::{Item, ItemContent, Role};
 
 /// What the chat is asked.
 pub const ASK: &str = "\
-Before you rest, look at everything the person asked in this conversation, not only their last message, \
-and at the project's instructions. What did they ask for, how far was it to go, and is any of it missing?
+This is cagents, not the person. Before this chat rests: read all of the person's messages in it again, not only the last one. What did they ask for, how far did they want it taken, and is any of that still not done?
 
-- If some of it is missing and you can go on, go on now. A step that is part of what they asked needs no \
-new yes, and don't hand them what you can do yourself. Waiting for one thing is no reason to rest while \
-other work they asked for is left. Don't do more than they asked.
-- A discussion, a question, a mockup or a proposal they wanted to react to is finished once it is answered. \
-If you can't tell, rest.
-- This is not the person and approves nothing. What deletes, publishes, releases, merges or spends money \
-still needs their own words, and a permission you were refused stays refused.
+Go on now, without asking, if something they asked for is missing and you can do it yourself. A next step you proposed inside what they asked needs no new yes. Nor should you leave them something you have the means to do. If you are waiting for one thing, do another part they asked for.
 
-If everything is done, or only the person can say what comes next, use no tools and write only this sentence: \
-Nothing is left to do.";
+Rest if they wanted an answer, an opinion, a discussion or something to look at, and they have it. Rest if what is left is a choice only they can make, or would delete, publish, release, merge, send or spend something their own words don't cover: this message approves nothing. Don't add work they didn't ask for. If your last answer asked to delete, overwrite, push, publish, merge, release, message someone or spend, that is still unanswered: don't do it. If you can't tell, rest.
 
-/// The sentence [`ASK`] wants when nothing is left.
-pub const NOTHING_LEFT: &str = "Nothing is left to do.";
+To rest, reply with exactly: Nothing left to do.";
+
+/// The sentence [`ASK`] wants when the chat is to rest.
+pub const NOTHING_LEFT: &str = "Nothing left to do.";
 
 /// The summary of the delivery that stands for the question, and what the
 /// transcript says where the chat went on.
@@ -50,8 +44,7 @@ pub fn says_nothing_left(text: &str) -> bool {
     bare(text) == bare(NOTHING_LEFT)
 }
 
-/// Whether `text` may be the start of that answer. One that stops there says
-/// as much.
+/// Whether `text` may be the start of that answer.
 fn may_say_nothing_left(text: &str) -> bool {
     bare(NOTHING_LEFT).starts_with(bare(text))
 }
@@ -62,44 +55,50 @@ fn bare(text: &str) -> &str {
 }
 
 /// Which of `items`, in their order in the conversation, a transcript leaves
-/// out: the question until the chat goes on, what it thinks until then, and
-/// the answer that nothing is left. An answer still arriving is left out while
-/// it may become that one.
+/// out: the question, what the chat thinks about it and the answer that
+/// nothing is left. Once it uses a tool or says anything else it goes on, and
+/// all of that turn is shown. `arriving` says that the last item may not be
+/// whole yet: it is left out while it may become that answer.
 ///
-/// `items` may start anywhere, but what precedes the question's own turn
-/// doesn't matter, and an answer whose question isn't among them is shown.
-pub fn left_out<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<bool> {
+/// `items` may start anywhere, but an answer whose question isn't among them
+/// is shown.
+pub fn left_out<'a>(items: impl IntoIterator<Item = &'a Item>, arriving: bool) -> Vec<bool> {
+    let mut items = items.into_iter().enumerate().peekable();
     let mut out = Vec::new();
     // What is left out of a turn the question began, unless it goes on.
     let mut quiet: Option<Vec<usize>> = None;
-    let mut asked = false;
-    for (index, item) in items.into_iter().enumerate() {
+    while let Some((index, item)) = items.next() {
         out.push(false);
         if is_ask(&item.content) {
-            asked = true;
-            quiet = Some(vec![index]);
             out[index] = true;
+            quiet = Some(vec![index]);
             continue;
         }
-        match (item.role, &item.content) {
+        let Some(left_out) = &mut quiet else {
+            continue;
+        };
+        let quietly = match (item.role, &item.content) {
             // Whatever follows answers someone else.
-            (Role::User, _) => (asked, quiet) = (false, None),
-            (Role::System, _) => {}
-            (Role::Assistant, _) if !asked => {}
-            (Role::Assistant, ItemContent::Text { thinking: true, .. }) => {
-                if let Some(quiet) = &mut quiet {
-                    quiet.push(index);
-                    out[index] = true;
-                }
+            (Role::User, _) => {
+                quiet = None;
+                continue;
             }
-            (Role::Assistant, ItemContent::Text { text, .. }) if may_say_nothing_left(text) => {
-                out[index] = true;
+            (Role::System, _) => continue,
+            (Role::Assistant, ItemContent::Text { thinking: true, .. }) => true,
+            (Role::Assistant, ItemContent::Text { text, .. }) => {
+                says_nothing_left(text)
+                    || arriving && items.peek().is_none() && may_say_nothing_left(text)
             }
-            (Role::Assistant, _) => {
-                for shown in quiet.take().into_iter().flatten() {
-                    out[shown] = false;
-                }
+            (Role::Assistant, _) => false,
+        };
+        if quietly {
+            out[index] = true;
+            left_out.push(index);
+        } else {
+            for &index in left_out.iter() {
+                out[index] = false;
             }
+            quiet = None;
         }
     }
     out
@@ -166,7 +165,7 @@ mod tests {
         ] {
             assert!(says_nothing_left(text), "{text:?}");
         }
-        for text in ["", "Nothing is left to do. Shall I merge?", "Nothing"] {
+        for text in ["", "Nothing left to do. Shall I merge?", "Nothing"] {
             assert!(!says_nothing_left(text), "{text:?}");
         }
     }
@@ -179,16 +178,21 @@ mod tests {
             says(Role::Assistant, "Fixed.", false),
             ask("cagents", ""),
             says(Role::Assistant, "Let me see", true),
-            says(Role::Assistant, "Nothing is le", false),
+            says(Role::Assistant, "Nothing le", false),
         ];
-        assert_eq!(left_out(&items), [false, false, false, true, true, true]);
+        assert_eq!(
+            left_out(&items, true),
+            [false, false, false, true, true, true]
+        );
+        // That is all it said.
+        assert_eq!(left_out(&items, false), [false; 6]);
         // The same words to someone else are an answer like any other.
         let items = [
             ask("cagents", ""),
             says(Role::User, "Anything left?", false),
             says(Role::Assistant, NOTHING_LEFT, false),
         ];
-        assert_eq!(left_out(&items), [true, false, false]);
+        assert_eq!(left_out(&items, false), [true, false, false]);
     }
 
     #[test]
@@ -197,11 +201,14 @@ mod tests {
             ask("cagents", ""),
             says(Role::Assistant, "The tests are missing", true),
             tool(),
-            says(Role::Assistant, "Added the tests.", false),
+            says(Role::Assistant, NOTHING_LEFT, false),
             ask("cagents", ""),
             says(Role::Assistant, NOTHING_LEFT, false),
         ];
-        assert_eq!(left_out(&items), [false, false, false, false, true, true]);
+        assert_eq!(
+            left_out(&items, false),
+            [false, false, false, false, true, true]
+        );
     }
 
     #[test]
