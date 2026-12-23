@@ -358,7 +358,7 @@ pub struct Snapshot {
     pub transport: Transport,
 }
 
-/// Whether a check context has passed, by the rule `scripts/land-pr` applies.
+/// Whether a check context has passed, by the rule `scripts/gh-pr-status` applies.
 fn check_passed(check: &serde_json::Value) -> bool {
     if check["__typename"] == "StatusContext" {
         return check["state"] == "SUCCESS";
@@ -370,7 +370,7 @@ fn check_passed(check: &serde_json::Value) -> bool {
         )
 }
 
-/// Whether a check context has failed, by the rule `scripts/land-pr` applies.
+/// Whether a check context has failed, by the rule `scripts/gh-pr-status` applies.
 fn check_failed(check: &serde_json::Value) -> bool {
     if check["__typename"] == "StatusContext" {
         return matches!(check["state"].as_str(), Some("FAILURE" | "ERROR"));
@@ -394,8 +394,8 @@ fn reported_check(mut check: serde_json::Value) -> serde_json::Value {
 
 /// A snapshot as a report shows it. A passing check needs nothing from its
 /// reader, so passing checks are counted rather than listed; `checks` holds
-/// those still running or not passed, which is all `scripts/land-pr` and an
-/// agent act on. The aggregate, `checks_state`, still covers every check.
+/// those still running or not passed, which is all an agent
+/// acts on. The aggregate, `checks_state`, still covers every check.
 #[derive(Debug, Serialize)]
 pub struct ReportedSnapshot {
     #[serde(flatten)]
@@ -723,7 +723,6 @@ pub fn shared_cooldown(
 /// The cooldown last recorded, read without the host's lock: [`store`]
 /// replaces the file whole, so a reader never sees half of one. For a poller
 /// that must not wait behind another process's status read.
-#[cfg(any(feature = "ui", feature = "host"))]
 pub fn peek_cooldown(
     root: &Path,
     credentials: &str,
@@ -753,7 +752,6 @@ pub fn record_cooldown(
 /// waiting for it: the caller keeps the limit in its own budget, so a lost
 /// update costs another process one rate-limited request, while waiting
 /// could stall it behind a stopped holder.
-#[cfg(any(feature = "ui", feature = "host"))]
 pub fn try_record_cooldown(
     root: &Path,
     credentials: &str,

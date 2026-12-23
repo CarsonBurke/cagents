@@ -495,7 +495,7 @@ impl<'a> Sessions<'a> {
                 .and_then(|member| member.session.provider)
                 .or(last.provider),
             title: shown
-                .and_then(|member| member.session.title.clone())
+                .and_then(|member| super::own_name(&member.session))
                 .or_else(|| last.title.clone()),
             state: match member {
                 Some(member) => standing(member),
@@ -534,6 +534,8 @@ fn standing(member: &Member) -> Standing {
             | ActivityState::Approval
             | ActivityState::Question
             | ActivityState::Plan => Standing::Waiting,
+            ActivityState::Background | ActivityState::LeftRunning => Standing::Background,
+            ActivityState::Scheduled => Standing::Scheduled,
             ActivityState::Unknown => Standing::Unknown,
         }
     }

@@ -715,6 +715,8 @@ pub(super) fn apply_projected_event(
         Event::RequestResolved { id } => state.requests.retain(|request| request.id != id),
         Event::Waiting(waiting) => state.waiting = waiting,
         Event::BackgroundTasks(live) => state.background_tasks = live,
+        Event::LeftRunning(tasks) => state.left_running = tasks,
+        Event::BackgroundCommands(commands) => state.background_commands = commands,
         Event::Schedule(schedule) => state.schedule = schedule,
         Event::Status { busy, detail } => {
             if busy {
@@ -799,6 +801,7 @@ pub(super) fn apply_projected_event(
             state.ready = false;
             state.history_loading = false;
             state.background_tasks = 0;
+            state.left_running = Default::default();
             // What the provider scheduled ran in its process. What cagents
             // keeps waits for the conversation to run again, and can be
             // stopped meanwhile.

@@ -2651,6 +2651,63 @@ fn native_queue_rejection_and_stale_pages_never_publish_false_previews() {
 }
 
 #[test]
+fn codex_answers_each_steered_and_queued_message_by_its_own_request() {
+    let mut adapter = adapter();
+    adapter.observe_scalar_busy(true);
+    adapter.history_turn = Some("active".into());
+    adapter.turn_boundary.confirm_start("active");
+    let send = |adapter: &mut Codex, text: &str, mode| {
+        let step = adapter
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap();
+        let request = step.writes[0]["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(pending)) if pending == request
+        ));
+        request
+    };
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let refused = send(&mut adapter, "refused", mode);
+        let taken = send(&mut adapter, "taken", mode);
+        // Codex may answer them in either order, each by name.
+        let step = adapter.receive(json!({"id":taken,"result":{}})).unwrap();
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result: Ok(()) }) if request == taken
+        ));
+        let step = adapter
+            .receive(json!({"id":refused,"error":{"code":-32600,"message":"not now"}}))
+            .unwrap();
+        let error = "Codex RPC error: not now";
+        assert!(matches!(
+            step.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result: Err(reason) })
+                if request == refused && reason == error
+        ));
+        // The conversation says the same of it, as of a message refused
+        // before it is sent.
+        assert!(step.events.iter().any(|event| matches!(
+            event,
+            Event::Error { message, fatal: false } if message == error
+        )));
+    }
+    // Starting a message the queue holds is no message of its own.
+    let started = adapter
+        .command(Command::StartQueued { id: "q1".into() })
+        .unwrap();
+    assert!(started.prompt_acknowledgement.is_none());
+    let refused = adapter
+        .receive(json!({"id":started.writes[0]["id"],"error":{"code":-32600,"message":"gone"}}))
+        .unwrap();
+    assert!(refused.prompt_acknowledgement.is_none());
+}
+
+#[test]
 fn fast_mode_acknowledgements_preserve_model_and_effort_and_reject_false_state() {
     let mut adapter = adapter();
     adapter.fast_models.insert("model".into());
@@ -2881,6 +2938,7 @@ fn adapter() -> Codex {
         pending: BTreeMap::new(),
         requests: BTreeMap::new(),
         request_limit_notified: false,
+        terminals: Default::default(),
         active_items: BTreeMap::new(),
         output_streams: BTreeMap::new(),
         output_windows: BTreeMap::new(),
@@ -10677,25 +10735,223 @@ fn images_left_after_a_reference_is_deleted_keep_their_own_labels() {
     });
 }
 
-/// A decision Codex offers with terms is labelled by its name and described
-/// by its terms, never as the JSON it arrives as.
+/// A decision Codex offers with terms is labelled by what it remembers and
+/// described by its terms, in words. Terms this version doesn't know read as Codex sent
+/// them, never as fewer than it sent.
 #[test]
 fn decisions_with_terms_read_as_words() {
-    let amendment =
-        json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}});
+    let network = |action: &str| {
+        json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":
+            {"action":action,"host":"registry.npmjs.org"}}})
+    };
+    let cases = [
+        (json!("accept"), "Allow once", ""),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
+            "Allow and remember git push",
+            "Remembers commands starting with: git push",
+        ),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
+            "Allow and remember git commit -m 'two words'",
+            "Remembers commands starting with: git commit -m 'two words'",
+        ),
+        (
+            network("allow"),
+            "Allow and remember registry.npmjs.org",
+            "Remembers to allow network access to registry.npmjs.org",
+        ),
+        (
+            network("deny"),
+            "Deny and remember registry.npmjs.org",
+            "Remembers to refuse network access to registry.npmjs.org",
+        ),
+        // Nothing the wording would leave out goes unsaid.
+        (
+            network("inspect"),
+            "Apply network policy amendment",
+            "network_policy_amendment:\n  action: inspect\n  host: registry.npmjs.org",
+        ),
+        (
+            json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"],"expires":true}}),
+            "Allow and remember",
+            "expires: true\nexecpolicy_amendment:\n  - git",
+        ),
+        (
+            json!({"acceptWithNetworkPolicy":{"host":"example.com"}}),
+            "Accept with network policy",
+            "host: example.com",
+        ),
+        (
+            json!({"acceptForFolder":{"path":"/srv"},"notifyOwner":true}),
+            "Accept for folder, Notify owner",
+            "notifyOwner: true\nacceptForFolder:\n  path: /srv",
+        ),
+    ];
+    for (decision, label, says) in cases {
+        assert_eq!(answer("decision-1", decision), (label.into(), says.into()));
+    }
+    // The adapter's own decisions grant what the request lists.
+    let grant = json!({"permissions":{"network":{"enabled":true}},"scope":"session"});
     assert_eq!(
-        decision_label("decision-2", &amendment),
-        "Allow and remember"
+        answer("grant-session", grant),
+        ("Grant for session".into(), String::new())
+    );
+}
+
+/// The label and description of a request's only answer.
+fn answer(id: &str, value: Value) -> (String, String) {
+    let [choice] = terms::choices([(&id.to_owned(), &value)])
+        .try_into()
+        .unwrap();
+    (choice.label, choice.description)
+}
+
+/// A person tells two lasting rules apart by their buttons: each names what
+/// it covers, shortened where it is long, and never reads the same as another.
+#[test]
+fn answers_that_remember_different_things_never_read_the_same() {
+    let command =
+        |words: &[&str]| json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":words}});
+    let network = |action: &str, host: &str| {
+        json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":
+            {"action":action,"host":host}}})
+    };
+    let labels = |decisions: &[Value]| -> Vec<String> {
+        let decisions: Vec<_> = decisions
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (format!("decision-{index}"), value.clone()))
+            .collect();
+        terms::choices(decisions.iter().map(|(id, value)| (id, value)))
+            .into_iter()
+            .map(|choice| choice.label)
+            .collect()
+    };
+    assert_eq!(
+        labels(&[
+            json!("accept"),
+            command(&["npm", "install"]),
+            network("allow", "registry.npmjs.org"),
+            network("deny", "registry.npmjs.org"),
+        ]),
+        [
+            "Allow once",
+            "Allow and remember npm install",
+            "Allow and remember registry.npmjs.org",
+            "Deny and remember registry.npmjs.org",
+        ]
+    );
+    // A command keeps both its ends; a host keeps the end that says whose it
+    // is.
+    let host = "registry.npmjs.org.packages.mirror.example.com";
+    assert_eq!(
+        labels(&[
+            command(&[
+                "cargo",
+                "test",
+                "--package",
+                "first",
+                "--",
+                "--exact",
+                "a::test"
+            ]),
+            network("allow", host),
+        ]),
+        [
+            "Allow and remember cargo test --package… -- --exact a::test",
+            "Allow and remember …y.npmjs.org.packages.mirror.example.com",
+        ]
+    );
+    // Rules that only differ in what the label leaves out are numbered.
+    let long = |package: &str| {
+        command(&[
+            "cargo",
+            "test",
+            "--package",
+            package,
+            "--",
+            "--exact",
+            "a::first::test",
+        ])
+    };
+    let numbered = labels(&[long("one"), long("two")]);
+    assert!(numbered[0].ends_with(" (1)"), "{numbered:?}");
+    assert!(numbered[1].ends_with(" (2)"), "{numbered:?}");
+    // A name that would break out of its line or turn it around is left to
+    // the terms.
+    for word in ["push\nDeny", "push\u{202e}", "push\u{2028}", "pu\u{200b}sh"] {
+        assert_eq!(labels(&[command(&["git", word])]), ["Allow and remember"]);
+    }
+}
+
+/// What a command approval and a permissions request ask for reads in words,
+/// and whole: a part this version doesn't know shows the lot as Codex sent it.
+#[test]
+fn approval_details_read_as_words() {
+    let details = |value: Value| {
+        let Value::Object(details) = value else {
+            unreachable!()
+        };
+        terms::approval_details(details)
+    };
+    assert_eq!(
+        details(json!({"networkApprovalContext":{"host":"crates.io","protocol":"https"}})),
+        "Network access: crates.io over HTTPS"
     );
     assert_eq!(
-        decision_label("decision-3", &json!({"acceptWithNetworkPolicy":{}})),
-        "Accept with network policy"
+        details(json!({"networkApprovalContext":{"host":"crates.io","protocol":"quic"}})),
+        "networkApprovalContext:\n  host: crates.io\n  protocol: quic"
     );
-    assert_eq!(decision_label("decision-0", &json!("accept")), "Allow once");
     assert_eq!(
-        crate::chat::readable::value(&amendment["acceptWithExecpolicyAmendment"]),
-        "execpolicy_amendment:\n  - git\n  - push"
+        details(json!({"environmentId":"remote"})),
+        "Runs in environment: remote"
     );
+    assert_eq!(
+        details(json!({"kind":"writeStdin"})),
+        "Sends this as input to a command that is already running"
+    );
+    assert_eq!(
+        details(json!({"additionalPermissions":{"network":{"enabled":true},"fileSystem":null}})),
+        "Additional permissions:\nUse the network"
+    );
+    assert_eq!(
+        terms::permissions_in_words(&json!({
+            "network": {"enabled": true},
+            "fileSystem": {
+                "read": ["/etc/hosts"],
+                "write": null,
+                "globScanMaxDepth": 4,
+                "entries": [
+                    {"access":"write","path":{"type":"special","value":{"kind":"project_roots","subpath":"target"}}},
+                    {"access":"read","path":{"type":"special","value":{"kind":"root"}}},
+                    {"access":"deny","path":{"type":"glob_pattern","pattern":"**/.env"}},
+                    {"access":"write","path":{"type":"path","path":"/srv/cache"}},
+                ],
+            },
+        })),
+        "Use the network\nRead /etc/hosts\nWrite target in the project folder\n\
+         Read the whole file system\nNo access to files matching **/.env\nWrite /srv/cache\n\
+         Patterns match up to 4 folders deep"
+    );
+    // One entry of a kind it doesn't know, or a name that would draw a line of
+    // its own.
+    for (entry, told) in [
+        (
+            json!({"access":"write","path":{"type":"special","value":{"kind":"unknown","path":"devices"}}}),
+            "devices",
+        ),
+        (
+            json!({"access":"write","path":{"type":"path","path":"/srv\nNo network access"}}),
+            "/srv",
+        ),
+    ] {
+        let read = terms::permissions_in_words(&json!({"fileSystem":{"entries":[entry]}}));
+        assert!(
+            read.starts_with("fileSystem:") && read.contains(told),
+            "{read}"
+        );
+    }
 }
 
 /// Codex compacts at nine tenths of the model's whole window, or at
@@ -11510,7 +11766,9 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
         json!({"grantRoot": "/", "reason": "Fix it\n```sh\ncargo fmt\n```"}),
     );
     assert!(
-        elsewhere.description.ends_with("\nenvironmentId: remote"),
+        elsewhere
+            .description
+            .ends_with("\nRuns in environment: remote"),
         "{}",
         elsewhere.description
     );
@@ -11780,4 +12038,179 @@ fn codex_places_a_message_reported_into_work_under_way_as_a_steer() {
             ("next".to_owned(), false),
         ]
     );
+}
+
+/// A Codex conversation as it is shown, fed what its server sends.
+struct Backgrounds {
+    adapter: Codex,
+    snapshot: chat::Snapshot,
+}
+
+impl Backgrounds {
+    fn new() -> Self {
+        Self {
+            adapter: adapter(),
+            snapshot: chat::Snapshot::default(),
+        }
+    }
+
+    /// Returns what is asked of the server about its background terminals.
+    fn receive(&mut self, frame: Value) -> Option<Value> {
+        let step = self.adapter.receive(frame).unwrap();
+        crate::chat::runtime::project_events_for_test(&mut self.snapshot, step.events);
+        step.writes
+            .into_iter()
+            .find(|write| write["method"] == "thread/backgroundTerminals/list")
+    }
+
+    fn turn_starts(&mut self, turn: &str) {
+        self.receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":turn,"status":"inProgress","items":[]}}}));
+    }
+
+    fn turn_ends(&mut self, turn: &str, status: &str) -> Option<Value> {
+        self.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":turn,"status":status,"items":[]}}}))
+    }
+
+    fn command(&mut self, turn: &str, id: &str, command: &str, ended: bool) {
+        let (method, status) = if ended {
+            ("item/completed", "completed")
+        } else {
+            ("item/started", "inProgress")
+        };
+        self.receive(json!({"method":method,"params":{"threadId":"thread-exact","turnId":turn,"item":{"id":id,"type":"commandExecution","command":command,"cwd":"/tmp","status":status,"commandActions":[]}}}));
+    }
+
+    fn lists(&mut self, asked: &Value, running: &[(&str, &str)]) -> Option<Value> {
+        let data = running
+            .iter()
+            .map(|(item, command)| json!({"itemId":item,"processId":"1","command":command,"cwd":"/tmp"}))
+            .collect::<Vec<_>>();
+        self.receive(json!({"id":asked["id"],"result":{"data":data,"nextCursor":null}}))
+    }
+
+    fn row(&self, turn: &str, id: &str) -> Option<ToolStatus> {
+        self.snapshot
+            .items
+            .iter()
+            .find(|item| item.id == item_key(turn, id))
+            .and_then(|item| item.content.status())
+    }
+
+    /// What the agent does, and what every view says goes on for it.
+    fn says(&self) -> (crate::agent::ActivityState, Option<String>) {
+        let state = self.snapshot.activity();
+        let background = self.snapshot.background();
+        (state, background.map(|left| left.sentence(state, 0)))
+    }
+}
+
+/// A command Codex keeps running past its turn is named until it ends, and
+/// is not said to be waited for: Codex does not go on when it does.
+#[test]
+fn a_command_left_running_is_named_until_it_ends() {
+    use crate::agent::ActivityState;
+    let mut codex = Backgrounds::new();
+    codex.turn_starts("one");
+    codex.command("one", "build", "cargo build", false);
+    codex.command("one", "look", "ls", false);
+    codex.command("one", "look", "ls", true);
+    let asked = codex.turn_ends("one", "completed").expect("asks what runs");
+    assert_eq!(asked["params"]["threadId"], "thread-exact");
+    assert_eq!(codex.row("one", "build"), Some(ToolStatus::Running));
+    codex.lists(&asked, &[("build", "cargo build")]);
+    assert_eq!(
+        codex.says(),
+        (
+            ActivityState::LeftRunning,
+            Some("A background command is still running: cargo build".into())
+        )
+    );
+    assert!(codex.snapshot.has_finished());
+    let left = &codex.snapshot.left_running.listed[0];
+    assert_eq!(left.item.as_deref(), Some(&*item_key("one", "build")));
+
+    codex.command("one", "build", "cargo build", true);
+    assert_eq!(codex.says(), (ActivityState::Idle, None));
+    assert_eq!(codex.row("one", "build"), Some(ToolStatus::Succeeded));
+}
+
+/// A command whose end was never reported stops with its turn once Codex
+/// no longer lists it, whether that turn was stopped or not.
+#[test]
+fn a_command_codex_does_not_list_leaves_nobody_looking_busy() {
+    use crate::agent::ActivityState;
+    for status in ["completed", "interrupted", "failed"] {
+        let mut codex = Backgrounds::new();
+        codex.turn_starts("one");
+        codex.command("one", "build", "cargo build", false);
+        let asked = codex.turn_ends("one", status).unwrap();
+        codex.lists(&asked, &[]);
+        assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
+        assert_eq!(codex.says(), (ActivityState::Idle, None), "{status}");
+
+        // The next turn asks nothing, having left nothing.
+        codex.turn_starts("two");
+        assert_eq!(codex.turn_ends("two", "completed"), None);
+    }
+}
+
+/// Stopping a turn does not stop a command it had put in the background.
+#[test]
+fn a_command_that_survives_a_stopped_turn_is_shown_running_again() {
+    let mut codex = Backgrounds::new();
+    codex.turn_starts("one");
+    codex.command("one", "server", "npm run dev", false);
+    let asked = codex.turn_ends("one", "interrupted").unwrap();
+    assert_eq!(codex.row("one", "server"), Some(ToolStatus::Stopped));
+    codex.lists(&asked, &[("server", "npm run dev")]);
+    assert_eq!(codex.row("one", "server"), Some(ToolStatus::Running));
+
+    // One lost during a later turn goes when that turn ends.
+    codex.turn_starts("two");
+    assert_eq!(codex.says().0, crate::agent::ActivityState::Working);
+    let asked = codex.turn_ends("two", "completed").unwrap();
+    codex.lists(&asked, &[]);
+    assert_eq!(codex.row("one", "server"), Some(ToolStatus::Stopped));
+    assert_eq!(codex.says(), (crate::agent::ActivityState::Idle, None));
+}
+
+/// A list read before a command ended does not bring it back.
+#[test]
+fn a_command_that_ends_while_the_list_is_read_stays_ended() {
+    let mut codex = Backgrounds::new();
+    codex.turn_starts("one");
+    codex.command("one", "build", "cargo build", false);
+    let asked = codex.turn_ends("one", "completed").unwrap();
+    codex.command("one", "build", "cargo build", true);
+    let again = codex
+        .lists(&asked, &[("build", "cargo build")])
+        .expect("reads the list again");
+    codex.lists(&again, &[]);
+    assert_eq!(codex.says(), (crate::agent::ActivityState::Idle, None));
+    assert_eq!(codex.row("one", "build"), Some(ToolStatus::Succeeded));
+}
+
+/// A Codex that keeps no such list stops a turn's commands with it.
+#[test]
+fn a_codex_that_cannot_list_its_commands_stops_them_with_their_turn() {
+    let mut codex = Backgrounds::new();
+    codex.turn_starts("one");
+    codex.command("one", "build", "cargo build", false);
+    let asked = codex.turn_ends("one", "completed").unwrap();
+    codex.receive(json!({"id":asked["id"],"error":{"code":-32601,"message":"method not found"}}));
+    assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
+    assert_eq!(codex.says(), (crate::agent::ActivityState::Idle, None));
+}
+
+/// A server that lost the thread lost its commands.
+#[test]
+fn a_lost_thread_leaves_no_command_running() {
+    let mut codex = Backgrounds::new();
+    codex.turn_starts("one");
+    codex.command("one", "build", "cargo build", false);
+    let asked = codex.turn_ends("one", "completed").unwrap();
+    codex.lists(&asked, &[("build", "cargo build")]);
+    codex.receive(json!({"method":"thread/status/changed","params":{"threadId":"thread-exact","status":{"type":"notLoaded"}}}));
+    assert!(codex.snapshot.left_running.is_empty());
+    assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
 }

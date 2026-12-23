@@ -546,6 +546,7 @@ fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
             assert_eq!(
                 app.status,
                 Some(TransientNotice::warning(
+                    Raised::Background,
                     super::super::shared_views::PANE_CHANGE_NOT_SAVED
                 ))
             );
@@ -2224,7 +2225,9 @@ fn worktree_execution_adopts_into_exact_strip_without_a_channel_or_focus_change(
         crate::app::project_ui::Action::Deleted {
             capture: Box::new(app.capture_worktree_removal(&deletion)),
             target: deletion,
-            result: Err("fixture deletion refused".into()),
+            result: Err(crate::app::worktree_deletion::Failure::retry(
+                "fixture deletion refused",
+            )),
         },
     )));
     app.chrome_ui
@@ -5963,6 +5966,12 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
         app.card_chrome[&pane.id].title, label,
         "tabs and overflow use shared chrome"
     );
+    let session = notification_ui::card_session(app.card_state(pane.id).unwrap()).unwrap();
+    assert_eq!(
+        app.agents_window().panes[&session].name.as_ref(),
+        Some(&label),
+        "the Agents view tells a helper from the agent it helps"
+    );
     drop(app.select_channel(destination));
     drop(app.focus_workspace_card(pane.id));
     drop(app.sync_window_title());
@@ -6188,7 +6197,7 @@ fn unloaded_spawn_label_reaches_the_sidebar_attention_row_without_a_model_change
     app.chrome_ui.agent_labels.remove(&agent.id);
     app.card_state_mut(pane.id).unwrap().title = pane.title.clone();
     app.refresh_attention_card_rows();
-    assert_eq!(row_title(&app), pane.title);
+    assert_eq!(row_title(&app), crate::workspace_model::NEW_CHAT);
     let sequence = app.workspace_model.sequence;
     drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::AgentLabels(vec![(agent.id, label.clone())]),
@@ -7497,7 +7506,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
                 (node.node().role() == iced_accessibility::accesskit::Role::Button
                     && !node.node().is_hidden()
                     && !node.node().is_disabled()
-                    && (label.starts_with("Open project ") || label.starts_with("Open channel ")))
+                    && (label.starts_with("Project ") || label.starts_with("Open channel ")))
                 .then(|| {
                     (
                         label.to_owned(),
@@ -7643,15 +7652,15 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         cosmic::iced::runtime::user_interface::Cache::default(),
     );
     assert!(
-        before_rows.iter().any(
-            |(label, _)| label == "Open project parent, 1 agent working, 1 unread conversation"
-        ),
+        before_rows
+            .iter()
+            .any(|(label, _)| label == "Project parent, 1 agent working, 1 unread conversation"),
         "{before_rows:?}"
     );
     assert!(
         !before_rows
             .iter()
-            .any(|(label, _)| label == "Open project nested")
+            .any(|(label, _)| label == "Project nested")
     );
     reopen(&mut app, &nested, 4);
     let nested_key = app
@@ -7676,7 +7685,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         1
     );
     let (_, after_rows) = sidebar_frame(&app, &mut renderer, retained_cache);
-    for expected in ["Open project parent", "Open project nested"] {
+    for expected in ["Project parent", "Project nested"] {
         let matches = after_rows
             .iter()
             .filter(|(label, _)| label == expected)
@@ -10783,7 +10792,8 @@ fn window_holding_a_channel_name() -> (Cagents, ChannelId, ModelUpdate) {
                 working_directory: PathBuf::from("/tmp"),
                 environment: Default::default(),
             },
-            session_id: None,
+            // Begun, so the name its channel took from it is its own.
+            session_id: Some("0197a1f2-0000-7000-8000-000000000001".into()),
             draft_model: None,
         },
         proof: None,
@@ -11188,9 +11198,8 @@ fn a_refused_rename_gives_the_channel_back_the_registrys_title() {
         error: "Fixture registry refused the name".into(),
     };
     let notice = Some(
-        TransientNotice::warning("Could not change the channel's name")
-            .with_details("Fixture registry refused the name")
-            .answering_request(),
+        TransientNotice::warning(Raised::Asked, "Could not change the channel's name")
+            .with_details("Fixture registry refused the name"),
     );
     let (mut app, channel, _, _requests) = window_with_unnamed_channel();
     rename_channel(&mut app, channel, "Roadmap");

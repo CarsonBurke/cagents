@@ -662,7 +662,10 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(&removed),
+        human: removed_human(
+            &removed,
+            cagents::device::selected().map(|device| device.name.as_str()),
+        ),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -808,12 +811,26 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-fn removed_human(removed: &Removed) -> String {
+/// What a removal on `device`, or this one when `None`, did. The snapshot is
+/// in that device's repository alone, so the receipt says where to restore it:
+/// the command would fail in another clone.
+fn removed_human(removed: &Removed, device: Option<&str>) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
+        // Git restores into a worktree, not into the common directory that
+        // names the project.
+        let project = match removed.project.parent() {
+            Some(checkout) if removed.project.ends_with(".git") => checkout,
+            _ => &removed.project,
+        };
+        let device = device.map_or_else(String::new, |device| {
+            format!(" on {}", super::format::plain(device))
+        });
         lines.push(format!(
-            "Unsaved work is in {}; restore it with `git stash apply --index {}`",
-            snapshot.refname, snapshot.refname
+            "Unsaved work is in {refname}; restore it with `git stash apply --index {refname}` \
+             in any worktree of {project}{device}",
+            refname = snapshot.refname,
+            project = project.display(),
         ));
     }
     if let Some(branch) = &removed.deleted_branch {
@@ -1608,6 +1625,16 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
             count(|state| state.is_some_and(ActivityState::waits_on_user)),
             "waiting",
             "waiting",
+        ),
+        (
+            count(|state| state.is_some_and(ActivityState::runs_in_background)),
+            "background",
+            "background",
+        ),
+        (
+            count(|state| state == Some(ActivityState::Scheduled)),
+            "scheduled",
+            "scheduled",
         ),
         (
             count(|state| state == Some(ActivityState::Idle)),

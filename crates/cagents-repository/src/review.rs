@@ -109,7 +109,6 @@ impl ScanPoint {
 
     /// Older shared caches record when a settled scan began, but have no
     /// stored revision checkpoint for that start.
-    #[cfg(any(feature = "ui", feature = "host"))]
     #[doc(hidden)]
     pub fn legacy_census(at: u64) -> Self {
         Self {

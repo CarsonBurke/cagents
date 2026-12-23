@@ -2255,7 +2255,10 @@ fn provider() {
                     json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
                 }
                 "thread/read" => json!({"thread":{"id":THREAD,"turns":[]}}),
-                "thread/turns/list" | "thread/queue/list" | "thread/list" => {
+                "thread/turns/list"
+                | "thread/queue/list"
+                | "thread/backgroundTerminals/list"
+                | "thread/list" => {
                     json!({"data":[],"nextCursor":null})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.

@@ -83,11 +83,18 @@ impl Entry {
 pub struct RoutingEntry {
     pub(super) entry: Entry,
     antigravity_quota: Option<CompleteAntigravityQuota>,
+    /// The account's own list of models.
+    catalog: Option<CatalogObservation>,
 }
 
 impl RoutingEntry {
     pub fn snapshot(&self) -> &super::UsageSnapshot {
         &self.entry.snapshot
+    }
+
+    /// Whether the account offers `model`; see [`CatalogObservation::offers`].
+    pub(super) fn offers(&self, model: &str, now: u64) -> Option<bool> {
+        self.catalog.as_ref()?.offers(model, now)
     }
 
     pub(super) fn antigravity_quota(
@@ -822,6 +829,7 @@ impl Cache {
         let Document {
             entries,
             mut complete_antigravity_quota,
+            mut account_catalogs,
             ..
         } = self.current_document(now);
         entries
@@ -830,11 +838,15 @@ impl Cache {
                 let antigravity_quota = complete_antigravity_quota
                     .remove(&key)
                     .filter(|quota| quota.observed_at == entry.snapshot.observed_at);
+                let catalog = account_catalogs
+                    .remove(&key)
+                    .filter(|catalog| catalog.observed_at <= now.saturating_add(CLOCK_SLACK));
                 (
                     key,
                     RoutingEntry {
                         entry,
                         antigravity_quota,
+                        catalog,
                     },
                 )
             })
@@ -1078,7 +1090,7 @@ impl Cache {
 
     /// Remembers what a read of the account at `key` listed when it ran
     /// `program`.
-    pub(super) fn store_account_catalog(
+    pub fn store_account_catalog(
         &self,
         key: &str,
         provider: Provider,

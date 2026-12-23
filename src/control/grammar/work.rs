@@ -56,7 +56,7 @@ pub enum WorkCommand {
     Rm(RemoveArgs),
     /// List the snapshots worktree removals kept, newest first.
     #[command(
-        after_help = "Restore one with `git stash apply --index REF` in any worktree of its project."
+        after_help = "Restore one with `git stash apply --index REF` in any worktree of its project, on the device it was taken on."
     )]
     Snapshots {
         /// Only the open project with this name, or containing this path.

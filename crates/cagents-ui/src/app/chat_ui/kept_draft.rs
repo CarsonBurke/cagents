@@ -205,6 +205,7 @@ impl Cagents {
         self.chat_ui.restored_draft_queues.remove(&card);
         if self.record_kept_draft(card, draft) {
             self.report_notice(TransientNotice::success(
+                Raised::Asked,
                 "Unsent chat work was saved. Open the automation agent again to recover it.",
             ));
         }
@@ -377,6 +378,7 @@ impl Cagents {
 
     pub(in crate::app) fn report_kept_chat_work(&mut self) {
         self.report_notice(TransientNotice::success(
+            Raised::Asked,
             "Unsent chat work kept in this window. Use Reopen closed pane or Resume conversation to get it back.",
         ));
     }

@@ -273,8 +273,10 @@ Chromium's subprocesses.
   the person under the pane's toolbar, named by the origin that asks and, for
   an embedded page, the one around it. Only then does the page go on, and it
   takes no presses or typing meanwhile. The page chooses when a dialog
-  appears, so accepting takes no press or key for the first half second, nor
-  for half a second after the person last typed what they were typing then.
+  appears, so accepting takes no press for the first half second it is in
+  view with nothing over it, and no key answers it until one of its controls
+  has also had the keyboard for as long, nor for half a second after the
+  person last typed what they were typing then.
   One dialog shows at a time, and another frame's waits for it, except that
   the question before leaving goes first. A dialog goes when its page does,
   when the pane is told to go elsewhere, after which the page asks nothing
@@ -294,11 +296,13 @@ Chromium's subprocesses.
   in folder; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person
-    presses a key or button in the pane. One the page starts by itself
-    after another waits, nothing written, until the person allows or blocks
-    it, as Chrome asks. The host decides this itself rather than rely on
-    Chrome's download limiter, which belongs to Chrome's own browser
-    windows, not to the Alloy-style windowless browsers the panes use.
+    presses a key or button in the pane, or one at the very address they
+    opened. After the first, one that address redirects to, or a page
+    starts by itself, waits, nothing written, until the person allows or
+    blocks it, as Chrome asks. The host decides this itself rather than
+    rely on Chrome's download limiter, which belongs to Chrome's own
+    browser windows, not to the Alloy-style windowless browsers the panes
+    use.
   - An interrupted download stays in the host, since Chromium resumes one
     interrupted for a transient reason by itself. Its row says why it
     stopped and offers Resume until it goes on or is cancelled.

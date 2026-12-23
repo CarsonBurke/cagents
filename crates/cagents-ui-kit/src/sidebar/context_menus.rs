@@ -1,5 +1,6 @@
 //! Project, worktree, and file context-menu command definitions and builders.
 
+use super::project_list::{MARK_DONE_LABEL, folder_root_of};
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub(super) enum ContextCommand<'a> {
     /// to the default, and a Hidden default is shown in every project, since
     /// it overrides each project's own mode.
     ShowCheckouts(ProjectId, crate::settings::SidebarWorktrees),
+    MarkDone(SelectionRow),
 }
 
 impl widget::menu::Action for ContextCommand<'_> {
@@ -46,6 +48,7 @@ impl widget::menu::Action for ContextCommand<'_> {
                 project_id: *project,
                 mode: *mode,
             },
+            Self::MarkDone(row) => SidebarAction::MarkDone(*row),
             Self::ShowCheckouts(_, global) if !global.shows_checkouts() => {
                 SidebarAction::ToggleCheckouts
             }
@@ -106,6 +109,8 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
 pub(super) struct ProjectMenus<'a> {
     pub(super) editors: &'a [SidebarEditor],
     pub(super) device: Option<&'a str>,
+    /// The row is the project's main checkout, which can't be deleted.
+    pub(super) primary: bool,
 }
 
 /// The commands a device window's menu offers for a project row
@@ -127,6 +132,7 @@ pub fn device_menu_commands(
                 ProjectMenus {
                     editors: &[],
                     device: Some(device),
+                    primary: false,
                 },
                 selection_count,
             )
@@ -212,7 +218,7 @@ pub(super) fn project_menu_commands(
     if selection_count != Some(1) {
         commands.clear();
     }
-    if let Some(count) = selection_count {
+    if let Some(count) = selection_count.filter(|count| *count > 1 || !menus.primary) {
         // Every row names its own kind, so one label covers both counts.
         let (row, command) = match worktree_id {
             Some(worktree_id) => (
@@ -241,6 +247,7 @@ pub(super) fn context_controls<'a>(
     github_ready: bool,
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
+    unfinished: bool,
 ) -> Element<'a, SidebarAction> {
     context_controls_with_display(
         content,
@@ -253,6 +260,7 @@ pub(super) fn context_controls<'a>(
         menus,
         selection_count,
         None,
+        unfinished,
     )
 }
 
@@ -270,10 +278,12 @@ pub(super) fn context_controls_with_display<'a>(
         crate::settings::SidebarWorktrees,
         Option<crate::settings::SidebarWorktrees>,
     )>,
+    unfinished: bool,
 ) -> Element<'a, SidebarAction> {
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
+    let primary = menus.primary;
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -286,12 +296,23 @@ pub(super) fn context_controls_with_display<'a>(
             ProjectMenus {
                 editors: &editors,
                 device: device.as_deref(),
+                primary,
             },
             selection_count,
         );
         commands.sort_by_key(|(_, _, command)| project_menu_group(command));
         let mut previous_group = None;
         let mut entries = Vec::new();
+        if unfinished && selection_count == Some(1) {
+            // A header without a worktree settles its Folder's root.
+            let worktree = worktree_id.unwrap_or_else(|| folder_root_of(project_id));
+            entries.push(Item::Button(
+                MARK_DONE_LABEL.into(),
+                Some(Icon::CompletedIssue.handle()),
+                ContextCommand::MarkDone(SelectionRow::Worktree(project_id, worktree)),
+            ));
+            entries.push(Item::Divider);
+        }
         for (label, icon, command) in &commands {
             let group = project_menu_group(command);
             if previous_group.is_some_and(|previous| previous != group) {

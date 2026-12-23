@@ -1229,7 +1229,7 @@ fn a_slot_past_the_most_panes_side_by_side_is_refused_with_a_notice() {
             "{}",
             entry.notice.message
         );
-        assert!(entry.expires_at.is_some(), "the refusal is brief");
+        assert_eq!(entry.expires_at, None, "a refusal waits to be read");
         app.notices.clear();
     }
     // Ctrl+Enter in the palette is refused the same way. The palette stays
@@ -1529,7 +1529,7 @@ fn opening_a_channel_with_no_open_pane_in_the_workspace_says_so() {
         "{}",
         entry.notice.message
     );
-    assert!(entry.expires_at.is_some(), "it answers the gesture briefly");
+    assert_eq!(entry.expires_at, None, "a refusal waits to be read");
     // A channel with a pane open brings it, with nothing to say.
     app.notices.clear();
     let first = app.durable.channels[0].id;

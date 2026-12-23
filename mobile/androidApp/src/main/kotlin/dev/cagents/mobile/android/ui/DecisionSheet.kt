@@ -60,7 +60,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -76,7 +75,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -101,15 +99,12 @@ import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.takeOrElse
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
-import androidx.core.view.WindowCompat
 import dev.cagents.mobile.client.Answers
 import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.DecisionKind
 import dev.cagents.mobile.client.FieldValue
 import dev.cagents.mobile.client.Material
+import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
 import dev.cagents.mobile.client.type
@@ -268,11 +263,7 @@ fun DecisionSheet(
     val decision = remember(request, directory) { Decision(request, directory) }
 
     if (state.expandedFor == request.id) {
-        Dialog(
-            onDismissRequest = { state.expandedFor = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-        ) {
-            LightSystemBars()
+        FullScreenDialog(onDismiss = { state.expandedFor = null }) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Box(Modifier.fillMaxSize().safeDrawingPadding(), Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = SHEET_MEASURE)) {
@@ -426,20 +417,6 @@ internal enum class Fit {
 
     /** Short and wide: the answers sit beside the request. */
     Beside,
-}
-
-/** The full-screen request draws over the app's own bars, so its system bars match its theme. */
-@Composable
-private fun LightSystemBars() {
-    val view = LocalView.current
-    val light = MaterialTheme.colorScheme.surface.luminance() >= 0.5f
-    SideEffect {
-        val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
-        WindowCompat.getInsetsController(window, view).apply {
-            isAppearanceLightStatusBars = light
-            isAppearanceLightNavigationBars = light
-        }
-    }
 }
 
 /**
@@ -1170,26 +1147,26 @@ private fun Actions(
                     }
                 }
                 val secondary = (if (keep != null) listOfNotNull(primary) else emptyList()) + decision.alternatives + (decision.refusals - setOfNotNull(keep))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    maxItemsInEachRow = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    secondary.forEach { action ->
-                        val takesNote = features.notes && action.note
-                        SecondaryButton(
-                            label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
-                            enabled = live && !(revised && (action == primary || action in decision.alternatives)),
-                            sending = sending == action.id,
-                            modifier = Modifier.weight(1f).fillMaxRowHeight(),
-                        ) {
-                            if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
+                buttonRows(secondary).forEach { row ->
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        row.forEach { action ->
+                            val takesNote = features.notes && action.note
+                            SecondaryButton(
+                                label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
+                                enabled = live && !(revised && (action == primary || action in decision.alternatives)),
+                                sending = sending == action.id,
+                                modifier = Modifier.weight(1f).fillMaxRowHeight(),
+                            ) {
+                                if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
+                            }
                         }
                     }
                 }
-                // What a scoped grant would allow, so "Always allow" is never a blind choice.
-                decision.alternatives.filter { it.description.isNotBlank() }.forEach { action ->
+                decision.described.forEach { action ->
                     Text(
                         "${action.label.ifBlank { action.id }}: ${action.description}",
                         style = MaterialTheme.typography.bodySmall,

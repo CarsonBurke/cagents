@@ -50,6 +50,40 @@ pub(super) fn run_foreground<T>(
     })
 }
 
+/// How many accounts' CLIs start at once to list their models.
+const MODEL_READS: usize = 4;
+/// How long one request waits for them, within what its client allows.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The models each of `accounts` lists, without those that don't list them in
+/// time.
+pub(super) async fn list_models(
+    accounts: Vec<Account>,
+    cache: Option<Cache>,
+) -> crate::terminal_ipc::named::ListedModels {
+    use futures_util::StreamExt as _;
+
+    futures_util::stream::iter(accounts)
+        .map(|account| {
+            let cache = cache.clone();
+            async move {
+                let id = account.id();
+                match probe::read_models(account, cache).await {
+                    Ok(listed) => Some((id, listed)),
+                    Err(error) => {
+                        tracing::debug!(account = %id, %error, "account models not read");
+                        None
+                    }
+                }
+            }
+        })
+        .buffer_unordered(MODEL_READS)
+        .take_until(tokio::time::sleep(MODELS_TIMEOUT))
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
 pub(super) struct Refresh(probe::BackgroundProbes);
 
 impl Drop for Refresh {

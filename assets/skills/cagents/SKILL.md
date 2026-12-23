@@ -28,6 +28,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - Use commands only when the user asks you to. Use `cagents command list` to find saved commands and `cagents command run ID` to run one. Commands you create or edit need the user's approval.
 - Use `cagents linear` for Linear tickets.
 - `cagents account list` shows each account by provider and email or label, its plan, and what is left of the window that limits it most, with when it resets; `cagents account info` gives every window, reset and extra usage, and your own session's context. Both read what cagents last saw and probe no provider.
+- `cagents usage` shows what agents used in the last seven days by project, or by model with `--by model`; `--days N`, `--account ACCOUNT` and `--cagents-only` narrow it. It counts closed chats, terminal sessions and helpers, and says what it has no figures for. Costs at API prices are estimates that a subscription isn't charged.
 - Every `--account`, and `account default`, takes an account as `account list` names it, or the part of its email before @: `--account plan1` for plan1@example.com. Put its provider first where two providers share the name (`claude/plan1`). A name that matches nothing or several accounts is refused with the choices.
 
 ## Terminals and browser panes

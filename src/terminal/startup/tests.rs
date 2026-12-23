@@ -429,7 +429,7 @@ fn reaper_allocation_failure_prevents_daemon_launch() {
     assert_eq!(
         error.to_string(),
         format!(
-            "could not start a thread to supervise cagentsd: {}",
+            "This computer is too busy to start Cagents' background service. Close some programs, then try again. (could not start a thread to supervise cagentsd: {})",
             io::Error::from_raw_os_error(libc::EAGAIN)
         )
     );

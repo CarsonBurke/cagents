@@ -9,6 +9,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
 use cagents::process;
@@ -21,15 +22,17 @@ mod scale_support;
 
 #[cfg(feature = "ui")]
 pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
-pub use discard_recovery::DiscardRecovery;
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
 use cagents::github::{GitHubAvailability, GitHubService};
 use cagents::repository::{
     CancellationToken, GitHubRead, ProcessExecutor, RepositoryError, RepositoryReply,
-    RepositoryRequest, RepositoryService, SnapshotRead, WorkingFiles,
+    RepositoryRequest, RepositoryService, SnapshotRead, ValidationError, WorkingFiles,
 };
+
+/// How many saved discards one answer lists, each with all its paths.
+const OFFERED_DISCARDS: usize = 8;
 
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
@@ -111,10 +114,33 @@ fn run<E: ProcessExecutor>(
             RepositoryReply::Mutation(index.apply_index_patch(&request, cancellation)?)
         }
         RepositoryRequest::Discard(request) => {
-            RepositoryReply::Mutation(index.discard_in(&request, checkout, cancellation)?)
+            RepositoryReply::Mutation(index.discard_in(&request, checkout, cancellation)?.outcome)
         }
-        RepositoryRequest::Commit { request, amend } => {
-            RepositoryReply::Commit(history.commit_with_amend(&request, amend, cancellation)?)
+        RepositoryRequest::DiscardUndoably(request) => {
+            RepositoryReply::Discarded(index.discard_in(&request, checkout, cancellation)?)
+        }
+        RepositoryRequest::RestoreDiscarded { worktree, recovery } => RepositoryReply::Discarded(
+            index.restore_discarded(&worktree, checkout, &recovery, cancellation)?,
+        ),
+        RepositoryRequest::SavedDiscards { worktree } => {
+            let mut saved = index
+                .saved_discards(&worktree)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            saved.truncate(OFFERED_DISCARDS);
+            RepositoryReply::SavedDiscards(saved)
+        }
+        RepositoryRequest::Commit {
+            request,
+            amend,
+            amends,
+        } => RepositoryReply::Commit(history.commit_with_amend(
+            &request,
+            amend,
+            amends.as_ref(),
+            cancellation,
+        )?),
+        RepositoryRequest::CommitMessage { worktree, oid } => {
+            RepositoryReply::CommitMessage(history.message(&worktree, &oid, cancellation)?)
         }
         RepositoryRequest::Push(request) => {
             RepositoryReply::Push(service.push(&request, cancellation)?)
@@ -135,6 +161,22 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::Skip { worktree, kind } => {
             RepositoryReply::Mutation(history.skip_operation(&worktree, kind, cancellation)?)
         }
+        RepositoryRequest::Fetch { worktree, remote } => {
+            RepositoryReply::Mutation(upstream::fetch(service, &worktree, &remote, cancellation)?)
+        }
+        RepositoryRequest::Pull {
+            worktree,
+            remote,
+            branch,
+            how,
+        } => RepositoryReply::Mutation(upstream::pull(
+            service,
+            &worktree,
+            &remote,
+            &branch,
+            how,
+            cancellation,
+        )?),
         RepositoryRequest::GitHub {
             worktree,
             revalidate,
@@ -169,6 +211,13 @@ fn run<E: ProcessExecutor>(
             worktree,
             operation,
         } => RepositoryReply::Review(operation.answer(service, &worktree, cancellation)),
+        RepositoryRequest::WorkRange {
+            worktree,
+            base,
+            head,
+        } => {
+            RepositoryReply::WorkRange(service.work_range(&worktree, &base, &head, cancellation)?)
+        }
     })
 }
 

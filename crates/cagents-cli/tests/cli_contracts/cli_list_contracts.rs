@@ -145,6 +145,7 @@ impl Listing {
                             budget: Some(168_000),
                         }),
                         request: None,
+                        background: None,
                     }]
                 } else {
                     vec![]
@@ -847,6 +848,9 @@ fn accepted_wait_output(
                                 assert_eq!(id, accepted.agent.id);
                                 true
                             }
+                            agent_execution::Destination::Saved(..) => {
+                                panic!("the CLI resumed a saved conversation")
+                            }
                         };
                         receipt = Some(serde_json::json!({
                             "agent": accepted.agent,
@@ -1404,6 +1408,7 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
             cache: None,
             context: None,
             request: None,
+            background: None,
         }
     })
     .collect()
@@ -1513,6 +1518,7 @@ fn large_sessions() -> Vec<agent_execution::directory::Member> {
                 }),
                 context: None,
                 request: None,
+                background: None,
             }
         })
         .collect()

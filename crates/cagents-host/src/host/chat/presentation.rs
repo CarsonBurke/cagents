@@ -2,8 +2,8 @@
 //!
 //! Streaming chat updates (`Update::Presentation`, `Update::Activity`,
 //! `Update::AccountUsage`, `Update::AgentAddresses`, `Update::ActiveModel`,
-//! `Update::Schedule`, `Update::SideAnswer`, `Update::RecordChanged`,
-//! `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`,
+//! `Update::Schedule`, `Update::BackgroundCommands`, `Update::Latest`,
+//! `Update::SideAnswer`, `Update::RecordChanged`, `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`,
 //! `Update::ConversationNameChanged`, `Update::Attention`,
 //! `Update::AttentionContext`) and interactive chat RPCs (`ChatRead`,
 //! `ChatCommand`, `ChatDeliver`, `ChatVisibility`, `ChatAcknowledge`,
@@ -841,6 +841,22 @@ impl SharedChatPresentation {
                     .handle
                     .provider_running()
                     .then(|| (id, guard.session.launch.provider, guard.handle.clone()))
+            })
+            .collect()
+    }
+
+    /// The chats whose provider runs, each with what it was launched as.
+    pub(in crate::host) fn running_sessions(
+        &self,
+    ) -> Vec<(TerminalId, crate::chat::Launch, Handle)> {
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let guard = stream.lock();
+                guard
+                    .handle
+                    .provider_running()
+                    .then(|| (id, guard.session.launch.clone(), guard.handle.clone()))
             })
             .collect()
     }

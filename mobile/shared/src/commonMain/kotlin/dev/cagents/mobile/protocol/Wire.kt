@@ -38,10 +38,11 @@ sealed interface ServerLine {
     data class WelcomeLine(val welcome: Welcome) : ServerLine
 
     /**
-     * An answer: [page] for a detail read, and for starting work what
-     * `work.options` offers ([start]), the worktree, channel and agent
-     * made, and the agent's [session] once the computer has one, or the
-     * [history] of a terminal.
+     * An answer: [page] for a detail or a changed file, for starting work
+     * what `work.options` offers ([start]), the worktree, channel and agent
+     * made, and the agent's [session] once the computer has one, the
+     * [history] of a terminal, for work in progress its [pullRequest] or its
+     * [changes], or the [saved] conversations found.
      */
     data class Ok(
         val id: Long,
@@ -52,6 +53,9 @@ sealed interface ServerLine {
         val agent: String? = null,
         val session: String? = null,
         val history: TerminalHistory? = null,
+        val pullRequest: PullRequestPage? = null,
+        val changes: WorkChanges? = null,
+        val saved: SavedConversations? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -66,6 +70,7 @@ sealed interface Event {
     /** [projects] is null from a computer whose cagents predates them. */
     data class Sessions(val sessions: List<Session>, val projects: List<Project>? = null) : Event
     data class Notifications(val notices: List<Notice>) : Event
+    data class WorkUpdated(val work: Work) : Event
     data class TerminalScreenUpdated(val screen: TerminalScreen) : Event
     data class TerminalWatchEnded(val ending: TerminalEnded) : Event
     data class Conversation(val update: ConversationUpdate) : Event
@@ -96,6 +101,9 @@ fun decodeServerLine(line: String): ServerLine {
             agent = obj.string("agent"),
             session = obj.string("session"),
             history = obj["history"]?.let { WireJson.decodeFromJsonElement<TerminalHistory>(it) },
+            pullRequest = obj["pull_request"]?.let { WireJson.decodeFromJsonElement<PullRequestPage>(it) },
+            changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
+            saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -109,6 +117,7 @@ fun decodeServerLine(line: String): ServerLine {
 private fun decodeEvent(name: String?, data: JsonElement): Event = when (name) {
     "sessions" -> WireJson.decodeFromJsonElement<SessionList>(data).let { Event.Sessions(it.sessions, it.projects) }
     "notifications" -> Event.Notifications(WireJson.decodeFromJsonElement<NoticeList>(data).notices)
+    "work" -> Event.WorkUpdated(WireJson.decodeFromJsonElement(data))
     "conversation" -> Event.Conversation(WireJson.decodeFromJsonElement(data))
     "terminal_screen" -> Event.TerminalScreenUpdated(WireJson.decodeFromJsonElement(data))
     "terminal_ended" -> Event.TerminalWatchEnded(WireJson.decodeFromJsonElement(data))
@@ -200,6 +209,43 @@ sealed class Call(val op: String) {
     data object UnwatchSessions : Call("sessions.unwatch")
     data object WatchNotifications : Call("notifications.watch")
     data object UnwatchNotifications : Call("notifications.unwatch")
+
+    data object WatchWork : Call("work.watch")
+    data object UnwatchWork : Call("work.unwatch")
+
+    /** Reads the pull request of the [WorkItem] [item] from GitHub. */
+    data class ReadPullRequest(val item: String) : Call("work.pull_request") {
+        override fun params() = buildJsonObject { put("item", item) }
+    }
+
+    /** Reads what the [WorkItem] [item] changes: the commits of [range], a [PullRequestPage.range], else what its branch has on the computer. */
+    data class ReadWorkChanges(val item: String, val range: String? = null) : Call("work.changes") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            range?.let { put("range", it) }
+        }
+    }
+
+    /**
+     * Reads one changed file's patch a page at a time: what the commits of
+     * [range], a [WorkChanges.range], change in it, or without one what is
+     * uncommitted. [path] and [from] are as the item's changes list the file.
+     */
+    data class ReadWorkFile(
+        val item: String,
+        val path: String,
+        val from: String? = null,
+        val range: String? = null,
+        val cursor: String? = null,
+    ) : Call("work.file") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("path", path)
+            from?.let { put("from", it) }
+            range?.let { put("range", it) }
+            cursor?.let { put("cursor", it) }
+        }
+    }
 
     data class AcknowledgeNotification(val id: String) : Call("notification.acknowledge") {
         override fun params() = buildJsonObject { put("id", id) }
@@ -407,6 +453,41 @@ sealed class Call(val op: String) {
             putAnswers(answers)
             if (note.isNotEmpty()) put("note", note)
         }
+    }
+
+    /**
+     * Finds conversations that ran in the computer's open projects, or in
+     * [project], by every word of [query], or the newest without one, after
+     * the first [from].
+     */
+    data class SearchHistory(val query: String = "", val project: String? = null, val from: Int = 0) : Call("history.search") {
+        override fun params() = buildJsonObject {
+            if (query.isNotEmpty()) put("query", query)
+            project?.let { put("project", it) }
+            if (from > 0) put("from", from)
+        }
+
+        override fun toString() = "SearchHistory(${query.length} characters, from $from)"
+    }
+
+    /** Reopens the conversation [session] has, once its provider stopped; answered with the session that runs it now. */
+    data class ReopenConversation(val session: String) : Call("history.reopen") {
+        override fun params() = buildJsonObject { put("session", session) }
+    }
+
+    /**
+     * Starts an agent that goes on with [conversation], a
+     * [SavedConversation.id], with [prompt] as its next message.
+     * [idempotencyKey] is as for [StartSession].
+     */
+    data class ResumeConversation(val conversation: String, val prompt: String, val idempotencyKey: String) : Call("history.resume") {
+        override fun params() = buildJsonObject {
+            put("conversation", conversation)
+            put("prompt", prompt)
+            put("idempotency_key", idempotencyKey)
+        }
+
+        override fun toString() = "ResumeConversation($idempotencyKey)"
     }
 
     /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */

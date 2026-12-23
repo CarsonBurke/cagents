@@ -21,6 +21,7 @@ pub mod providers;
 pub mod resume;
 pub mod sessions;
 pub mod transcript;
+pub mod usage;
 pub mod work;
 
 pub use accounts::{AccountCommand, DefaultChoice};
@@ -37,6 +38,7 @@ pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
 pub use transcript::TranscriptArgs;
+pub use usage::UsageArgs;
 pub use work::{WorkCommand, WorkCommentsCommand, WorkListArgs, WorkSetupCommand};
 
 use crate::model::{ChannelId, TerminalId};
@@ -324,6 +326,11 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: AccountCommand,
     },
+    /// Show what agents used, by project or by model.
+    #[command(
+        after_help = "Counts every chat, terminal session and helper this computer has records of, open or not, also those run outside cagents. A share weighs each response by what its tokens cost at API prices, so agents and models can be compared. Costs a provider reported are apart from those estimated from API prices, which a subscription isn't charged. What has no figures is listed below the table. For what is left of each account's limits, use `cagents account list`."
+    )]
+    Usage(UsageArgs),
     /// Inspect and update the provider CLIs this daemon uses.
     Provider {
         #[command(subcommand)]

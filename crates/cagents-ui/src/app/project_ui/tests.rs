@@ -1,6 +1,6 @@
 use super::*;
-use crate::repository::SystemProcessExecutor;
 use crate::sidebar::RowDeletion;
+use crate::worktree_cleanup::WORKTREE_CHANGED;
 
 #[test]
 fn a_device_worktree_is_named_by_its_folder() {
@@ -1164,7 +1164,7 @@ fn deleting_a_worktree_leaves_a_window_on_no_worktree_where_it_is() {
     drop(app.handle_project_action(Action::Deleted {
         target,
         capture: Box::new(capture),
-        result: Ok(()),
+        result: Ok(Box::default()),
     }));
     assert_eq!(
         app.active_workspace, None,
@@ -1194,7 +1194,7 @@ fn deleting_a_worktree_recovers_its_unsent_chat_in_the_surviving_checkout() {
     drop(app.handle_project_action(Action::Deleted {
         target,
         capture: Box::new(capture),
-        result: Ok(()),
+        result: Ok(Box::default()),
     }));
     assert!(!app.card_state(chat).unwrap().existence.is_open());
     assert_eq!(
@@ -1267,7 +1267,7 @@ fn a_pane_refused_language_tools_recovers_after_the_owner_is_removed() {
         drop(app.update(Message::ProjectUi(Action::Deleted {
             target,
             capture: Box::new(capture),
-            result: Ok(()),
+            result: Ok(Box::default()),
         })));
         assert_eq!(app.lsp_document(owner), None);
         drop(app.update(Message::ContextInspector(
@@ -1309,7 +1309,7 @@ fn worktree_removal_callback_retires_only_original_documents_and_preserves_same_
         let action = Action::Deleted {
             target,
             capture: Box::new(capture),
-            result: Ok(()),
+            result: Ok(Box::default()),
         };
         drop(app.update(Message::ProjectUi(action)));
         assert_eq!(app.lsp_ui.manager.status(old_doc), LspStatus::Disabled);
@@ -1349,7 +1349,7 @@ fn worktree_removal_callback_retains_dirty_buffer_but_clears_original_language_s
         drop(app.update(Message::ProjectUi(Action::Deleted {
             target,
             capture: Box::new(capture),
-            result: Ok(()),
+            result: Ok(Box::default()),
         })));
         assert_eq!(app.lsp_ui.manager.status(doc), LspStatus::Disabled);
         assert!(!app.lsp_ui.documents.contains_key(&doc));
@@ -1371,7 +1371,7 @@ fn worktree_removal_callback_failure_retains_owner_and_old_success_cannot_clear_
         drop(app.update(Message::ProjectUi(Action::Deleted {
             target: target.clone(),
             capture: Box::new(capture.clone()),
-            result: Err("removal refused".into()),
+            result: Err(Failure::retry("removal refused")),
         })));
         assert_eq!(app.lsp_ui.manager.status(original_doc), LspStatus::Starting);
         assert_eq!(app.lsp_document(card), Some(original_doc));
@@ -1389,7 +1389,7 @@ fn worktree_removal_callback_failure_retains_owner_and_old_success_cannot_clear_
         drop(app.update(Message::ProjectUi(Action::Deleted {
             target,
             capture: Box::new(capture),
-            result: Ok(()),
+            result: Ok(Box::default()),
         })));
         assert_eq!(app.lsp_ui.manager.status(reopened), LspStatus::Starting);
         assert_eq!(app.lsp_document(card), Some(reopened));
@@ -1450,7 +1450,7 @@ fn worktree_removal_callback_retires_original_terminal_after_normal_exit() {
             drop(app.update(Message::ProjectUi(Action::Deleted {
                 target: target.clone(),
                 capture: Box::new(capture),
-                result: Ok(()),
+                result: Ok(Box::default()),
             })));
             let replacement = changed_source || changed_generation;
             assert_eq!(app.card_state(id).unwrap().existence.is_open(), replacement);
@@ -1460,6 +1460,32 @@ fn worktree_removal_callback_retires_original_terminal_after_normal_exit() {
                 assert_eq!(app.durable.card_scopes.get(&id), Some(&target.path));
             }
         }
+    });
+}
+
+/// Deleting closes the worktree's language servers first, so an editor whose
+/// worktree stayed gets its own back.
+#[test]
+fn a_failed_deletion_gives_an_open_editor_its_language_server_back() {
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let (card, original_doc) = removal_editor(&mut app, &target, false);
+        let capture = app.capture_worktree_removal(&target);
+        let closed = app
+            .lsp_ui
+            .manager
+            .remove_captured_worktree(capture.lsp.clone());
+        assert_eq!(closed, [original_doc]);
+        app.clear_removed_lsp_documents(&closed);
+        assert_eq!(app.lsp_document(card), None);
+        drop(app.update(Message::ProjectUi(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Err(Failure::retry("removal refused")),
+        })));
+        let reopened = app.lsp_document(card).expect("the editor has a document");
+        assert_ne!(reopened, original_doc);
+        assert_eq!(app.lsp_ui.manager.status(reopened), LspStatus::Starting);
     });
 }
 
@@ -1527,14 +1553,14 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
         Deletion {
             target: target.clone(),
             started_at: Instant::now(),
-            device_checkout: None,
+            consent: Answer::clean().consent(false).unwrap(),
             failure: None,
         },
     );
     drop(app.handle_project_action(Action::Deleted {
         target,
         capture: Box::new(capture),
-        result: Err(DAEMON_OUTAGE_ERROR.into()),
+        result: Err(Failure::retry(DAEMON_OUTAGE_ERROR)),
     }));
 
     let notice = app.status.take().unwrap();
@@ -1542,7 +1568,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
     assert!(!notice.replaced_by(&DAEMON_OUTAGE));
     assert_eq!(
         app.project_ui.deletions[&linked.id].failure,
-        Some(DeletionFailure::retry(DAEMON_OUTAGE_ERROR))
+        Some(Failure::retry(DAEMON_OUTAGE_ERROR))
     );
 }
 
@@ -1561,7 +1587,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
             Deletion {
                 started_at,
                 target: target.clone(),
-                device_checkout: None,
+                consent: Answer::clean().consent(false).unwrap(),
                 failure: None,
             },
         );
@@ -1610,7 +1636,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
         Deletion {
             started_at: Instant::now(),
             target: target.clone(),
-            device_checkout: None,
+            consent: Answer::clean().consent(false).unwrap(),
             failure: None,
         },
     );
@@ -1635,7 +1661,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
     assert!(!app.project_ui.is_deleting(linked.id));
     assert_eq!(
         app.project_ui.dialog.as_ref().unwrap().failure.as_deref(),
-        Some(failure.confirming().as_str())
+        Some(failure.reason.as_str())
     );
 }
 
@@ -1647,7 +1673,7 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
     let target = app.project_target(project, Some(linked.id)).unwrap();
-    drop(app.start_worktree_deletion(target, None));
+    drop(app.start_worktree_deletion(target, Answer::clean().consent(false).unwrap()));
 
     let pane = CardId::new();
     let url = "https://example.test".parse::<url::Url>().unwrap();
@@ -1772,35 +1798,109 @@ fn project_and_worktree_deletion_start_on_the_deletion_and_cancel_keeps_them() {
     }
 }
 
-/// Uncommitted work goes with the worktree, which whoever asked for it may
-/// not know: Enter keeps it.
+/// Enter deletes what nobody would miss, does nothing until the review is in,
+/// and keeps the worktree once the review shows a loss or refuses.
 #[test]
-fn a_worktree_with_uncommitted_changes_is_asked_about_from_cancel() {
-    for dirty in [false, true] {
-        let repository = PathBuf::from("/repo/.git");
-        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
-        let mut linked =
-            SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
-        linked.dirty = dirty.then_some(crate::repository::DirtyState {
-            unstaged: 1,
-            ..Default::default()
-        });
-        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
+    let refused = || Answer::Refused("The service is restarting.".into());
+    for (answer, unsaved_edits, changed, deletes) in [
+        (Answer::clean(), false, false, true),
+        (losing_a_nested_repository(), false, false, false),
+        (refused(), false, false, false),
+        (Answer::clean(), true, false, false),
+        (Answer::clean(), false, true, false),
+    ] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        let worktree = first.id;
+        if unsaved_edits {
+            let target = app.project_target(project, Some(worktree)).unwrap();
+            removal_pane(&mut app, &target, true, "main.rs");
+        }
         drop(app.handle_project_action(Action::Command {
             project_id: project,
-            worktree_id: Some(linked.id),
+            worktree_id: Some(worktree),
             command: ProjectCommand::Delete,
         }));
+        assert_eq!(app.project_dialog_focus(), delete_confirm_id());
+        app.project_ui.dialog.as_mut().unwrap().changed = changed;
+
+        let check = app.project_ui.deletion_checks.ask(worktree);
+        let held = |app: &Cagents, held: widget::Id, task: Task<Message>| {
+            enter_lands_on(app.project_dialog_view().unwrap(), held, task)
+        };
+        let answered = |app: &mut Cagents, check, answer: &Answer| {
+            app.handle_project_action(Action::DeletionChecked {
+                check,
+                worktree,
+                answer: answer.clone(),
+            })
+        };
+        // The disabled Delete holds the keyboard, so Enter waits with it.
         assert_eq!(
-            app.project_dialog_focus(),
-            if dirty {
-                delete_cancel_id()
-            } else {
-                delete_confirm_id()
-            }
+            held(&app, delete_confirm_id(), Task::none()),
+            Some(delete_confirm_id())
         );
-        assert_eq!(app.worktree_loss(project, linked.id).is_some(), dirty);
+        // An answer to an earlier question moves nothing.
+        let stale = answered(&mut app, check - 1, &losing_a_nested_repository());
+        assert_eq!(app.project_ui.deletion_checks.answer(worktree), None);
+        assert_eq!(
+            held(&app, delete_confirm_id(), stale),
+            Some(delete_confirm_id())
+        );
+
+        let task = answered(&mut app, check, &answer);
+        assert_eq!(
+            held(&app, delete_confirm_id(), task),
+            Some(if deletes {
+                delete_confirm_id()
+            } else {
+                delete_cancel_id()
+            }),
+            "{answer:?}, unsaved edits: {unsaved_edits}, changed: {changed}"
+        );
+        // An answer never takes the keyboard off Cancel.
+        let task = answered(&mut app, check, &answer);
+        assert_eq!(
+            held(&app, delete_cancel_id(), task),
+            Some(delete_cancel_id())
+        );
     }
+}
+
+/// What blocked a deletion can end while its dialog is open, which then asks
+/// for the review it never had rather than using an earlier one.
+#[test]
+fn checking_again_lifts_a_blocker_that_ended() {
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    app.project_ui
+        .answer_deletion_check(first.id, Answer::clean());
+    let lock = |app: &mut Cagents, locked| {
+        app.sidebar_model.projects[0]
+            .worktrees
+            .iter_mut()
+            .find(|worktree| worktree.id == first.id)
+            .unwrap()
+            .locked = locked;
+    };
+    lock(&mut app, true);
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(first.id),
+        command: ProjectCommand::Delete,
+    }));
+    let blocker = |app: &Cagents| app.project_ui.dialog.as_ref().unwrap().blocker.clone();
+    assert!(blocker(&app).is_some());
+    drop(app.handle_project_action(Action::CheckDeletionAgain));
+    assert!(blocker(&app).is_some(), "still locked");
+    lock(&mut app, false);
+    drop(app.handle_project_action(Action::CheckDeletionAgain));
+    assert_eq!(blocker(&app), None);
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(!app.project_ui.is_deleting(first.id), "not reviewed yet");
+    app.project_ui
+        .answer_deletion_check(first.id, Answer::clean());
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.is_deleting(first.id));
 }
 
 /// A tick counts once the removal goes ahead, not when it is cancelled.
@@ -2165,111 +2265,7 @@ fn pending_pr_checkout_survives_local_and_inflight_shared_project_removal() {
     }
 }
 
-/// A device window asks the device whether it would remove a worktree
-/// when its deletion dialog opens. Confirming waits for the answer, and
-/// a refusal becomes the dialog's blocker, before any session closes.
-#[test]
-fn a_device_refusal_blocks_the_deletion_dialog() {
-    let repository = PathBuf::from("/repo");
-    let primary =
-        SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
-    let linked = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        repository.join(".worktrees/feature"),
-        Some("feature".into()),
-    );
-    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-    let target = Target {
-        project,
-        worktree: Some(linked.id),
-        repository,
-        path: linked.path.clone(),
-        label: "feature".into(),
-    };
-    let open = |app: &mut Cagents, check: u64| {
-        app.project_ui.dialog = Some(Dialog {
-            changed: false,
-            target: target.clone(),
-            blocker: None,
-            failure: None,
-            checking: Some(check),
-            device_checkout: None,
-            device_refusal: false,
-            unchecked: None,
-        });
-    };
-    let refused = || DeviceRemoval::Refused("it has uncommitted or untracked changes.".into());
-    open(&mut app, 2);
-    drop(app.handle_project_action(Action::ConfirmDelete));
-    assert!(
-        app.project_ui.dialog.is_some(),
-        "confirming waits for the device"
-    );
-    assert!(!app.project_ui.is_deleting(linked.id));
-
-    // The answer to an earlier dialog's check, even about this same
-    // worktree, is not this one's.
-    drop(app.handle_project_action(Action::DeviceRemovalChecked {
-        check: 1,
-        answer: refused(),
-    }));
-    let dialog = app.project_ui.dialog.as_ref().unwrap();
-    assert_eq!(dialog.checking, Some(2));
-    assert!(dialog.blocker.is_none());
-
-    drop(app.handle_project_action(Action::DeviceRemovalChecked {
-        check: 2,
-        answer: refused(),
-    }));
-    let dialog = app.project_ui.dialog.as_ref().unwrap();
-    assert!(dialog.checking.is_none());
-    assert_eq!(
-        dialog.blocker.as_deref(),
-        Some("the device won't delete this worktree. It has uncommitted or untracked changes.")
-    );
-    drop(app.handle_project_action(Action::ConfirmDelete));
-    assert!(!app.project_ui.is_deleting(linked.id));
-    assert!(app.project_ui.dialog.is_some());
-
-    // A device that could not be asked is not a refusal: the deletion
-    // asks again before anything closes, so confirming stays open.
-    open(&mut app, 3);
-    let answered = app.handle_project_action(Action::DeviceRemovalChecked {
-        check: 3,
-        answer: DeviceRemoval::Unasked("the connection closed".into()),
-    });
-    assert_eq!(
-        answered.units(),
-        0,
-        "the keyboard stays on Cancel, where the person may be pressing Enter"
-    );
-    let dialog = app.project_ui.dialog.as_ref().unwrap();
-    assert!(dialog.checking.is_none() && dialog.blocker.is_none());
-    assert!(!dialog.device_refusal);
-    assert!(
-        dialog.unchecked.as_deref().is_some_and(|text| text
-            .starts_with("Couldn't check the worktree on the device: the connection closed.")),
-        "{:?}",
-        dialog.unchecked
-    );
-
-    // A clear answer leaves confirming to the user.
-    open(&mut app, 4);
-    drop(app.handle_project_action(Action::DeviceRemovalChecked {
-        check: 4,
-        answer: DeviceRemoval::Removable(None),
-    }));
-    let dialog = app.project_ui.dialog.as_ref().unwrap();
-    assert!(dialog.checking.is_none() && dialog.blocker.is_none());
-    assert!(dialog.unchecked.is_none());
-    assert!(dialog.device_checkout.is_none());
-    assert!(runs_in_device_window(&Action::DeviceRemovalChecked {
-        check: 0,
-        answer: DeviceRemoval::Removable(None),
-    }));
-}
-
-fn fixture_checkout_identity(
+pub(in crate::app) fn fixture_checkout_identity(
     path: &Path,
     inode: u64,
 ) -> crate::device_service::worktree_removal::CheckoutIdentity {
@@ -2290,214 +2286,6 @@ fn fixture_checkout_identity(
         admin_inode: inode + 2,
         admin_gitdir: revision,
     }
-}
-
-/// Preflight binds the confirmation dialog, the running deletion, non-identity
-/// retries, and held deletions to the inspected device checkout. When the
-/// device refuses because the checkout changed, panes stay open and Retry
-/// delete clears the old binding and asks the user to confirm again.
-#[test]
-fn device_worktree_confirmation_binds_checkout_through_confirm_retry_and_reconfirm() {
-    let repository = PathBuf::from("/repo/.git");
-    let primary =
-        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
-    let linked = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        PathBuf::from("/repo/.worktrees/feature"),
-        Some("feature".into()),
-    );
-    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-    let _ = app.add_terminal(linked.path.join("src"));
-    let pane = app.durable.cards.last().unwrap().id;
-    let target = Target {
-        project,
-        worktree: Some(linked.id),
-        repository: repository.clone(),
-        path: linked.path.clone(),
-        label: "feature".into(),
-    };
-    let identity = fixture_checkout_identity(&linked.path, 42);
-
-    app.project_ui.dialog = Some(Dialog {
-        changed: false,
-        target: target.clone(),
-        blocker: None,
-        failure: None,
-        checking: Some(1),
-        device_checkout: None,
-        device_refusal: false,
-        unchecked: None,
-    });
-    drop(app.handle_project_action(Action::DeviceRemovalChecked {
-        check: 1,
-        answer: DeviceRemoval::Removable(Some(Box::new(identity.clone()))),
-    }));
-    assert_eq!(
-        app.project_ui.dialog.as_ref().unwrap().device_checkout,
-        Some(identity.clone())
-    );
-
-    drop(app.handle_project_action(Action::ConfirmDelete));
-    assert!(app.project_ui.dialog.is_none());
-    assert_eq!(
-        app.project_ui.deletions[&linked.id].device_checkout,
-        Some(identity.clone())
-    );
-
-    // A non-identity failure keeps the original binding for Retry delete.
-    let capture = app.capture_worktree_removal(&target);
-    drop(app.handle_project_action(Action::Deleted {
-        target: target.clone(),
-        capture: Box::new(capture),
-        result: Err("bash (process 99) is using this worktree; close it and retry".into()),
-    }));
-    assert!(app.card_state(pane).unwrap().existence.is_open());
-    assert_eq!(
-        app.project_ui.deletions[&linked.id].device_checkout,
-        Some(identity.clone())
-    );
-    drop(app.handle_project_action(Action::RetryDelete(linked.id)));
-    assert_eq!(
-        app.project_ui.deletions[&linked.id].device_checkout,
-        Some(identity.clone())
-    );
-
-    // An identity refusal leaves panes open, clears the stale binding, and
-    // forces Retry delete to ask the user to confirm again.
-    let capture = app.capture_worktree_removal(&target);
-    drop(app.handle_project_action(Action::Deleted {
-        target: target.clone(),
-        capture: Box::new(capture),
-        result: Err(WORKTREE_CHANGED.into()),
-    }));
-    assert!(
-        app.card_state(pane).unwrap().existence.is_open(),
-        "a changed checkout must leave its panes in place"
-    );
-    assert!(
-        app.project_ui.deletions[&linked.id]
-            .device_checkout
-            .is_none()
-    );
-    assert!(
-        app.project_ui.deletions[&linked.id]
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.reconfirm)
-    );
-    drop(app.handle_project_action(Action::RetryDelete(linked.id)));
-    let reopened = app.project_ui.dialog.as_ref().unwrap();
-    assert!(reopened.device_checkout.is_none());
-    assert!(
-        reopened
-            .failure
-            .as_deref()
-            .is_some_and(|text| text.contains("Confirm again to delete what is there now."))
-    );
-
-    // Held deletion preserves the bound checkout while waiting and clears it
-    // when a workspace change forces reconfirmation.
-    let held_identity = fixture_checkout_identity(&linked.path, 55);
-    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
-    drop(app.start_worktree_deletion(target, Some(held_identity.clone())));
-    assert_eq!(
-        app.project_ui.held_worktree_deletions[&linked.id]
-            .capture
-            .device_checkout,
-        Some(held_identity)
-    );
-    app.workspace_model.identity = uuid::Uuid::new_v4();
-    app.set_workspace_reopening(None);
-    assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
-    assert!(
-        app.project_ui.deletions[&linked.id]
-            .device_checkout
-            .is_none()
-    );
-    assert!(
-        app.project_ui.deletions[&linked.id]
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.reconfirm)
-    );
-}
-
-#[test]
-fn candidates_dismissal_carries_bound_device_checkout_to_deletion() {
-    use crate::app::candidates_selection_ui::Action as SelectionAction;
-    use crate::candidates::{Candidate, CandidateId, State};
-
-    let repository = PathBuf::from("/repo/.git");
-    let primary =
-        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
-    let linked = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        PathBuf::from("/repo/.worktrees/feature"),
-        Some("feature".into()),
-    );
-    let (mut app, _directory, _project) = deletable_app(&repository, &linked, &primary);
-    let first_id = CandidateId::new_v4();
-    let second_id = CandidateId::new_v4();
-    let make_candidate = |id: CandidateId, title: &str| Candidate {
-        id,
-        title: title.into(),
-        description: String::new(),
-        project: repository.clone(),
-        worktree: linked.path.clone(),
-        branch: "feature".into(),
-        base_branch: "refs/heads/main".into(),
-        author: None,
-        created_ms: 100,
-        updated_ms: 100,
-        state: State::Open,
-        channel: None,
-        last_viewed_ms: None,
-        worktree_gone: false,
-        session_ended: false,
-    };
-    let identity = fixture_checkout_identity(&linked.path, 77);
-    drop(app.ask_candidates_dismissal(vec![
-        make_candidate(first_id, "First"),
-        make_candidate(second_id, "Second"),
-    ]));
-    drop(app.update_candidates_selection(SelectionAction::DeleteWorktrees(true)));
-    let check = app
-        .candidates_selection_ui
-        .dialog
-        .as_mut()
-        .unwrap()
-        .seed_device_check(linked.id);
-    drop(
-        app.update_candidates_selection(SelectionAction::DeviceChecked {
-            check,
-            worktree: linked.id,
-            answer: DeviceRemoval::Removable(Some(Box::new(identity.clone()))),
-        }),
-    );
-    drop(app.update_candidates_selection(SelectionAction::Confirm));
-    assert_eq!(
-        app.candidates_selection_ui
-            .confirmed_checkouts
-            .get(&first_id),
-        Some(&identity)
-    );
-    assert_eq!(
-        app.candidates_selection_ui
-            .confirmed_checkouts
-            .get(&second_id),
-        Some(&identity)
-    );
-    drop(app.delete_dismissed_worktrees(
-        vec![first_id, second_id],
-        "Dismissed 2 candidates".into(),
-        None,
-        false,
-    ));
-    assert_eq!(
-        app.project_ui.deletions[&linked.id].device_checkout,
-        Some(identity)
-    );
-    assert!(app.candidates_selection_ui.confirmed_checkouts.is_empty());
 }
 
 #[test]
@@ -2523,7 +2311,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
         Deletion {
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
-            device_checkout: None,
+            consent: Answer::clean().consent(false).unwrap(),
             failure: None,
         },
     );
@@ -2557,6 +2345,7 @@ fn deletion_records_its_tombstone_without_waiting_for_the_catalog() {
         command: ProjectCommand::Delete,
     });
     let target = app.project_ui.dialog.as_ref().unwrap().target.clone();
+    app.project_ui.answer_deletion_check(id, Answer::clean());
     let _ = app.handle_project_action(Action::ConfirmDelete);
     assert!(app.project_ui.dialog.is_none());
     // A repository refresh that listed the worktree before Git removed it.
@@ -2574,7 +2363,7 @@ fn deletion_records_its_tombstone_without_waiting_for_the_catalog() {
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Ok(()),
+        result: Ok(Box::default()),
     });
     assert!(app.project_ui.deletions.is_empty());
     assert!(
@@ -2626,11 +2415,12 @@ fn a_card_filed_under_a_deleted_worktree_moves_to_its_repository() {
         command: ProjectCommand::Delete,
     });
     let target = app.project_ui.dialog.as_ref().unwrap().target.clone();
+    app.project_ui.answer_deletion_check(id, Answer::clean());
     let _ = app.handle_project_action(Action::ConfirmDelete);
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Ok(()),
+        result: Ok(Box::default()),
     });
 
     assert!(app.card_state(sign_in).unwrap().existence.is_open());
@@ -2662,6 +2452,7 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
     };
 
     let _ = app.handle_project_action(delete.clone());
+    app.project_ui.answer_deletion_check(id, Answer::clean());
     let _ = app.handle_project_action(Action::ConfirmDelete);
     assert!(!app.modal_is_open());
     assert_eq!(row(&app, id).unwrap().deletion, Some(RowDeletion::Deleting));
@@ -2679,7 +2470,7 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target: target.clone(),
-        result: Err("fatal: cannot remove".into()),
+        result: Err(Failure::retry("fatal: cannot remove")),
     });
     let failed = Some(RowDeletion::Failed {
         reason: "fatal: cannot remove".into(),
@@ -2707,7 +2498,7 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Err("fatal: cannot remove".into()),
+        result: Err(Failure::retry("fatal: cannot remove")),
     });
 
     // Reopened from the row, the dialog says why; cancelling declines it.
@@ -2721,93 +2512,58 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
     assert!(app.project_ui.deletions.is_empty());
 }
 
-/// A refusal saying the worktree is no longer what was confirmed, in
-/// either wording a device daemon sends, says so and that its row's
-/// Retry delete asks again, which it then does.
+/// A refusal saying the worktree is no longer what was confirmed says so and
+/// that its row's Retry delete asks again, which it then does.
 #[test]
 fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
-    for refusal in [
-        WORKTREE_CHANGED,
-        "The worktree changed before it could be removed. Try again.",
-    ] {
-        let repository = PathBuf::from("/repo");
-        let linked = SidebarWorktree::from_durable(
-            WorktreeId::new(),
-            repository.join("worktrees/feature"),
-            Some("feature".into()),
-        );
-        let primary = SidebarWorktree::from_durable(
-            WorktreeId::new(),
-            repository.clone(),
-            Some("main".into()),
-        );
-        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-        drop(app.handle_project_action(Action::Command {
-            project_id: project,
-            worktree_id: Some(linked.id),
-            command: ProjectCommand::Delete,
-        }));
-        drop(app.handle_project_action(Action::ConfirmDelete));
-        let target = app.project_ui.deletions[&linked.id].target.clone();
-        drop(app.handle_project_action(Action::Deleted {
-            capture: Box::new(app.capture_worktree_removal(&target)),
-            target,
-            result: Err(refusal.into()),
-        }));
-
-        let described = format!("{WORKTREE_CHANGED} Retry delete asks you to confirm again.");
-        assert_eq!(
-            row(&app, linked.id).unwrap().deletion,
-            Some(RowDeletion::Failed {
-                reason: described.as_str().into(),
-                can_keep: true,
-            }),
-            "{refusal}"
-        );
-        let notice = &app.status.as_ref().unwrap().message;
-        assert!(
-            notice.starts_with("Could not delete ") && notice.ends_with(&described),
-            "{notice}"
-        );
-
-        drop(app.handle_project_action(Action::RetryDelete(linked.id)));
-
-        let dialog = app.project_ui.dialog.as_ref().unwrap();
-        assert_eq!(dialog.target.path, linked.path);
-        assert_eq!(
-            dialog.failure.as_deref(),
-            Some(format!("{WORKTREE_CHANGED} Confirm again to delete what is there now.").as_str())
-        );
-        assert!(!app.project_ui.is_deleting(linked.id));
-        drop(app.handle_project_action(Action::ConfirmDelete));
-        assert!(app.project_ui.is_deleting(linked.id));
-    }
-}
-
-#[test]
-fn a_device_worktree_identity_refusal_is_not_reconciled_as_deleted() {
-    let main = Path::new("/repo");
-    let target = Target {
-        project: ProjectId::new(),
-        worktree: Some(WorktreeId::new()),
-        repository: main.join(".git"),
-        path: main.join(".worktrees/feature"),
-        label: "feature".into(),
-    };
-    let expected = fixture_checkout_identity(&target.path, 91);
-    let refusal = delete_device_worktree_with(
-        &target,
-        main,
-        Some(expected.clone()),
-        |root, name, sent| {
-            assert_eq!(root, main);
-            assert_eq!(name, "feature");
-            assert_eq!(sent, Some(expected));
-            Err(WORKTREE_CHANGED.into())
-        },
-        |operation| panic!("an explicit refusal needs no navigation request: {operation:?}"),
+    let repository = PathBuf::from("/repo");
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        repository.join("worktrees/feature"),
+        Some("feature".into()),
     );
-    assert_eq!(refusal, Err(WORKTREE_CHANGED.into()));
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(linked.id),
+        command: ProjectCommand::Delete,
+    }));
+    app.project_ui
+        .answer_deletion_check(linked.id, Answer::clean());
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    let target = app.project_ui.deletions[&linked.id].target.clone();
+    drop(app.handle_project_action(Action::Deleted {
+        capture: Box::new(app.capture_worktree_removal(&target)),
+        target,
+        result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+    }));
+
+    let described = format!("{WORKTREE_CHANGED} Retry delete asks you to confirm again.");
+    assert_eq!(
+        row(&app, linked.id).unwrap().deletion,
+        Some(RowDeletion::Failed {
+            reason: described.as_str().into(),
+            can_keep: true,
+        })
+    );
+    let notice = &app.status.as_ref().unwrap().message;
+    assert!(
+        notice.starts_with("Could not delete ") && notice.ends_with(&described),
+        "{notice}"
+    );
+
+    drop(app.handle_project_action(Action::RetryDelete(linked.id)));
+
+    let dialog = app.project_ui.dialog.as_ref().unwrap();
+    assert_eq!(dialog.target.path, linked.path);
+    assert_eq!(dialog.failure.as_deref(), Some(WORKTREE_CHANGED));
+    assert!(!app.project_ui.is_deleting(linked.id));
+    app.project_ui
+        .answer_deletion_check(linked.id, Answer::clean());
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.is_deleting(linked.id));
 }
 
 /// A failed deletion the user decides to live with is put away from its
@@ -2830,6 +2586,7 @@ fn a_failed_worktree_deletion_is_dismissed_from_its_row() {
         worktree_id: Some(id),
         command: ProjectCommand::Delete,
     });
+    app.project_ui.answer_deletion_check(id, Answer::clean());
     let _ = app.handle_project_action(Action::ConfirmDelete);
     let _ = app.handle_project_action(Action::DismissFailedDelete(id));
     assert_eq!(row(&app, id).unwrap().deletion, Some(RowDeletion::Deleting));
@@ -2838,7 +2595,7 @@ fn a_failed_worktree_deletion_is_dismissed_from_its_row() {
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Err("fatal: cannot remove".into()),
+        result: Err(Failure::retry("fatal: cannot remove")),
     });
     assert!(matches!(
         row(&app, id).unwrap().deletion,
@@ -2875,6 +2632,7 @@ fn the_window_leaves_a_worktree_being_deleted_and_stays_where_the_user_went() {
         worktree_id: Some(id),
         command: ProjectCommand::Delete,
     });
+    app.project_ui.answer_deletion_check(id, Answer::clean());
     let _ = app.handle_project_action(Action::ConfirmDelete);
     assert_eq!(app.active_workspace.as_ref(), Some(&repository));
     assert!(
@@ -2893,7 +2651,7 @@ fn the_window_leaves_a_worktree_being_deleted_and_stays_where_the_user_went() {
     );
     let sidebar_view = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
     let panel_worktree = app.sidebar_state.active_worktree().cloned();
-    let warning = TransientNotice::warning("That worktree is being deleted.");
+    let warning = TransientNotice::warning(Raised::Asked, "That worktree is being deleted.");
     assert!(!app.notices.recent().any(|entry| entry.notice == warning));
     let _ = app.update(Message::Sidebar(open));
     assert_eq!(app.active_workspace.as_ref(), Some(&repository));
@@ -2931,7 +2689,7 @@ fn the_window_leaves_a_worktree_being_deleted_and_stays_where_the_user_went() {
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Ok(()),
+        result: Ok(Box::default()),
     });
     assert_eq!(app.durable.active_channel, Some(channel));
     assert!(app.window_update_blocker().is_none());
@@ -3579,6 +3337,7 @@ fn a_listing_older_than_a_deletion_cannot_bring_the_worktree_back() {
         worktree_id: Some(id),
         command: ProjectCommand::Delete,
     });
+    app.project_ui.answer_deletion_check(id, Answer::clean());
     let _ = app.handle_project_action(Action::ConfirmDelete);
     loaded(&mut app, picked, picked_listing, true);
     assert_ne!(app.active_workspace.as_ref(), Some(&linked_path));
@@ -3598,7 +3357,7 @@ fn a_listing_older_than_a_deletion_cannot_bring_the_worktree_back() {
     let _ = app.handle_project_action(Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Ok(()),
+        result: Ok(Box::default()),
     });
     // The deletion's follow-up load of the project has begun, so the
     // older listing lands superseded: it neither brings the worktree
@@ -3719,534 +3478,6 @@ fn git(directory: &Path, arguments: &[&str]) {
     );
 }
 
-/// With the catalog no longer consulted, Git's listing is the only guard
-/// before the directory is removed. Each refusal leaves it in place. The
-/// removal itself is not exercised: it first closes sessions through the
-/// daemon, which a test must not reach.
-#[test]
-fn deletion_refuses_whatever_git_does_not_confirm_as_removable() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let repository = root.join("checkout");
-    let linked = root.join("linked");
-    git(&root, &["init", "-b", "main", "checkout"]);
-    git(&repository, &["commit", "--allow-empty", "-m", "initial"]);
-    git(
-        &repository,
-        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
-    );
-    let records = RepositoryService::system("git")
-        .list_worktrees(&repository, &CancellationToken::default())
-        .unwrap();
-    let id_of = |path: &Path| {
-        records
-            .iter()
-            .find(|record| record.path == path)
-            .unwrap()
-            .id
-    };
-    let target = |worktree: Option<WorktreeId>, path: &Path| Target {
-        project: ProjectId::new(),
-        worktree,
-        repository: repository.clone(),
-        path: path.to_path_buf(),
-        label: "linked".into(),
-    };
-    let linked_id = id_of(&linked);
-    let refusal = |target: Target| delete_worktree(&target).unwrap_err();
-
-    assert_eq!(
-        refusal(target(None, &repository)),
-        "The primary repository cannot be deleted."
-    );
-    assert_eq!(
-        refusal(target(Some(id_of(&repository)), &repository)),
-        "The primary worktree cannot be deleted."
-    );
-    assert_eq!(
-        refusal(target(Some(WorktreeId::new()), &linked)),
-        WORKTREE_CHANGED
-    );
-    assert_eq!(
-        refusal(target(Some(linked_id), &root.join("elsewhere"))),
-        WORKTREE_CHANGED
-    );
-
-    git(&repository, &["worktree", "lock", linked.to_str().unwrap()]);
-    assert_eq!(
-        refusal(target(Some(linked_id), &linked)),
-        "The worktree is locked; unlock it explicitly in Git first."
-    );
-    assert!(linked.is_dir());
-
-    // A bare repository lists itself first, as the primary it is.
-    let bare = root.join("bare.git");
-    git(&root, &["init", "--bare", "bare.git"]);
-    let bare_id = RepositoryService::system("git")
-        .list_worktrees(&bare, &CancellationToken::default())
-        .unwrap()
-        .into_iter()
-        .find(|record| record.bare)
-        .unwrap()
-        .id;
-    assert_eq!(
-        delete_worktree(&Target {
-            repository: bare.clone(),
-            ..target(Some(bare_id), &bare)
-        })
-        .unwrap_err(),
-        "The primary worktree cannot be deleted."
-    );
-    assert!(bare.is_dir());
-}
-
-#[test]
-fn local_removal_preserves_a_nested_worktree_before_closing_sessions() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let repository = root.join("checkout");
-    let parent = root.join("parent");
-    let nested = parent.join(".worktrees/nested");
-    git(&root, &["init", "-b", "main", "checkout"]);
-    git(&repository, &["commit", "--allow-empty", "-m", "initial"]);
-    git(
-        &repository,
-        &["worktree", "add", "-b", "parent", parent.to_str().unwrap()],
-    );
-    git(
-        &repository,
-        &["worktree", "add", "-b", "nested", nested.to_str().unwrap()],
-    );
-    let draft = nested.join("draft.txt");
-    std::fs::write(&draft, "uncommitted work\n").unwrap();
-    let service = RepositoryService::system("git");
-    let cancellation = CancellationToken::new();
-    let record = service
-        .list_worktrees(&repository, &cancellation)
-        .unwrap()
-        .into_iter()
-        .find(|record| record.path == parent)
-        .unwrap();
-    let target = Target {
-        project: ProjectId::new(),
-        worktree: Some(record.id),
-        repository,
-        path: parent.clone(),
-        label: "parent".into(),
-    };
-
-    let assert_preserved = |draft: &Path| {
-        let failure = delete_worktree_with(&target, &service, |_| {
-            panic!("a nested worktree must be detected before closing sessions")
-        })
-        .unwrap_err();
-        assert!(failure.contains("another registered worktree"), "{failure}");
-        assert_eq!(
-            std::fs::read_to_string(draft).unwrap(),
-            "uncommitted work\n"
-        );
-    };
-    assert_preserved(&draft);
-
-    std::fs::remove_dir_all(&nested).unwrap();
-    let records = service
-        .list_worktrees(&target.repository, &cancellation)
-        .unwrap();
-    assert!(
-        records
-            .iter()
-            .any(|record| { record.path == nested && record.prunable_reason.is_some() })
-    );
-
-    let alias = root.join("outside");
-    let moved = parent.join("moved");
-    git(
-        &target.repository,
-        &["worktree", "add", "-b", "moved", alias.to_str().unwrap()],
-    );
-    std::fs::rename(&alias, &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, &alias).unwrap();
-    let draft = moved.join("draft.txt");
-    std::fs::write(&draft, "uncommitted work\n").unwrap();
-    assert!(
-        service
-            .list_worktrees(&target.repository, &cancellation)
-            .unwrap()
-            .iter()
-            .any(|record| record.path == alias && record.prunable_reason.is_none())
-    );
-    assert_preserved(&draft);
-    std::fs::remove_file(&alias).unwrap();
-    std::fs::remove_dir_all(&moved).unwrap();
-
-    delete_worktree_with(&target, &service, |_| Ok(())).unwrap();
-    assert!(!parent.exists());
-}
-
-#[test]
-fn dirty_worktree_confirmation_warns_without_blocking() {
-    let repository = PathBuf::from("/repo");
-    let primary =
-        SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
-    let mut linked = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        repository.join("worktrees/feature"),
-        Some("feature".into()),
-    );
-    linked.dirty = Some(crate::repository::DirtyState {
-        unstaged: 1,
-        untracked: 1,
-        ..Default::default()
-    });
-    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-    let editor = CardId::new();
-    let mut runtime = RepositoryRuntime::dirty_fixture(editor);
-    runtime.descriptor.worktree = linked.path.clone();
-    app.cards
-        .insert(editor, CardRuntime::Repository(Box::new(runtime)));
-    drop(app.handle_project_action(Action::Command {
-        project_id: project,
-        worktree_id: Some(linked.id),
-        command: ProjectCommand::Delete,
-    }));
-    let dialog = app.project_ui.dialog.as_ref().unwrap();
-    assert!(dialog.blocker.is_none());
-    assert_eq!(
-        app.worktree_deletion_warning(&dialog.target).as_deref(),
-        Some("Uncommitted changes and unsaved editor changes in this worktree will be discarded.")
-    );
-    drop(app.handle_project_action(Action::ConfirmDelete));
-    assert!(app.project_ui.dialog.is_none());
-    assert!(app.project_ui.is_deleting(linked.id));
-}
-
-#[test]
-fn confirmed_removal_discards_worktree_changes_and_retains_the_branch() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let repository = root.join("checkout");
-    let linked = root.join("linked");
-    git(&root, &["init", "-b", "main", "checkout"]);
-    std::fs::write(repository.join("tracked.txt"), "initial\n").unwrap();
-    git(&repository, &["add", "tracked.txt"]);
-    git(&repository, &["commit", "-m", "initial"]);
-    git(
-        &repository,
-        &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
-    );
-    let service = RepositoryService::system("git");
-    let cancellation = CancellationToken::default();
-    let record = service
-        .list_worktrees(&repository, &cancellation)
-        .unwrap()
-        .into_iter()
-        .find(|record| record.path == linked)
-        .unwrap();
-    let original_head = record.head_oid.clone();
-    std::fs::write(linked.join("tracked.txt"), "staged\n").unwrap();
-    git(&linked, &["add", "tracked.txt"]);
-    std::fs::write(linked.join("tracked.txt"), "unstaged\n").unwrap();
-    std::fs::write(linked.join("untracked.txt"), "untracked\n").unwrap();
-    let target = Target {
-        project: ProjectId::new(),
-        worktree: Some(record.id),
-        repository: repository.clone(),
-        path: linked.clone(),
-        label: "feature".into(),
-    };
-    // Exercise the actual Git removal command without reaching a user's daemon.
-    let command = worktree_removal_command(&target);
-    SystemProcessExecutor
-        .execute(&command, &cancellation)
-        .unwrap()
-        .require_success(&command.program)
-        .unwrap();
-    assert!(!linked.exists());
-    assert!(
-        !service
-            .list_worktrees(&repository, &cancellation)
-            .unwrap()
-            .iter()
-            .any(|record| record.id == target.worktree.unwrap())
-    );
-    let head = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repository)
-        .args(["rev-parse", "feature"])
-        .output()
-        .unwrap();
-    assert!(head.status.success());
-    assert_eq!(
-        String::from_utf8(head.stdout).unwrap().trim(),
-        original_head.unwrap()
-    );
-    assert!(repository.join("tracked.txt").exists());
-}
-
-#[test]
-fn local_removal_rechecks_directories_before_running_git() {
-    use crate::process::{ProcessFailure, ProcessOutput};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Change {
-        BranchReplaced,
-        DetachedReplaced,
-        CheckoutDisappeared,
-        MissingCheckoutRecreated,
-        AdminReplaced,
-    }
-
-    struct ChangeDirectories {
-        checkout: PathBuf,
-        admin: PathBuf,
-        change: Change,
-        git_pointer: Vec<u8>,
-        sessions_closed: AtomicBool,
-    }
-
-    impl ProcessExecutor for ChangeDirectories {
-        fn execute(
-            &self,
-            command: &CommandSpec,
-            token: &CancellationToken,
-        ) -> Result<ProcessOutput, ProcessFailure> {
-            assert!(
-                !command
-                    .arguments
-                    .windows(2)
-                    .any(|pair| pair[0] == "worktree" && pair[1] == "remove"),
-                "Git must not run after {:?}",
-                self.change
-            );
-            let output = SystemProcessExecutor.execute(command, token)?;
-            // With a checkout, the last Git read resolves its admin path.
-            // For an absent checkout, Git can still retain its detached tip.
-            let trigger = if self.change == Change::MissingCheckoutRecreated {
-                "update-ref"
-            } else {
-                "--git-dir"
-            };
-            if self.sessions_closed.load(Ordering::Relaxed)
-                && command.arguments.iter().any(|argument| argument == trigger)
-            {
-                assert!(output.success);
-                if self.change == Change::AdminReplaced {
-                    let moved = self.admin.with_file_name("moved-admin");
-                    std::fs::rename(&self.admin, &moved).unwrap();
-                    std::fs::create_dir(&self.admin).unwrap();
-                    for name in ["HEAD", "commondir", "gitdir"] {
-                        std::fs::copy(moved.join(name), self.admin.join(name)).unwrap();
-                    }
-                } else {
-                    if self.checkout.is_dir() {
-                        std::fs::rename(&self.checkout, self.checkout.with_file_name("moved"))
-                            .unwrap();
-                    }
-                    if self.change != Change::CheckoutDisappeared {
-                        std::fs::create_dir(&self.checkout).unwrap();
-                        std::fs::write(self.checkout.join(".git"), &self.git_pointer).unwrap();
-                        std::fs::write(self.checkout.join("notes.txt"), "replacement work")
-                            .unwrap();
-                    }
-                }
-            }
-            Ok(output)
-        }
-    }
-
-    let Some(_git_fixture) = cagents::repository::isolated_git_test(
-        "app::project_ui::tests::local_removal_rechecks_directories_before_running_git",
-    ) else {
-        return;
-    };
-    for change in [
-        Change::BranchReplaced,
-        Change::DetachedReplaced,
-        Change::CheckoutDisappeared,
-        Change::MissingCheckoutRecreated,
-        Change::AdminReplaced,
-    ] {
-        let directory = cagents::repository::retained_managed_fixture_directory();
-        let root = directory.path().canonicalize().unwrap();
-        let repository = root.join("checkout");
-        let checkout = root.join("linked");
-        git(&root, &["init", "-b", "main", "checkout"]);
-        git(&repository, &["commit", "--allow-empty", "-m", "initial"]);
-        if change == Change::BranchReplaced {
-            git(
-                &repository,
-                &[
-                    "worktree",
-                    "add",
-                    "-b",
-                    "feature",
-                    checkout.to_str().unwrap(),
-                ],
-            );
-        } else {
-            git(
-                &repository,
-                &["worktree", "add", "--detach", checkout.to_str().unwrap()],
-            );
-        }
-        let system = RepositoryService::system("git");
-        let cancellation = CancellationToken::new();
-        let record = system
-            .list_worktrees(&repository, &cancellation)
-            .unwrap()
-            .into_iter()
-            .find(|record| record.path == checkout)
-            .unwrap();
-        let admin = system.git_dir(&checkout, &cancellation).unwrap();
-        let git_pointer = std::fs::read(checkout.join(".git")).unwrap();
-        if change == Change::MissingCheckoutRecreated {
-            std::fs::remove_dir_all(&checkout).unwrap();
-        }
-        let executor = Arc::new(ChangeDirectories {
-            checkout: checkout.clone(),
-            admin: admin.clone(),
-            change,
-            git_pointer,
-            sessions_closed: AtomicBool::new(false),
-        });
-        let service = RepositoryService::new("git", Arc::clone(&executor));
-        let target = Target {
-            project: ProjectId::new(),
-            worktree: Some(record.id),
-            repository,
-            path: checkout.clone(),
-            label: "linked".into(),
-        };
-
-        let failure = delete_worktree_with(&target, &service, |_| {
-            executor.sessions_closed.store(true, Ordering::Relaxed);
-            Ok(())
-        })
-        .unwrap_err();
-
-        assert_eq!(failure, WORKTREE_CHANGED, "{change:?}");
-        match change {
-            Change::AdminReplaced => {
-                assert!(admin.with_file_name("moved-admin").join("gitdir").is_file());
-                assert!(checkout.join(".git").is_file());
-            }
-            Change::CheckoutDisappeared => {
-                assert!(!checkout.exists());
-                assert!(checkout.with_file_name("moved").join(".git").is_file());
-            }
-            _ => {
-                assert_eq!(
-                    std::fs::read_to_string(checkout.join("notes.txt")).unwrap(),
-                    "replacement work"
-                );
-            }
-        }
-        assert!(admin.join("gitdir").is_file());
-    }
-}
-
-#[test]
-fn local_removal_preserves_a_detached_tip_when_its_last_branch_disappears() {
-    use crate::process::{ProcessFailure, ProcessOutput};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct DeleteRetainingBranch {
-        repository: PathBuf,
-        checkout: PathBuf,
-        reachability_checks: AtomicUsize,
-    }
-
-    impl ProcessExecutor for DeleteRetainingBranch {
-        fn execute(
-            &self,
-            command: &CommandSpec,
-            token: &CancellationToken,
-        ) -> Result<ProcessOutput, ProcessFailure> {
-            let output = SystemProcessExecutor.execute(command, token)?;
-            if command
-                .arguments
-                .iter()
-                .any(|argument| argument == "rev-list")
-                && self.reachability_checks.fetch_add(1, Ordering::Relaxed) == 1
-            {
-                assert_eq!(output.stdout, b"0\n");
-                git(&self.repository, &["branch", "-D", "retaining-branch"]);
-                let attempted = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&self.checkout)
-                    .args([
-                        "-c",
-                        "user.name=Fixture",
-                        "-c",
-                        "user.email=fixture@example.invalid",
-                        "commit",
-                        "--allow-empty",
-                        "-m",
-                        "concurrent work",
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(!attempted.status.success());
-                let error = String::from_utf8_lossy(&attempted.stderr);
-                assert!(
-                    error.contains("HEAD.lock") || error.contains("tables.list.lock"),
-                    "{error}"
-                );
-            }
-            Ok(output)
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let repository = root.join("checkout");
-    let detached = root.join("detached");
-    git(&root, &["init", "-b", "main", "checkout"]);
-    git(&repository, &["commit", "--allow-empty", "-m", "initial"]);
-    git(
-        &repository,
-        &["worktree", "add", "--detach", detached.to_str().unwrap()],
-    );
-    git(&detached, &["commit", "--allow-empty", "-m", "detached"]);
-    let cancellation = CancellationToken::default();
-    let executor = Arc::new(DeleteRetainingBranch {
-        repository: repository.clone(),
-        checkout: detached.clone(),
-        reachability_checks: AtomicUsize::new(0),
-    });
-    let service = RepositoryService::new("git", Arc::clone(&executor));
-    let record = service
-        .list_worktrees(&repository, &cancellation)
-        .unwrap()
-        .into_iter()
-        .find(|record| record.path == detached)
-        .unwrap();
-    let head = record.head_oid.as_deref().unwrap();
-    git(&repository, &["branch", "retaining-branch", head]);
-    let target = Target {
-        project: ProjectId::new(),
-        worktree: Some(record.id),
-        repository: repository.clone(),
-        path: detached.clone(),
-        label: "detached".into(),
-    };
-
-    delete_worktree_with(&target, &service, |_| Ok(())).unwrap();
-
-    assert!(!detached.exists());
-    assert_eq!(executor.reachability_checks.load(Ordering::Relaxed), 2);
-    let reference = format!("refs/cagents/removed-worktree-heads/{head}");
-    let retained = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repository)
-        .args(["rev-parse", "--verify", &reference])
-        .output()
-        .unwrap();
-    assert!(retained.status.success());
-    assert_eq!(String::from_utf8(retained.stdout).unwrap().trim(), head);
-}
-
 /// Removing a detached worktree drops its HEAD. When nothing else holds
 /// the commits there, deletion is refused before any session closes;
 /// once a branch or tag holds them, or the worktree is on a branch,
@@ -4292,13 +3523,6 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
     let cancellation = CancellationToken::default();
     let records = service.list_worktrees(&repository, &cancellation).unwrap();
     let record = |path: &Path| records.iter().find(|record| record.path == path).unwrap();
-    let target = |path: &Path| Target {
-        project: ProjectId::new(),
-        worktree: Some(record(path).id),
-        repository: repository.clone(),
-        path: path.to_path_buf(),
-        label: "linked".into(),
-    };
     let head = record(&detached).head_oid.clone().unwrap();
     let short = &head[..12];
 
@@ -4318,7 +3542,9 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
         "{failure}"
     );
 
-    let refusal = delete_worktree(&target(&detached)).unwrap_err();
+    let refusal = service
+        .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
+        .unwrap_err();
     assert_eq!(
         refusal,
         format!(
@@ -4344,50 +3570,6 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
             path.display()
         );
     }
-    for path in [&detached, &branched, &reachable] {
-        let command = worktree_removal_command(&target(path));
-        SystemProcessExecutor
-            .execute(&command, &cancellation)
-            .unwrap()
-            .require_success(&command.program)
-            .unwrap();
-        assert!(!path.exists(), "{}", path.display());
-    }
-}
-
-#[test]
-fn deletion_dialog_names_the_kept_branch_and_none_for_a_detached_head() {
-    let repository = PathBuf::from("/repo");
-    let primary =
-        SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
-    let linked = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        repository.join("worktrees/feature"),
-        Some("feature".into()),
-    );
-    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-    drop(app.handle_project_action(Action::Command {
-        project_id: project,
-        worktree_id: Some(linked.id),
-        command: ProjectCommand::Delete,
-    }));
-    let target = app.project_ui.dialog.as_ref().unwrap().target.clone();
-    assert_eq!(
-        app.worktree_retained_branch(&target).as_deref(),
-        Some("The branch feature is kept.")
-    );
-    let row = app
-        .sidebar_model
-        .projects
-        .iter_mut()
-        .find(|row| row.id == project)
-        .unwrap()
-        .worktrees
-        .iter_mut()
-        .find(|row| row.id == linked.id)
-        .unwrap();
-    row.detached = true;
-    assert_eq!(app.worktree_retained_branch(&target), None);
 }
 
 #[test]
@@ -4489,5 +3671,551 @@ fn teardown_project_runtime_clears_per_project_caches_and_preserves_other_projec
             .retired_worktree_projects
             .get(Path::new("/tmp/survivor-wt")),
         Some(&survivor)
+    );
+}
+
+/// Nothing is confirmed until the daemon has said what would be lost, its
+/// refusal keeps the dialog open, and what the dialog showed is what the
+/// deletion and its retries run on.
+#[test]
+fn a_confirmation_waits_for_the_review_and_carries_it() {
+    let repository = PathBuf::from("/repo/.git");
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/.worktrees/feature".into(),
+        Some("feature".into()),
+    );
+    let id = linked.id;
+    let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(id),
+        command: ProjectCommand::Delete,
+    }));
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(!app.project_ui.is_deleting(id), "the review is still due");
+
+    app.project_ui
+        .answer_deletion_check(id, Answer::Refused("A merge is in progress here.".into()));
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(!app.project_ui.is_deleting(id));
+    assert!(app.project_ui.dialog.is_some());
+    drop(app.handle_project_action(Action::CheckDeletionAgain));
+    assert_eq!(app.project_ui.deletion_checks.answer(id), None);
+
+    let shown = Answer::clean();
+    app.project_ui.answer_deletion_check(id, shown.clone());
+    // An answer to a question a newer one replaced changes nothing.
+    drop(app.handle_project_action(Action::DeletionChecked {
+        check: 0,
+        worktree: id,
+        answer: Answer::Refused("late".into()),
+    }));
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.is_deleting(id));
+    assert_eq!(
+        Some(&app.project_ui.deletions[&id].consent),
+        shown.consent(false).as_ref()
+    );
+
+    // An ordinary failure is retried on the same confirmation.
+    let target = app.project_ui.deletions[&id].target.clone();
+    drop(app.handle_project_action(Action::Deleted {
+        capture: Box::new(app.capture_worktree_removal(&target)),
+        target,
+        result: Err(Failure::retry("bash (process 99) is using this worktree")),
+    }));
+    drop(app.handle_project_action(Action::RetryDelete(id)));
+    assert!(app.project_ui.is_deleting(id));
+    assert_eq!(
+        Some(&app.project_ui.deletions[&id].consent),
+        shown.consent(false).as_ref()
+    );
+}
+
+/// The tick follows the review until the person answers, and what they
+/// confirmed goes with the deletion.
+#[test]
+fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
+    use crate::worktree_content::Verdict;
+    let repository = PathBuf::from("/repo/.git");
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/.worktrees/feature".into(),
+        Some("feature".into()),
+    );
+    let id = linked.id;
+    let Answer::Reviewed(clean) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut merged = (*clean).clone();
+    merged.merged_pull_request = Some(12);
+    let crate::worktree_deletion::Content::Inspected(inspection) = &mut merged.content else {
+        unreachable!()
+    };
+    inspection.verdict = Verdict::Landed;
+    let merged = Answer::Reviewed(Arc::new(merged));
+    for (untick, deletes) in [(false, true), (true, false)] {
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(id),
+            command: ProjectCommand::Delete,
+        }));
+        app.project_ui.answer_deletion_check(id, merged.clone());
+        if untick {
+            drop(app.handle_project_action(Action::DeleteBranchToo("feature".into(), false)));
+        }
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&id].consent),
+            merged.consent(deletes).as_ref()
+        );
+
+        // What changed meanwhile is asked about again; the branch isn't.
+        let target = app.project_ui.deletions[&id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+        }));
+        drop(app.handle_project_action(Action::RetryDelete(id)));
+        app.project_ui.answer_deletion_check(id, merged.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&id].consent),
+            merged.consent(deletes).as_ref()
+        );
+    }
+}
+
+/// An answer about one branch says nothing of another that the worktree is on
+/// by the second look, ticked or not.
+#[test]
+fn a_branch_choice_is_about_that_branch() {
+    let landed = |branch: &str, pull_request: Option<u64>| {
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = Arc::unwrap_or_clone(review);
+        review.merged_pull_request = pull_request;
+        if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+            inspection.branch = Some(branch.into());
+            inspection.verdict = crate::worktree_content::Verdict::Landed;
+        }
+        Answer::Reviewed(Arc::new(review))
+    };
+    for (merged, other) in [(Some(12), None), (None, Some(12))] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
+        app.project_ui
+            .answer_deletion_check(first.id, landed("feature", merged));
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        let target = app.project_ui.deletions[&first.id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+        }));
+        drop(app.handle_project_action(Action::RetryDelete(first.id)));
+        let now = landed("other", other);
+        app.project_ui.answer_deletion_check(first.id, now.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&first.id].consent),
+            now.consent(other.is_some()).as_ref()
+        );
+    }
+}
+
+/// Several worktrees finish one after another, and each replaces the last
+/// one's notice, so the notice keeps naming every snapshot.
+#[test]
+fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
+    let repository = PathBuf::from("/repo/.git");
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+    let first = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/.worktrees/first".into(),
+        Some("first".into()),
+    );
+    let (mut app, _directory, project) = deletable_app(&repository, &first, &primary);
+    let second = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/.worktrees/second".into(),
+        Some("second".into()),
+    );
+    app.sidebar_model.projects[0].worktrees.push(second.clone());
+    let consent = || Answer::clean().consent(false).unwrap();
+    for id in [first.id, second.id] {
+        drop(app.delete_selected_worktree(project, id, consent()));
+    }
+    let review = |untracked| {
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = Arc::unwrap_or_clone(review);
+        if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+            inspection.untracked = untracked;
+            inspection.verdict = crate::worktree_content::Verdict::Unsaved {
+                uncommitted: true,
+                unreachable: false,
+                beyond_snapshot: false,
+            };
+        }
+        review
+    };
+    let saved = worktree_deletion::Saved::from_review(
+        &review(1),
+        Some("refs/cagents/snapshots/first".into()),
+    );
+    let done = Ok(Box::new(Done {
+        saved,
+        ..Done::default()
+    }));
+    // A failure after it keeps saying where the work is, as a success does.
+    for (id, result) in [
+        (first.id, done),
+        (second.id, Err(Failure::retry("refused"))),
+        (second.id, Ok(Box::default())),
+    ] {
+        let target = app.project_ui.deletions[&id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result,
+        }));
+        let details = app.status.as_ref().unwrap().details.clone().unwrap();
+        assert!(
+            details.contains("first: git stash apply --index refs/cagents/snapshots/first"),
+            "{details}"
+        );
+    }
+}
+
+/// What pressing Enter would press: the keyboard is on `held` when an answer
+/// arrives and `task` runs in `dialog`.
+fn enter_lands_on(
+    dialog: Element<'_, Message>,
+    held: widget::Id,
+    task: Task<Message>,
+) -> Option<widget::Id> {
+    let focus = iced::widget::operation::focus(held).map(cosmic::Action::App);
+    super::super::tests::focused_element(dialog, focus.chain(task))
+}
+
+fn answer_check(app: &mut Cagents, worktree: WorktreeId, answer: Answer) -> Task<Message> {
+    let check = app.project_ui.deletion_checks.ask(worktree);
+    app.handle_project_action(Action::DeletionChecked {
+        check,
+        worktree,
+        answer,
+    })
+}
+
+/// A group's Delete waits with the keyboard, keeps it when nobody would miss
+/// anything, and yields it to Cancel once one member's review shows a loss or
+/// refuses.
+fn enter_keeps_a_group_that_loses_something(
+    app: &mut Cagents,
+    worktrees: &[SidebarWorktree; 2],
+    dialog: impl Fn(&Cagents) -> Element<'_, Message>,
+    [cancel, confirm]: [widget::Id; 2],
+) {
+    let [first, second] = worktrees.each_ref().map(|worktree| worktree.id);
+    for (answer, lands) in [
+        (Answer::clean(), &confirm),
+        (losing_a_nested_repository(), &cancel),
+        (Answer::Refused("It is locked.".into()), &cancel),
+    ] {
+        app.project_ui.deletion_checks.ask(second);
+        let task = answer_check(app, first, Answer::clean());
+        assert_eq!(
+            enter_lands_on(dialog(app), confirm.clone(), task).as_ref(),
+            Some(&confirm),
+            "one review is still on its way"
+        );
+        let said = format!("{answer:?}");
+        let task = answer_check(app, second, answer);
+        assert_eq!(
+            enter_lands_on(dialog(app), confirm.clone(), task).as_ref(),
+            Some(lands),
+            "{said}"
+        );
+    }
+}
+
+fn two_worktrees() -> (Cagents, tempfile::TempDir, ProjectId, [SidebarWorktree; 2]) {
+    let repository = PathBuf::from("/repo/.git");
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+    let [first, second] = ["first", "second"].map(|name| {
+        SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            format!("/repo/.worktrees/{name}").into(),
+            Some(name.into()),
+        )
+    });
+    let (mut app, directory, project) = deletable_app(&repository, &first, &primary);
+    app.sidebar_model.projects[0].worktrees.push(second.clone());
+    (app, directory, project, [first, second])
+}
+
+pub(in crate::app) fn losing_a_nested_repository() -> Answer {
+    let Answer::Reviewed(review) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+        inspection.nested = vec!["vendor/".into()];
+        inspection.verdict = crate::worktree_content::Verdict::Unsaved {
+            uncommitted: false,
+            unreachable: false,
+            beyond_snapshot: true,
+        };
+    }
+    Answer::Reviewed(Arc::new(review))
+}
+
+/// An answer no other worktree's could be mistaken for: a review, or what a
+/// device from before reviews says of the one named `second`.
+fn clean_review_of(worktree: &SidebarWorktree) -> Answer {
+    if worktree.path.ends_with("second") {
+        return Answer::DeviceRemovable(Some(Box::new(fixture_checkout_identity(
+            &worktree.path,
+            91,
+        ))));
+    }
+    let Answer::Reviewed(review) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+        inspection.token = Some(worktree.path.display().to_string());
+    }
+    Answer::Reviewed(Arc::new(review))
+}
+
+/// Nothing in a group goes until every member's review can be confirmed, and
+/// each then goes on its own review, a retry included.
+fn a_group_waits_for_every_review(
+    app: &mut Cagents,
+    worktrees: &[SidebarWorktree; 2],
+    confirm: impl Fn(&mut Cagents),
+    check_again: impl Fn(&mut Cagents),
+) {
+    let [first, second] = worktrees.each_ref().map(|worktree| worktree.id);
+    let running = |app: &Cagents| [first, second].map(|id| app.project_ui.is_deleting(id));
+    confirm(app);
+    assert_eq!(running(app), [false; 2], "no review has arrived");
+
+    app.project_ui.answer_deletion_check(first, Answer::clean());
+    for held in [
+        Answer::Refused("The service is restarting.".into()),
+        losing_a_nested_repository(),
+    ] {
+        app.project_ui.answer_deletion_check(second, held);
+        confirm(app);
+        assert_eq!(running(app), [false; 2]);
+        assert!(
+            app.worktree_deletion_refused([first, second].into_iter()),
+            "the dialog offers to check again"
+        );
+    }
+    // The list names what holds the group up.
+    assert_eq!(app.group_member_consequences(second).lost.len(), 1);
+    check_again(app);
+    for worktree in worktrees {
+        assert_eq!(app.project_ui.deletion_checks.answer(worktree.id), None);
+        app.project_ui
+            .answer_deletion_check(worktree.id, clean_review_of(worktree));
+    }
+    assert!(!app.worktree_deletion_refused([first, second].into_iter()));
+}
+
+#[test]
+fn selected_worktrees_go_only_on_their_reviews() {
+    use crate::sidebar::{SelectionIntent, SelectionRow};
+    use sidebar_selection_ui::Action as Group;
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    app.sidebar_state
+        .set_sidebar_worktrees(crate::settings::SidebarWorktrees::Expanded);
+    for worktree in &worktrees {
+        app.select_sidebar_rows(
+            SelectionRow::Worktree(project, worktree.id),
+            SelectionIntent::Toggle,
+        );
+    }
+    drop(app.begin_sidebar_group_delete());
+    enter_keeps_a_group_that_loses_something(
+        &mut app,
+        &worktrees,
+        |app| app.sidebar_selection_dialog().unwrap(),
+        [
+            sidebar_selection_ui::close_focus_id(),
+            sidebar_selection_ui::focus_id(),
+        ],
+    );
+    drop(app.begin_sidebar_group_delete());
+    let confirm = |app: &mut Cagents| drop(app.update_sidebar_selection(Group::Confirm));
+    a_group_waits_for_every_review(&mut app, &worktrees, confirm, |app| {
+        drop(app.update_sidebar_selection(Group::CheckAgain));
+    });
+    confirm(&mut app);
+    let consented = |app: &Cagents| {
+        for worktree in &worktrees {
+            assert_eq!(
+                Some(&app.project_ui.deletions[&worktree.id].consent),
+                clean_review_of(worktree).consent(false).as_ref()
+            );
+        }
+    };
+    consented(&app);
+    for worktree in &worktrees {
+        let target = app.project_ui.deletions[&worktree.id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::retry("The connection was lost.")),
+        }));
+        assert!(!app.project_ui.is_deleting(worktree.id));
+        drop(app.handle_project_action(Action::RetryDelete(worktree.id)));
+        assert!(app.project_ui.is_deleting(worktree.id));
+    }
+    consented(&app);
+}
+
+#[test]
+fn dismissed_worktrees_go_only_on_their_reviews() {
+    use crate::candidates::{Candidate, CandidateId, State};
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let candidates = worktrees.each_ref().map(|worktree| Candidate {
+        id: CandidateId::new_v4(),
+        title: "Fix".into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.path.clone(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Discarded,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    });
+    let ids = candidates.each_ref().map(|candidate| candidate.id);
+    drop(app.ask_candidates_dismissal(candidates.into()));
+    drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
+    enter_keeps_a_group_that_loses_something(
+        &mut app,
+        &worktrees,
+        |app| app.candidates_selection_dialog().unwrap(),
+        [
+            candidates_selection_ui::close_focus_id(),
+            candidates_selection_ui::focus_id(),
+        ],
+    );
+    drop(app.update_candidates_selection(Group::CheckAgain));
+    let confirm = |app: &mut Cagents| drop(app.update_candidates_selection(Group::Confirm));
+    a_group_waits_for_every_review(&mut app, &worktrees, confirm, |app| {
+        drop(app.update_candidates_selection(Group::CheckAgain));
+    });
+    assert!(app.candidates_selection_ui.confirmed.is_empty());
+    confirm(&mut app);
+    for (id, worktree) in ids.iter().zip(&worktrees) {
+        let ((_, confirmed, _), consent) = &app.candidates_selection_ui.confirmed[id];
+        assert_eq!(*confirmed, worktree.id);
+        assert_eq!(
+            Some(consent),
+            clean_review_of(worktree).consent(false).as_ref()
+        );
+    }
+}
+
+/// The daemon can fail after it saved work and dropped Git's record, when the
+/// row's own reason would otherwise be all the person reads.
+#[test]
+fn a_blocker_never_hides_where_a_failed_deletion_saved_work() {
+    let (mut app, _directory, _, [first, _]) = two_worktrees();
+    let project = app.sidebar_model.projects[0].id;
+    drop(app.delete_selected_worktree(project, first.id, Answer::clean().consent(false).unwrap()));
+    let target = app.project_ui.deletions[&first.id].target.clone();
+    let capture = Box::new(app.capture_worktree_removal(&target));
+    app.sidebar_model.projects[0]
+        .worktrees
+        .retain(|worktree| worktree.id != first.id);
+    drop(app.handle_project_action(Action::Deleted {
+        capture,
+        target,
+        result: Err(Failure::retry(
+            "Its unsaved work is saved in refs/cagents/snapshots/first.",
+        )),
+    }));
+    let said = &app.status.as_ref().unwrap().message;
+    assert!(
+        said.contains("saved in refs/cagents/snapshots/first. The worktree changed."),
+        "{said}"
+    );
+}
+
+/// The Delete key on the main checkout answers at once, rather than with a
+/// confirmation that can't be confirmed, and only that checkout is refused.
+#[test]
+fn only_the_main_checkout_cannot_be_deleted() {
+    use crate::sidebar::SelectionRow;
+    // A repository whose Git directory is kept apart, inside a linked
+    // worktree's folder.
+    for (repository, main, linked) in [
+        ("/repo/.git", "/repo", "/repo/.worktrees/feature"),
+        ("/store/git", "/store/git", "/store"),
+    ] {
+        let [main, linked] = [main, linked]
+            .map(|path| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None));
+        let (mut app, _directory, project) = deletable_app(Path::new(repository), &linked, &main);
+        drop(app.delete_sidebar_row(SelectionRow::Worktree(project, main.id)));
+        assert!(app.project_ui.dialog.is_none(), "{repository}");
+        assert!(app.status.take().is_some(), "{repository}");
+        assert!(
+            app.selected_worktree_deletion_blocker(project, main.id)
+                .is_some()
+        );
+        drop(app.delete_sidebar_row(SelectionRow::Worktree(project, linked.id)));
+        assert_eq!(app.project_ui.dialog.as_ref().unwrap().blocker, None);
+    }
+}
+
+#[test]
+fn a_deletion_says_which_agents_it_stops() {
+    use crate::worktree_deletion::{Session, SessionKind};
+    let (app, _directory, _, [first, _]) = two_worktrees();
+    let Answer::Reviewed(review) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    review.sessions = [true, false]
+        .map(|working| Session {
+            id: crate::model::TerminalId::new(),
+            kind: SessionKind::Chat,
+            working,
+        })
+        .into();
+    let sessions = app.deletion_sessions(&[&first.path], &[&review], "this worktree");
+    assert_eq!(
+        (sessions.closed.as_deref(), sessions.stopped.as_deref()),
+        (
+            Some("This closes 2 chats in this worktree."),
+            Some("1 agent is still working and will be stopped.")
+        )
     );
 }

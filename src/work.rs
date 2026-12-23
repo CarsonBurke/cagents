@@ -55,11 +55,23 @@ pub struct Session {
     pub provider: Option<Provider>,
     pub title: Option<String>,
     pub state: ActivityState,
+    /// What goes on for an agent that does nothing itself.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_background_work",
+        deserialize_with = "crate::agent::background::since_background_work"
+    )]
+    pub background: Option<crate::agent::background::Background>,
 }
 
 impl cagents_repository::work::WorkSession for Session {
     fn is_live(&self) -> bool {
-        self.state == ActivityState::Working || self.state.waits_on_user()
+        // One whose build still runs, or that goes on by itself in an hour,
+        // is not done with the work, though nothing shows it at work now.
+        match self.state {
+            ActivityState::LeftRunning | ActivityState::Scheduled => true,
+            state => state.is_unfinished(),
+        }
     }
 
     fn is_agent(&self) -> bool {
@@ -184,6 +196,25 @@ mod tests {
             provider: Some(Provider::Claude),
             title: None,
             state,
+            background: None,
+        }
+    }
+
+    /// Work an agent waits for, or a turn it starts later, keeps its card
+    /// active though nothing shows the agent at work.
+    #[test]
+    fn an_agent_with_something_still_going_keeps_its_card_active() {
+        use cagents_repository::work::WorkSession as _;
+        for (state, active) in [
+            (ActivityState::Working, true),
+            (ActivityState::Approval, true),
+            (ActivityState::Background, true),
+            (ActivityState::LeftRunning, true),
+            (ActivityState::Scheduled, true),
+            (ActivityState::Idle, false),
+            (ActivityState::Unknown, false),
+        ] {
+            assert_eq!(session(state).is_live(), active, "{state:?}");
         }
     }
 
@@ -209,7 +240,9 @@ mod tests {
 
     #[test]
     fn sessions_keep_older_provider_and_activity_encodings() {
-        use crate::terminal_ipc::{ANTIGRAVITY_AND_MUSE, PLAN_WAITS, encoding_for};
+        use crate::terminal_ipc::{
+            ANTIGRAVITY_AND_MUSE, PLAN_WAITS, PROTOCOL_VERSION, decoding_from, encoding_for,
+        };
 
         let session = Session {
             provider: Some(Provider::Muse),
@@ -218,9 +251,14 @@ mod tests {
         };
         let encode_for =
             |protocol| encoding_for(protocol, || postcard::to_allocvec(&session).unwrap());
-        let decode = |bytes: &[u8]| postcard::from_bytes::<Session>(bytes).unwrap();
+        let read = |protocol| {
+            let bytes = encode_for(protocol);
+            decoding_from(protocol, || {
+                postcard::from_bytes::<Session>(&bytes).unwrap()
+            })
+        };
         assert_eq!(
-            decode(&encode_for(ANTIGRAVITY_AND_MUSE - 1)),
+            read(ANTIGRAVITY_AND_MUSE - 1),
             Session {
                 provider: None,
                 state: ActivityState::Waiting,
@@ -228,13 +266,13 @@ mod tests {
             }
         );
         assert_eq!(
-            decode(&encode_for(PLAN_WAITS - 1)),
+            read(PLAN_WAITS - 1),
             Session {
                 state: ActivityState::Approval,
                 ..session.clone()
             }
         );
-        assert_eq!(decode(&postcard::to_allocvec(&session).unwrap()), session);
+        assert_eq!(read(PROTOCOL_VERSION), session);
     }
 
     #[test]

@@ -407,6 +407,7 @@ impl Cagents {
                     .crash_notices
                     .insert(card.id, proof.clone());
                 self.status = Some(TransientNotice::warning(
+                    Raised::Background,
                     "A terminal survived the service restart. Output from before the restart was not recovered; running programs continue.",
                 ));
             }
@@ -969,7 +970,10 @@ mod tests {
             matches!(&app.card_state(card).unwrap().kind, CardKind::Terminal(session) if session == &saved),
             "the old receipt remains until successful attachment is persisted"
         );
-        app.status = Some(TransientNotice::success("Keep this newer notice"));
+        app.status = Some(TransientNotice::success(
+            Raised::Background,
+            "Keep this newer notice",
+        ));
         drop(app.observe_hosted_descriptors(vec![descriptor]));
         assert_eq!(
             app.status.as_ref().unwrap().message,

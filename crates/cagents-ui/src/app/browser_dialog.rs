@@ -6,16 +6,18 @@
 //! of the window goes on. It names the origin that asks, which the page's
 //! own words can't be taken for.
 //!
-//! A page chooses when its dialog appears, so accepting takes no press or
-//! key until [`ARMS_AFTER`] has passed since, and since the person went on
-//! typing; what they were doing then can't answer it. From a page's second
-//! dialog on, the person can have the rest dismissed unseen.
+//! A page chooses when its dialog appears, and one of the application's own
+//! can close over it at any time, so what the person was doing then must not
+//! answer it. No press accepts it until it has been in view for
+//! [`ARMS_AFTER`], and no key answers it until it has also had the keyboard
+//! for as long, with nothing typed meanwhile. From a page's second dialog on,
+//! the person can have the rest dismissed unseen.
 
 use super::{browser_clipboard::shown, *};
 use cagents_browser::protocol::{Dialog, DialogKind};
 
-/// How long a dialog is up, with nothing typed at it, before it can be
-/// accepted. What is typed in a prompt later than that is its answer, and
+/// How long a dialog waits, with nothing typed at it, before it can be
+/// answered. What is typed in a prompt later than that is its answer, and
 /// holds nothing up.
 const ARMS_AFTER: Duration = Duration::from_millis(500);
 
@@ -28,20 +30,73 @@ pub(super) struct Asked {
     dialog: Dialog,
     /// What the person typed for a prompt, once they changed what it offers.
     text: Option<String>,
-    /// It can be accepted from then on.
-    arms_at: Instant,
+    /// One of its controls has the keyboard.
+    focused: bool,
+    /// In view, with nothing over it.
+    seen: Since,
+    /// In view, and with the keyboard.
+    heard: Since,
+}
+
+/// Whether something holds, and has for [`ARMS_AFTER`].
+#[derive(Debug, Default)]
+struct Since {
+    settles_at: Option<Instant>,
+}
+
+impl Since {
+    fn follow(&mut self, holds: bool) {
+        if holds {
+            self.settles_at
+                .get_or_insert_with(|| Instant::now() + ARMS_AFTER);
+        } else {
+            self.settles_at = None;
+        }
+    }
+
+    /// Has it settle anew, if it holds.
+    fn restart(&mut self) {
+        if self.settles_at.take().is_some() {
+            self.follow(true);
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.settles_at.is_some()
+    }
+
+    fn settled(&self) -> bool {
+        self.settles_at.is_some_and(|at| at <= Instant::now())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Accept,
+    Cancel,
+    /// Cancels it, and the page's later ones unseen.
+    Silence,
 }
 
 #[derive(Clone, Debug)]
 pub enum Action {
     Text(String),
-    Accept,
-    Cancel,
-    /// Cancels it, and the page's later ones unseen.
-    Silence,
+    /// Its button was clicked or tapped.
+    Press(Answer),
+    /// A key gave the answer.
+    Key(Answer),
     /// The person is still typing what they were before it appeared, or
     /// holds Enter down from then.
     Busy,
+    /// Whether one of its controls has the keyboard now.
+    Focused(bool),
+}
+
+impl Action {
+    /// Whether the person did it, rather than the window telling of itself.
+    pub(super) fn is_user_action(&self) -> bool {
+        !matches!(self, Self::Focused(_))
+    }
 }
 
 /// What a dialog says and offers, besides the page's own words.
@@ -86,8 +141,10 @@ fn input_id(card: CardId) -> widget::Id {
     card_control_id(card, "browser.dialog-text")
 }
 
+const ACCEPT: &str = "browser.dialog-accept";
+
 fn accept_id(card: CardId) -> widget::Id {
-    card_control_id(card, "browser.dialog-accept")
+    card_control_id(card, ACCEPT)
 }
 
 /// What of the dialog takes the keyboard.
@@ -98,9 +155,26 @@ pub(super) fn focus_id(card: CardId, asked: &Asked) -> widget::Id {
     }
 }
 
-/// What a key does to a dialog that no field took it for.
+/// What a key does to a dialog none of whose controls took it.
 fn unclaimed(event: &keyboard::Event) -> Option<Action> {
     answer(event).or_else(|| crate::interaction::typed_text(event).map(|_| Action::Busy))
+}
+
+/// What a key does to the dialog's button for `answer`: any Enter presses
+/// it, whatever is held with that.
+fn pressed(event: &keyboard::Event, answer: Answer) -> Option<Action> {
+    match event {
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            repeat,
+            ..
+        } => Some(if *repeat {
+            Action::Busy
+        } else {
+            Action::Key(answer)
+        }),
+        _ => None,
+    }
 }
 
 /// The keys that answer a dialog.
@@ -115,11 +189,10 @@ fn answer(event: &keyboard::Event) -> Option<Action> {
         return None;
     };
     match key {
-        // Whatever is held with it: a button takes any Enter for a press.
         keyboard::key::Named::Enter if *repeat => Some(Action::Busy),
         _ if !modifiers.is_empty() => None,
-        keyboard::key::Named::Enter => Some(Action::Accept),
-        keyboard::key::Named::Escape if !repeat => Some(Action::Cancel),
+        keyboard::key::Named::Enter => Some(Action::Key(Answer::Accept)),
+        keyboard::key::Named::Escape if !repeat => Some(Action::Key(Answer::Cancel)),
         _ => None,
     }
 }
@@ -142,7 +215,9 @@ impl Cagents {
         let asked = browser.dialog.insert(Asked {
             dialog,
             text: None,
-            arms_at: Instant::now() + ARMS_AFTER,
+            focused: false,
+            seen: Since::default(),
+            heard: Since::default(),
         });
         // What the person types in the address or find bar stays there, as
         // does what they type in the sidebar.
@@ -156,6 +231,32 @@ impl Cagents {
             focus.chain(iced::widget::operation::select_all(input_id(card)))
         } else {
             focus
+        }
+    }
+
+    /// Has each dialog know since when it is in view and has the keyboard. It
+    /// looks after every update, as whatever covered it closes, or it comes
+    /// into view, in many ways.
+    pub(super) fn reconcile_browser_dialogs(&mut self) {
+        let asked: Vec<_> = self
+            .cards
+            .iter()
+            .filter(|(_, runtime)| {
+                matches!(runtime, CardRuntime::Browser(browser) if browser.dialog.is_some())
+            })
+            .map(|(card, _)| *card)
+            .collect();
+        for card in asked {
+            let seen = self.workspace.is_in_viewport(card)
+                && !self.pane_content_inputs_blocked(card)
+                && !self.workspace_switcher_open();
+            let window_focused = self.refresh_ui.focused;
+            if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card)
+                && let Some(asked) = &mut browser.dialog
+            {
+                asked.seen.follow(seen);
+                asked.heard.follow(seen && window_focused && asked.focused);
+            }
         }
     }
 
@@ -174,25 +275,40 @@ impl Cagents {
         let Some(asked) = &mut browser.dialog else {
             return Task::none();
         };
-        let (accept, silence) = match action {
+        let answer = match action {
+            Action::Focused(focused) => {
+                asked.focused = focused;
+                return Task::none();
+            }
             Action::Text(text) => {
                 asked.text = Some(text);
                 // The end of what they were typing in the page, not yet an
-                // answer.
-                if Instant::now() < asked.arms_at {
-                    asked.arms_at = Instant::now() + ARMS_AFTER;
+                // answer. Of one that has been there, it is.
+                if !asked.seen.settled() {
+                    asked.restart();
                 }
                 return Task::none();
             }
             Action::Busy => {
-                asked.arms_at = Instant::now() + ARMS_AFTER;
+                asked.restart();
                 return Task::none();
             }
-            Action::Accept if Instant::now() < asked.arms_at => return Task::none(),
-            Action::Accept => (true, false),
-            Action::Cancel => (false, false),
-            Action::Silence => (false, true),
+            // Nor is a key pressed again and again an answer, or one amid
+            // what they were typing.
+            Action::Key(_) if !asked.heard.settled() => {
+                if asked.seen.settled() {
+                    asked.heard.restart();
+                } else {
+                    asked.restart();
+                }
+                return Task::none();
+            }
+            Action::Press(Answer::Accept) if !asked.seen.settled() => return Task::none(),
+            Action::Press(_) if !asked.seen.holds() => return Task::none(),
+            Action::Key(answer) | Action::Press(answer) => answer,
         };
+        let accept = answer == Answer::Accept;
+        let silence = answer == Answer::Silence;
         let id = asked.dialog.id;
         // Left as it was offered, the host gives back the whole of it.
         let text = asked.text.take().filter(|_| accept);
@@ -212,17 +328,25 @@ impl Cagents {
             return None;
         };
         let asked = browser.dialog.as_ref()?;
-        // Another pane's keys, or those of the address or find bar, aren't
+        let message = move |action| Message::BrowserDialog(card, action);
+        let believed = asked.focused;
+        let reports = crate::interaction::focus_reported(view(card, asked), move |focused| {
+            let focused = focused.is_some();
+            (focused != believed).then(|| message(Action::Focused(focused)))
+        });
+        // The keys of another pane, the address bar or the sidebar aren't
         // the dialog's.
-        let hears = browser.typing.is_none() && self.card_holds_keyboard(card);
-        Some(crate::interaction::unclaimed_key(
-            view(card, asked),
-            move |event| {
-                unclaimed(event)
-                    .filter(|_| hears)
-                    .map(|action| Message::BrowserDialog(card, action))
-            },
+        Some(crate::interaction::focused_unclaimed_key(
+            reports,
+            move |event| unclaimed(event).map(message),
         ))
+    }
+}
+
+impl Asked {
+    fn restart(&mut self) {
+        self.seen.restart();
+        self.heard.restart();
     }
 }
 
@@ -257,40 +381,39 @@ fn view(card: CardId, asked: &Asked) -> Element<'_, Message> {
             move |event| answer(event).map(message),
         ));
     }
+    let button = move |button: crate::ui_controls::button::Button<'static, Message>, id, answer| {
+        crate::interaction::focused_key(
+            button
+                .id(card_control_id(card, id))
+                .on_press(message(Action::Press(answer))),
+            move |event| pressed(event, answer).map(message),
+        )
+    };
     let mut buttons: Vec<Element<'_, Message>> = Vec::new();
     if asked.dialog.again && !matches!(asked.dialog.kind, DialogKind::Leave { .. }) {
-        buttons.push(
-            crate::ui_controls::button::quiet("Block more dialogs")
-                .id(card_control_id(card, "browser.dialog-silence"))
-                .on_press(message(Action::Silence))
-                .into(),
-        );
+        buttons.push(button(
+            crate::ui_controls::button::quiet("Block more dialogs"),
+            "browser.dialog-silence",
+            Answer::Silence,
+        ));
     }
     buttons.push(iced::widget::Space::new().width(Length::Fill).into());
     if let Some(cancel) = cancel {
-        buttons.push(
-            crate::ui_controls::button::secondary(cancel)
-                .id(card_control_id(card, "browser.dialog-cancel"))
-                .on_press(message(Action::Cancel))
-                .into(),
-        );
+        buttons.push(button(
+            crate::ui_controls::button::secondary(cancel),
+            "browser.dialog-cancel",
+            Answer::Cancel,
+        ));
     }
-    buttons.push(
-        crate::ui_controls::button::primary(accept)
-            .id(accept_id(card))
-            .on_press(message(Action::Accept))
-            .into(),
-    );
-    rows.push(crate::interaction::focused_key(
+    buttons.push(button(
+        crate::ui_controls::button::primary(accept),
+        ACCEPT,
+        Answer::Accept,
+    ));
+    rows.push(crate::interaction::space_presses(
         widget::row::with_children(buttons)
             .align_y(Alignment::Center)
             .spacing(space::S),
-        // A button takes each repeat of a held Enter for another press.
-        move |event| {
-            answer(event)
-                .filter(|action| matches!(action, Action::Busy))
-                .map(message)
-        },
     ));
     widget::column::with_children(vec![
         widget::container(widget::column::with_children(rows).spacing(space::S))
@@ -338,67 +461,244 @@ mod tests {
         drop(app.update_browser_dialog(card, action));
     }
 
-    /// Lets [`ARMS_AFTER`] pass for the dialog shown.
+    fn asked(app: &mut Cagents, card: CardId) -> &mut Asked {
+        page(app, card).dialog.as_mut().unwrap()
+    }
+
+    /// Has the page ask `dialog` in view and with the keyboard.
+    fn ask(app: &mut Cagents, card: CardId, dialog: Dialog) {
+        app.refresh_ui.focused = true;
+        drop(app.browser_dialog_changed(card, Some(dialog)));
+        drop(app.update(Message::BrowserDialog(card, Action::Focused(true))));
+        assert!(asked(app, card).heard.holds());
+    }
+
+    /// Lets [`ARMS_AFTER`] pass for whatever holds of the dialog shown.
     fn wait(app: &mut Cagents, card: CardId) {
-        page(app, card).dialog.as_mut().unwrap().arms_at = Instant::now();
+        let asked = asked(app, card);
+        for since in [&mut asked.seen, &mut asked.heard] {
+            if since.holds() {
+                since.settles_at = Some(Instant::now());
+            }
+        }
     }
 
     #[test]
     fn a_dialog_is_accepted_only_once_it_has_been_there_a_moment() {
-        let (mut app, card) = super::super::browser_menu::tests::app_with_page();
-        drop(app.browser_dialog_changed(card, Some(dialog(1, DialogKind::Confirm))));
-        // The key the person was already pressing accepts nothing.
-        act(&mut app, card, Action::Accept);
-        assert!(page(&mut app, card).handle.sent_dialog_answers().is_empty());
-        // Nor does one that ends what they went on typing.
-        wait(&mut app, card);
-        act(&mut app, card, Action::Busy);
-        act(&mut app, card, Action::Accept);
-        assert!(page(&mut app, card).dialog.is_some());
-        wait(&mut app, card);
-        act(&mut app, card, Action::Accept);
-        assert_eq!(
-            page(&mut app, card).handle.sent_dialog_answers(),
-            [(1, true, None, false)]
-        );
-        assert!(page(&mut app, card).dialog.is_none());
+        for accept in [Action::Key(Answer::Accept), Action::Press(Answer::Accept)] {
+            let (mut app, card) = super::super::tests::app_showing_a_page();
+            ask(&mut app, card, dialog(1, DialogKind::Confirm));
+            // What the person was already doing accepts nothing.
+            act(&mut app, card, accept.clone());
+            assert!(page(&mut app, card).handle.sent_dialog_answers().is_empty());
+            // Nor does what ends what they went on typing.
+            wait(&mut app, card);
+            act(&mut app, card, Action::Busy);
+            act(&mut app, card, accept.clone());
+            assert!(page(&mut app, card).dialog.is_some());
+            wait(&mut app, card);
+            act(&mut app, card, accept);
+            assert_eq!(
+                page(&mut app, card).handle.sent_dialog_answers(),
+                [(1, true, None, false)]
+            );
+            assert!(page(&mut app, card).dialog.is_none());
+        }
 
-        // Refusing needs no moment.
-        drop(app.browser_dialog_changed(card, Some(dialog(2, DialogKind::Confirm))));
-        act(&mut app, card, Action::Silence);
+        // Refusing it with a press needs no moment.
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        ask(&mut app, card, dialog(2, DialogKind::Confirm));
+        act(&mut app, card, Action::Press(Answer::Silence));
         assert_eq!(
             page(&mut app, card).handle.sent_dialog_answers(),
             [(2, false, None, true)]
         );
 
         // The page went on without an answer.
-        drop(app.browser_dialog_changed(card, Some(dialog(3, DialogKind::Alert))));
+        ask(&mut app, card, dialog(3, DialogKind::Alert));
         drop(app.browser_dialog_changed(card, None));
         assert!(page(&mut app, card).dialog.is_none());
     }
 
     #[test]
-    fn a_prompt_answers_with_what_was_typed_only_when_accepted() {
-        let (mut app, card) = super::super::browser_menu::tests::app_with_page();
-        // Left as it was offered, the page gets back the whole of that.
+    fn only_a_key_pressed_while_it_is_in_view_with_the_keyboard_answers_it() {
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        let update = |app: &mut Cagents, action| {
+            drop(app.update(Message::BrowserDialog(card, action)));
+        };
+        let enter = Action::Key(Answer::Accept);
+        let escape = Action::Key(Answer::Cancel);
+        ask(&mut app, card, dialog(1, DialogKind::Confirm));
+        wait(&mut app, card);
+
+        // It lay there long enough, but one of the application's own dialogs
+        // came over it. The second of two quick keys finds that one closed,
+        // even if the keyboard had come to this one beneath it.
+        act(&mut app, card, Action::Focused(false));
+        app.dialogs.transient_work_close = Some(window::Id::unique());
+        app.reconcile_browser_dialogs();
+        update(&mut app, Action::Focused(true));
+        assert!(asked(&mut app, card).focused);
+        assert!(!asked(&mut app, card).heard.holds());
+        wait(&mut app, card);
+        app.dialogs.transient_work_close = None;
+        for key in [&enter, &escape] {
+            update(&mut app, key.clone());
+            assert!(asked(&mut app, card).heard.holds());
+            // However often it is pressed.
+            assert!(!asked(&mut app, card).heard.settled());
+        }
+        // A click that closed the other doesn't accept this one either.
+        update(&mut app, Action::Press(Answer::Accept));
+        assert!(page(&mut app, card).dialog.is_some());
+
+        // As with the palette, the workspace switcher, the strip scrolled
+        // elsewhere, the window left for another, and the keyboard in
+        // another control.
+        for index in 1..4 {
+            let beside =
+                WorkspaceCard::new(CardId::new(), "Beside", CardWidth::Fraction(1.0)).unwrap();
+            app.workspace.add_card(beside, index, false).unwrap();
+        }
+        let away: [(&dyn Fn(&mut Cagents), &dyn Fn(&mut Cagents)); 5] = [
+            (
+                &|app| {
+                    app.chrome_ui.workspace_preview = Some(SidebarAction::OpenChannel {
+                        channel_id: crate::model::ChannelId::new(),
+                    });
+                    app.chrome_ui.workspace_preview_since = Some(Instant::now());
+                    assert!(app.workspace_switcher_open());
+                },
+                &|app| app.cancel_workspace_preview(),
+            ),
+            (
+                &|app| {
+                    let _ = app.workspace.native_scroll(4000.0, 1600.0);
+                    assert!(!app.workspace.is_in_viewport(card));
+                },
+                &|app| {
+                    let _ = app.workspace.native_scroll(0.0, 1600.0);
+                    assert!(app.workspace.is_in_viewport(card));
+                },
+            ),
+            (
+                &|app| drop(app.update_palette(palette_ui::Action::Open)),
+                &|app| drop(app.update_palette(palette_ui::Action::Close)),
+            ),
+            (&|app| app.refresh_ui.focused = false, &|app| {
+                app.refresh_ui.focused = true;
+            }),
+            (&|app| act(app, card, Action::Focused(false)), &|app| {
+                act(app, card, Action::Focused(true))
+            }),
+        ];
+        for (leave, back) in away {
+            wait(&mut app, card);
+            leave(&mut app);
+            app.reconcile_browser_dialogs();
+            assert!(!asked(&mut app, card).heard.holds());
+            update(&mut app, enter.clone());
+            back(&mut app);
+            update(&mut app, enter.clone());
+            assert!(page(&mut app, card).dialog.is_some());
+        }
+        assert!(page(&mut app, card).handle.sent_dialog_answers().is_empty());
+
+        wait(&mut app, card);
+        update(&mut app, enter);
+        assert_eq!(
+            page(&mut app, card).handle.sent_dialog_answers(),
+            [(1, true, None, false)]
+        );
+    }
+
+    #[test]
+    fn a_dialog_leaves_the_keys_of_every_other_control_alone() {
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        app.refresh_ui.focused = true;
+        let address = card_control_id(card, "browser.address");
+        super::super::tests::with_a_project(&mut app);
+        drop(app.update(Message::FocusProjectSearch));
+        drop(app.browser_dialog_changed(card, Some(dialog(1, DialogKind::Confirm))));
+        let answers = |app: &Cagents, control: &widget::Id, key| {
+            let view = cosmic::Application::view(app);
+            let (messages, _) = key_control(view, control.clone(), KeyPress::named(key).event());
+            messages
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::BrowserDialog(_, action) if action.is_user_action() => {
+                        Some(format!("{action:?}"))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for control in [&sidebar::search_focus_id(), &address] {
+            for key in [Named::Enter, Named::Escape] {
+                assert!(answers(&app, control, key).is_empty(), "{control:?}");
+            }
+        }
+        let accept = accept_id(card);
+        assert_eq!(answers(&app, &accept, Named::Enter), ["Key(Accept)"]);
+        assert_eq!(answers(&app, &accept, Named::Escape), ["Key(Cancel)"]);
+    }
+
+    #[test]
+    fn a_dialog_hears_which_control_has_the_keyboard() {
+        use super::super::tests::{app_showing_a_page, draw_focused};
+        let (mut app, card) = app_showing_a_page();
+        app.refresh_ui.focused = true;
         drop(app.browser_dialog_changed(card, Some(prompt(1))));
+        let cancel = card_control_id(card, "browser.dialog-cancel");
+        let address = card_control_id(card, "browser.address");
+        for (control, heard) in [
+            (Some(&input_id(card)), true),
+            (Some(&address), false),
+            (Some(&cancel), true),
+            (None, false),
+        ] {
+            draw_focused(&mut app, control);
+            assert_eq!(asked(&mut app, card).heard.holds(), heard, "{control:?}");
+            assert!(asked(&mut app, card).seen.holds());
+        }
+    }
+
+    #[test]
+    fn a_prompt_answers_with_what_was_typed_only_when_accepted() {
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        // Left as it was offered, the page gets back the whole of that.
+        ask(&mut app, card, prompt(1));
         wait(&mut app, card);
-        act(&mut app, card, Action::Accept);
-        drop(app.browser_dialog_changed(card, Some(prompt(2))));
+        act(&mut app, card, Action::Key(Answer::Accept));
+        ask(&mut app, card, prompt(2));
         // The end of what they were typing in the page holds it up.
-        let armed = page(&mut app, card).dialog.as_ref().unwrap().arms_at;
+        let settles = asked(&mut app, card).heard.settles_at;
         act(&mut app, card, Action::Text("Groceries".into()));
-        assert!(page(&mut app, card).dialog.as_ref().unwrap().arms_at > armed);
+        assert!(asked(&mut app, card).heard.settles_at > settles);
+        // As does an Enter amid that, which has what follows hold it up too.
+        let settles = asked(&mut app, card).seen.settles_at;
+        act(&mut app, card, Action::Key(Answer::Accept));
+        assert!(asked(&mut app, card).seen.settles_at > settles);
         wait(&mut app, card);
-        act(&mut app, card, Action::Accept);
-        // Typed later, it is the answer, and holds nothing up.
-        drop(app.browser_dialog_changed(card, Some(prompt(3))));
+        act(&mut app, card, Action::Key(Answer::Accept));
+        // Typed later, it is the answer, and holds nothing up, though the
+        // keyboard has only just come to it.
+        ask(&mut app, card, prompt(3));
         wait(&mut app, card);
+        for focused in [false, true] {
+            act(&mut app, card, Action::Focused(focused));
+            app.reconcile_browser_dialogs();
+        }
+        let settles = asked(&mut app, card).heard.settles_at;
         act(&mut app, card, Action::Text("Groceries".into()));
-        act(&mut app, card, Action::Accept);
-        drop(app.browser_dialog_changed(card, Some(prompt(4))));
+        assert_eq!(asked(&mut app, card).heard.settles_at, settles);
+        act(&mut app, card, Action::Key(Answer::Accept));
+        assert!(page(&mut app, card).dialog.is_some());
+        wait(&mut app, card);
+        act(&mut app, card, Action::Key(Answer::Accept));
+        ask(&mut app, card, prompt(4));
         act(&mut app, card, Action::Text("Groceries".into()));
-        act(&mut app, card, Action::Cancel);
+        act(&mut app, card, Action::Press(Answer::Cancel));
         assert_eq!(
             page(&mut app, card).handle.sent_dialog_answers(),
             [
@@ -433,18 +733,12 @@ mod tests {
             Some(input_id(card))
         );
         assert_eq!(app.card_keyboard_focus(card), input_id(card));
+        // A press on the page, which takes none, gives it back.
+        let pressed = app.focus_pane_keyboard_after_press(card);
+        assert_eq!(focused(&app, pressed), Some(input_id(card)));
 
         // The sidebar keeps it, though this is still the pane in use.
-        app.sidebar_model
-            .projects
-            .push(sidebar::SidebarProject::new(
-                crate::model::ProjectId::new(),
-                crate::repository::RepositoryId(uuid::Uuid::new_v4()),
-                "Project".into(),
-                "/repo".into(),
-                Vec::new(),
-                Vec::new(),
-            ));
+        super::super::tests::with_a_project(&mut app);
         drop(app.update(Message::FocusProjectSearch));
         assert!(app.card_holds_keyboard(card));
         let search = sidebar::search_focus_id();
@@ -463,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_answer_the_dialog_unless_a_control_took_them() {
+    fn keys_answer_the_dialog_while_it_has_the_keyboard() {
         let (mut app, card) = super::super::browser_menu::tests::app_with_page();
         drop(app.browser_dialog_changed(card, Some(dialog(1, DialogKind::Confirm))));
         let press = |app: &Cagents, control: &widget::Id, key: keyboard::Event| {
@@ -471,8 +765,10 @@ mod tests {
             let (messages, _) = key_control(shown, control.clone(), key);
             messages
                 .into_iter()
-                .map(|message| match message {
-                    Message::BrowserDialog(of, action) if of == card => format!("{action:?}"),
+                .filter_map(|message| match message {
+                    Message::BrowserDialog(of, action) if of == card => {
+                        action.is_user_action().then(|| format!("{action:?}"))
+                    }
                     other => panic!("{other:?}"),
                 })
                 .collect::<Vec<_>>()
@@ -482,12 +778,16 @@ mod tests {
         let accept = accept_id(card);
         let enter = || KeyPress::named(Named::Enter).event();
         let escape = || KeyPress::named(Named::Escape).event();
-        for control in [&nothing, &accept] {
-            assert_eq!(press(&app, control, enter()), ["Accept"]);
-        }
+        assert_eq!(press(&app, &accept, enter()), ["Key(Accept)"]);
+        assert!(press(&app, &nothing, enter()).is_empty());
+        assert!(press(&app, &nothing, escape()).is_empty());
         // Tab went to the other button.
-        assert_eq!(press(&app, &cancel, enter()), ["Cancel"]);
-        assert_eq!(press(&app, &accept, escape()), ["Cancel"]);
+        assert_eq!(press(&app, &cancel, enter()), ["Key(Cancel)"]);
+        // Space presses a button too.
+        let space = || KeyPress::character(" ").event();
+        assert_eq!(press(&app, &accept, space()), ["Key(Accept)"]);
+        assert_eq!(press(&app, &cancel, space()), ["Key(Cancel)"]);
+        assert_eq!(press(&app, &accept, escape()), ["Key(Cancel)"]);
         // What the person goes on typing, or holds down, answers nothing,
         // whatever else they hold with it.
         for shift in [false, true] {
@@ -499,15 +799,6 @@ mod tests {
             *text = Some("a".into());
         }
         assert_eq!(press(&app, &accept, letter), ["Busy"]);
-
-        // The address bar has the keys.
-        drop(app.update(Message::FocusBrowserAddress(card)));
-        assert!(press(&app, &nothing, enter()).is_empty());
-        assert!(press(&app, &nothing, escape()).is_empty());
-        drop(app.focus_pane_keyboard(card));
-        assert_eq!(press(&app, &nothing, enter()), ["Accept"]);
-        drop(app.update_palette(palette_ui::Action::Open));
-        assert!(press(&app, &nothing, enter()).is_empty());
     }
 
     #[test]

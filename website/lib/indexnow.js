@@ -10,11 +10,13 @@ export const INDEXNOW_KEY_FILE = `${INDEXNOW_KEY}.txt`;
 
 // Blocks inside a page's main content that every page shares: the docs menu
 // and breadcrumbs, the links to related features, the closing downloads, and
-// the install buttons, whose links name the latest release.
+// the install buttons, whose links name the latest release, as do the docs'
+// lines on which version they're about.
 const SHARED = [
   /<nav\b[\s\S]*?<\/nav>/g,
   /<section class="(?:section related|closing)"[\s\S]*?<\/section>/g,
   /<a class="button primary" data-for="[\s\S]*?<\/a>/g,
+  /<p class="docs-(?:version|since)">[\s\S]*?<\/p>/g,
 ];
 
 // What a page itself has to say: its title, description and main content. The

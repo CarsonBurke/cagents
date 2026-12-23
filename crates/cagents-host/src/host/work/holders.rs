@@ -18,7 +18,11 @@ use super::{
     Handle, PROJECT_RETRY, Signal, conversations, now_unix_ms, store,
     transcript::Found,
 };
-use crate::{agent::ActivityState, agent_execution::Lineage, model::TerminalId};
+use crate::{
+    agent_execution::{Lineage, directory::Entry},
+    model::TerminalId,
+    workspace_model::is_unnamed_chat,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
@@ -173,7 +177,7 @@ impl Handle {
             id,
             session,
             lineage,
-            title: live.and_then(|live| live.title),
+            title: live.and_then(|live| shown_name(host, &live)),
             written_at_unix_ms: now_unix_ms(),
         };
         let changed = self.store(|store| {
@@ -285,7 +289,7 @@ impl Observer {
         sessions.sort_by_key(|(created, member, _)| (*created, !member.exited));
         for (_, member, conversation) in sessions {
             let session = member.session.id;
-            let described = (member.session.lineage, member.session.title);
+            let described = (member.session.lineage, own_name(&member.session));
             if let Some(followed) = keep(work, session, described, !member.exited, conversation) {
                 self.found.insert(session, followed.clone());
                 self.queue(followed);
@@ -308,9 +312,7 @@ impl Observer {
         {
             return;
         }
-        let working = live
-            .as_ref()
-            .is_some_and(|live| live.state == ActivityState::Working);
+        let working = live.as_ref().is_some_and(|live| live.state.goes_on());
         let conversation = agent_execution::conversation(host, session, None).ok();
         let last = self.found.remove(&session);
         if let Some(last) = &last
@@ -323,7 +325,7 @@ impl Observer {
             self.queue(last.clone());
         }
         let running = live.as_ref().is_some_and(|live| live.provider.is_some());
-        let title = live.and_then(|live| live.title.or(live.terminal_title));
+        let title = live.and_then(|live| shown_name(host, &live));
         let Some(followed) =
             conversation
                 .zip(lineage(host, session))
@@ -437,6 +439,23 @@ fn keep(
         conversation,
         written_at_unix_ms,
     })
+}
+
+/// What a listed session is called, unless it only says that nothing has named
+/// it yet.
+fn own_name(session: &Entry) -> Option<String> {
+    session.title.clone().filter(|title| {
+        session
+            .provider
+            .is_none_or(|provider| !is_unnamed_chat(title, provider))
+    })
+}
+
+/// The name `live` has wherever it is listed.
+fn shown_name(host: &SharedHost, live: &agent_execution::Live) -> Option<String> {
+    let registry = agent_execution::registry(host).ok()?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    live.shown_name(&registry)
 }
 
 fn lineage(host: &SharedHost, session: TerminalId) -> Option<Lineage> {

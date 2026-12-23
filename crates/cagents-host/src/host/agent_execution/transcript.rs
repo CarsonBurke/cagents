@@ -412,6 +412,7 @@ fn add_saved_consoles(
             cache: None,
             context: None,
             request: None,
+            background: None,
         };
         consoles.push((member, session.launch.clone()));
     }
@@ -500,6 +501,7 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> 
             cache: None,
             context: None,
             request: None,
+            background: None,
         });
     }
     Ok(())
@@ -778,25 +780,18 @@ impl Source {
             .ok_or("The conversation has no saved history yet")?;
         let provider = self.launch.provider;
         let recipe = &self.launch.recipe;
-        let directory = provider
-            .session_root(recipe)
-            .or_else(|| {
-                // Muse can save sessions in an explicit data directory
-                // even on a launch with no HOME.
-                if provider != Provider::Muse {
-                    return None;
-                }
-                let data = std::path::Path::new(recipe.environment.get("XDG_DATA_HOME")?);
-                data.is_absolute().then(|| data.join("muse"))
-            })
-            .ok_or("Cannot locate the provider's history")?;
+        let directory = match provider {
+            Provider::Muse => crate::agent::muse::data_root(recipe),
+            _ => provider.session_root(recipe),
+        }
+        .ok_or("Cannot locate the provider's history")?;
         let directory = directory
             .canonicalize()
             .map_err(|error| error.to_string())?;
         let root = crate::fs_safety::Root::open(&directory).map_err(|error| error.to_string())?;
         match provider {
             Provider::Antigravity => antigravity::open(&root, id),
-            Provider::Muse => muse::open(&root, id),
+            Provider::Muse => crate::agent::muse::open_session_log(&root, id),
             _ => unreachable!("only ACP sessions use an event log here"),
         }
     }
@@ -1718,6 +1713,7 @@ mod tests {
             cache: None,
             context: None,
             request: None,
+            background: None,
         }
     }
 

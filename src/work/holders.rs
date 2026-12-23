@@ -91,6 +91,10 @@ pub enum Standing {
     Working,
     /// Waiting for its user's answer.
     Waiting,
+    /// Something it started still runs, whether or not it waits for that.
+    Background,
+    /// Finished, with a turn scheduled to start by itself.
+    Scheduled,
     Idle,
     /// Stopped by a usage limit.
     Limited,
@@ -109,6 +113,8 @@ impl Standing {
         match self {
             Self::Working => "working",
             Self::Waiting => "waiting",
+            Self::Background => "background",
+            Self::Scheduled => "scheduled",
             Self::Idle => "idle",
             Self::Limited => "limited",
             Self::Exited => "exited",
@@ -191,6 +197,8 @@ mod tests {
         for (state, takes_messages, early, late, without_cache) in [
             (Standing::Working, true, Warm, Warm, Warm),
             (Standing::Waiting, true, Warm, Cold, Unknown),
+            (Standing::Background, true, Warm, Cold, Unknown),
+            (Standing::Scheduled, true, Warm, Cold, Unknown),
             (Standing::Idle, true, Warm, Cold, Unknown),
             (Standing::Unknown, true, Warm, Cold, Unknown),
             (Standing::Limited, false, Warm, Cold, Unknown),
