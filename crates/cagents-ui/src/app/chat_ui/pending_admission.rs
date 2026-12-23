@@ -1572,6 +1572,7 @@ impl Cagents {
         if !same_source
             && !same_conversation
             && (runtime.has_unsent_words_or_attachments()
+                || !runtime.followups.is_empty()
                 || !runtime.commands.unconfirmed().is_empty())
         {
             let retained = CardId::new();

@@ -39979,6 +39979,53 @@ fn a_waiting_queue_comes_back_through_shared_startup() {
     }
 }
 
+/// A pane can lose its conversation to another while a queued message is on
+/// its way. That message and the ones behind it stay with the old
+/// conversation, in a copy beside the pane.
+#[test]
+fn a_queue_on_its_way_stays_with_the_conversation_a_pane_lost() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.followups.push(followup(1, "on its way", &[]));
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime_mut(&mut app, card);
+    assert!(runtime.followups_sending());
+    runtime.followups.push(followup(2, "behind it", &[]));
+    runtime.connection = Connection::AwaitingAdmission;
+    assert!(!runtime.has_unsent_words_or_attachments());
+
+    let mut pane = crate::workspace_model::views::Pane::from_card(
+        app.card_state(card).unwrap(),
+        app.durable.card_scopes.get(&card).cloned(),
+    )
+    .unwrap();
+    let CardKind::Chat(session) = &mut pane.kind else {
+        unreachable!()
+    };
+    session.id = TerminalId::new();
+    session.launch.session_id = Some("another-thread".into());
+    let (task, copy) = app.admit_shared_chat(&pane);
+    drop(task);
+
+    let copy = copy.expect("the old conversation keeps a pane");
+    let saved = app.persistent_workspace();
+    assert!(!saved.chat_update_held.contains_key(&card));
+    assert!(!saved.chat_drafts.contains_key(&card));
+    let mut kept = saved.chat_drafts.get(&copy).cloned().unwrap_or_default();
+    for message in saved.chat_unconfirmed.get(&copy).into_iter().flatten() {
+        kept.push_str(&message.text);
+    }
+    for message in saved.chat_update_held.get(&copy).into_iter().flatten() {
+        kept.push_str(&message.text);
+    }
+    for text in ["on its way", "behind it"] {
+        assert_eq!(kept.matches(text).count(), 1, "{text:?} in {kept:?}");
+    }
+}
+
 /// Another window can put the same conversation in a new pane while this
 /// window is closed. The old pane's queue is only saved text by then, so it
 /// moves to the new pane instead of holding back the whole channel.
