@@ -233,10 +233,10 @@ fn join<E: ProcessExecutor>(
     cancellation: &CancellationToken,
 ) -> MutationOutcome {
     const POLL: Duration = Duration::from_millis(50);
-    let stop = CancellationToken::new();
+    let stop = &CancellationToken::new();
     let (running, ended) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        scope.spawn(move || {
             let mut deadline = None;
             while ended.recv_timeout(POLL) == Err(mpsc::RecvTimeoutError::Timeout) {
                 if cancellation.is_cancelled()
@@ -248,7 +248,7 @@ fn join<E: ProcessExecutor>(
             }
         });
         let outcome =
-            repository.run_mutation(command, Vec::new(), MutationScope::AllOrNothing, &stop);
+            repository.run_mutation(command, Vec::new(), MutationScope::AllOrNothing, stop);
         drop(running);
         outcome
     })
