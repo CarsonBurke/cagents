@@ -18,6 +18,9 @@ fun photoHint(computer: String): String = "Update cagents on ${named(computer)} 
 /** Where the changes and pull requests in progress would be listed. */
 fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."
 
+/** Where the accounts and what each has left would be listed. */
+fun usageHint(computer: String): String = "Update cagents on ${named(computer)} to see your accounts' usage here."
+
 /** For an action the computer refused with `unknown_op`. */
 fun unknownOpHint(computer: String): String = "Update cagents on ${named(computer)} to do this."
 
