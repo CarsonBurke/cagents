@@ -139,7 +139,7 @@ fn card_json_states_each_fact_once() {
         committed_at_unix_ms: Some(NOW),
     });
     assert_eq!(
-        card_json(&card, None, Some("origin/main"), Detail::Sparse, NOW),
+        card_json(&card, None, None, Some("origin/main"), Detail::Sparse, NOW),
         json!({
             "card": "fix/main-12-login",
             "project": "repo",
@@ -163,7 +163,14 @@ fn card_json_states_each_fact_once() {
         })
     );
     // Selected, it states each field, even the ones that repeat.
-    let complete = card_json(&card, None, Some("origin/main"), Detail::Complete, NOW);
+    let complete = card_json(
+        &card,
+        None,
+        None,
+        Some("origin/main"),
+        Detail::Complete,
+        NOW,
+    );
     assert_eq!(complete["branch"], "fix/main-12-login");
     assert_eq!(complete["base"], "origin/main");
     assert_eq!(complete["primary"], false);
@@ -176,7 +183,7 @@ fn card_json_states_each_fact_once() {
         unpushed: Some(true),
         unpulled: Some(true),
     });
-    let moved = card_json(&moved, None, Some("origin/main"), Detail::Sparse, NOW);
+    let moved = card_json(&moved, None, None, Some("origin/main"), Detail::Sparse, NOW);
     assert_eq!(moved["pull_request"]["unpushed"], true);
     assert_eq!(moved["pull_request"]["unpulled"], true);
     assert_eq!(complete["error"], Value::Null);
@@ -185,7 +192,7 @@ fn card_json_states_each_fact_once() {
     card.key = ItemKey::Worktree("/repo/.worktrees/login".into());
     card.pull_request.as_mut().unwrap().contains_local_head = false;
     card.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
-    let value = card_json(&card, None, Some("origin/trunk"), Detail::Sparse, NOW);
+    let value = card_json(&card, None, None, Some("origin/trunk"), Detail::Sparse, NOW);
     assert_eq!(value["card"], "/repo/.worktrees/login");
     assert_eq!(value["branch"], "fix/main-12-login");
     assert_eq!(value["base"], "origin/main");
@@ -277,11 +284,11 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
     card.sessions = vec![shell(), session(claude, Unknown)];
     let [shell, agent] = [0, 1].map(|index| card.sessions[index].id);
     assert_eq!(
-        card_json(&card, None, None, Detail::Sparse, NOW)["sessions"],
+        card_json(&card, None, None, None, Detail::Sparse, NOW)["sessions"],
         json!([{"id": shell}, {"id": agent, "state": "unknown"}])
     );
     assert_eq!(
-        card_json(&card, None, None, Detail::Complete, NOW)["sessions"],
+        card_json(&card, None, None, None, Detail::Complete, NOW)["sessions"],
         json!([{"id": shell, "state": null}, {"id": agent, "state": "unknown"}])
     );
 }
@@ -651,6 +658,49 @@ fn a_listing_names_the_session_that_holds_each_card() {
     );
 }
 
+/// What became of a pull request's problems is said beside it, in the text and
+/// in the JSON, and only there.
+#[test]
+fn a_listing_says_which_problems_went_back_or_need_the_user() {
+    use cagents::work::holders::{SendBack, SentBack};
+    let mut items = ["login", "search"]
+        .map(|branch| card(branch, Column::InReview))
+        .to_vec();
+    for (item, number) in items.iter_mut().zip([7, 8]) {
+        item.pull_request.as_mut().unwrap().number = number;
+    }
+    let board = board(vec![project("repo")], items);
+    let holders = Holders {
+        sent_back: vec![SentBack {
+            project: board.items[0].project.clone(),
+            number: 7,
+            state: SendBack::Fails {
+                check: "test".into(),
+                tries: 2,
+            },
+        }],
+        ..Holders::default()
+    };
+    let told = Listing {
+        holders: &holders,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    let label = "Needs you: `test` still fails after two tries";
+    let human = board_human(&board, &told, NOW);
+    let of = |number: &str| human.lines().find(|line| line.contains(number)).unwrap();
+    assert!(of("#7 ").contains(label), "{human}");
+    assert!(!of("#8 ").contains("Needs you"), "{human}");
+
+    let json = board_json(&board, &Scope::All, &told, &[], NOW);
+    assert_eq!(
+        json["cards"][0]["sent_back"],
+        json!({"label": label, "needs_you": true})
+    );
+    assert_eq!(json["cards"][1].get("sent_back"), None);
+    let selected = board_json(&board, &Scope::All, &told, &["sent_back".into()], NOW);
+    assert_eq!(selected["cards"][1], json!({ "sent_back": null }));
+}
+
 /// The listing's own options carry into its hints: the device, the
 /// project and the column.
 #[test]
@@ -888,8 +938,8 @@ fn non_utf8_card_json_preserves_the_action_identifier_and_escaped_label() {
     let mut invalid = card(r"legacy-\xFF", Column::InProgress);
     invalid.key = ItemKey::Branch(":6c65676163792dff".into());
     let literal = card("legacy-\u{fffd}", Column::InProgress);
-    let raw = card_json(&invalid, None, None, Detail::Sparse, NOW);
-    let text = card_json(&literal, None, None, Detail::Sparse, NOW);
+    let raw = card_json(&invalid, None, None, None, Detail::Sparse, NOW);
+    let text = card_json(&literal, None, None, None, Detail::Sparse, NOW);
     assert_eq!(raw["card"], "branch::6c65676163792dff");
     assert_eq!(raw["branch"], r"legacy-\xFF");
     assert_ne!(raw["card"], text["card"]);
