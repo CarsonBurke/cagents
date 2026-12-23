@@ -590,7 +590,7 @@ fn ordinary_shutdown_leaves_a_process_that_left_the_session_holding_the_pty() {
     // as its stdio. It is not a job of this terminal: cleanup must neither
     // signal it nor wait on it to confirm the terminal's own family.
     #[cfg(target_os = "linux")]
-    let command = b"setsid -f sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60'\n";
+    let command = b"setsid -f sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60'; printf 'READY_%s\\n' FORKED\n";
     #[cfg(target_os = "macos")]
     let command = {
         fs::write(
@@ -608,9 +608,11 @@ os.execl("/bin/sleep", "sleep", "60")
 "#,
         )
         .unwrap();
-        b"/usr/bin/python3 setsid.py\n"
+        b"/usr/bin/python3 setsid.py; printf 'READY_%s\\n' FORKED\n"
     };
     let outside = shutdown_job(&shell, command, "sleep");
+    // Until the process that forked it exits, it is that job's child.
+    shell.wait_for_text("READY_FORKED");
     let started = Instant::now();
     let outcome = shell.terminal.shutdown();
     let elapsed = started.elapsed();
@@ -1299,13 +1301,27 @@ fn an_upgrade_preview_finds_the_family_preparing_stops() {
         let mut found = None;
         shell.wait_for("the job's pid", || {
             let screen = shell.screen();
-            // The echoed command line names no pid; its output does.
-            found = screen.split(marker).find_map(|pid| pid.parse::<i32>().ok());
+            // The echoed command line names no pid; its output does, once
+            // its closing marker is drawn too.
+            let mut parts = screen.split(marker);
+            parts.next_back();
+            found = parts.find_map(|pid| pid.parse::<i32>().ok());
             found.is_some()
         });
         found.unwrap()
     };
     let (job, orphan) = (pid('J'), pid('O'));
+    // The subshell prints the orphan's pid while it is still its parent. Only
+    // its new parent is outside the terminal's session.
+    let session = |pid| {
+        // SAFETY: getsid only reads a process's session.
+        unsafe { libc::getsid(pid) }
+    };
+    let adopted = crate::pinned_process::PinnedProcess::open(orphan as u32).unwrap();
+    shell.wait_for("the orphan's new parent", || {
+        let parent = adopted.parent_pid().unwrap();
+        session(parent as libc::pid_t) != session(orphan)
+    });
     let preview = shell.terminal.preview_upgrade().unwrap();
     assert!(preview.active && preview.refusal.is_none());
     let deadline = Instant::now() + Duration::from_secs(10);

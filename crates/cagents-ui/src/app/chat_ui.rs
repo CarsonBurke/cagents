@@ -3,7 +3,7 @@ use super::*;
 use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
-use crate::app::account_ui::ChatAccounts;
+use crate::app::account_ui::{ChatAccounts, HeldBy};
 use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
@@ -189,6 +189,9 @@ mod held_first_send;
 mod history_resume;
 mod literal_content;
 mod logical_prose;
+mod new_chat_scope;
+use new_chat_scope::carry_project_unchosen;
+pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
 mod page_previews;
 mod pending_admission;
@@ -220,6 +223,8 @@ mod text_copy;
 mod thumbnails;
 mod tool_text;
 mod turn;
+mod unanswered;
+pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
@@ -510,6 +515,8 @@ pub enum Removal {
 pub enum SearchPicker {
     Model,
     Account,
+    /// A new chat's project or device, whichever is open.
+    Scope,
 }
 
 impl SearchPicker {
@@ -518,6 +525,7 @@ impl SearchPicker {
         match self {
             Self::Model => "chat-model-search",
             Self::Account => ACCOUNT_SEARCH_CONTROL,
+            Self::Scope => new_chat_scope::SCOPE_SEARCH_CONTROL,
         }
     }
 }
@@ -561,9 +569,9 @@ pub(super) struct ProjectionInputs {
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
-    /// The revision of what panes' agents will run by themselves, which
-    /// their channels' rows mark.
-    schedules: u64,
+    /// The revision of what panes' agents will run by themselves and left
+    /// running, which their channels' rows mark.
+    resting: u64,
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
@@ -607,7 +615,7 @@ impl ProjectionInputs {
                 app.sidebar_state.card_attention(card)
             }),
             decisions: app.sidebar_state.decisions(),
-            schedules: app.sidebar_state.schedules_revision(),
+            resting: app.sidebar_state.resting_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
             update: card.is_some_and(|card| app.sidebar_state.has_card_update(card)),
@@ -643,7 +651,7 @@ impl ProjectionInputs {
             && self.activity == after.activity
             && self.attention == after.attention
             && self.decisions == after.decisions
-            && self.schedules == after.schedules
+            && self.resting == after.resting
             && self.attention_stale == after.attention_stale
             && self.update == after.update
             && self.preview == after.preview
@@ -796,6 +804,20 @@ struct Attempt {
     shared_attachment: Option<SharedChatAttachment>,
     /// Scope and observer proof for an attach that does not admit the view.
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
+}
+
+impl Attempt {
+    /// Whether a person's own action led here. Only one starts, resumes or
+    /// reads a conversation; the app itself also puts saved ones back.
+    fn raised(&self) -> Raised {
+        Raised::asked_if(match self.intent {
+            chat::Intent::Start
+            | chat::Intent::RetryStart
+            | chat::Intent::Resume
+            | chat::Intent::OpenHistory => true,
+            chat::Intent::Restore | chat::Intent::RestoreExisting => false,
+        })
+    }
 }
 
 struct LocalReturn {
@@ -1147,6 +1169,8 @@ pub(super) struct State {
     /// The model and effort of drafts whose runtime has been dropped, and what
     /// the saved window held, until their draft opens again.
     draft_models: HashMap<CardId, ChatDraftModel>,
+    /// The new chat a project folder is being opened for.
+    pub(in crate::app) awaiting_folder: Option<Target>,
     /// The conversation each card attached to when another window started its
     /// draft. If that window's start fails, the shared pane goes back to the
     /// same conversation as a draft, and so does this card.
@@ -1265,6 +1289,7 @@ impl Default for State {
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
+            awaiting_folder: None,
             peer_started: HashMap::new(),
             waiting: HashMap::new(),
             restored_queues: HashMap::new(),
@@ -1401,6 +1426,7 @@ impl State {
             held_workspace_forks: _,
             held_background_reopens: _,
             rejected_draft_models: _,
+            awaiting_folder: _,
             copied_images: _,
             dictation: _,
         } = self;
@@ -3260,7 +3286,8 @@ fn commands_due(target: Target) -> Task<Message> {
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that sending it again delivers it
-/// at most once.
+/// at most once. Commands reach the conversation in the order this is called:
+/// Stop goes ahead of a message's answer, never of the message.
 fn run_chat_command(
     target: Target,
     dispatch: commands::Dispatch,
@@ -3270,7 +3297,9 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        ..
     } = dispatch;
+    let handle = handle.map(|handle| (handle.place(), handle));
     cosmic::task::future(async move {
         let prompt = matches!(
             &command,
@@ -3280,13 +3309,12 @@ fn run_chat_command(
             }
         );
         let result = match handle {
-            Some(handle) => tokio::task::spawn_blocking(move || match delivery {
-                Some(key) => handle.send_once_with_receipt(command, key),
-                None => handle.send(command).map_err(chat::StartFailure::from),
-            })
-            .await
-            .map_err(|error| chat::StartFailure::from(error.to_string()))
-            .and_then(|result| result),
+            Some((place, handle)) => {
+                tokio::task::spawn_blocking(move || handle.send_from(place, command, delivery))
+                    .await
+                    .map_err(|error| chat::StartFailure::from(error.to_string()))
+                    .and_then(|result| result)
+            }
             None => Err("The conversation disconnected before this was sent.".into()),
         };
         let action = if prompt
@@ -3295,6 +3323,11 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
+        } else if delivery.is_some()
+            && let Err(failure) = &result
+            && failure.recovery == chat::Recovery::NotAdmitted
+        {
+            Action::MessageRefused(target, id, failure.message.clone())
         } else {
             Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
         };
@@ -3957,6 +3990,9 @@ pub(super) struct Runtime {
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.
     unlisted_preference: Option<(Provider, String, Option<String>)>,
+    /// The account the reader last moved this draft to, and the model it
+    /// showed then, so that the composer can say when that one is replaced.
+    moved_with_model: Option<(AccountId, String)>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether
@@ -3993,6 +4029,10 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
+    sign_in_check: Option<auth_recovery::Check>,
+    /// The turn whose refused sign-in was found to work again, after which
+    /// nothing says why its message has no answer.
+    signed_in_turn: Option<u64>,
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
@@ -4012,6 +4052,12 @@ pub(super) struct Runtime {
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,
+    /// The turn before these follow-ups was stopped somewhere else, so they
+    /// wait for the reader: see [`Self::observe_stopped_followups`].
+    pub(super) followups_stopped: bool,
+    /// The turn whose end sends what is held here even if it is stopped: the
+    /// reader stopped it here, or wrote what is held after it was stopped.
+    pub(super) followups_go: Option<u64>,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding
@@ -4256,6 +4302,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// The pending requests whose refusal the reader is writing a note for.
+    denial_notes: HashSet<String>,
     /// Each pending plan, by its request.
     plans: HashMap<String, PendingPlan>,
     commands: commands::Commands,
@@ -4327,6 +4375,10 @@ pub(super) struct Runtime {
     /// What the open account choice's search holds, or `None` when it lists
     /// few enough accounts to show without one. Set as it opens.
     account_query: Option<String>,
+    /// A new chat's open project or device choice.
+    scope_picker: Option<new_chat_scope::ScopePicker>,
+    /// The device whose window this new chat is on its way to.
+    placing: Option<new_chat_scope::Placing>,
     picker_focus: usize,
     picker_keyboard: bool,
     /// Where the open picker returns the keyboard on Escape, when that is
@@ -4583,11 +4635,11 @@ pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, Str
         .agent_resume_recipe()
         .or_else(|| observed_launch(session))
         .ok_or_else(|| {
-            "No supported foreground agent is known. Focus the running agent terminal and retry."
+            "No agent that chat supports is running in this terminal. Start one, then switch to chat again."
                 .to_owned()
         })?;
     let provider = Provider::from_program(&recipe.program)
-        .ok_or("This terminal is not a supported agent session.")?;
+        .ok_or("This terminal isn't running an agent that chat supports.")?;
     if !provider.has_native_chat() {
         return Err(provider.native_chat_refusal());
     }
@@ -4625,7 +4677,7 @@ fn succession_root(session: &chat::Session) -> TerminalId {
 }
 
 fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
-    session.launch.session_id.as_ref().ok_or_else(|| "Waiting for the provider's exact conversation identity. Return is unavailable until it is known.".to_owned())?;
+    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which conversation to resume. Try again in a moment.".to_owned())?;
     if session.launch.provider == Provider::Codex
         && let Some(source) = &session.terminal
         && source.continuity.live_proof().is_some()
@@ -4862,6 +4914,7 @@ fn local_return_launch(
         fresh.reset_owned_codex_listener();
         let mut recipe = fresh.launch.recipe;
         recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION);
+        recipe.environment.remove(new_chat_scope::PROJECT_UNCHOSEN);
         if session.launch.provider == Provider::Codex {
             // The native launch reserves a local server before one exists.
             // An interactive fresh CLI creates its own managed server.
@@ -4937,7 +4990,7 @@ fn model_list_to_top(target: Target) -> Task<Message> {
 pub(in crate::app) mod tests;
 
 #[cfg(test)]
-mod test_support;
+pub(in crate::app) mod test_support;
 
 #[cfg(test)]
 #[path = "chat_ui/first_start_checkpoint_tests.rs"]
@@ -4958,6 +5011,10 @@ mod remembered_mode_tests;
 #[cfg(test)]
 #[path = "chat_ui/draft_images_tests.rs"]
 mod draft_images_tests;
+
+#[cfg(test)]
+#[path = "chat_ui/new_chat_scope_tests.rs"]
+mod new_chat_scope_tests;
 
 #[cfg(test)]
 #[path = "chat_ui/startup_restore_tests.rs"]

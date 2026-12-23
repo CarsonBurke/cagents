@@ -99,6 +99,87 @@ struct FileThreads {
     unresolved: usize,
 }
 
+/// What a write to GitHub tells the reader.
+#[derive(Clone, Copy)]
+struct Write {
+    /// Why something else has to wait while GitHub hasn't answered.
+    sending: &'static str,
+    /// What happened, once GitHub applies it.
+    applied: &'static str,
+}
+
+impl Default for Write {
+    fn default() -> Self {
+        Self {
+            sending: "Your review change is still being sent. Try again once it's done.",
+            applied: "Review updated on GitHub.",
+        }
+    }
+}
+
+impl From<&Mutation> for Write {
+    fn from(mutation: &Mutation) -> Self {
+        const POSTED: &str = "Comment posted to GitHub.";
+        const ADDED: &str = "Added to your pending review.";
+        let (sending, applied) = match mutation {
+            Mutation::Comment { single: true, .. } | Mutation::FileComment { single: true, .. } => {
+                (
+                    "Your comment is still being sent. Try again once it's posted.",
+                    POSTED,
+                )
+            }
+            Mutation::Comment { .. } | Mutation::FileComment { .. } => (
+                "Your comment is still being added to your review. Try again once it's there.",
+                ADDED,
+            ),
+            Mutation::Reply {
+                add_to_review: false,
+                ..
+            } => (
+                "Your reply is still being sent. Try again once it's posted.",
+                POSTED,
+            ),
+            Mutation::Reply { .. } => (
+                "Your reply is still being added to your review. Try again once it's there.",
+                ADDED,
+            ),
+            Mutation::Edit { .. } => (
+                "Your edited comment is still being saved. Try again once it's done.",
+                "Pending comment updated.",
+            ),
+            Mutation::Delete { .. } => (
+                "Your comment is still being deleted. Try again once it's gone.",
+                "Pending comment deleted.",
+            ),
+            Mutation::Discard { .. } => (
+                "Your review is still being discarded. Try again once it's gone.",
+                "Pending review discarded.",
+            ),
+            Mutation::Resolve { resolved: true, .. } => (
+                "The thread is still being resolved. Try again once it's done.",
+                "Thread resolved.",
+            ),
+            Mutation::Resolve {
+                resolved: false, ..
+            } => (
+                "The thread is still being reopened. Try again once it's done.",
+                "Thread reopened.",
+            ),
+            Mutation::Submit { .. } => (
+                "Your review is still being sent. Try again once it's posted.",
+                "Review submitted to GitHub.",
+            ),
+        };
+        Self { sending, applied }
+    }
+}
+
+/// The button that settles a write GitHub never answered.
+const CHECKED_GITHUB: &str = "I checked GitHub; continue";
+/// Why something else has to wait for [`CHECKED_GITHUB`]. The review's files
+/// can be hidden, and the button with them.
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” above the review's files.";
+
 pub(super) struct DiscussionState {
     revision: u64,
     conversation: Option<Arc<PullRequestConversation>>,
@@ -127,8 +208,8 @@ pub(super) struct DiscussionState {
     discarding: bool,
     /// The open discard confirmation was reached from the composer.
     discard_from_composer: bool,
-    /// What the write in flight reports once GitHub applies it.
-    applied_notice: &'static str,
+    /// The write in flight, or the last one.
+    write: Write,
     unknown: Option<String>,
     loading: bool,
     drafts_saved: bool,
@@ -158,7 +239,7 @@ impl Default for DiscussionState {
             saving_composer: false,
             discarding: false,
             discard_from_composer: false,
-            applied_notice: "Review updated on GitHub.",
+            write: Write::default(),
             unknown: None,
             loading: false,
             drafts_saved: true,
@@ -275,42 +356,53 @@ impl State {
     /// Local review input and write receipts must survive until explicitly resolved.
     pub fn restart_blocker(&self) -> Option<&'static str> {
         if self.existing_checkout.busy() {
-            Some(
-                "Wait for checkout reconciliation to settle before closing or updating the window.",
-            )
+            Some("A pull request is still being checked out. Try again once it's done.")
         } else if self.discussion.busy {
-            Some("Wait for the GitHub review write to finish before closing the window.")
+            Some(self.discussion.write.sending)
         } else if self.discussion.unknown.is_some() {
-            Some(
-                "Check the unresolved review write on GitHub and acknowledge its outcome before closing the window.",
-            )
+            Some(UNCONFIRMED)
         } else if (self.discussion.has_local_work() && self.cache.is_none())
             || (!self.discussion.drafts_saved && self.cache.is_some())
             || self.parked_discussions.iter().any(|(_, discussion)| {
                 discussion.has_local_work() && (!discussion.drafts_saved || self.cache.is_none())
             })
         {
-            Some(
-                "Local review drafts are not saved yet. Wait for the cache write or keep this window open until its save error is resolved.",
-            )
+            Some(self.unsaved_draft())
         } else {
             None
         }
     }
 
+    /// Why a draft not saved on this computer has to wait, and what saves it.
+    fn unsaved_draft(&self) -> &'static str {
+        if self.cache.is_none() {
+            "A review draft can't be saved here. Post it, or cancel or clear it, first."
+        } else if self.unsaved_draft_reason().is_some() {
+            // Trying again doesn't always help, and the reason says what does.
+            "Your review draft couldn't be saved. The reason is above the review's files."
+        } else {
+            "Your review draft is still being saved. Try again in a moment."
+        }
+    }
+
+    /// What kept the draft from being saved, while it still isn't.
+    pub(super) fn unsaved_draft_reason(&self) -> Option<&str> {
+        self.cache_save_error
+            .as_deref()
+            .filter(|_| self.drafts_need_save())
+    }
+
     pub(super) fn block_discussion_navigation(&mut self) -> bool {
         if self.existing_checkout.busy() {
-            self.notice = Some("Wait for checkout reconciliation to settle before leaving this review. You can request cancellation below.".into());
+            self.notice = Some("This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files.".into());
             return true;
         }
-        let message = if self.cache.is_some() && !self.discussion.drafts_saved {
-            Some("Wait for the local review draft to finish saving before leaving this review.")
-        } else if self.discussion.busy {
-            Some("Wait for the GitHub write to finish before leaving this review.")
+        let message = if self.discussion.busy {
+            Some(self.discussion.write.sending)
         } else if self.discussion.unknown.is_some() {
-            Some(
-                "Check the unresolved write on GitHub and acknowledge its outcome before leaving this review.",
-            )
+            Some(UNCONFIRMED)
+        } else if self.cache.is_some() && !self.discussion.drafts_saved {
+            Some(self.unsaved_draft())
         } else {
             None
         };
@@ -386,7 +478,7 @@ impl State {
         } else if self.load != LoadState::Ready {
             Some("Wait for the review to finish loading")
         } else if self.discussion.busy {
-            Some("Wait for the GitHub write to finish")
+            Some(self.discussion.write.sending)
         } else if self.discussion.unknown.is_some() {
             Some("Check the last review change on GitHub and continue first")
         } else {
@@ -417,25 +509,7 @@ impl State {
                 | Mutation::Edit { .. }
         );
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
-        self.discussion.applied_notice = match &mutation {
-            Mutation::Comment { single: true, .. }
-            | Mutation::FileComment { single: true, .. }
-            | Mutation::Reply {
-                add_to_review: false,
-                ..
-            } => "Comment posted to GitHub.",
-            Mutation::Comment { .. } | Mutation::FileComment { .. } | Mutation::Reply { .. } => {
-                "Added to your pending review."
-            }
-            Mutation::Edit { .. } => "Pending comment updated.",
-            Mutation::Delete { .. } => "Pending comment deleted.",
-            Mutation::Discard { .. } => "Pending review discarded.",
-            Mutation::Resolve { resolved: true, .. } => "Thread resolved.",
-            Mutation::Resolve {
-                resolved: false, ..
-            } => "Thread reopened.",
-            Mutation::Submit { .. } => "Review submitted to GitHub.",
-        };
+        self.discussion.write = Write::from(&mutation);
         // A load started before this write must not install an older pending count.
         self.load_generation = self.load_generation.wrapping_add(1);
         self.refreshing = false;
@@ -584,7 +658,7 @@ impl State {
                             self.discussion.review_open = false;
                             "Review submitted to GitHub.".into()
                         } else {
-                            self.discussion.applied_notice.into()
+                            self.discussion.write.applied.into()
                         });
                     }
                     // A refused submission is reported where it was made; the
@@ -641,6 +715,11 @@ impl State {
                 self.discussion.discard_confirmation = None;
                 self.discussion.discard_from_composer = false;
                 self.discussion.submit_error = None;
+                if self.discussion.review_open {
+                    return crate::ui_controls::enter_popover(
+                        self.question_ids.review_popup.clone(),
+                    );
+                }
             }
             Action::CloseReview if !self.discussion.submitting || !self.discussion.busy => {
                 self.discussion.review_open = false;
@@ -1060,7 +1139,7 @@ impl State {
         })
     }
 
-    fn pending_count(&self) -> u64 {
+    pub(super) fn pending_count(&self) -> u64 {
         self.context
             .as_ref()
             .and_then(|context| context.pending.as_ref())
@@ -1345,6 +1424,7 @@ impl State {
             None => rows.into(),
         };
         widget::container(rows)
+            .id(self.question_ids.review_popup.clone())
             .padding(space::S)
             .width(Length::Fixed(REVIEW_POPUP_WIDTH))
             .into()
@@ -1488,7 +1568,7 @@ impl State {
             .wrapping(iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
             .into(),
-            crate::ui_controls::button::quiet("I checked GitHub; continue")
+            crate::ui_controls::button::quiet(CHECKED_GITHUB)
                 .on_press_maybe(
                     (!modal_open && !self.discussion.busy).then_some(Action::AcknowledgeUnknown),
                 )
@@ -1628,6 +1708,31 @@ impl State {
             .threads
             .get(path)
             .map_or((0, 0), |file| (file.comments, file.unresolved))
+    }
+
+    /// The file a comment was started on and not sent, which it stays with
+    /// while the review shows another or its description.
+    pub(super) fn draft_path(&self) -> Option<&str> {
+        let holding = |holds: &dyn Fn(&PullRequestReviewThread) -> bool| {
+            self.discussion
+                .conversation
+                .as_ref()?
+                .threads
+                .iter()
+                .find(|thread| holds(thread))
+                .map(|thread| thread.path.as_str())
+        };
+        match &self.discussion.composer.as_ref()?.destination {
+            Destination::Line(anchor) => Some(&anchor.path),
+            Destination::File(path) => Some(path),
+            Destination::Reply(id) => holding(&|thread| thread.id == *id),
+            Destination::Edit(id) => holding(&|thread| {
+                thread
+                    .comments
+                    .iter()
+                    .any(|comment| comment.id.as_ref() == Some(id))
+            }),
+        }
     }
 
     pub fn annotation_revision(&self) -> (u64, u64) {

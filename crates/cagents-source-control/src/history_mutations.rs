@@ -254,13 +254,17 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         request: &CommitRequest,
         cancellation: &CancellationToken,
     ) -> Result<CommitOutcome, RepositoryError> {
-        self.commit_with_amend(request, false, cancellation)
+        self.commit_with_amend(request, false, None, cancellation)
     }
 
+    /// [`Self::commit`], or with `amend` a replacement of the last commit.
+    /// One other than `amends`, if given, is left alone: `request`'s message
+    /// was written for that commit.
     pub fn commit_with_amend(
         &self,
         request: &CommitRequest,
         amend: bool,
+        amends: Option<&Oid>,
         cancellation: &CancellationToken,
     ) -> Result<CommitOutcome, RepositoryError> {
         // Keep the actual mutation protected even if its UI task is dropped.
@@ -287,6 +291,14 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         let before = self
             .repository
             .resolve_head(&request.worktree, cancellation)?;
+        if amend && amends.is_some() && amends != before.as_ref() {
+            return Ok(CommitOutcome::NotCreated {
+                failure: MutationFailure::Rejected {
+                    reason: "The branch has a different last commit now, so nothing was amended."
+                        .into(),
+                },
+            });
+        }
         let failure = match self.repository.run(&command, cancellation) {
             Ok(output) if output.success => None,
             Ok(output) => Some(MutationFailure::from(git_failure(&command, output))),
@@ -372,6 +384,32 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         Ok(CommitOutcome::OutcomeUnknown { failure })
     }
 
+    /// The whole message of the commit at `oid`. Its subject and body aren't
+    /// it: Git joins the lines of a wrapped subject.
+    pub fn message(
+        &self,
+        worktree: &Path,
+        oid: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<String, RepositoryError> {
+        let command = self.repository.git_read(
+            worktree,
+            [
+                OsString::from("log"),
+                OsString::from("-z"),
+                OsString::from("--max-count=1"),
+                OsString::from("--format=%B"),
+                OsString::from("--end-of-options"),
+                OsString::from(oid.as_str()),
+            ],
+        );
+        let output = self.repository.run_checked(&command, cancellation)?;
+        // `-z` terminates the record, so the stored message is exactly what
+        // precedes the NUL and no trailing newline has to be guessed at.
+        let stored = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
+        Ok(String::from_utf8_lossy(stored).into_owned())
+    }
+
     /// True when the commit at `oid` carries the message this call sent.
     ///
     /// Positive evidence of authorship and nothing more. A `commit-msg` hook
@@ -388,23 +426,8 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         message: &str,
         cancellation: &CancellationToken,
     ) -> Result<bool, RepositoryError> {
-        let command = self.repository.git_read(
-            worktree,
-            [
-                OsString::from("log"),
-                OsString::from("-z"),
-                OsString::from("--max-count=1"),
-                OsString::from("--format=%B"),
-                OsString::from("--end-of-options"),
-                OsString::from(oid.as_str()),
-            ],
-        );
-        let output = self.repository.run_checked(&command, cancellation)?;
-        // `-z` terminates the record, so the stored message is exactly what
-        // precedes the NUL and no trailing newline has to be guessed at.
-        let stored = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
-        Ok(cleanup_whitespace(&String::from_utf8_lossy(stored))
-            .starts_with(&cleanup_whitespace(message)))
+        let stored = self.message(worktree, oid, cancellation)?;
+        Ok(cleanup_whitespace(&stored).starts_with(&cleanup_whitespace(message)))
     }
 }
 

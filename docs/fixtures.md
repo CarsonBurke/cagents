@@ -33,6 +33,7 @@ person.
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
+| New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
 | A daemon still restoring after an update, or holding its restore for recovery | [The startup recovery marker](#an-update-restore-in-progress-or-held), `home/.cagents-fixture-startup-recovery` |
@@ -172,19 +173,29 @@ Claude Code records them:
 | #41 Key the response cache by locale, **Created**, worktree `fix/cache-key` | edited it, committed, pushed and ran `gh pr create`, then left a test uncommitted | open; checks build passed, lint failed, test running |
 | #38 Bound the retry budget, **Pushed**, worktree `feat/retry-budget` | edited it, committed and pushed its branch | open, approved, every check passed |
 | #44 Count cache misses per locale, **Pushed**, worktree `feat/cache-metrics` | edited it, committed and pushed its branch | merged after `main` was merged into it on GitHub, so its head there is not the worktree's commit; the worktree is shown on its row |
-| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged |
+| #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged; the project never fetched it |
 | `docs/locale-notes`, a worktree with no pull request | edited `docs/locales.md`, uncommitted | |
 | #47 Page the archive by number, **Edited**, worktree `pr-47-rework` | read it with `gh pr view 47`, added a worktree on a new local branch `pr-47-rework` from its head, edited and committed there without pushing | open, octocat's; its head is the worktree's parent, so the row marks commits not pushed to it |
 | #12 and #29, **Mentioned** | named by URL and by `#29` in prose | merged; closed |
+
+All but the mentioned ones can be reviewed: pressing one's row opens it in a
+pull request pane, with its files from the forge and its commits fetched by
+Git. The project's remote is still github.com, but its Git transfers go to
+`fixture-app.git`, a repository beside the project, through a `url.*.insteadOf`
+in the project's own configuration. `main` there has #35 and #44, which the
+project hasn't fetched. As on GitHub, each pull request records the commit
+`main` was at when it was last pushed to or merged: `main` is still there for
+#41, and has moved on for the others.
 
 Every Claude turn in the fixture replays the same frames until
 `home/.claude/fixture-frames.jsonl` is removed. Running the script again
 rewrites the seeds and frames and keeps the worktrees. Run it again with
 `--author-pushed` to have octocat push to #47 from elsewhere: its head becomes
 a commit the project has not fetched, so the #47 row also marks commits not
-pulled here, and keeps its worktree. Commit IDs differ
-between sessions, since the fixture project's first commit does, so the
-pushed range in the retry-budget output differs between Before and After.
+pulled here, and keeps its worktree. That commit is nowhere, so #47 can't be
+reviewed then. Commit IDs differ between sessions, since the fixture project's
+first commit does, so the pushed range in the retry-budget output differs
+between Before and After.
 Add `--merged N` (up to 60) for a long list: the turn also merges N more pull
 requests, #100 onwards, which the forge lists as merged, so the Work section
 folds them.
@@ -213,7 +224,7 @@ To see the list arrive late, set a [forge delay](#an-offline-github) of
 3 seconds right after preparing the fixture, before the project is opened, so
 the app knows none of its pull requests yet; the turn's replay asks GitHub
 nothing. The inspector then shows only Source control for several seconds
-before the Work list replaces it, and since every `gh` call waits, the settled
+before Work appears below it, and since every `gh` call waits, the settled
 list takes a minute or two. The steps below capture that loading frame
 (`work-loading`), the settled list (`work-populated`) and the list with
 Mentioned expanded (`work-mentioned`), then remove the delay. The inspector may
@@ -790,12 +801,13 @@ scripts/native-evidence cli project open '{fixture}/home/project'
 ```
 
 Open **Pull requests in project** from the Worktrees pane and select
-**Key the response cache by locale**. The review should load its two changed
-files from a fresh fetch and show the review controls. **Check out pull
-request** offers the existing `.worktrees/cache-key` checkout. Use the regular
-cached fixture below for a read-only review with a draft. The forge enables
-fresh review reads per pull request through its `fixtureReviewFiles` array.
-To supply canonical casing for another repository, put its `OWNER/NAME` in
+**Key the response cache by locale**. The review opens on its description, whose
+sections hold a list, a table and code, and should load its two changed files
+from a fresh fetch and show the review controls. **Check out pull request**
+offers the existing `.worktrees/cache-key` checkout. Use the regular cached
+fixture below for a read-only review with a draft. The forge enables fresh
+review reads per pull request through its `fixtureReviewFiles` array. To supply
+canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
 
 To review it in a window on a [fixture device](#a-device) instead, add
@@ -849,7 +861,7 @@ requests, CLI commands and subsequent retries keep their normal replies.
 ## An offline cached review
 
 A pull request review the app has read before reopens from its local cache
-while GitHub can't be reached: its files, viewed marks, selected file and any
+while GitHub can't be reached: its description, files, viewed marks and any
 unposted draft, read only until GitHub confirms the review again.
 [`tests/fixtures/offline-review-cache.py`](../tests/fixtures/offline-review-cache.py)
 prepares that state. Run it once the app has started, since the cache lives in
@@ -878,7 +890,7 @@ in `fixture-forge-prs.json` are kept.
 To open the review as a person does, open the Worktrees pane
 (`Ctrl+Shift+E`), press the project heading's pull requests button (its tooltip
 reads *Pull requests in project*) and click #57, "Key the response cache by
-locale", in the list it opens. The draft's
+locale", in the list it opens, then `src/cache.rs`, marked **Draft**. The draft's
 composer sits under line 23; its buttons are below the fold at the default
 height, so scroll the diff to reach them. Don't click a diff gutter in a
 revision without the fix for #3417: that starts a comment the cached review has
@@ -894,6 +906,7 @@ evidence drive click 'Pull requests in project' >/dev/null
 evidence drive wait 'Key the response cache' --timeout 60 >/dev/null
 evidence drive click 'Key the response cache' >/dev/null
 evidence drive wait 'read only' --timeout 30 >/dev/null
+evidence drive click 'Review src/cache.rs' >/dev/null
 evidence drive wait 'empty locale' --timeout 30 >/dev/null
 evidence shot offline-review
 ```
@@ -1269,8 +1282,8 @@ The scene then removes the copies and sends again.
 
 [`tests/fixtures/account-usage-scene.sh`](../tests/fixtures/account-usage-scene.sh)
 shows how each summary of an account's usage leads: the chat footer's ring,
-the status bar's chip, and the rows of the composer's account picker and of
-the status bar's switcher. It gives two offline Codex accounts invented
+the status bar, and the rows of the composer's account picker and of the
+status bar's accounts menu. It gives two offline Codex accounts invented
 figures through the `tool-rows` peer: `first@invalid` has spent 95% of its
 5-hour window and 20% of its week, `second@invalid` 10% and 70%. Start with
 `--codex tool-rows --height 900`; a steps file runs `CAGENTS_EVIDENCE_TASK=$task
@@ -1278,7 +1291,7 @@ figures through the `tool-rows` peer: `first@invalid` has spent 95% of its
 session's width. It needs no seed: it links the second account, and for each
 theme in `THEMES` (default `light dark`) relaunches the app on fresh figures
 and captures the draft, the composer's picker opened with the account
-shortcut, and the switcher.
+shortcut, and the accounts menu.
 
 ### Usage history behind the cached figures
 
@@ -1295,9 +1308,9 @@ root.
 
 [`tests/fixtures/account-forecast-scene.sh`](../tests/fixtures/account-forecast-scene.sh)
 puts the two accounts of the usage summaries scene behind that history and
-captures what the forecasts show: the status bar's account popover, the
-Accounts pane, and the pane with the pointer over its chart where the side
-draws one. Start with `--codex tool-rows --width 1500 --height 900`; a steps
+captures what the forecasts show: the status bar's accounts menu, an
+account's details in it, the Accounts pane, and the pane with the pointer over
+its chart where the side draws one. Start with `--codex tool-rows --width 1500 --height 900`; a steps
 file runs `CAGENTS_EVIDENCE_TASK=$task
 "$tool/tests/fixtures/account-forecast-scene.sh" capture`. It needs no seed,
 and for each theme in `THEMES` (default `light dark`) relaunches the app on
@@ -1369,6 +1382,11 @@ without changing grants, so the Fable reset has nothing to refill and is shown
 as "nothing to refill yet" while the account reset stays available.
 Use `mode claude availability` to add paused, future, limit-required,
 unexplained and unknown-scope resets to the same inventory.
+`mode claude unread` answers both reset reads with HTTP 429 while usage still
+reads, so an account keeps its earlier resets as "couldn't be checked";
+`partly-unread` refuses only the reset list and still answers the read at a
+limit. Any other mode ends that. `mode claude many-limits` uses up the week on
+an account whose one reset clears every weekly limit.
 Codex then fails a turn only while ordinary usage is blocked; after a fake
 reset it emits an ordinary completed assistant reply, so the native flow can
 verify that work continues. Mode changes share the service's state lock.
@@ -1937,8 +1955,8 @@ through the native command palette. Its dedicated app-server `webSearch` item
 contains two invented results. It captures collapsed and expanded rows at the
 550px docked chat width. No web request is sent.
 
-Keep the native window at 1200x900: below the docked inspector's minimum
-workspace width it becomes an overlay that hides the transcript. Run `wide`
+Keep the native window at 1200x900: in a pane with no room to dock it, the
+inspector floats over a side of the transcript. Run `wide`
 then `narrow` once per session. The ancillary modes `web`, `coordination` and
 `diagnostics` each use a separate named workspace and can run independently;
 they need no core reasoning actor or close request. For a remote `pair`, its

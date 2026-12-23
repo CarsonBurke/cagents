@@ -311,9 +311,10 @@ impl Cagents {
             }
             DownloadUpdate::Refused { name } => {
                 let name = display_name(&name);
-                self.status = Some(TransientNotice::error(format!(
-                    "{name} wasn't downloaded: too many downloads are already under way"
-                )));
+                self.status = Some(TransientNotice::error(
+                    Raised::Background,
+                    format!("{name} wasn't downloaded: too many downloads are already under way"),
+                ));
                 Task::none()
             }
             DownloadUpdate::Progress { received, total } => {
@@ -418,6 +419,7 @@ impl Cagents {
                     *retrying = false;
                 }
                 self.status = Some(TransientNotice::error(
+                    Raised::Asked,
                     "Open a browser pane to download again.".to_owned(),
                 ));
                 Task::none()
@@ -558,6 +560,7 @@ impl Cagents {
                         }
                         if !can_retry_failed {
                             self.status = Some(TransientNotice::error(
+                                Raised::Asked,
                                 "Open a browser pane to download again.".to_owned(),
                             ));
                             return Task::none();

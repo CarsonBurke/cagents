@@ -19,7 +19,7 @@ impl Runtime {
         let retry = widget::button::text("Retry")
             .id(card_control_id(self.target.card, "retry-earlier-history"))
             .name("Retry loading earlier history")
-            .class(crate::app::notice_surface_button(severity))
+            .class(crate::app::notice_surface_button())
             .on_press_maybe(
                 (!transitioning && self.can_retry_history_seek())
                     .then(|| action(Action::RetryEarlierHistory(self.target))),
@@ -105,15 +105,39 @@ impl Runtime {
             "subagents"
         };
         let armed = self.interrupt_armed.is_some() && at_stake > 0;
-        // Send now reaches the turn without cancelling it, so while it is on
-        // offer Stop points there.
-        let instead = match (self.can_send_now(), at_stake > 0) {
-            (true, true) => Some(
-                "Send now delivers queued messages without stopping the turn or its subagents.",
-            ),
-            (true, false) => Some("Send now delivers queued messages without cancelling the turn."),
-            (false, _) => None,
+        // Stop brings the queue back rather than leave it to start by
+        // itself. Send now reaches the turn without stopping it, so while
+        // it is on offer Stop points there. Some can't come back, such as
+        // one too long to edit, and Stop promises nothing of those.
+        let returns = self.turn_running() && self.can_take_back_all();
+        let spared = if at_stake > 0 {
+            "without stopping the turn or its subagents."
+        } else {
+            "without stopping the turn."
         };
+        let queued = match (returns, self.can_send_now()) {
+            (true, true) => Some(format!(
+                "Queued messages return to the composer. Send now delivers them {spared}"
+            )),
+            (true, false) => Some("Queued messages return to the composer.".to_owned()),
+            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (false, false) => None,
+        };
+        // Stop leaves the turn's background subagents at work where the
+        // provider spares them; each has its own Stop.
+        let running_on = self
+            .snapshot
+            .subagents
+            .iter()
+            .filter(|agent| agent.background && agent.is_live())
+            .count();
+        let running_on = (at_stake == 0 && running_on > 0 && self.turn_running()).then(|| {
+            if running_on == 1 {
+                "Its background subagent keeps running.".to_owned()
+            } else {
+                format!("Its {running_on} background subagents keep running.")
+            }
+        });
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.
         let stopping = self.commands.stopping();
@@ -134,10 +158,10 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let tooltip = match instead {
-            Some(instead) if !stopping => tooltip.note(instead),
-            _ => tooltip,
-        };
+        let notes = [running_on, queued].into_iter().flatten();
+        let tooltip = notes
+            .filter(|_| !stopping)
+            .fold(tooltip, crate::interaction::RichTip::note);
         // Stop stands where Send does once there is a draft, so it wears the
         // same soft body: a filled square on the composer's lift, not a bare
         // glyph beside the microphone.
@@ -907,17 +931,19 @@ impl Runtime {
                             "Antigravity keeps this conversation on its original account. Start a new chat to use another account."
                         } else if !accounts.choosable {
                             "The only account signed in for this agent."
-                        } else if self
-                            .session
-                            .launch
-                            .recipe
-                            .environment
-                            .get(account::routing::AUTOMATIC_MARKER)
-                            .is_some_and(|value| value == "1")
-                        {
-                            "Automatic can switch accounts between turns."
                         } else {
-                            "Pinned to this conversation. Start a new one to use another account."
+                            match accounts.held {
+                                None => "If this account runs out, your next message moves to one with usage left.",
+                                Some(HeldBy::Conversation) => {
+                                    "Pinned to this conversation. Start a new one to use another account."
+                                }
+                                Some(HeldBy::Project) => {
+                                    "Chosen for this project, so this conversation stays on it. To use another account, start a new one and pick it there."
+                                }
+                                Some(HeldBy::ProjectElsewhere) => {
+                                    "This conversation stays on its account, because its project has one chosen for it. A new one starts on the project's account."
+                                }
+                            }
                         },
                     ),
                 ),
@@ -969,6 +995,10 @@ impl Runtime {
                 "Account",
                 accounts.current.to_owned(),
             ))
+        };
+        let tip = match self.rerouted(&accounts) {
+            Some(why) => tip.note(why),
+            None => tip,
         };
         let anchor = crate::interaction::tooltip_above(anchor, usage(tip));
         let choices = open.then(|| {

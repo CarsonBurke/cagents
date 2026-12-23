@@ -5,8 +5,9 @@ use clap::{Subcommand, ValueEnum};
 pub enum MobileCommand {
     /// List the phones set up on this computer and what each may do.
     Phones,
-    /// Allow a phone to act for you here: read your conversations, answer
-    /// approvals, send messages and start agents in your projects.
+    /// Allow a phone to act for you here: read your conversations, code and
+    /// pull requests, message your agents, approve what they ask, and start
+    /// agents in your projects.
     ///
     /// Pairing from the phone menu does this for you. A phone set up by hand
     /// can't connect until you allow it. A phone you already allowed is

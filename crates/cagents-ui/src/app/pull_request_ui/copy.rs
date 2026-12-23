@@ -3,8 +3,7 @@
 //! list's, as numbers, links, Markdown links, titles with links or branch
 //! names.
 
-use super::WorkKey;
-use crate::settings::PullRequestCopyFormat;
+use crate::{github::PullRequestKey, settings::PullRequestCopyFormat};
 
 /// How a copy writes each pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +83,7 @@ pub enum Copying {
     /// The merged pull requests the Work list folds into one row.
     Merged,
     /// One row's.
-    One(WorkKey),
+    One(PullRequestKey),
 }
 
 /// One pull request as a copy writes it.

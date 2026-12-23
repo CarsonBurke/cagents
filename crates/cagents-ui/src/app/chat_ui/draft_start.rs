@@ -118,8 +118,9 @@ impl Cagents {
         let Some(handle) = runtime.handle() else {
             return;
         };
-        let activity = Activity::new(runtime.session.launch.provider, handle.take_activity());
-        self.observe_agent_activity_for_card(target.card, Some(activity));
+        let (state, background) = handle.take_activity();
+        let activity = Activity::new(runtime.session.launch.provider, state);
+        self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
     /// behind the terminal it went back to, whose card is that terminal now.
@@ -618,6 +619,10 @@ impl Cagents {
         candidate.id = id;
         let provider = candidate.launch.provider;
         let recipe = &mut candidate.launch.recipe;
+        // A draft with this isn't sent; no launch has it either way.
+        recipe
+            .environment
+            .remove(super::new_chat_scope::PROJECT_UNCHOSEN);
         let mut verify_route = None;
         let mut verify_local = None;
         let mut expected_permission = None;
@@ -1185,10 +1190,10 @@ impl Cagents {
             runtime.note_attempt(note);
         } else {
             let pane = self.pane_name(target.card);
-            self.status = Some(TransientNotice::warning(format!(
-                "Couldn’t send from {pane}. {}",
-                note.into()
-            )));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!("Couldn’t send from {pane}. {}", note.into()),
+            ));
         }
         Task::none()
     }
@@ -1898,9 +1903,12 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
+        // Stopped somewhere else, the turn leaves them to the reader.
+        runtime.observe_stopped_followups(&latest);
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
+            && !runtime.followups_stopped
             && !latest.busy
             && !latest.exited
             && !(latest.history_loading && !runtime.resume_guards.is_empty())
@@ -3146,13 +3154,27 @@ impl Cagents {
                 forget_evicted_position,
             );
         }
-        let Some(dispatch) = runtime.commands.next(&snapshot) else {
+        let items = !runtime.presentation_evicted;
+        let Some(mut dispatch) = runtime.commands.next(&snapshot, items) else {
             return Task::none();
         };
+        let withdrawn = std::mem::take(&mut dispatch.withdrawn);
+        if !withdrawn.outgoing.is_empty() || withdrawn.followups {
+            runtime.take_back_lined_up(withdrawn.outgoing);
+            runtime.prepare_local_prompt();
+        } else if withdrawn.unconfirmed {
+            runtime.prepare_local_prompt();
+        }
+        if withdrawn.schedule_stop {
+            runtime.schedule_stops.clear();
+            runtime.note_attempt(
+                "The agent was stopped before it could cancel what's scheduled. It's still scheduled.",
+            );
+        }
         let handle =
             provided_handle.or_else(|| runtime.handle().cloned().filter(|_| !runtime.disconnected));
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
-            runtime.commands.forget_draft_position();
+            runtime.commands.forget_draft_position(dispatch.id);
         }
         run_chat_command(target, dispatch, handle)
     }
@@ -3407,7 +3429,8 @@ impl Cagents {
             }
             _ => {
                 self.status = Some(TransientNotice::error(
-                    "Only explicit HTTP, HTTPS, and local file links can be opened from chat.",
+                    Raised::Asked,
+                    "Chat can only open web links and files.",
                 ));
                 Task::none()
             }
@@ -3425,8 +3448,13 @@ impl Cagents {
         {
             return open;
         }
+        let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
         self.unfold_emptied_queues();
+        // Its account may be pinned now, or what it says keep it there.
+        if let Some(target) = changed {
+            self.note_unlisted_models(Some(target.card));
+        }
         task
     }
 

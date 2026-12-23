@@ -69,6 +69,8 @@ const BUNDLED: &[&str] = &[
     "114535c898dc9e0e5f5835430b8b351df81c7a3fb65dd146e424db465a4ba8ee",
     // #7829, #7831: agents arrange panes, channels and projects.
     "925fea6047711bae842d9c9e625c8903ad9346060c60e59ba9caf6ce87a1ea39",
+    // #8934: agents read what was used with `cagents usage`.
+    "65e5db57eb19910fcdf75d8f38ff288113c4d4ba5d388d8d03dd3b8fb0d89d23",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

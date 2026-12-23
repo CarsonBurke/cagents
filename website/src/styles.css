@@ -4516,6 +4516,12 @@ main:has(> .closing:last-child) + .footer {
   display: none;
 }
 
+@media (hover: none) {
+  .docs-search-key {
+    display: none;
+  }
+}
+
 .docs-search-results {
   position: absolute;
   top: calc(100% + 0.5rem);
@@ -4523,7 +4529,7 @@ main:has(> .closing:last-child) + .footer {
   z-index: 4;
   display: grid;
   gap: 0.125rem;
-  width: min(30rem, calc(100vw - 2 * var(--gutter)));
+  width: max(100%, min(30rem, calc(100vw - 2 * var(--gutter))));
   max-height: min(32rem, 70vh);
   padding: 0.375rem;
   overflow-y: auto;
@@ -4573,6 +4579,29 @@ main:has(> .closing:last-child) + .footer {
   border-radius: 3px;
   background: color-mix(in srgb, var(--coral) 28%, transparent);
   color: var(--text);
+}
+
+/* What version a page is about, and the parts newer than it. */
+.docs-version {
+  margin-top: 0.75rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.docs-version a,
+.docs-since a {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.docs-since {
+  padding: 0.5rem 0.875rem;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
 }
 
 /* The article */
@@ -4812,6 +4841,23 @@ main:has(> .closing:last-child) + .footer {
   overflow-wrap: anywhere;
 }
 
+.table-scroll td code.chord,
+.table-scroll td:last-child code.chord {
+  overflow-wrap: normal;
+}
+
+@media (max-width: 30rem) {
+  .table-scroll td code.chord {
+    padding-inline: 0.2em;
+    font-size: 0.75rem;
+    letter-spacing: -0.02em;
+  }
+
+  .table-scroll :is(th, td) {
+    padding-inline: 0.625rem;
+  }
+}
+
 .table-scroll td .nowrap {
   white-space: normal;
 }
@@ -4953,12 +4999,87 @@ main:has(> .closing:last-child) + .footer {
   max-width: 44rem;
 }
 
-.docs-index-group {
+/* Where to start, then the things people come to do. */
+.docs-start {
+  display: grid;
+  gap: 0.25rem;
+  max-width: 34rem;
+  margin-top: 1rem;
+  padding: 1rem 1.25rem;
+  border-radius: 12px;
+  background: var(--surface);
+  transition: background-color 120ms ease;
+}
+
+.docs-start:hover {
+  background: var(--surface-raised);
+}
+
+.docs-start-title {
+  color: var(--link);
+  font-weight: 600;
+}
+
+.docs-start-summary {
+  color: var(--muted);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+.docs-tasks {
   margin-top: 3rem;
 }
 
-.docs-index-group h2 {
-  font-size: 1.375rem;
+.docs-tasks > h2,
+.docs-all-title {
+  font-size: 1.75rem;
+}
+
+.docs-task-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 1.75rem 2rem;
+  margin-top: 1.25rem;
+}
+
+.docs-task-group h3 {
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.docs-task-group ul {
+  margin-top: 0.375rem;
+}
+
+.docs-task-group a {
+  display: block;
+  padding: 0.4375rem 0;
+  color: var(--link);
+  line-height: 1.4;
+}
+
+/* A finger's width apart on touch screens. */
+@media (hover: none) {
+  .docs-task-group a {
+    padding-block: 0.625rem;
+  }
+}
+
+.docs-task-group a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.docs-all-title {
+  margin-top: 4rem;
+}
+
+.docs-index-group {
+  margin-top: 1.75rem;
+}
+
+.docs-index-group h3 {
+  font-size: 1.125rem;
 }
 
 .docs-cards {

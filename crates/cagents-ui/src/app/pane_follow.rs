@@ -1,5 +1,5 @@
-//! A pane that another window or an agent moves out of the channel this
-//! window shows.
+//! A pane moved out of the channel this window shows, by the person here, by
+//! another window or by an agent.
 //!
 //! The shared model moves the pane, and this window applies the move as it
 //! applies any other client's edit. Left at that, a window reading the pane
@@ -7,44 +7,35 @@
 //! clue an unread mark in the sidebar. So a window that was showing the pane
 //! goes with it and says where it went, offering the way back; a window that
 //! showed the channel but was reading another pane stays where it is and
-//! offers to open the pane where it went.
+//! offers to open the pane where it went. So does the window the pane was moved
+//! from: the person sent it away, and may have sent it to a channel they can't
+//! see.
+use super::notice_row::NoticeAction;
 use super::*;
 use crate::model::ChannelId;
 use crate::workspace_model::ModelEdit;
 use crate::workspace_model::views::{Change, Scope};
 
-/// How long the notice stays while the window is in front: long enough to
-/// read and act on a move the person did not make.
-const LIFETIME: Duration = Duration::from_secs(15);
+/// The focus identity of what the notice offers.
+const MOVED_PANE_ACTION_ID: &str = "chrome.notices.moved-pane";
 
-/// The pane a peer's transfer took out of the channel this window shows.
+/// The pane a transfer took out of the channel this window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Departure {
     pub(super) card: CardId,
     pub(super) from: ChannelId,
     pub(super) to: ChannelId,
-    /// This window was showing that very pane, so it follows it.
+    /// This window was showing that very pane when someone else moved it, so
+    /// it follows it.
     pub(super) follow: bool,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct Notice {
+/// The move the notice under [`NoticeKey::PaneMoved`] reports.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reported {
     departure: Departure,
-    /// What the notice says, fixed when the pane moved so that a channel
-    /// renamed later doesn't rewrite it under the reader.
-    text: String,
-    deadline: Instant,
-}
-
-impl Notice {
-    pub(super) fn text(&self) -> &str {
-        &self.text
-    }
-
-    #[cfg(test)]
-    pub(super) fn deadline(&self) -> Instant {
-        self.deadline
-    }
+    /// The channel the window shows while the notice stands.
+    here: ChannelId,
 }
 
 #[derive(Clone, Debug)]
@@ -53,19 +44,6 @@ pub enum Action {
     GoBack,
     /// To the pane in its new channel, after staying behind.
     Open,
-    Dismiss,
-    Expire,
-}
-
-#[derive(Hash)]
-struct Expiry(Instant);
-
-fn expiry_stream(expiry: &Expiry) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
-    let deadline = tokio::time::Instant::from_std(expiry.0);
-    cosmic::iced::futures::stream::once(async move {
-        tokio::time::sleep_until(deadline).await;
-        Message::MovedPane(Action::Expire)
-    })
 }
 
 impl Cagents {
@@ -86,9 +64,9 @@ impl Cagents {
     }
 
     /// The departure `edit` would make from the channel this window shows,
-    /// read before the edit is applied. Only another client's transfer
-    /// counts: this window's own move already shows the pane where the
-    /// person put it, and its late echo finds the pane gone from here.
+    /// read before the edit is applied. The registry answers this window's own
+    /// move twice, with its receipt and with the edge every client sees;
+    /// whichever comes second finds the pane gone from here.
     pub(super) fn pane_departure(&self, edit: &ModelEdit) -> Option<Departure> {
         let ModelEdit::ChangeView {
             scope: Scope::Channel(from),
@@ -106,7 +84,6 @@ impl Cagents {
         };
         if from == to
             || self.durable.active_channel != Some(*from)
-            || self.shared_views.is_requested_transfer(*operation)
             || self
                 .shared_views
                 .pending
@@ -125,7 +102,9 @@ impl Cagents {
             card: *card,
             from: *from,
             to: *to,
-            follow: self.workspace.focused() == Some(*card) && self.may_follow(),
+            follow: self.workspace.focused() == Some(*card)
+                && !self.shared_views.is_requested_transfer(*operation)
+                && self.may_follow(),
         })
     }
 
@@ -185,11 +164,19 @@ impl Cagents {
                 .unwrap_or("A pane");
             format!("{pane} moved to {place}")
         };
-        self.pane_follow = Some(Notice {
+        self.pane_follow = Some(Reported {
             departure,
-            text,
-            deadline: Instant::now() + LIFETIME,
+            here: if departure.follow {
+                departure.to
+            } else {
+                departure.from
+            },
         });
+        // What it says is fixed as the pane moves, so that a channel renamed
+        // later doesn't rewrite it under the reader.
+        self.report_notice(
+            TransientNotice::success(Raised::Asked, text).with_key(NoticeKey::PaneMoved),
+        );
         task
     }
 
@@ -205,22 +192,8 @@ impl Cagents {
 
     pub(super) fn update_pane_follow(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Expire => {
-                let now = Instant::now();
-                match &mut self.pane_follow {
-                    // Behind another window nobody is reading it yet.
-                    Some(notice) if !self.refresh_ui.focused => notice.deadline = now + LIFETIME,
-                    Some(notice) if notice.deadline <= now => self.pane_follow = None,
-                    _ => {}
-                }
-                Task::none()
-            }
-            Action::Dismiss => {
-                self.pane_follow = None;
-                Task::none()
-            }
             Action::GoBack => {
-                let Some(notice) = self.pane_follow.take() else {
+                let Some(notice) = self.take_moved_pane() else {
                     return Task::none();
                 };
                 // As the sidebar opens it: a channel the move emptied and
@@ -241,7 +214,7 @@ impl Cagents {
                 self.handle_channel_ui(channel_ui::Action::Open(from))
             }
             Action::Open => {
-                let Some(notice) = self.pane_follow.take() else {
+                let Some(notice) = self.take_moved_pane() else {
                     return Task::none();
                 };
                 let Departure { card, to, .. } = notice.departure;
@@ -254,56 +227,20 @@ impl Cagents {
         }
     }
 
-    pub(super) fn pane_follow_notice(&self) -> Option<&Notice> {
-        self.pane_follow.as_ref()
+    fn take_moved_pane(&mut self) -> Option<Reported> {
+        self.notices.resolve(NoticeKey::PaneMoved);
+        self.pane_follow.take()
     }
 
-    /// Run after every update: the notice goes once it no longer describes
-    /// this window. That is when the person goes to another channel, or,
-    /// for a pane left elsewhere, when that pane leaves the channel the
-    /// notice names and Open would have nowhere true to go.
-    pub(super) fn retire_pane_follow_notice(&mut self) {
-        let Some(notice) = &self.pane_follow else {
-            return;
-        };
-        let Departure {
-            card,
-            from,
-            to,
-            follow,
-        } = notice.departure;
-        let here = if follow { to } else { from };
-        let current = self.durable.active_channel == Some(here)
-            && (follow
-                || channels_holding(&self.durable.channels, card).any(|channel| channel.id == to));
-        if !current {
-            self.pane_follow = None;
-        }
-    }
-
-    /// The countdown runs only while the person can see the notice, so
-    /// coming back to the window gives them the whole of it.
-    pub(super) fn pane_follow_focus_regained(&mut self) {
-        if let Some(notice) = &mut self.pane_follow {
-            notice.deadline = Instant::now() + LIFETIME;
-        }
-    }
-
-    pub(super) fn pane_follow_subscription(&self) -> Subscription<Message> {
-        self.pane_follow
-            .as_ref()
-            .map_or_else(Subscription::none, |notice| {
-                Subscription::run_with(Expiry(notice.deadline), expiry_stream)
-            })
-    }
-
-    pub(super) fn pane_follow_banner(&self) -> Element<'_, Message> {
-        let Some(notice) = self.pane_follow_notice() else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
-        let severity = NoticeSeverity::Success;
-        let enabled = !self.modal_is_open();
-        let (label, name, action) = if notice.departure.follow {
+    /// What the notice offers: the way to the pane, or back from it while the
+    /// channel it left is still there.
+    pub(super) fn moved_pane_action(&self) -> Option<NoticeAction> {
+        let departure = self.pane_follow?.departure;
+        let (label, name, action) = if departure.follow {
+            self.durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == departure.from)?;
             (
                 "Go back",
                 "Go back to the channel the pane left",
@@ -312,42 +249,43 @@ impl Cagents {
         } else {
             ("Open", "Open the pane in its new channel", Action::Open)
         };
-        let back = self
-            .durable
-            .channels
-            .iter()
-            .any(|channel| channel.id == notice.departure.from);
-        let mut actions = Vec::new();
-        if back || !notice.departure.follow {
-            actions.push(
-                widget::button::text(label)
-                    .id(widget::Id::new("pane-follow.action"))
-                    .name(name)
-                    .class(notice_surface_button(severity))
-                    .on_press_maybe(enabled.then_some(Message::MovedPane(action)))
-                    .into(),
-            );
+        Some(NoticeAction::new(
+            label,
+            name,
+            MOVED_PANE_ACTION_ID,
+            Message::MovedPane(action),
+        ))
+    }
+
+    /// Run after every update: the notice goes once it no longer describes
+    /// this window. That is when the person goes to another channel, or,
+    /// for a pane left elsewhere, when that pane leaves the channel the
+    /// notice names and Open would have nowhere true to go. A pane that was
+    /// the last in its channel retires it, and the window goes on to another
+    /// channel by itself: that is when the notice is wanted most, so it
+    /// carries over.
+    pub(super) fn retire_pane_follow_notice(&mut self) {
+        let Some(notice) = &mut self.pane_follow else {
+            return;
+        };
+        if !self.notices.has(NoticeKey::PaneMoved) {
+            self.pane_follow = None;
+            return;
         }
-        actions.push(crate::interaction::tooltip(
-            widget::button::icon(Icon::Close)
-                .id(widget::Id::new("pane-follow.dismiss"))
-                .name("Dismiss the notice")
-                .width(ICON_CONTROL_SIZE)
-                .height(ICON_CONTROL_SIZE)
-                .class(notice_surface_button(severity))
-                .on_press_maybe(enabled.then_some(Message::MovedPane(Action::Dismiss))),
-            "Dismiss",
-        ));
-        notice_surface(
-            severity,
-            design::body(notice.text()).width(Length::Fill).into(),
-            Some(
-                widget::row::with_children(actions)
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ),
-            true,
-        )
+        let Departure {
+            card, to, follow, ..
+        } = notice.departure;
+        let channels = &self.durable.channels;
+        let active = self.durable.active_channel;
+        if !follow && !channels.iter().any(|channel| channel.id == notice.here) {
+            notice.here = active.unwrap_or(notice.here);
+        } else if active != Some(notice.here) {
+            self.take_moved_pane();
+            return;
+        }
+        let current = follow || channels_holding(channels, card).any(|channel| channel.id == to);
+        if !current {
+            self.take_moved_pane();
+        }
     }
 }

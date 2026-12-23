@@ -5,6 +5,9 @@ import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
+import dev.cagents.mobile.protocol.Check
+import dev.cagents.mobile.protocol.CheckCounts
+import dev.cagents.mobile.protocol.CheckState
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.DetailKind
@@ -18,7 +21,9 @@ import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
+import dev.cagents.mobile.protocol.PullRequestState
 import dev.cagents.mobile.protocol.RequestKind
+import dev.cagents.mobile.protocol.ReviewState
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
@@ -33,6 +38,8 @@ import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
 import dev.cagents.mobile.protocol.WaitingFor
+import dev.cagents.mobile.protocol.WorkChanges
+import dev.cagents.mobile.protocol.WorkSize
 import dev.cagents.mobile.protocol.decodeServerLine
 import dev.cagents.mobile.protocol.encodeHello
 import dev.cagents.mobile.protocol.encodeRequest
@@ -194,6 +201,23 @@ class RecordedMessagesTest {
         val ending = event<Event.TerminalWatchEnded>("event terminal_ended").ending
         assertEquals(terminal.id, ending.session)
         assertEquals("The terminal is no longer running this agent.", ending.message)
+    }
+
+    @Test
+    fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
+        val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
+        assertTrue(saved.more && saved.reading)
+        val (open, gone) = saved.conversations
+        assertEquals("claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", open.id)
+        assertEquals("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", open.session)
+        assertEquals("fix/totals", open.worktree)
+        assertEquals("…the invoice rounding differs by a cent", open.passage)
+        assertNull(open.unavailable)
+        assertNull(gone.session)
+        assertEquals("Its folder no longer exists. Restore the folder to resume it.", gone.unavailable)
+        val failed = assertIs<ServerLine.Error>(server("error history.resume start failed"))
+        assertEquals(ErrorCode.StartFailed, failed.error.code)
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.History))
     }
 
     @Test
@@ -507,10 +531,89 @@ class RecordedMessagesTest {
         assertEquals("The computer's cagents daemon is stopping.", event<Event.Closing>("event closing").message)
     }
 
+    private val workRange = "a".repeat(40) + ".." + "b".repeat(40)
+
+    @Test
+    fun workInProgress() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome work")).welcome.supports(Feature.Work))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.Work))
+
+        val work = event<Event.WorkUpdated>("event work").work
+        assertEquals(listOf("shop", "site"), work.projects.map { it.name })
+        assertEquals(listOf(null, "Couldn't read its pull requests: no network"), work.projects.map { it.problem })
+        val (totals, names) = work.items
+        assertEquals(work.projects[0].id, totals.project)
+        assertEquals("Total invoices by currency", totals.title)
+        assertEquals("Invoices in two currencies no longer add up as one.", totals.summary)
+        assertEquals("invoice-totals", totals.branch)
+        assertEquals(WorkSize(addedLines = 14, removedLines = 3, files = 1), totals.size)
+        assertEquals(1, totals.uncommitted)
+        assertTrue(totals.unpushed)
+        assertTrue(totals.stale)
+        assertEquals(1700000040000, totals.touchedAt)
+        assertEquals(listOf("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"), totals.sessions)
+        val draft = assertNotNull(totals.pullRequest)
+        assertEquals(12, draft.number)
+        assertEquals("https://github.com/acme/shop/pull/12", draft.url)
+        assertEquals(PullRequestState.Open, draft.state)
+        assertTrue(draft.draft)
+        assertTrue(draft.conflicts)
+        assertEquals(ReviewState.Required, draft.review)
+        assertEquals(CheckCounts(passed = 3, failed = 1, pending = 2, cancelled = 1, skipped = 4), draft.checks)
+        assertEquals(1700000041000, draft.updatedAt)
+        assertNull(names.branch)
+        assertNull(names.size)
+        assertNull(names.touchedAt)
+        assertEquals(ReviewState.Approved, names.pullRequest?.review)
+        assertNull(names.pullRequest?.checks)
+    }
+
+    @Test
+    fun whatAnItemSaysAndChanges() {
+        val page = assertNotNull(assertIs<ServerLine.Ok>(server("ok pull request")).pullRequest)
+        assertEquals("Total invoices by currency", page.title)
+        assertEquals("Invoices in two currencies no longer add up as one.", page.body)
+        assertEquals(PullRequestState.Open, page.state)
+        assertTrue(page.draft)
+        assertTrue(page.conflicts)
+        assertEquals(ReviewState.ChangesRequested, page.review)
+        assertEquals("ada", page.author)
+        assertEquals("invoice-totals" to "main", page.head to page.base)
+        assertEquals(workRange, page.range)
+        assertEquals(
+            listOf(
+                Check("test", "CI", CheckState.Failed, "https://github.com/acme/shop/actions/runs/1"),
+                Check("deploy", null, CheckState.Pending, null),
+            ),
+            page.checks,
+        )
+        val silent = assertNotNull(assertIs<ServerLine.Ok>(server("ok pull request with nothing to say")).pullRequest)
+        assertEquals(PullRequestState.Merged, silent.state)
+        assertEquals("", silent.body)
+        assertNull(silent.range)
+
+        val changes = assertNotNull(assertIs<ServerLine.Ok>(server("ok changes")).changes)
+        assertEquals(workRange, changes.range)
+        assertEquals("Total invoices by currency", changes.commits.single().subject)
+        assertEquals("Adding them as one was wrong.", changes.commits.single().body)
+        assertTrue(changes.moreCommits)
+        val renamed = changes.files.single()
+        assertEquals(ChangeKind.Renamed, renamed.change)
+        assertEquals("src/sum.rs" to "src/totals.rs", renamed.from to renamed.path)
+        assertEquals("notes.md", changes.uncommitted.single().path)
+        assertEquals(40, changes.moreFiles)
+        assertEquals(WorkChanges(), assertIs<ServerLine.Ok>(server("ok changes with none")).changes)
+
+        val note = assertNotNull(assertIs<ServerLine.Ok>(server("ok page note")).page)
+        assertEquals(DetailKind.Note, note.kind)
+        assertEquals("This file isn't text.", note.text)
+    }
+
     @Test
     fun clientMessagesEncodeAsRecorded() {
         val session = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
         val shop = "/home/person/shop/.git"
+        val item = "5f0c6b7e5a108d4f2a8e3c554b8e9d2a"
         val calls: Map<String, Call> = mapOf(
             "ping" to Call.Ping,
             "sessions.watch" to Call.WatchSessions,
@@ -524,6 +627,12 @@ class RecordedMessagesTest {
             "terminal.unwatch" to Call.UnwatchTerminal(session),
             "terminal.history" to Call.ReadTerminalHistory(session),
             "terminal.history above" to Call.ReadTerminalHistory(session, above = "412-80-8-9f86d081884c7d65"),
+            "history.search" to Call.SearchHistory("invoice rounding", "/work/shop/.git", from = 30),
+            "history.search newest" to Call.SearchHistory(),
+            "history.reopen" to Call.ReopenConversation(session),
+            "history.resume" to Call.ResumeConversation(
+                "claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", "Now round the shipping too.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
+            ),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),
@@ -575,6 +684,13 @@ class RecordedMessagesTest {
                 "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
                 model = "gpt-5.5-mini", account = "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46",
             ),
+            "work.watch" to Call.WatchWork,
+            "work.unwatch" to Call.UnwatchWork,
+            "work.pull_request" to Call.ReadPullRequest(item),
+            "work.changes" to Call.ReadWorkChanges(item),
+            "work.changes of a range" to Call.ReadWorkChanges(item, workRange),
+            "work.file" to Call.ReadWorkFile(item, "src/totals.rs", "src/sum.rs", workRange, "9d2a1f0c6b7e5a10:65536"),
+            "work.file uncommitted" to Call.ReadWorkFile(item, "src/totals.rs"),
             // The worked example in docs/mobile-api.md.
             "notifications.register" to Call.RegisterPush(
                 "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg",

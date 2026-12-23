@@ -167,7 +167,10 @@ fn holds(app: &Cagents, channel: ChannelId, card: CardId) -> bool {
 }
 
 fn notice(app: &Cagents) -> Option<&str> {
-    app.pane_follow_notice().map(pane_follow::Notice::text)
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(crate::app::NoticeKey::PaneMoved))
+        .map(|entry| entry.notice.message.as_str())
 }
 
 #[test]
@@ -241,7 +244,7 @@ fn the_notice_goes_once_the_pane_it_offers_moves_on() {
 }
 
 #[test]
-fn coming_back_to_the_window_restarts_the_notice() {
+fn the_notice_counts_down_once_someone_is_at_the_window() {
     let (mut app, source, destination, [moved, _]) = two_panes(0);
     let main = cosmic::iced::window::Id::RESERVED;
     app.core.set_main_window_id(Some(main));
@@ -252,32 +255,99 @@ fn coming_back_to_the_window_restarts_the_notice() {
     );
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
     drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
-    let shown = app.pane_follow.as_ref().unwrap().deadline();
+    assert_eq!(app.notices.next_expiry(), None, "nobody could read it yet");
 
-    std::thread::sleep(std::time::Duration::from_millis(5));
     drop(
         app.update(Message::RefreshUi(crate::app::refresh_ui::Action::Focused(
             main, true,
         ))),
     );
-    assert!(app.pane_follow.as_ref().unwrap().deadline() > shown);
+    let left = app.notices.next_expiry().unwrap() - std::time::Instant::now();
+    assert!(left > crate::app::NOTICE_SUCCESS_LIFETIME, "{left:?}");
 }
 
-#[test]
-fn a_window_does_not_chase_its_own_move() {
-    let (mut app, source, destination, [moved, _]) = two_panes(0);
+/// Asks the registry to move `card`, and gives back the operation it asks
+/// with.
+fn ask_to_move(app: &mut Cagents, card: CardId, destination: ChannelId) -> uuid::Uuid {
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(app.move_pane_to_channel(moved.id, destination));
+    drop(app.move_pane_to_channel(card, destination));
     let ModelEdit::ChangeView { operation, .. } = rx.try_recv().unwrap() else {
         panic!("a transfer request");
     };
-    let active = app.durable.active_channel;
-    let edge = transfer_edge(&app, moved.id, source, destination, operation);
-    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
+    operation
+}
 
-    assert!(holds(&app, destination, moved.id));
-    assert_eq!(app.durable.active_channel, active);
+/// The person sent the pane away, so the window stays where they are and says
+/// where the pane went, whichever of the registry's two answers comes first.
+#[test]
+fn a_window_does_not_chase_its_own_move_but_says_where_the_pane_went() {
+    for receipt_first in [false, true] {
+        let (mut app, source, destination, [moved, _]) = two_panes(0);
+        let operation = ask_to_move(&mut app, moved.id, destination);
+        assert_eq!(notice(&app), None, "nothing has moved yet");
+        let edge = transfer_edge(&app, moved.id, source, destination, operation);
+        let ModelUpdate::Changed {
+            sequence,
+            edit,
+            changes,
+        } = &edge
+        else {
+            unreachable!()
+        };
+        let receipt = ModelUpdate::Committed {
+            receipt: crate::workspace_model::delta::EditReceipt {
+                identity: app.workspace_model.identity,
+                sequence: *sequence,
+                effects: changes.effects.clone(),
+            },
+            edit: edit.clone(),
+            views: changes.views.clone(),
+        };
+        let mut answers = [edge, receipt];
+        if receipt_first {
+            answers.reverse();
+        }
+        for (index, answer) in answers.into_iter().enumerate() {
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(answer))));
+            assert!(holds(&app, destination, moved.id));
+            assert_eq!(app.durable.active_channel, Some(source));
+            assert_eq!(
+                notice(&app),
+                Some("Browser moved to Release notes"),
+                "receipt first: {receipt_first}, answer {index}"
+            );
+        }
+
+        drop(app.update(Message::MovedPane(pane_follow::Action::Open)));
+        assert_eq!(app.durable.active_channel, Some(destination));
+        assert_eq!(app.workspace.focused(), Some(moved.id));
+    }
+}
+
+/// Moving a channel's last pane retires the channel, and the window goes on to
+/// another one by itself. That is when the person most needs to know where the
+/// pane went.
+#[test]
+fn the_notice_outlives_the_channel_the_move_emptied() {
+    let (mut app, source, destination, [moved, _]) = two_panes(1);
+    let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
+    let next = ChannelId::new();
+    let durable = Arc::make_mut(&mut app.durable);
+    let retired = durable
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == source)
+        .unwrap();
+    retired.id = next;
+    durable.active_channel = Some(next);
+    app.retire_pane_follow_notice();
+    assert_eq!(notice(&app), Some("Browser moved to Release notes"));
+
+    // From there it goes as it would have: when the person goes elsewhere.
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    app.retire_pane_follow_notice();
     assert_eq!(notice(&app), None);
 }
 

@@ -1,0 +1,7 @@
+{"type": "assistant", "uuid": "fixture-build-call-1", "message": {"id": "fixture-build-call-1", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_build_1", "name": "Bash", "input": {"command": "cargo build --workspace", "description": "Build the workspace", "run_in_background": true}}]}}
+{"type": "system", "subtype": "task_started", "uuid": "fixture-build-start-1", "tool_use_id": "toolu_build_1", "task_id": "fixture-build-1", "task_type": "local_bash", "description": "Build the workspace"}
+{"type": "system", "subtype": "background_tasks_changed", "uuid": "fixture-level-1", "tasks": [{"task_id": "fixture-build-1", "task_type": "local_bash", "description": "Build the workspace"}]}
+{"type": "user", "uuid": "fixture-build-launched-1", "tool_use_result": {"stdout": "", "stderr": "", "interrupted": false, "backgroundTaskId": "fixture-build-1"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_build_1", "content": "Command running in background with ID: fixture-build-1."}]}}
+{"type": "assistant", "uuid": "fixture-build-say-1", "message": {"id": "fixture-build-say-1", "role": "assistant", "content": [{"type": "text", "text": "The retry limits are right. The workspace is building in the background, and I will report when it finishes."}], "usage": {"input_tokens": 4200, "output_tokens": 180}}}
+{"type": "result", "uuid": "fixture-result-launch", "subtype": "success", "is_error": false}
+{"_end": true}

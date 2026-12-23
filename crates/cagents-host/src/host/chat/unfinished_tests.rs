@@ -1,0 +1,523 @@
+//! What the daemon's own events leave in the record of unfinished chats.
+use super::tests::{
+    attached_command, completion_wake_host, completion_wake_record, direct_completion_actor,
+};
+use super::*;
+use crate::{agent::ActivityState, chat::Command, host::unfinished::Handle as Unfinished};
+use std::sync::Mutex;
+
+/// Waits, as on an approval, until its next line, then ends.
+const AT_WORK: &str = "printf '{}\\n'; IFS= read -r line";
+
+struct Fixture {
+    host: SharedHost,
+    id: TerminalId,
+    handle: Handle,
+    unfinished: Unfinished,
+    writer: Option<crate::host::unfinished::Writer>,
+    directory: tempfile::TempDir,
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(Instant::now() < deadline, "the fixture did not advance");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Fixture {
+    fn at_work() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let host = completion_wake_host();
+        let (unfinished, writer) = Unfinished::at(&directory.path().join("chats.sqlite3")).unwrap();
+        host.services().set_unfinished(Some(unfinished.clone()));
+        let id = TerminalId::new();
+        let weak = Arc::downgrade(&host);
+        let (handle, launch) = direct_completion_actor(AT_WORK, directory.path(), move |update| {
+            changed(&weak, id, update);
+        });
+        completion_wake_record(&host, id, uuid::Uuid::new_v4(), handle.clone(), launch);
+        wait_until(|| handle.activity() == ActivityState::Waiting);
+        // The provider may have said so before the daemon listed the chat.
+        host.lock().unwrap().chat_added(id);
+        Self {
+            host,
+            id,
+            handle,
+            unfinished,
+            writer: Some(writer),
+            directory,
+        }
+    }
+
+    fn left(&self) -> Vec<(TerminalId, String)> {
+        self.unfinished
+            .chats(&self.host)
+            .into_iter()
+            .map(|chat| (chat.session, chat.fact.words))
+            .collect()
+    }
+}
+
+#[test]
+fn a_provider_that_ends_at_work_leaves_its_chat_crashed() {
+    let fixture = Fixture::at_work();
+    assert_eq!(fixture.left(), []);
+    fixture.handle.command(Command::Refresh).unwrap();
+    let crashed = [(fixture.id, "crashed".to_owned())];
+    wait_until(|| fixture.left() == crashed);
+    fixture.host.lock().unwrap().remove_chat(fixture.id);
+    assert_eq!(fixture.left(), crashed);
+}
+
+/// A chat whose provider runs in a helper process, as a script tells it. No
+/// window shows it, so only what the helper reports is known of it.
+struct Helped {
+    host: SharedHost,
+    source: Session,
+    handle: Handle,
+    helper: chat::runtime::ScriptedHelper,
+    unfinished: Unfinished,
+    writer: Option<crate::host::unfinished::Writer>,
+    directory: tempfile::TempDir,
+}
+
+type Script = chat::runtime::Script;
+
+impl Helped {
+    fn new() -> Self {
+        let host = completion_wake_host();
+        let source = Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe: crate::model::LaunchRecipe::shell("/".into()).unwrap(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: Some(host.lock().unwrap().proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        };
+        Self::attached(host, source, tempfile::tempdir().unwrap(), |_| {})
+    }
+
+    /// What `host` knows of the chat once it is attached to a helper that
+    /// was `already` so.
+    fn attached(
+        host: SharedHost,
+        source: Session,
+        directory: tempfile::TempDir,
+        already: impl FnOnce(&mut Script),
+    ) -> Self {
+        let (weak, id) = (Arc::downgrade(&host), source.id);
+        let (handle, helper) = Handle::fixture_scripted_notifying(
+            &source,
+            Err("fixture has no account".into()),
+            move |update| changed(&weak, id, update),
+        );
+        already(&mut helper.script.lock().unwrap());
+        handle.refresh_retained_state().unwrap();
+        let (unfinished, writer) = Unfinished::at(&directory.path().join("chats.sqlite3")).unwrap();
+        host.services().set_unfinished(Some(unfinished.clone()));
+        let instance = handle.actor_identity().unwrap().instance;
+        completion_wake_record(&host, id, instance, handle.clone(), source.launch.clone());
+        host.lock().unwrap().chat_added(id);
+        Self {
+            host,
+            source,
+            handle,
+            helper,
+            unfinished,
+            writer: Some(writer),
+            directory,
+        }
+    }
+
+    /// The daemon's next read of the helper finds it so.
+    fn reports(&self, change: impl FnOnce(&mut Script)) {
+        change(&mut self.helper.script.lock().unwrap());
+        self.handle.refresh_retained_state().unwrap();
+    }
+
+    fn works(&self) {
+        self.reports(|script| script.activity = Some(ActivityState::Working));
+        assert_eq!(self.left(), []);
+    }
+
+    /// The daemon goes without a word, and the next one finds the helper
+    /// `already` so.
+    fn restarts(mut self, already: impl FnOnce(&mut Script)) -> Self {
+        let host = completion_wake_host();
+        self.unfinished.exiting();
+        drop(self.writer.take());
+        self.source.proof = Some(host.lock().unwrap().proof().clone());
+        let next = Self::attached(host, self.source, self.directory, already);
+        crate::host::unfinished::restored(&next.host);
+        next
+    }
+
+    fn left(&self) -> Vec<(String, Option<String>)> {
+        self.unfinished
+            .chats(&self.host)
+            .into_iter()
+            .map(|chat| (chat.fact.words, chat.fact.detail))
+            .collect()
+    }
+}
+
+fn crashed(detail: Option<&str>) -> [(String, Option<String>); 1] {
+    [("crashed".to_owned(), detail.map(str::to_owned))]
+}
+
+/// Every listing the daemon serves tells one status of an agent whose build
+/// runs on after its turn, and names the build, until its provider says the
+/// build is gone. It lost nothing meanwhile, so nothing is marked.
+#[test]
+fn a_command_left_running_is_listed_until_its_provider_drops_it() {
+    use crate::{
+        agent::background::{Background, Task, Tasks},
+        host::agent_execution,
+    };
+    let chat = Helped::new();
+    let listed = || {
+        let live = agent_execution::live_sessions(&chat.host);
+        assert_eq!(live.len(), 1);
+        let state = live[0].state;
+        let background = live[0].background.as_ref();
+        let says = background.map(|left| left.sentence(state, 0));
+        (state, says, live[0].holds_work())
+    };
+    chat.works();
+    assert_eq!(listed(), (ActivityState::Working, None, true));
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Idle);
+        script.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+            ..Default::default()
+        });
+    });
+    assert_eq!(
+        listed(),
+        (
+            ActivityState::LeftRunning,
+            Some("A background command is still running: cargo build".into()),
+            false
+        )
+    );
+    let tally = agent_execution::tally(&chat.host);
+    assert_eq!((tally.working, tally.waiting), (0, 0));
+    chat.reports(|script| script.background = None);
+    assert_eq!(listed(), (ActivityState::Idle, None, false));
+    assert_eq!(chat.left(), []);
+}
+
+/// A helper from before it recorded what its provider was doing at the end
+/// leaves what the daemon last heard.
+#[test]
+fn a_provider_that_ends_in_its_helper_unwatched_leaves_what_it_was_doing() {
+    let left = |activity, commands: &[&str]| {
+        let chat = Helped::new();
+        chat.reports(|script| {
+            script.activity = Some(activity);
+            script.background_commands = commands.iter().map(|&c| c.to_owned()).collect();
+        });
+        assert_eq!(chat.left(), []);
+        chat.reports(|script| {
+            script.exited = true;
+            script.background_commands.clear();
+        });
+        chat.left()
+    };
+    assert_eq!(left(ActivityState::Working, &[]), crashed(None));
+    assert_eq!(
+        left(ActivityState::Idle, &["Run host tests"]),
+        [(
+            "cut off".to_owned(),
+            Some("1 command was still running: Run host tests".to_owned())
+        )]
+    );
+    assert_eq!(left(ActivityState::Idle, &[]), []);
+}
+
+/// Taking a provider down first settles its turn, which the daemon can read
+/// before it reads the end.
+#[test]
+fn a_run_being_taken_down_is_not_a_run_that_finished() {
+    let chat = Helped::new();
+    chat.works();
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.activity = Some(ActivityState::Idle);
+    });
+    assert_eq!(chat.left(), []);
+    chat.reports(|script| script.exited = true);
+    assert_eq!(chat.left(), crashed(None));
+}
+
+/// One read can find both the last thing the provider did and its end.
+#[test]
+fn what_a_provider_did_last_counts_though_only_its_end_is_read() {
+    let chat = Helped::new();
+    chat.works();
+    chat.reports(|script| {
+        script.worked_at_exit = Some(false);
+        script.exited = true;
+    });
+    assert_eq!(chat.left(), []);
+
+    let chat = Helped::new();
+    chat.works();
+    chat.reports(|script| {
+        script.worked_at_exit = Some(true);
+        script.background_commands = vec!["Run host tests".into()];
+        script.exited = true;
+    });
+    assert_eq!(
+        chat.left(),
+        crashed(Some("1 command was still running: Run host tests"))
+    );
+}
+
+#[test]
+fn a_helper_that_dies_at_work_leaves_its_chat_crashed() {
+    let chat = Helped::new();
+    chat.works();
+    chat.handle.fixture_lose_helper();
+    assert_eq!(chat.left(), crashed(None));
+
+    let chat = Helped::new();
+    chat.handle.fixture_lose_helper();
+    assert_eq!(chat.left(), []);
+}
+
+/// A provider that outlived the daemon says how it ended meanwhile, if it did.
+#[test]
+fn a_run_that_ended_between_daemons_is_told_by_its_helper() {
+    let after = |already: fn(&mut Script)| {
+        let chat = Helped::new();
+        chat.works();
+        chat.restarts(already).left()
+    };
+    assert_eq!(
+        after(|script| script.activity = Some(ActivityState::Working)),
+        []
+    );
+    assert_eq!(
+        after(|script| {
+            script.worked_at_exit = Some(false);
+            script.exited = true;
+        }),
+        []
+    );
+    assert_eq!(
+        after(|script| {
+            script.worked_at_exit = Some(true);
+            script.exited = true;
+        }),
+        crashed(None)
+    );
+}
+
+/// A new conversation is named after it starts, and is known by that name
+/// when another chat carries it on.
+#[test]
+fn a_new_conversation_is_known_by_the_name_its_provider_gives_it() {
+    let chat = Helped::new();
+    chat.works();
+    chat.reports(|script| script.session_id = Some("conversation".into()));
+    chat.reports(|script| script.exited = true);
+    let [left] = &chat.unfinished.chats(&chat.host)[..] else {
+        panic!("the chat crashed at work");
+    };
+    assert_eq!(left.conversation.as_deref(), Some("conversation"));
+}
+
+#[test]
+fn a_stop_that_was_refused_was_none() {
+    use chat::runtime::Rejection;
+    let left = |outcome: Result<(), Rejection>| {
+        let chat = Helped::new();
+        chat.works();
+        let id = Some(chat.source.id);
+        assert_eq!(
+            crate::host::unfinished::stopping(&chat.host, id, &chat.handle, || outcome.clone()),
+            outcome
+        );
+        chat.reports(|script| script.exited = true);
+        chat.left()
+    };
+    assert_eq!(left(Ok(())), []);
+    // The provider may still have been told to stop.
+    assert_eq!(left(Err(Rejection::Unacknowledged("no answer".into()))), []);
+    assert_eq!(
+        left(Err(Rejection::Refused("unavailable".into()))),
+        crashed(None)
+    );
+}
+
+/// What becomes of a helper is its coordinator's to say, until that one stops.
+#[test]
+fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
+    use crate::{
+        agent_execution::{
+            Destination, HostedSession, Lineage, Origin, Spec, Submit, Surface, Target,
+        },
+        host::{
+            model::Registry,
+            unfinished::{activity, commands},
+        },
+        workspace_model::ModelEdit,
+    };
+
+    let fixture = Fixture::at_work();
+    let helper = fixture.host.lock().unwrap().chats[&fixture.id].session();
+    let coordinator = Session {
+        id: TerminalId::new(),
+        ..helper.clone()
+    };
+    let directory = fixture.directory.path().to_owned();
+    let mut registry = Registry::at(&directory.join("registry.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: directory.clone(),
+            name: "Fixture".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    let started = registry
+        .submit_agent(
+            &Origin::Child {
+                parent: Lineage(coordinator.id),
+            },
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: directory.clone(),
+                        directory,
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Review the fix".into(),
+                idempotency_key: "helper".into(),
+            },
+            1,
+        )
+        .unwrap();
+    assert!(registry.claim_agent_dispatch(&started, 1).unwrap());
+    registry
+        .bind_agent(started.agent.id, None, HostedSession::Chat(helper))
+        .unwrap();
+    fixture
+        .host
+        .services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+
+    let crashed = [(fixture.id, "crashed".to_owned())];
+    fixture.handle.command(Command::Refresh).unwrap();
+    wait_until(|| fixture.left() == crashed);
+    activity(&fixture.host, &coordinator, ActivityState::Working);
+    assert_eq!(fixture.left(), []);
+    // Its turn is over, but not its wait for what it runs meanwhile.
+    commands(&fixture.host, &coordinator, &["Wait for the review".into()]);
+    activity(&fixture.host, &coordinator, ActivityState::Idle);
+    assert_eq!(fixture.left(), []);
+    commands(&fixture.host, &coordinator, &[]);
+    assert_eq!(fixture.left(), crashed);
+}
+
+#[test]
+fn a_stop_leaves_nothing_though_the_provider_ends_with_it() {
+    let fixture = Fixture::at_work();
+    attached_command(&fixture.host, 1, fixture.id, Command::Interrupt).unwrap();
+    wait_until(|| fixture.handle.is_completed());
+    fixture.handle.close().unwrap();
+    assert_eq!(fixture.left(), []);
+}
+
+/// The person confirmed the update, which stops every chat at work.
+#[test]
+fn an_updates_stop_leaves_nothing_though_the_provider_ends_with_it() {
+    use crate::{
+        agent_execution::{Operation, mailbox::Seal},
+        host::{
+            agent_execution::{mailbox::Courier, process},
+            model::Registry,
+        },
+    };
+
+    let fixture = Fixture::at_work();
+    let runtime = fixture.directory.path().join("run");
+    std::fs::create_dir(&runtime).unwrap();
+    let registry = Registry::at(&fixture.directory.path().join("registry.sqlite3")).unwrap();
+    let services = fixture.host.services();
+    services.set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+    services.set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
+    let _courier = Courier::start_in(&fixture.host, Some(runtime.clone())).unwrap();
+    let _update = crate::instance::UpdateDrain::acquire_in(&runtime).unwrap();
+    let suspend = Operation::SuspendForUpdate { chat: fixture.id };
+    process(&fixture.host, Default::default(), suspend).unwrap();
+    wait_until(|| fixture.handle.is_completed());
+    fixture.handle.close().unwrap();
+    assert_eq!(fixture.left(), []);
+}
+
+#[test]
+fn closing_a_chat_at_work_leaves_nothing() {
+    let fixture = Fixture::at_work();
+    let target = {
+        let state = fixture.host.lock().unwrap();
+        CloseTarget::from_record(&state.chats[&fixture.id])
+    };
+    close_captured(&fixture.host, target).unwrap();
+    assert!(!fixture.host.lock().unwrap().chats.contains_key(&fixture.id));
+    assert_eq!(fixture.left(), []);
+}
+
+/// What the next daemon finds after this one exits by `exit`.
+fn left_after(exit: impl FnOnce(&mut HostState)) -> Vec<String> {
+    let mut fixture = Fixture::at_work();
+    exit(&mut fixture.host.lock().unwrap());
+    // Its provider ends with it.
+    fixture.handle.close().unwrap();
+    fixture.host.lock().unwrap().remove_chat(fixture.id);
+    drop(fixture.writer.take());
+    let (unfinished, _writer) =
+        Unfinished::at(&fixture.directory.path().join("chats.sqlite3")).unwrap();
+    let next = completion_wake_host();
+    next.services().set_unfinished(Some(unfinished.clone()));
+    crate::host::unfinished::restored(&next);
+    unfinished
+        .chats(&next)
+        .into_iter()
+        .map(|chat| chat.fact.words)
+        .collect()
+}
+
+#[test]
+fn a_chat_lost_with_the_daemon_is_cut_off_unless_the_person_confirmed_the_exit() {
+    use crate::terminal_ipc::{ShutdownOperation, ShutdownOutcome};
+
+    let confirmed = left_after(|state| {
+        let now = Instant::now();
+        let capability = state.shutdown_preflight(now).unwrap().capability;
+        let outcome = state.shutdown(ShutdownOperation::Confirm { capability }, now);
+        assert!(
+            matches!(outcome, ShutdownOutcome::Accepted { .. }),
+            "{outcome:?}"
+        );
+    });
+    assert_eq!(confirmed, Vec::<String>::new());
+
+    // As a signal does.
+    assert_eq!(left_after(HostState::request_shutdown), ["cut off"]);
+}

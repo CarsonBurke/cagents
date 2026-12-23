@@ -589,26 +589,27 @@ impl Cagents {
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
-        // Another client's move of a pane out of the channel this window
-        // shows, read before the move empties it here. Both reads are of the
+        // A move of a pane out of the channel this window shows, read before
+        // the move empties it here: another client's edge, or the receipt for
+        // this window's own. Both reads are of the
         // window's channels, which in a run hold only the edges reconciled so
         // far: a move out of the shown channel first settles what the edges
         // before it owe, so it meets the window as it would alone.
         let mut tasks = Vec::new();
         let mut settled = Projection::Unchanged;
-        let departure = match &update {
-            ModelUpdate::Changed { edit, changes, .. }
-                if changes
-                    .identity
-                    .is_none_or(|identity| identity == self.workspace_model.identity) =>
-            {
+        let (registry, edit) = match &update {
+            ModelUpdate::Changed { edit, changes, .. } => (changes.identity, Some(edit)),
+            ModelUpdate::Committed { edit, receipt, .. } => (Some(receipt.identity), Some(edit)),
+            _ => (None, None),
+        };
+        let departure = edit
+            .filter(|_| registry.is_none_or(|registry| registry == self.workspace_model.identity))
+            .and_then(|edit| {
                 if self.moves_out_of_shown_channel(edit) {
                     settled = self.settle_observed_run(&mut tasks);
                 }
                 self.pane_departure(edit)
-            }
-            _ => None,
-        };
+            });
         let (task, projection) = self.project_workspace_model_update(update);
         let projection = projection.widen(settled);
         // An update that settled nothing keeps its own task as it is.
@@ -1245,9 +1246,8 @@ impl Cagents {
             ModelUpdate::RetitleRefused { channel, error } => {
                 tracing::warn!(%channel, %error, "the registry refused a change of a channel's name");
                 self.status = Some(
-                    TransientNotice::warning("Could not change the channel's name")
-                        .with_details(error)
-                        .answering_request(),
+                    TransientNotice::warning(Raised::Asked, "Could not change the channel's name")
+                        .with_details(error),
                 );
                 // A later change still unanswered brings its own row.
                 if self.note_channel_retitle_answered(channel) {
@@ -1341,11 +1341,14 @@ impl Cagents {
                         return self.reconcile_shared_views();
                     }
                     let Some(card) = closed else {
-                        self.status = Some(TransientNotice::warning(if fresh {
-                            error.as_str()
-                        } else {
-                            super::shared_views::PANE_CHANGE_NOT_SAVED
-                        }));
+                        self.status = Some(TransientNotice::warning(
+                            Raised::Background,
+                            if fresh {
+                                error.as_str()
+                            } else {
+                                super::shared_views::PANE_CHANGE_NOT_SAVED
+                            },
+                        ));
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();
@@ -1382,9 +1385,8 @@ impl Cagents {
             }
             ModelUpdate::NavigationFailed(error) => {
                 self.status = Some(
-                    TransientNotice::warning("Could not reorder the sidebar")
-                        .with_workspace_error(error)
-                        .answering_request(),
+                    TransientNotice::warning(Raised::Asked, "Could not reorder the sidebar")
+                        .with_workspace_error(error),
                 );
                 Task::none()
             }
@@ -1435,9 +1437,8 @@ impl Cagents {
                     return Task::none();
                 }
                 self.status = Some(
-                    TransientNotice::error("Could not reopen project")
-                        .with_workspace_error(error)
-                        .answering_request(),
+                    TransientNotice::error(Raised::Asked, "Could not reopen project")
+                        .with_workspace_error(error),
                 );
                 self.apply_closed_project_tombstones()
             }
@@ -3684,7 +3685,8 @@ impl Cagents {
             if self.workspace_model.closed_projects.contains(&repository) {
                 self.settle_project_reopen(&repository, &reopen);
                 self.status = Some(TransientNotice::warning(
-                    "The replacement registry has this project closed. Open it again.",
+                    Raised::Asked,
+                    "This project was closed in another window while it was opening. Open it again.",
                 ));
             } else if self.workspace_model.project(&repository).is_some() {
                 self.settle_project_reopen(&repository, &reopen);
@@ -3781,6 +3783,7 @@ impl Cagents {
             }
             None if known_closed => {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "The project closed while it was opening. Open it again.",
                 ));
                 return false;
@@ -3956,6 +3959,7 @@ impl Cagents {
             tracing::debug!(%error, "a shared workspace model edit was not queued");
             if navigation {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "Could not save the sidebar order; try again once the selected device is connected",
                 ));
             }

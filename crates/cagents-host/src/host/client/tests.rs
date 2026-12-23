@@ -2805,7 +2805,36 @@ fn lost_holder_retirement(with_job: bool) {
         crate::test_timing::eventually("the pinned same-session job to exit", || {
             job.exited().unwrap()
         });
-        request(close())
+        // Without the holder, only the host-wide census can say that the
+        // session is empty. It can't while processes keep starting elsewhere
+        // on the machine, and the close then answers that cleanup is
+        // unconfirmed and keeps the terminal, for the caller to ask again.
+        crate::terminal::fail_next_census_for_test();
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        let mut unconfirmed = 0;
+        loop {
+            let outcome = request(close());
+            if !matches!(
+                outcome,
+                ServerResponse::TerminalCloseChecked {
+                    outcome: TerminalCloseResult::Unknown(_),
+                    ..
+                }
+            ) {
+                assert!(unconfirmed > 0, "the failed census was not consulted");
+                break outcome;
+            }
+            unconfirmed += 1;
+            assert!(
+                list().iter().any(|row| row.session.id == terminal),
+                "an unconfirmed close must keep the terminal"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the job exited but its terminal's cleanup stayed unconfirmed: {outcome:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     } else {
         // Losing the holder can force the worker's bounded natural cleanup
         // off its own process tree and onto a changing host-wide census. It
@@ -2846,13 +2875,16 @@ fn lost_holder_retirement(with_job: bool) {
             allow_active: false,
         })
     };
-    assert!(matches!(
-        outcome,
-        ServerResponse::TerminalCloseChecked {
-            outcome: TerminalCloseResult::Closed,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            outcome,
+            ServerResponse::TerminalCloseChecked {
+                outcome: TerminalCloseResult::Closed,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
     let remaining = list();
     assert!(remaining.iter().all(|row| row.session.id != terminal));
     assert!(remaining.iter().any(|row| {
@@ -6184,6 +6216,41 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
             .is_none()
     );
     assert!(client.list().unwrap().is_empty());
+    // An agent held under this terminal's ID is reconnected only for someone
+    // who opens the pane, not for a window asking what became of it.
+    let conversation = crate::chat::Session {
+        proof: Some(proof.clone()),
+        ..crate::chat::fresh_session(
+            crate::agent::Provider::Claude,
+            source.id,
+            root.clone(),
+            &crate::account::Account::system(crate::agent::Provider::Claude),
+        )
+        .unwrap()
+    };
+    host.lock().unwrap().hold_agent(
+        source.id,
+        super::super::state::HeldAgent {
+            agent: None,
+            reason: "the console did not start".into(),
+            sources: vec![conversation],
+            runs: None,
+        },
+    );
+    assert!(
+        client
+            .recover_terminal_on_device(inspect())
+            .unwrap()
+            .is_none()
+    );
+    let Err(crate::control::ControlError::Remote { message, .. }) =
+        client.recover_terminal_on_device(replay())
+    else {
+        panic!("a held agent whose helper is gone must not start another console");
+    };
+    assert!(message.contains("console could not reconnect"), "{message}");
+    assert!(client.list().unwrap().is_empty());
+    host.lock().unwrap().settle_native_adoption(source.id);
     let pid = i32::MAX - 1;
     let possible_survivor = proc_root.join(pid.to_string());
     std::fs::create_dir(&possible_survivor).unwrap();
