@@ -16,7 +16,6 @@ pub(super) use model_picker::MODEL_LIST;
 use model_picker::*;
 pub(super) use request_plan::pinned_plan;
 use request_plan::*;
-use request_view::*;
 pub(super) use request_view::{RequestCard, RequestSurface};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
