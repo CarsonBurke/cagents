@@ -430,6 +430,9 @@ struct Wire {
     /// because a hide overtook it on the daemon is told apart by this count
     /// having moved since the read was sent.
     hidings: u64,
+    /// Searches asked for between the chat being shown here and the daemon
+    /// being told of it. They go out right behind the visible frame.
+    waiting_finds: Vec<ipc::named::NamedEnvelope>,
 }
 struct PendingCommand {
     prompt: bool,
@@ -887,6 +890,7 @@ fn write_request(
         body_requested,
         announced,
         hidings,
+        waiting_finds,
     } = wire;
     codec
         .write(
@@ -901,6 +905,13 @@ fn write_request(
         .map_err(|e| e.to_string())?;
     if let Some(visible) = visibility {
         *announced = visible;
+        if visible {
+            for find in waiting_finds.drain(..) {
+                codec
+                    .write(stream, &find.wire())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
     }
     if hidden {
         *hidings += 1;
@@ -1072,6 +1083,7 @@ impl ClientHandle {
                         body_requested: body_requested.clone(),
                         announced: false,
                         hidings: 0,
+                        waiting_finds: Vec::new(),
                     })),
                     cancel,
                     reads: Arc::new(Reads::new(publication.clone(), body_requested.clone())),
@@ -2431,6 +2443,7 @@ impl ClientHandle {
             body_requested: body_requested.clone(),
             announced: false,
             hidings: 0,
+            waiting_finds: Vec::new(),
         }));
         let mut activity = ActivityObservation {
             generation: initial.generation,
@@ -3346,6 +3359,12 @@ impl ClientHandle {
         )
         .map_err(|error| error.to_string())?;
         let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
+        // The daemon refuses a search of a chat it takes to be hidden, and
+        // the visibility worker may not have told it otherwise yet.
+        if !wire.announced && self.inner.visible.load(Ordering::Acquire) {
+            wire.waiting_finds.push(frame);
+            return Ok(Some(asked));
+        }
         let Wire { stream, codec, .. } = &mut *wire;
         codec
             .write(stream, &frame.wire())
