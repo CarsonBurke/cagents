@@ -3221,7 +3221,7 @@ impl ClientHandle {
                         if uncertain {
                             super::failure::delivery::LOST_DELIVERY_OUTCOME
                         } else {
-                            "Chat request acknowledgement timed out; do not retry blindly"
+                            super::failure::REQUEST_UNACKNOWLEDGED
                         }
                     })?
             });
