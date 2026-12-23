@@ -1921,6 +1921,7 @@ pub(super) fn publish_authenticated_source_for_start(
     {
         return Err("Installed retained actor did not prove retained ownership".into());
     }
+    let console_released = source.terminal.is_none() && console.is_none() && pair.is_none();
     handle
         .update_native_source(source.clone(), console, pair)
         .map_err(SetupError::Unavailable)?;
@@ -1940,9 +1941,16 @@ pub(super) fn publish_authenticated_source_for_start(
                 Publication::Console(intent) => registry
                     .adopt_authenticated_console_session(retained, &successor, intent)
                     .map_err(SetupError::Unavailable)?,
-                _ => registry
-                    .adopt_authenticated_agent_session(retained, &successor)
-                    .map_err(SetupError::Unavailable)?,
+                _ => {
+                    let released = console_released
+                        && registry
+                            .drop_released_console(retained, &source)
+                            .map_err(SetupError::Unavailable)?;
+                    registry
+                        .adopt_authenticated_agent_session(retained, &successor)
+                        .map_err(SetupError::Unavailable)?
+                        || released
+                }
             }
         };
         // Census promotion follows the exact helper ACK and precedes input.

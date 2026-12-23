@@ -1647,7 +1647,7 @@ fn wait_until_before_with_diagnostic(
     }
 }
 
-pub(super) fn install_provider(path: &Path) {
+pub(in crate::host) fn install_provider(path: &Path) {
     fs::write(path, r#"#!/usr/bin/python3
 import json, os, pathlib, signal, sys, time
 scriptroot=pathlib.Path(__file__).resolve().parent.parent

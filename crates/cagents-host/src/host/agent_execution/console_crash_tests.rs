@@ -1,0 +1,317 @@
+//! A daemon that dies at any point while it replaces an agent's console leaves
+//! an agent that goes on, whose pane shows the console it really has.
+use super::{EXECUTION_CLIENT, SharedRegistry, consoles, mailbox::Courier, process, registry};
+use crate::{
+    agent::Provider,
+    agent_execution::{
+        Agent, Authority, Destination, HostedSession, Operation, Run, Spec, State, Submit, Surface,
+        Target, same_terminal_process,
+    },
+    chat::{Session, runtime::Handle},
+    daemon::HostLease,
+    host::{
+        chat::{
+            console_relaunch_tests::{
+                CONSOLE_PROGRAM, executable, fail_after_for_test, fixture_root, notified,
+                run_ended, submit_after, wait,
+            },
+            retained_actor_tests::install_provider,
+            retained_resolution_tests::stop_fixture_process,
+        },
+        model::Registry,
+        notifications::Broker,
+        state::{HostLock, HostState, SharedHost},
+    },
+    model::{
+        AgentId, CardId, CardKind, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind,
+        TerminalId, TerminalSession,
+    },
+    workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope},
+    },
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// The installation of a test, across the daemons it starts.
+struct Fixture {
+    root: PathBuf,
+    agent: AgentId,
+    prompts: usize,
+    last: Option<Run>,
+}
+
+/// A daemon with one agent in a terminal, which has finished a turn.
+struct Daemon {
+    host: SharedHost,
+    registry: SharedRegistry,
+    courier: Courier,
+    _notifications: Broker,
+    _lease: HostLease,
+}
+
+impl Daemon {
+    /// Starts as the daemon does, with what the last one left.
+    fn start(root: &Path, name: &str) -> Self {
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("console-fixture"),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+            host_incarnation: HostIncarnation::new(name),
+        };
+        let lease = HostLease::acquire(&paths, &proof).unwrap();
+        let mut model = Registry::at(&root.join("registry.sqlite3")).unwrap();
+        model
+            .apply(&ModelEdit::OpenProject {
+                repository: root.join("project"),
+                name: "Console fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let mut state = HostState::new(proof);
+        state.enable_holder_recovery();
+        state.install_model(model);
+        let host = Arc::new(HostLock::new(state));
+        let notifications = notified(&host);
+        crate::host::update_recovery::restore_ordinary(&host).unwrap();
+        Self {
+            registry: registry(&host).unwrap(),
+            courier: Courier::start(&host).unwrap(),
+            _notifications: notifications,
+            _lease: lease,
+            host,
+        }
+    }
+
+    /// Ends as a killed daemon does: what it had runs on, or ends by itself.
+    fn kill(self) {
+        {
+            let state = self.host.lock().unwrap();
+            for chat in state.chats.values() {
+                chat.handle().preserve_for_restart().unwrap();
+            }
+            for terminal in state.terminals.values() {
+                if !terminal.handle.is_completed() {
+                    terminal.handle.preserve_for_restart().unwrap();
+                }
+            }
+        }
+        drop(self.courier);
+    }
+
+    fn agent(&self, id: AgentId) -> Agent {
+        self.registry.lock().unwrap().agent(id).unwrap()
+    }
+
+    fn chat(&self, id: AgentId) -> (Session, crate::chat::runtime::Handle) {
+        let session = self.agent(id).session.unwrap().id();
+        let state = self.host.lock().unwrap();
+        let record = state
+            .chats
+            .get(&session)
+            .unwrap_or_else(|| panic!("the agent isn't here: {:?}", held(&state, session)));
+        (record.current_session(), record.handle())
+    }
+
+    fn shown(&self, id: AgentId) -> CardKind {
+        let card = CardId::from_uuid(id.as_uuid());
+        let model = self.registry.lock().unwrap().model().unwrap();
+        let mut panes = model.views.into_iter().flat_map(|view| view.panes);
+        panes.find(|pane| pane.id == card).unwrap().kind
+    }
+
+    /// The agent runs here, and its record, its pane and its helper agree on
+    /// its console. Returns it.
+    fn settled(&self, id: AgentId) -> Option<TerminalSession> {
+        let (session, handle) = self.chat(id);
+        let agent = self.agent(id);
+        assert!(!self.host.lifecycle().holds_originals());
+        let owner = handle.actor_identity().unwrap().record;
+        let helper = Handle::inspect_remote(&owner, self.host.proof().clone()).unwrap();
+        let paired = helper.source.terminal.as_deref();
+        assert_eq!(helper.paired_holder.is_some(), paired.is_some());
+        let shown = self.shown(id);
+        match &agent.console {
+            Some(console) => {
+                assert!(paired.is_some_and(|paired| same_terminal_process(paired, console)));
+                assert!(
+                    matches!(&shown, CardKind::Terminal(shown) if same_terminal_process(shown, console)),
+                    "the pane shows {shown:?}, but the agent has {console:?}"
+                );
+                let state = self.host.lock().unwrap();
+                assert!(!state.terminals[&console.id].handle.is_completed());
+            }
+            None => {
+                assert!(paired.is_none(), "the helper has {paired:?}");
+                assert!(
+                    matches!(&shown, CardKind::Chat(shown) if shown.id == session.id),
+                    "the pane shows {shown:?}, but the agent has no console"
+                );
+            }
+        }
+        agent.console
+    }
+
+    fn holders(&self, id: AgentId) -> Vec<crate::daemon::holder_registry::Record> {
+        let (session, handle) = self.chat(id);
+        let state = self.host.lock().unwrap();
+        let console = state.terminals.get(&session.id);
+        let console = console.and_then(|record| record.handle.holder_identity().cloned());
+        let actor = handle.actor_identity().unwrap().record;
+        std::iter::once(actor).chain(console).collect()
+    }
+}
+
+fn held(state: &HostState, id: TerminalId) -> Option<&str> {
+    state.held_agent(id).map(|held| held.reason.as_str())
+}
+
+impl Fixture {
+    /// `None` in the test itself, which runs this in a process of its own.
+    fn start() -> Option<(Self, Daemon)> {
+        if crate::retained_fixture::run_isolated() {
+            return None;
+        }
+        let root = fixture_root("new/cagents")?;
+        install_provider(&root.join("bin/claude"));
+        executable(&root.join("new/cagents"), CONSOLE_PROGRAM);
+        // A conversation that opens again reads Claude's own record.
+        fs::write(root.join("persist-history"), "").unwrap();
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        fs::write(root.join("console-lock-path"), paths.lock.to_str().unwrap()).unwrap();
+        let daemon = Daemon::start(&root, "one");
+        let submit = Submit {
+            name: Some("console-fixture".into()),
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: root.join("project"),
+                    directory: root.join("project"),
+                    placement: None,
+                },
+                surface: Surface::Terminal,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            }),
+            prompt: "Start".into(),
+            idempotency_key: "start".into(),
+        };
+        let run = super::submit(&daemon.host, &Authority::default(), submit)
+            .unwrap()
+            .run
+            .id;
+        let ended = run_ended(&daemon.registry, &root, run);
+        assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+        let agent = daemon.agent(ended.agent);
+        let pane = Pane {
+            id: CardId::from_uuid(agent.id.as_uuid()),
+            title: "Working console".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.4,
+            kind: CardKind::Terminal(agent.console.clone().unwrap()),
+            scope: None,
+        };
+        daemon
+            .registry
+            .lock()
+            .unwrap()
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(agent.channel().unwrap()),
+                panes: vec![pane],
+                closed: vec![],
+            })
+            .unwrap();
+        daemon.settled(agent.id).unwrap();
+        let fixture = Self {
+            root,
+            agent: agent.id,
+            prompts: 1,
+            last: Some(ended),
+        };
+        Some((fixture, daemon))
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.root.join(name)).map_or_else(
+            |_| Vec::new(),
+            |text| text.lines().map(str::to_owned).collect(),
+        )
+    }
+
+    /// The agent answers a prompt once, in the only console that runs.
+    fn goes_on(&mut self, daemon: &Daemon, launches: usize) {
+        self.prompts += 1;
+        let text = format!("Prompt {}", self.prompts);
+        let last = self.last.take().unwrap();
+        let run = submit_after(&daemon.host, self.agent, &text, &last);
+        let ended = run_ended(&daemon.registry, &self.root, run);
+        assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+        self.last = Some(ended);
+        assert_eq!(self.lines("prompts").len(), self.prompts);
+        assert_eq!(self.lines("launches").len(), launches);
+        daemon
+            .settled(self.agent)
+            .expect("the agent has no console");
+        self.one_console_runs();
+    }
+
+    fn one_console_runs(&self) {
+        let mut running = Vec::new();
+        wait(
+            || {
+                running = self.lines("new-views");
+                running.retain(|pid| {
+                    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| !line.is_empty())
+                });
+                running.len() == 1
+            },
+            "not exactly one console runs",
+        );
+    }
+
+    fn put_away(&self, daemon: &Daemon) -> Result<Session, String> {
+        let (session, handle) = daemon.chat(self.agent);
+        consoles::put_away(&daemon.host, session.id, &handle)
+    }
+
+    fn close(self, daemon: Daemon) {
+        let holders = daemon.holders(self.agent);
+        process(
+            &daemon.host,
+            Authority::default(),
+            Operation::Close(self.agent),
+        )
+        .unwrap();
+        for holder in holders {
+            wait(|| holder.root.exited(), "closing the agent left it running");
+        }
+        daemon.kill();
+    }
+}
+
+/// The helper gave the console up, and nothing saved that.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_daemon_killed_before_it_saved_that_a_console_ended_leaves_an_agent_that_goes_on() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    fail_after_for_test("end");
+    let error = fixture.put_away(&daemon).unwrap_err();
+    assert!(error.contains("fixture crash"), "{error}");
+    assert!(daemon.agent(fixture.agent).console.is_some());
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    assert_eq!(daemon.settled(fixture.agent), None);
+    fixture.goes_on(&daemon, 1);
+    fixture.close(daemon);
+}

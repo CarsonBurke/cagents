@@ -20,11 +20,11 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn fail_after_for_test(point: &'static str) {
+pub(in crate::host) fn fail_after_for_test(point: &'static str) {
     FAIL_AFTER.with(|slot| slot.set(Some(point)));
 }
 
-pub(super) fn checkpoint(_point: &'static str) -> Result<(), String> {
+pub(in crate::host) fn checkpoint(_point: &'static str) -> Result<(), String> {
     #[cfg(test)]
     if FAIL_AFTER.with(|slot| {
         slot.get() == Some(_point) && {

@@ -46,9 +46,11 @@ pub(super) use upgrade::{
 pub(super) mod codex_reconnect;
 mod console_relaunch;
 mod stopped_login;
-pub(super) use console_relaunch::{matched_cli, require_ended as require_console_ended};
+pub(super) use console_relaunch::{
+    checkpoint as console_checkpoint, matched_cli, require_ended as require_console_ended,
+};
 #[cfg(test)]
-mod console_relaunch_tests;
+pub(super) mod console_relaunch_tests;
 #[cfg(test)]
 mod failed_upgrade_stop_tests;
 pub(super) mod floor_history;
@@ -74,7 +76,7 @@ pub(in crate::host) mod presentation;
 pub(super) mod queue_transfer;
 pub(super) mod retained_actor;
 #[cfg(test)]
-mod retained_actor_tests;
+pub(super) mod retained_actor_tests;
 #[cfg(test)]
 mod retained_admission_tests;
 #[cfg(test)]
@@ -92,7 +94,7 @@ mod retained_publication_tests;
 #[cfg(test)]
 mod retained_receipt_collection_tests;
 #[cfg(test)]
-mod retained_resolution_tests;
+pub(super) mod retained_resolution_tests;
 mod retained_resume;
 pub(super) use retained_resume::provider_ended;
 pub(super) mod settings_watch;

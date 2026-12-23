@@ -208,6 +208,7 @@ fn unbind(
     session: &Session,
     console: &TerminalSession,
 ) -> Result<(), String> {
+    crate::host::chat::console_checkpoint("end")?;
     let shown = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())

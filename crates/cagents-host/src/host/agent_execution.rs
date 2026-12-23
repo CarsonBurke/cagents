@@ -4867,4 +4867,6 @@ pub(super) fn usage_limited(
 }
 
 #[cfg(test)]
+mod console_crash_tests;
+#[cfg(test)]
 pub(super) mod tests;
