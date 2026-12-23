@@ -534,6 +534,10 @@ impl Runtime {
                 Arrival::Unclear
             };
         }
+        if text.is_empty() && !snapshot.queued_messages.is_empty() {
+            // Files alone have no words to tell them by there.
+            return Arrival::Unclear;
+        }
         if snapshot.history_loading || snapshot.has_later {
             return Arrival::NotShown;
         }
@@ -569,6 +573,11 @@ impl Runtime {
                 Arrival::Unclear
             };
         }
+        if text.is_empty() && self.shows_user_file(items, after.unwrap_or_default()) {
+            // Another path can lead to the same file, so any file of the
+            // person's since then may be these.
+            return Arrival::Unclear;
+        }
         // A message in view only in part may go on with these words, and how
         // a conversation shows a message's files is its provider's own.
         let hidden = said.iter().any(|&(index, message)| {
@@ -579,6 +588,21 @@ impl Runtime {
         } else {
             Arrival::Missing
         }
+    }
+
+    /// Whether the person's messages from `items[after]` on have a file. Those
+    /// of the message just before belong to that one: its words and its files
+    /// are items of their own.
+    fn shows_user_file(&self, items: &[Arc<chat::Item>], after: usize) -> bool {
+        let provider = self.session.launch.provider;
+        let before = after
+            .checked_sub(1)
+            .and_then(|index| message_key(provider, &items[index].id));
+        items[after..].iter().any(|item| {
+            item.role == chat::Role::User
+                && matches!(item.content, ItemContent::Image { .. })
+                && (before.is_none() || message_key(provider, &item.id) != before)
+        })
     }
 }
 

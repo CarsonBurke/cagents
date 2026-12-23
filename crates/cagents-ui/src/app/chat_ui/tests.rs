@@ -40202,6 +40202,52 @@ fn what_nothing_tells_of_goes_only_if_it_was_never_sent() {
     }
 }
 
+/// A file sent without words shows as the file alone. One that waited may be
+/// it, so it doesn't go again by itself. A file of the message it was held
+/// behind is not it.
+#[test]
+fn a_waiting_file_the_conversation_may_have_waits_for_the_reader() {
+    for (shown_in, goes) in [
+        ("turn-2/item/input/0", false),
+        ("turn-1/item/input/1", true),
+    ] {
+        for unsent in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some("files"));
+            let target = chat_runtime(&app, card).target;
+            show_said(
+                &mut app,
+                card,
+                &[("turn-1/item/input/0", "Start")],
+                |snapshot| {
+                    snapshot.items.insert(
+                        1,
+                        Arc::new(chat::Item {
+                            content: ItemContent::Image {
+                                path: "/kept/a.png".into(),
+                                description: "a.png".into(),
+                                reference: None,
+                                steered: false,
+                            },
+                            ..test_support::said(shown_in, chat::Role::User, "")
+                        }),
+                    );
+                },
+            );
+            let mut held = held_after(&app, card, "turn-1/item/input/0", &[""]);
+            held[0].held_for = HeldFor::Turn;
+            held[0].attachments = vec![Attachment::file("/project/a.png")];
+            held[0].unsent = unsent;
+            app.chat_ui.held_for_update.insert(card, held);
+            drop(app.dispatch_queued(target));
+            let runtime = chat_runtime(&app, card);
+            let case = format!("{shown_in}, unsent: {unsent}");
+            assert_eq!(runtime.commands.in_flight().is_some(), goes, "{case}");
+            assert_eq!(runtime.followups_wait_for_reader(), !goes, "{case}");
+        }
+    }
+}
+
 /// A queue sent from the composer waits, as one sent from here does, until
 /// storage no longer has it to send by itself.
 #[test]
