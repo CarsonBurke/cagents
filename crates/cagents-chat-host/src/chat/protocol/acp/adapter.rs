@@ -130,6 +130,8 @@ impl Acp {
                     .as_mut()
                     .filter(|turn| turn.phase != TurnPhase::Cancelling)
                 else {
+                    // Stopped again, what was written since waits too.
+                    self.send_after_stop(false, &mut step);
                     return Ok(step);
                 };
                 turn.phase = TurnPhase::Cancelling;

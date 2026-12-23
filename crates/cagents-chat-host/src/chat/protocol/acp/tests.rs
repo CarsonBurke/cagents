@@ -2305,6 +2305,51 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
     assert_eq!(prompt_texts(next), ["one", "three"]);
 }
 
+/// The reader's next message lets what a Stop held go, also when they write
+/// it before the turn has stopped. Until then the queue says it doesn't wait
+/// for them, and a second Stop takes that back.
+#[test]
+fn a_message_written_while_a_turn_stops_sends_the_queue_after_it() {
+    let holds = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
+            _ => None,
+        })
+    };
+    for stopped_again in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let request = prompt(&mut acp, "hold");
+        acp.command(send("before", PromptMode::Queue)).unwrap();
+        acp.command(Command::Interrupt).unwrap();
+        let step = acp.command(send("since", PromptMode::Queue)).unwrap();
+        assert!(step.writes.is_empty());
+        assert_eq!(holds(&step), Some(false));
+        if stopped_again {
+            let step = acp.command(Command::Interrupt).unwrap();
+            assert!(step.writes.is_empty());
+            assert_eq!(holds(&step), Some(true));
+        }
+        let step = acp
+            .receive(reply(&request, json!({"stopReason": "cancelled"})))
+            .unwrap();
+        assert_eq!(finished(&step), Some(Kind::Cancelled));
+        assert_eq!(acp.queued_turn_pending(), !stopped_again);
+        if stopped_again {
+            assert_eq!(statuses(&step), [(false, chat::TURN_INTERRUPTED)]);
+            continue;
+        }
+        assert_eq!(holds(&step), Some(true), "the next stop holds again");
+        let step = stage_queued_turn(&mut acp);
+        let next = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(prompt_texts(next), ["before", "since"]);
+    }
+}
+
 #[test]
 fn removing_what_a_stop_held_empties_the_queue_in_the_command_step() {
     let mut acp = adapter(&[], None);

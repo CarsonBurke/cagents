@@ -18,7 +18,9 @@
 //! that turn's settlement, the actor stages the queued inputs as the next
 //! prompt without admitting other work in between. A turn the reader stopped,
 //! or one the agent refused to work on at all, leaves the queue for the reader
-//! to start: their next message goes after it. An agent
+//! to start: their next message goes after it. One written while the stop is
+//! under way is such a message, and the queue goes once the turn has stopped.
+//! An agent
 //! whose profile [steers](Profile::steers) also takes a message mid-turn:
 //! Antigravity 1.5.17 answers the running `session/prompt` at once, as
 //! `end_turn`, and carries on with its work, background commands included,
@@ -462,6 +464,9 @@ struct Turn {
     queue_blocked_at: Option<u64>,
     key: String,
     phase: TurnPhase,
+    /// The reader wrote another message since they stopped the turn, so the
+    /// queue goes once it has stopped rather than wait for them.
+    goes_after_stop: bool,
     run: Option<crate::model::RunId>,
     /// The turn runs a slash command, such as `/compact`, rather than a
     /// conversation the agent can be told more in.
@@ -945,7 +950,7 @@ impl Acp {
             // One queued message can go ahead of the rest, or, held between
             // turns by a stop or a refusal, start the next turn.
             queue_start: true,
-            queue_holds: true,
+            queue_holds: !self.turn.as_ref().is_some_and(|turn| turn.goes_after_stop),
             // Sending what is queued now steers it into the running turn.
             send_queued_now: steers,
             interrupt_stops_background: self.profile.cancel_stops_background,
@@ -1685,6 +1690,7 @@ impl Acp {
             queue_blocked_at: None,
             key: format!("acp-prompt:{}:{}:{id}", self.session_id(), self.process_tag),
             phase: TurnPhase::Working,
+            goes_after_stop: false,
             run: None,
             command: false,
         });
@@ -1876,6 +1882,20 @@ impl Acp {
         }
     }
 
+    /// Whether the queue goes by itself once the turn being stopped has:
+    /// it does once the reader writes another message, until they stop the
+    /// turn again. Nothing changes while no turn is being stopped.
+    fn send_after_stop(&mut self, goes: bool, step: &mut Step) {
+        if let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.phase == TurnPhase::Cancelling && turn.goes_after_stop != goes)
+        {
+            turn.goes_after_stop = goes;
+            step.events.push(self.capabilities());
+        }
+    }
+
     /// Joins `blocks` to the queue for the next turn.
     fn queue(
         &mut self,
@@ -1887,6 +1907,7 @@ impl Acp {
         let message = self.waiting_message(text, attachments, blocks, items)?;
         self.queued.push(message);
         let mut step = Step::default();
+        self.send_after_stop(true, &mut step);
         self.queue_changed(&mut step);
         Ok(step)
     }
@@ -2244,17 +2265,15 @@ impl Acp {
         // Keep the busy projection while a queued turn waits behind this
         // settlement. The actor cannot admit other work in that gap.
         // A refusal to work or a cancelled turn leaves the queue for the
-        // reader's next message or an explicit queue action.
-        let queue_blocked = returned
-            || turn
-                .queue_blocked_at
-                .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded);
+        // reader's next message or an explicit queue action. A message they
+        // wrote since the Stop is that next message.
+        let refused = turn
+            .queue_blocked_at
+            .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded);
+        let stopped = (returned || kind == Kind::Cancelled) && !turn.goes_after_stop;
         // A mode change waiting on this turn goes first: the new process
         // takes the queue and starts it once it is ready.
-        let follows = !queue_blocked
-            && kind != Kind::Cancelled
-            && !self.queued.is_empty()
-            && self.restart_to.is_none();
+        let follows = !refused && !stopped && !self.queued.is_empty() && self.restart_to.is_none();
         if follows {
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;
@@ -2269,7 +2288,10 @@ impl Acp {
         if let Some(run) = turn.run {
             RunActivity::Settled.publish(run, &mut step.events);
             RunActivity::Finished { outcome: kind }.publish(run, &mut step.events);
-            // The run answered, the conversation takes steering again.
+        }
+        // Once a run has answered, the conversation takes steering again; once
+        // a stop is over, what waits does so for the reader.
+        if turn.run.is_some() || turn.goes_after_stop {
             step.events.push(self.capabilities());
         }
         TurnBoundary::Finished {
