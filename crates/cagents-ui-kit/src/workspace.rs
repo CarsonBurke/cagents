@@ -1851,7 +1851,7 @@ impl Workspace {
             self.pending_widget_focus = None;
         }
         self.rebuild_geometry();
-        self.slide_from(previous, previous_camera);
+        self.slide_from(previous, previous_camera, Duration::ZERO);
         self.reveal_focused();
         Ok(self.refresh_visibility(false))
     }
