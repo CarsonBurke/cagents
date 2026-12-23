@@ -1238,6 +1238,89 @@ impl Cagents {
             .1
     }
 
+    /// Opens a worktree the creation dialog made on the device.
+    pub(super) fn enter_created_device_worktree(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+        warnings: &[crate::process::ProcessFailure],
+    ) -> Task<Message> {
+        self.status = Some(worktree_operations::created_worktree_notice(
+            &path, warnings,
+        ));
+        self.enter_device_worktree(project_id, path)
+    }
+
+    /// Opens a pull request's existing checkout on the device, reading the
+    /// project again first when its listing predates the checkout.
+    pub(super) fn open_device_pull_request_checkout(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let listed = self
+            .sidebar_model
+            .project(project_id)
+            .is_some_and(|project| project.worktrees.iter().any(|row| row.path == path));
+        if listed {
+            self.open_checkout(path, false, DurableChange::Navigation).1
+        } else {
+            self.enter_device_worktree(project_id, path)
+        }
+    }
+
+    /// Reads the project again and opens its new worktree at `path` once the
+    /// device lists it.
+    fn enter_device_worktree(&mut self, project_id: ProjectId, path: PathBuf) -> Task<Message> {
+        let held_registry = self
+            .workspace_write_held()
+            .then_some(self.workspace_model.identity);
+        let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+        else {
+            return Task::none();
+        };
+        // Its listing predates the new worktree: the entry waits for the read
+        // below, not for one already on its way.
+        project.reloading = true;
+        let repository = project.repository.clone();
+        self.device_ui.entering = Some(ProjectEntry {
+            repository: repository.clone(),
+            path,
+            kind: ProjectEntryKind::CreatedWorktree,
+            held_registry,
+        });
+        self.repository_load_task(repository, Some(project_id), false)
+    }
+
+    /// The creation dialog can't be carried out by a device this old. Its own
+    /// tools still create a worktree there, so they open with what was typed
+    /// and say what an update adds.
+    pub(super) fn open_outdated_device_worktrees(
+        &mut self,
+        project_id: ProjectId,
+        draft: &WorktreeDraft,
+        notice: String,
+    ) -> Task<Message> {
+        let from = draft.base.strip_prefix("refs/heads/").and_then(|branch| {
+            self.sidebar_model
+                .project(project_id)?
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.branch.as_deref() == Some(branch))
+                .map(|worktree| worktree.id)
+        });
+        let opened = self.open_device_worktrees(project_id, from);
+        if let Some(source) = &mut self.device_ui.worktree_source {
+            source.branch.clone_from(&draft.branch);
+        }
+        self.device_ui.notice = Some(notice);
+        opened
+    }
+
     /// Enters the device project held back by a dialog or a save, now that
     /// the window is free. Its checkouts were listed before it waited, so a
     /// project no longer open by now takes its entry with it.

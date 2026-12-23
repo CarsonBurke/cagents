@@ -70,16 +70,6 @@ impl Cagents {
         project: ProjectId,
         target: pull_request_review::CheckoutTarget,
     ) -> Task<Message> {
-        if let Some(device) = crate::device::selected() {
-            // Checking out records the worktree in a journal on this
-            // computer and works the checkout's files here, so it can't yet
-            // be done on a device: say where it can be instead.
-            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
-                pane.review.set_checkout_device(Some(device.name.clone()));
-                pane.review.report_checkout_guidance(target.number);
-            }
-            return Task::none();
-        }
         if self.preparing_pr_checkouts.contains_key(&card) {
             return Task::none();
         }
@@ -102,7 +92,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let work = target.clone();
             let result = tokio::task::spawn_blocking(move || {
-                pull_request_review::checkout::prepare(&work, &CancellationToken::new())
+                crate::worktree_creation::prepare_pull_request(&work, &CancellationToken::new())
             })
             .await
             .map_err(|error| error.to_string())

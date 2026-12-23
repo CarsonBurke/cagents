@@ -2853,31 +2853,6 @@ fn checkout_uses_the_loaded_commit_and_refuses_stale_or_offline_authority() {
     assert!(state.take_effects().is_empty());
 }
 
-/// A device window's review can't check its pull request out: the
-/// button says how to on the device, and asking anyway says so too,
-/// as information rather than a failure, with nothing prepared here.
-#[test]
-fn a_device_review_says_where_to_check_out_instead() {
-    let (mut state, _) = state();
-    open_with(
-        &mut state,
-        loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
-    );
-    state.take_effects();
-    assert_eq!(state.checkout_guidance(), None);
-    state.set_checkout_device(Some("studio".into()));
-    let guidance = state.checkout_guidance().unwrap();
-    assert!(
-        guidance.contains("\"gh pr checkout 1\"") && guidance.contains("on studio"),
-        "{guidance}"
-    );
-    let action = state.fenced(Action::Checkout);
-    drop(state.update(action));
-    assert!(state.take_effects().is_empty());
-    assert_eq!(state.notice.as_deref(), Some(guidance.as_str()));
-    assert!(!guidance.contains("Could not"));
-}
-
 /// A refresh after the head moved re-fetches the range; a file still in
 /// it is reopened against the new head so the viewer is not left on
 /// the old diff.

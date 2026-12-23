@@ -319,7 +319,9 @@ impl Cagents {
             pane.project(&self.sidebar_model)
                 .map(|project| (project, target))
         });
-        let checkout_open = applied.open_checkout;
+        let checkout_open = applied
+            .open_checkout
+            .map(|path| (pane.project(&self.sidebar_model), path));
         if !observed_reads.is_empty() {
             self.observe_pull_requests(|seen| {
                 seen.take_listed(observed_reads.iter().map(|(pr, read)| (pr.as_ref(), *read)))
@@ -339,8 +341,11 @@ impl Cagents {
         for url in links {
             tasks.push(self.open_clicked_link_from(Some(card), url));
         }
-        if let Some(path) = checkout_open {
-            tasks.push(self.open_checkout(path, false, DurableChange::Navigation).1);
+        if let Some((project, path)) = checkout_open {
+            tasks.push(match project.filter(|_| crate::device::is_remote()) {
+                Some(project) => self.open_device_pull_request_checkout(project, path),
+                None => self.open_checkout(path, false, DurableChange::Navigation).1,
+            });
         }
         if let Some((project, target)) = checkout {
             tasks.push(self.prepare_pr_checkout(card, project, target));

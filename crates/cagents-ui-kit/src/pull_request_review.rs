@@ -737,10 +737,6 @@ pub struct State {
     unavailable_link: Option<Url>,
     discussion: discussion_ui::DiscussionState,
     existing_checkout: checkout_ui::Confirmation,
-    /// The device a device window's review runs on. Checking a pull request
-    /// out works this computer's worktrees, so the pane says where to do it
-    /// instead of offering it.
-    checkout_device: Option<String>,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
@@ -1011,7 +1007,6 @@ impl State {
             unavailable_link: None,
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
-            checkout_device: None,
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -1242,44 +1237,6 @@ impl State {
 
     pub fn report_checkout_error(&mut self, error: String) {
         self.notice = Some(format!("Could not prepare PR checkout. {error}"));
-    }
-
-    /// Reviews on `device`, which can't yet check a pull request out into a
-    /// worktree: Check out pull request is then unavailable, and says how
-    /// to check it out on the device instead.
-    pub fn set_checkout_device(&mut self, device: Option<String>) {
-        self.checkout_device = device;
-    }
-
-    /// How to check out the pull request on the review's device, when the
-    /// pane can't, as Check out pull request's tooltip says it.
-    pub fn checkout_guidance(&self) -> Option<String> {
-        self.guidance_for(self.target.as_ref()?.pull_request.number)
-    }
-
-    fn guidance_for(&self, number: u64) -> Option<String> {
-        let device = self.checkout_device.as_deref()?;
-        Some(format!(
-            "Checking out isn't available in a device window yet. \
-             Run \"gh pr checkout {number}\" in a terminal on {device}."
-        ))
-    }
-
-    /// Shows how to check out pull request `number` on the device as the
-    /// pane's notice, for a checkout asked for other than by its button.
-    /// Whether one was shown.
-    pub fn report_checkout_guidance(&mut self, number: u64) -> bool {
-        let guidance = self.guidance_for(number);
-        let shown = guidance.is_some();
-        if shown {
-            self.notice = guidance;
-        }
-        shown
-    }
-
-    /// The pane's notice, as text.
-    pub fn notice_text(&self) -> Option<&str> {
-        self.notice.as_deref()
     }
 
     pub fn target(&self) -> Option<&ReviewTarget> {
@@ -1917,11 +1874,6 @@ impl State {
                 ActionTask::none()
             }
             Action::Checkout => {
-                if let Some(number) = self.target.as_ref().map(|t| t.pull_request.number)
-                    && self.report_checkout_guidance(number)
-                {
-                    return ActionTask::none();
-                }
                 if !self.refreshing
                     && !self.existing_checkout.busy()
                     && let (Some(target), Some(context), Some(range)) =
@@ -3085,18 +3037,15 @@ impl State {
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
-        let checkout = match self.checkout_guidance() {
-            Some(guidance) => icon_button(Icon::Branch, guidance).focus_stop(),
-            None => icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
-                (!modal_open
-                    && !busy
-                    && !preparing_checkout
-                    && !self.existing_checkout.busy()
-                    && self.context.is_some()
-                    && self.range.is_some())
-                .then(|| self.fenced(Action::Checkout)),
-            ),
-        };
+        let checkout = icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
+            (!modal_open
+                && !busy
+                && !preparing_checkout
+                && !self.existing_checkout.busy()
+                && self.context.is_some()
+                && self.range.is_some())
+            .then(|| self.fenced(Action::Checkout)),
+        );
         let mut controls: Vec<Element<'_, Action>> = vec![
             checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(Icon::PopOut, "Open on GitHub")
