@@ -641,6 +641,7 @@ impl AccountSelection {
                     reported.lock().unwrap_or_else(|p| p.into_inner()).apply(
                         &self.registry.all_accounts(self.homes.as_ref()),
                         &mut entries,
+                        self.now,
                     )
                 })
                 .unwrap_or_default();
@@ -1476,6 +1477,7 @@ pub(super) mod tests {
                 &account.id(),
                 &format!("Codex {limit} limit reached"),
                 read + 1_000,
+                None,
                 || Some(model.into()),
             );
         };

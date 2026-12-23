@@ -12,6 +12,7 @@ use super::{
     claude,
     observations::Entry,
     routing::{self, AntigravityPool},
+    schedule::DISPLAY_STALE_AFTER,
 };
 use crate::{agent::Provider, chat::failure};
 
@@ -30,11 +31,15 @@ struct Report {
     model: Option<String>,
     /// Unix milliseconds.
     at: u64,
+    /// When the account's usage said that this limit resets, in Unix
+    /// milliseconds, where it did.
+    resets_at: Option<u64>,
 }
 
 impl ReportedLimits {
     /// Remembers that a conversation on `account` was refused at `at`, Unix
-    /// milliseconds, for the limit that `summary` of its failure names.
+    /// milliseconds, for the limit that `summary` of its failure names and
+    /// that resets at `resets_at`, where that is known by now.
     /// `model` tells which model it ran; it is asked for only once a report,
     /// since the reader can choose another while the conversation is stopped.
     pub fn report(
@@ -43,6 +48,7 @@ impl ReportedLimits {
         account: &AccountId,
         summary: &str,
         at: u64,
+        resets_at: Option<u64>,
         model: impl FnOnce() -> Option<String>,
     ) {
         // The others give no readings that could end what they report.
@@ -55,11 +61,12 @@ impl ReportedLimits {
         let Some(limit) = failure::reached_limit_name(summary) else {
             return;
         };
-        if self
+        if let Some(known) = self
             .0
-            .iter()
-            .any(|known| known.account == *account && known.limit == limit && known.at == at)
+            .iter_mut()
+            .find(|known| known.account == *account && known.limit == limit && known.at == at)
         {
+            known.dated(resets_at);
             return;
         }
         let report = Report {
@@ -68,29 +75,39 @@ impl ReportedLimits {
             // Claude names the model a limit is for.
             model: (provider != Provider::Claude).then(model).flatten(),
             at,
+            resets_at,
         };
         match self.0.iter_mut().find(|known| {
             known.account == report.account
                 && known.limit == report.limit
                 && known.model == report.model
         }) {
-            Some(known) => known.at = known.at.max(at),
+            Some(known) => {
+                known.at = known.at.max(at);
+                known.dated(resets_at);
+            }
             None => self.0.push(report),
         }
     }
 
     /// Has `readings`, by account home, say what conversations on `accounts`
-    /// were told since each was taken. Returns the homes it changed, which
-    /// are due another reading however recent theirs is.
+    /// were told since each was taken, as far as that still holds at `now`.
+    /// Returns the homes it changed, which are due another reading however
+    /// recent theirs is.
     pub fn apply(
         &self,
         accounts: &[Account],
         readings: &mut BTreeMap<String, RoutingEntry>,
+        now: u64,
     ) -> BTreeSet<String> {
         let mut changed = BTreeSet::new();
         for account in accounts {
             let id = account.id();
-            let mut reports: Vec<_> = self.0.iter().filter(|known| known.account == id).collect();
+            let mut reports: Vec<_> = self
+                .0
+                .iter()
+                .filter(|known| known.account == id && known.holds(now))
+                .collect();
             if reports.is_empty() {
                 continue;
             }
@@ -130,6 +147,24 @@ impl ReportedLimits {
 }
 
 impl Report {
+    /// Learns when it resets, unless that is not known now either. A reset
+    /// before the refusal is not the one that ends it.
+    fn dated(&mut self, resets_at: Option<u64>) {
+        self.resets_at = resets_at
+            .or(self.resets_at)
+            .filter(|resets_at| *resets_at > self.at);
+    }
+
+    /// Whether the account is still to be taken as out at `now` where no
+    /// reading says otherwise: until the limit resets, or for as long as a
+    /// reading would be gone by where nobody knows when that is. Without an
+    /// end, an account whose readings fail would never be used again.
+    fn holds(&self, now: u64) -> bool {
+        now < self
+            .resets_at
+            .unwrap_or(self.at.saturating_add(DISPLAY_STALE_AFTER))
+    }
+
     /// Marks what was refused as spent in `snapshot`, which is older. Returns
     /// whether it could tell what that was.
     fn tell(&self, provider: Provider, snapshot: &mut UsageSnapshot) -> bool {
@@ -263,11 +298,11 @@ mod tests {
         )]);
         let mut limits = ReportedLimits::default();
         for (summary, at) in reports {
-            limits.report(provider, &account.id(), summary, *at, || {
+            limits.report(provider, &account.id(), summary, *at, None, || {
                 Some("gemini-3-pro".into())
             });
         }
-        let changed = limits.apply(std::slice::from_ref(&account), &mut readings);
+        let changed = limits.apply(std::slice::from_ref(&account), &mut readings, NOW);
         changed
             .contains(&key)
             .then(|| readings.remove(&key).unwrap())
@@ -352,6 +387,58 @@ mod tests {
         assert!(!told(UsageStatus::Ok, NOW));
         assert!(!told(UsageStatus::NeedsLogin, NOW));
         assert!(told(UsageStatus::Unavailable, NOW));
+    }
+
+    /// Where every reading since fails, a limit ends when it was to reset, or
+    /// after a while where nobody knows when that is.
+    #[test]
+    fn a_report_ends_though_no_reading_succeeds() {
+        let account = Account::managed(
+            Provider::Claude,
+            uuid::Uuid::from_u128(1),
+            std::path::PathBuf::from("/nonexistent/account"),
+        );
+        let key = account.cache_key().unwrap();
+        let refused = |limits: &ReportedLimits, now| {
+            let reading = RoutingEntry::of(Entry {
+                identity: None,
+                snapshot: read(UsageStatus::Unavailable, now, Vec::new()),
+                inventory_observed_at: None,
+            });
+            let mut readings = BTreeMap::from([(key.clone(), reading)]);
+            let told = !limits
+                .apply(std::slice::from_ref(&account), &mut readings, now)
+                .is_empty();
+            let refuses = routing::refuses(&account, &readings[&key], now, None, None);
+            assert_eq!(told, refuses);
+            refuses
+        };
+        let mut limits = ReportedLimits::default();
+        let report = |limits: &mut ReportedLimits, at, resets_at| {
+            limits.report(
+                Provider::Claude,
+                &account.id(),
+                "Claude weekly limit reached",
+                at,
+                resets_at,
+                || None,
+            );
+        };
+
+        report(&mut limits, NOW, None);
+        assert!(refused(&limits, NOW + DISPLAY_STALE_AFTER - 1));
+        assert!(!refused(&limits, NOW + DISPLAY_STALE_AFTER));
+
+        // The same refusal, once its reset is known. That stays known.
+        report(&mut limits, NOW, Some(NOW + DAY));
+        report(&mut limits, NOW, None);
+        assert!(refused(&limits, NOW + DAY - 1));
+        assert!(!refused(&limits, NOW + DAY));
+
+        // One after that reset is of another limit's time.
+        report(&mut limits, NOW + 2 * DAY, None);
+        assert!(refused(&limits, NOW + 2 * DAY));
+        assert!(!refused(&limits, NOW + 2 * DAY + DISPLAY_STALE_AFTER));
     }
 
     #[test]

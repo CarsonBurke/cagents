@@ -1946,10 +1946,14 @@ impl Handle {
                 // Other work must not start there before the account is next
                 // read, also once this conversation has moved on.
                 if let Some((account, at)) = on.zip(handle.finished_at()) {
+                    let resets_at = limit
+                        .resets_at
+                        .and_then(|at| u64::try_from(at).ok())
+                        .map(|at| at.saturating_mul(1000));
                     host.reported_limits()
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .report(*provider, &account, &limit.summary, at, || {
+                        .report(*provider, &account, &limit.summary, at, resets_at, || {
                             handle
                                 .local_model_settings()
                                 .map(|(model, _)| model)
