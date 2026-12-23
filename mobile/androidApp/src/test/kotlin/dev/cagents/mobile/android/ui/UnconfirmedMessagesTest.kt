@@ -242,16 +242,17 @@ class UnconfirmedMessagesTest {
     }
 
     @Test
-    fun anotherComputersAndOldMessagesAreForgotten() = runTest {
+    fun oldMessagesAreForgottenAndAnotherComputersKept() = runTest {
         app().begin(Draft("hello"))
         assertEquals(1, app().left.size)
         now += 8.days.inWholeMilliseconds
         assertEquals(emptyList(), app().left)
         advanceUntilIdle()
         app().begin(Draft("hello"))
+        // Another computer's is neither shown there nor lost.
         assertEquals(emptyList(), app("laptop").left)
         advanceUntilIdle()
-        assertEquals(emptyMap(), disk)
+        assertEquals(1, app().left.size)
     }
 
     @Test
