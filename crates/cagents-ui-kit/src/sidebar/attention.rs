@@ -325,8 +325,9 @@ impl Summary {
     }
 
     /// The part of the summary that needs the user, without work in
-    /// progress, the agents' own or their background's. Where a row is listed for what needs the user, a spinner
-    /// would claim the row is listed for its work instead.
+    /// progress, the agents' own or their background's. Where a row is
+    /// listed for what needs the user, a spinner would claim the row is
+    /// listed for its work instead.
     pub fn without_work(self) -> Self {
         Self {
             working: 0,
