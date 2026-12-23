@@ -1789,6 +1789,7 @@ impl Runtime {
             child_unfolded: HashMap::new(),
             unfolded: Revised::default(),
             answers: HashMap::new(),
+            denial_notes: HashSet::new(),
             plans: HashMap::new(),
             commands: commands::Commands::default(),
             next_command: 0,
@@ -1908,6 +1909,7 @@ impl Runtime {
         self.child_expanded.clear();
         self.child_unfolded.clear();
         self.answers.clear();
+        self.denial_notes.clear();
         self.failures.clear();
         self.unplaced_failures.clear();
         self.failure_ui = failure::State::default();
@@ -2193,6 +2195,24 @@ impl Runtime {
     ) -> bool {
         crate::chat::plan_approval_mode(action).is_some()
             && view::plan_revised(request, &self.answers)
+    }
+
+    /// What the reader has written or chosen for each of `request`'s fields,
+    /// as `action` sends it: a note goes only with the refusal it explains.
+    pub(super) fn answers_with(&self, request: &chat::Request, action: &str) -> Vec<chat::Answer> {
+        request
+            .fields
+            .iter()
+            .map(|field| chat::Answer {
+                field: field.id.clone(),
+                values: self
+                    .answers
+                    .get(&(request.id.clone(), field.id.clone()))
+                    .filter(|_| field.id != chat::DENIAL_NOTE || action == chat::DENY)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -2966,14 +2986,6 @@ impl Runtime {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
         }
-    }
-    pub(in crate::app) fn automatic_account_enabled(&self) -> bool {
-        self.session
-            .launch
-            .recipe
-            .environment
-            .get(account::routing::AUTOMATIC_MARKER)
-            .is_some_and(|enabled| enabled == "1")
     }
 
     pub(in crate::app) fn reported_account_limit(&self) -> bool {

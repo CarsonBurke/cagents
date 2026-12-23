@@ -26,6 +26,7 @@ mod reports;
 pub mod rollout;
 mod session;
 mod terminals;
+mod terms;
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -1746,47 +1747,6 @@ fn unique_answer<'a>(answers: &'a [Answer], field: &str) -> Result<&'a Answer, S
         return Err(format!("Duplicate answer for {field}"));
     }
     Ok(answer)
-}
-fn decision_label(id: &str, value: &Value) -> String {
-    // A decision with terms is an object keyed by its name.
-    let name = value.as_str().unwrap_or_else(|| {
-        value
-            .as_object()
-            .filter(|decision| decision.len() == 1)
-            .and_then(|decision| decision.keys().next())
-            .map_or(id, String::as_str)
-    });
-    match name {
-        "accept" => "Allow once",
-        "acceptForSession" => "Allow for session",
-        "decline" | "deny" => "Deny",
-        "cancel" => "Deny and cancel",
-        "grant-turn" => "Grant for this turn",
-        "grant-session" => "Grant for session",
-        "submit" => "Submit answers",
-        "acceptWithExecpolicyAmendment" => "Allow and remember",
-        // A decision this version doesn't know is named by its own words:
-        // `{"acceptWithNetworkPolicy": …}` is offered as Accept with network
-        // policy.
-        other => return words(other),
-    }
-    .into()
-}
-/// A camelCase protocol name as words: `acceptForSession` reads as Accept
-/// for session.
-fn words(name: &str) -> String {
-    let mut words = String::with_capacity(name.len() + 4);
-    for (index, c) in name.chars().enumerate() {
-        if index == 0 {
-            words.extend(c.to_uppercase());
-        } else if c.is_uppercase() {
-            words.push(' ');
-            words.extend(c.to_lowercase());
-        } else {
-            words.push(c);
-        }
-    }
-    words
 }
 fn item_key(turn: &str, item: &str) -> String {
     format!("{turn}/{item}")

@@ -291,6 +291,22 @@ class MergeTrain(Fixture):
         self.assertEqual(status, 128 + signal.SIGTERM)
         self.assertEqual(sorted((self.root / "stopped").read_text().split()), ["child", "ui"])
 
+    def test_the_build_gate_tells_a_running_trains_builds_from_others(self):
+        offload = script_loader.load_repo_script(ROOT, "scripts/cargo-offload", name="cargo_offload", register=False)
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            common, own = Path(root, ".git"), os.path.join(root, ".worktrees/merge-train")
+            common.mkdir()
+            os.makedirs(own)
+            build = offload.Offload("stand-in", None, {})
+            self.assertFalse(build.in_train(own))
+            build.common_directory = str(common)
+            self.assertFalse(build.in_train(own))
+            with train.only_train(common / "merge-train"):
+                self.assertTrue(build.in_train(own))
+                self.assertFalse(build.in_train(root))
+            self.assertFalse(build.in_train(own))
+
 
 # Judges each lane by the text of the tree it runs on, as a build would. In
 # the `ui` lane, `BREAK x` fails the test x and `TARGET` adds a harness whose

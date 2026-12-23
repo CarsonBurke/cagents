@@ -24,12 +24,14 @@ pub(in crate::app::chat_ui) enum RequestSurface {
     Permissions,
 }
 
+/// `noting` while the reader writes the note a refusal can carry.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app::chat_ui) fn request_view<'a>(
     target: Target,
     answer_context: &AnswerContext,
     request: &'a chat::Request,
     answers: &'a Answers,
+    noting: bool,
     plan: Option<PlanView<'a>>,
     available: bool,
     surface: RequestSurface,
@@ -96,14 +98,17 @@ pub(in crate::app::chat_ui) fn request_view<'a>(
             target,
         ));
     }
-    // The note a denial can carry is written on the phone and by agents; this
-    // view denies without one, so it offers no box for it.
+    // The box for a refusal's note shows only once the reader asks for it, so
+    // an approval stays as short as its question.
     for field in request
         .fields
         .iter()
-        .filter(|field| field.id != chat::DENIAL_NOTE)
+        .filter(|field| noting || field.id != chat::DENIAL_NOTE)
     {
         rows.push(match &plan {
+            _ if field.id == chat::DENIAL_NOTE => {
+                denial_note_view(target, answer_context, request, field, answers, available)
+            }
             Some(plan) if request.kind == chat::RequestKind::Plan => feedback_view(
                 target,
                 answer_context,
@@ -131,6 +136,7 @@ pub(in crate::app::chat_ui) fn request_view<'a>(
         answer_context,
         request,
         answers,
+        noting,
         available,
         surface,
     ));

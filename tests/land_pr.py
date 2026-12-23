@@ -1783,7 +1783,7 @@ class LandTests(unittest.TestCase):
 
     def test_landing_a_fix_leaves_the_sentinels_issue_for_its_pass_to_close(self):
         for title in ("Main test sentinel: test failure", "Main Rust build sentinel: compilation failure",
-                      "Main Rust build sentinel: watcher error"):
+                      "Main Rust build sentinel: watcher error", "Main Rust build sentinel: no release bundles"):
             with self.subTest(title=title):
                 self.issues(i12="A crash", i3839=title)
                 self.commit("fix: the lane\n\nIt closes: o/r#3839 and fixed #12.")
