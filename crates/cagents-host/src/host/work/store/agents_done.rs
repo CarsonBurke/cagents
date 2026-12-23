@@ -15,7 +15,8 @@ pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS agent_news_since (
          message TEXT PRIMARY KEY, parent TEXT NOT NULL,
          at_unix_ms INTEGER NOT NULL, posted INTEGER NOT NULL) WITHOUT ROWID;
      CREATE TABLE IF NOT EXISTS agent_news_known (
-         news TEXT PRIMARY KEY, message TEXT, at_unix_ms INTEGER NOT NULL) WITHOUT ROWID;
+         news TEXT PRIMARY KEY, message TEXT, at_unix_ms INTEGER NOT NULL,
+         read INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
      CREATE INDEX IF NOT EXISTS agent_news_known_by_message ON agent_news_known (message);";
 
 /// A message that tells a conversation what became of its agents.
@@ -84,8 +85,8 @@ impl Store {
         let tx = self.0.transaction().map_err(failed)?;
         for news in news {
             tx.execute(
-                "INSERT INTO agent_news_known (news, message, at_unix_ms) VALUES (?1, NULL, ?2)
-                 ON CONFLICT (news) DO UPDATE SET message = NULL",
+                "INSERT INTO agent_news_known (news, message, at_unix_ms, read)
+                 VALUES (?1, NULL, ?2, 1) ON CONFLICT (news) DO UPDATE SET read = 1",
                 params![news, stored(at_unix_ms)],
             )
             .map_err(failed)?;
@@ -171,25 +172,26 @@ impl Store {
         self.0
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM agent_news_told WHERE message = ?1)
-                    AND NOT EXISTS (SELECT 1 FROM agent_news_known WHERE message = ?1)",
+                    AND NOT EXISTS (SELECT 1 FROM agent_news_known
+                                    WHERE message = ?1 AND NOT read)",
                 [message.to_string()],
                 |row| row.get(0),
             )
             .map_err(failed)
     }
 
-    /// `message` was never said: its conversation was told of nothing.
+    /// `message` was never said: its conversation knows only what it read.
     pub(in crate::host::work) fn withdraw_telling(
         &mut self,
         message: MessageId,
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
-        for table in ["agent_news_told", "agent_news_known"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE message = ?1"),
-                [message.to_string()],
-            )
-            .map_err(failed)?;
+        for change in [
+            "UPDATE agent_news_known SET message = NULL WHERE message = ?1 AND read",
+            "DELETE FROM agent_news_known WHERE message = ?1",
+            "DELETE FROM agent_news_told WHERE message = ?1",
+        ] {
+            tx.execute(change, [message.to_string()]).map_err(failed)?;
         }
         tx.commit().map_err(failed)
     }
@@ -266,6 +268,9 @@ mod tests {
             .unwrap();
         assert!(store.telling_is_read(first.message).unwrap());
         assert!(!store.telling_is_read(second.message).unwrap());
+        // It keeps what it read even if the message is never said.
+        store.withdraw_telling(first.message).unwrap();
+        assert_eq!(known(&mut store), ["a", "c"]);
         assert!(!store.begin_telling(&telling(&["c"], 40)).unwrap());
         store.forget_agent_news(30).unwrap();
         assert_eq!(known(&mut store), ["c"]);

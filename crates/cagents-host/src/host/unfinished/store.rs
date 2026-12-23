@@ -1,6 +1,6 @@
 //! `chats.sqlite3`: what is remembered per chat across the daemon's own end.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::Path,
 };
 
