@@ -39916,31 +39916,47 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
     assert!(!app.durable.chat_update_held.contains_key(&card));
     assert_eq!(app.durable.chat_drafts[&card].trim(), "first\nsecond");
 
-    // Storage may still have them to send on their own, so sending what came
-    // back waits for a save too, as does each try after it.
-    for _ in 0..2 {
-        let sending = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
-        assert!(chat_runtime(&app, card).commands.in_flight().is_some());
-        let finished = command_finished(sending);
-        assert!(
-            matches!(
-                &finished,
-                Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                    if error == HELD_NOT_SAVED
-            ),
-            "nothing goes before it is saved: {finished:?}"
-        );
-        drop(app.update(finished));
-        assert_eq!(
-            chat_runtime(&app, card).composer.text().trim(),
-            "first\nsecond"
-        );
-    }
-
-    // Once one has gone, its save has landed, and the rest go as usual.
+    // The person was told, so what they send now doesn't wait for storage
+    // that may stay broken.
+    assert!(app.chat_ui.held_until_saved.is_empty());
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-    let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
-    drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    assert!(
+        app.chat_ui.held_until_saved.is_empty(),
+        "a second Send waits for no save"
+    );
+}
+
+/// A message sent while an earlier one's save is still waited for waits for
+/// its own, and is told of as what it is.
+#[test]
+fn a_message_that_waits_for_the_held_prompts_save_is_refused_once_as_itself() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("held-message");
+    let (writer, _) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.session = Some(writer);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    app.session.as_mut().unwrap().shutdown();
+    let mut earlier = target;
+    earlier.generation = earlier.generation.wrapping_add(1);
+    app.chat_ui.held_until_saved.insert(card, (earlier, 1));
+
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("hello"));
+    let sending = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    let finished = command_finished(sending);
+    assert!(
+        matches!(
+            &finished,
+            Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
+                if error == MESSAGE_NOT_SAVED
+        ),
+        "{finished:?}"
+    );
+    drop(app.update(finished));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "hello");
     assert!(app.chat_ui.held_until_saved.is_empty());
 }
 

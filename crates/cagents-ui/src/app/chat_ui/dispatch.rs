@@ -2768,10 +2768,10 @@ impl Cagents {
                 }
             }
             Action::CommandFinished(target, id, result) => {
-                // It went, so the save it waited for has landed.
-                if self.chat_ui.held_until_saved.get(&target.card) == Some(&(target, id))
-                    && !result.as_ref().is_err_and(|error| error == HELD_NOT_SAVED)
-                {
+                // It went, so the save it waited for has landed, or the
+                // person is told that it couldn't be saved. Waiting again
+                // would keep the chat from sending while storage is broken.
+                if self.chat_ui.held_until_saved.get(&target.card) == Some(&(target, id)) {
                     self.chat_ui.held_until_saved.remove(&target.card);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
