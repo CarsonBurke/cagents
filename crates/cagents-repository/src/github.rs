@@ -29,6 +29,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+pub mod issue_status;
 pub mod merging;
 mod numbered;
 mod objections;
@@ -2258,6 +2259,69 @@ impl<E: ProcessExecutor> GitHubService<E> {
         })
     }
 
+    /// Like [`Self::graphql`], for a request about several things at once: the
+    /// errors GitHub gave beside its data are returned with it, for the caller
+    /// to tell by their `path` which answers they leave incomplete.
+    fn graphql_with_errors(
+        &self,
+        repository: &GitHubRepoKey,
+        query: &str,
+        variables: Vec<(&str, GraphQlValue)>,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), GitHubError> {
+        self.with_transport_scope(&repository.authority(), "graphql", || {
+            let authority = repository.authority();
+            repository.validate()?;
+            if let Some(limit) = polling::rate_limit(&authority) {
+                return Err(GitHubError::RateLimited { limit });
+            }
+            let command = self
+                .graphql_command(repository, query, variables)
+                .timeout(timeout);
+            let output = self
+                .execute(&command, cancellation)
+                .map_err(GitHubError::from);
+            if let Ok(output) = &output
+                && let Some((data, errors)) = partial_data(graphql_body(&output.stdout))
+            {
+                let headers =
+                    &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                let headers = String::from_utf8_lossy(headers);
+                // Titles in the data can say anything; only errors and headers
+                // speak of a limit.
+                let refused = errors
+                    .iter()
+                    .any(|error| polling::classify(&error.to_string(), polling::now()).is_some());
+                let said = if refused {
+                    format!("{headers}\n{}", serde_json::Value::from(errors.clone()))
+                } else {
+                    headers.into_owned()
+                };
+                match polling::classify(&said, polling::now()) {
+                    Some(limit) => {
+                        let error = GitHubError::RateLimited { limit };
+                        polling::failed(&authority, &error);
+                        if refused {
+                            return Err(error);
+                        }
+                    }
+                    None => polling::succeeded(&authority),
+                }
+                return Ok((data, errors));
+            }
+            let output = charge_host(
+                repository,
+                output.and_then(|output| self.checked_output(output, repository)),
+            )?;
+            let result = attach_process(parse_graphql(&output.stdout), &output);
+            if let Err(error) = &result {
+                polling::failed(&authority, error);
+            }
+            result.map(|data| (data, Vec::new()))
+        })
+    }
+
     fn pull_request_variables(key: &PullRequestKey) -> Vec<(&'static str, GraphQlValue)> {
         vec![
             ("owner", key.repository.owner.as_str().into()),
@@ -3711,6 +3775,17 @@ fn not_found_data(output: &[u8], repository_may_be_missing: bool) -> Option<serd
                 .is_some_and(|path| found_parent(path) || missing_repository(path))
     };
     (data.is_object() && !errors.is_empty() && errors.iter().all(not_found)).then_some(data)
+}
+
+/// The data and the errors of a GraphQL envelope that has both.
+fn partial_data(output: &[u8]) -> Option<(serde_json::Value, Vec<serde_json::Value>)> {
+    let mut envelope: serde_json::Value = serde_json::from_slice(output).ok()?;
+    let envelope = envelope.as_object_mut()?;
+    let data = envelope.remove("data").filter(|data| data.is_object())?;
+    match envelope.remove("errors")? {
+        serde_json::Value::Array(errors) if !errors.is_empty() => Some((data, errors)),
+        _ => None,
+    }
 }
 
 fn parse_graphql(output: &[u8]) -> Result<serde_json::Value, GitHubError> {

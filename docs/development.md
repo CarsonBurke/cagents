@@ -3151,6 +3151,17 @@ each the latest of its name, so a cancelled run that was rerun does not fail
 CI. Cache entries an earlier CLI paused until the GraphQL reset give way to
 this choice once their two-minute interval has passed.
 
+`cagents gh issue-status N... -R OWNER/REPO [--json]` says of many issues and
+pull requests at once whether each is finished, and by what
+([user guide](user-guide.md#check-which-issues-are-finished)). It asks 50 numbers
+a request through GraphQL, for one point, and shares its answers in the same
+private state directory: one file and one flight per repository and credential
+context, each number read at most every 120 seconds. It keeps to the host
+cooldowns above, but has no REST fallback, because REST needs a request or more
+per issue: while GraphQL is limited its numbers are `unknown` until `retry_at`.
+Exit 0 means that GitHub answered for every number, and 4 that at least one is
+unknown. The daemon can call the same read, `github::issue_status::read`.
+
 To clear bootstrap artifacts, first ensure no status command or builder is
 running. Remove the inactive `.worktrees/gh-pr-status-build` worktree (and any
 legacy `gh-pr-status-*` worktrees) with `git worktree remove`, then remove the

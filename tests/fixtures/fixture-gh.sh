@@ -38,6 +38,10 @@
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
 #       (COMPLETED, NOT_PLANNED or DUPLICATE) and author.login. A lookup by
 #       number answers a number no pull request is seeded with as its issue.
+#       fixtureClosedBy says what closed a CLOSED one: the number of a seeded
+#       pull request or a commit's SHA; without it, a person did. An open seed
+#       into main whose body says `Closes #N` would close issue N, and merging
+#       it here does.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -96,6 +100,14 @@ fi
 
 login=fixture
 viewer_id=U_kgDOFixture
+# The issues of its repository that a pull request closes by merging, by the
+# closing keywords in its body. Every fixture repository's default branch is
+# main, and a pull request into another branch closes none.
+closes_jq='
+    def closes:
+        if .baseRefName != "main" then [] else
+            [(.body // "") | scan("(?i)(?:^|[^\\w-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \\t]+#([0-9]+)\\b")
+             | .[0] | tonumber] | unique end;'
 # GitHub's state of a check rollup, over every check in it, and a seeded
 # rollup's checks in GraphQL's shape, a hundred per page from offset $from.
 checks_jq='
@@ -630,6 +642,19 @@ merge_pull_request() {
                 fixtureMergeMessage: {title: $title, body: $body}}
             else . end)' "$pull_requests" > "$next"
     mv -- "$next" "$pull_requests"
+    if [ -f "$issues" ]; then
+        next=$(mktemp "$issues.XXXXXX")
+        jq --arg id "$node" --arg now "$now" --slurpfile seeds "$pull_requests" "$closes_jq"'
+            ($seeds[0] | map(select(.id == $id)) | first) as $merged
+            | ($merged.url | sub("/pull/[0-9]+$"; "/issues/") | ascii_downcase) as $prefix
+            | ($merged | closes) as $closed
+            | map(if .state == "OPEN" and (.url | ascii_downcase | startswith($prefix))
+                    and (.number as $number | any($closed[]; . == $number))
+                then . + {state: "CLOSED", stateReason: "COMPLETED", updatedAt: $now,
+                    fixtureClosedBy: $merged.number}
+                else . end)' "$issues" > "$next"
+        mv -- "$next" "$issues"
+    fi
     jq -nc --arg id "$node" --arg now "$now" '{data: {mergePullRequest: {pullRequest:
         {id: $id, state: "MERGED", updatedAt: $now, mergedAt: $now}}}}'
 }
@@ -858,6 +883,47 @@ api() {
                               else .headRef = {target: {oid: .headRefOid, statusCheckRollup: $state}} end
                             | del(.statusCheckRollup) end)])) as $found
                     | {data: {rateLimit: {cost: 1}, repository: ($found | map({key: .[0], value: .[1]}) | from_entries)}}
+                    + (($found | map(select(.[1] == null)
+                        | {type: "NOT_FOUND", path: ["repository", .[0]],
+                           message: "Could not resolve to an issue or pull request."})) as $errors
+                       | if ($errors | length) > 0 then {errors: $errors} else {} end)')
+                printf '%s\n' "$answer"
+                case $answer in *'"errors":'*) exit 1 ;; esac
+                ;;
+            'query CagentsIssueStatus('*)
+                # Where each number stands: a seeded pull request, else a
+                # seeded issue with what closed it and the pull requests that
+                # name it, else null with GitHub's NOT_FOUND error at its
+                # alias, and gh then exits 1.
+                check_seed
+                found_issues=$(seeded_issues "$owner/$name")
+                ! "$include" || headers '200 OK' graphql
+                answer=$(seeded "$owner/$name" | jq -c --arg numbers "$numbers" \
+                    --arg repository "$owner/$name" --argjson issues "$found_issues" "$closes_jq"'
+                    . as $seeds
+                    | def pull_request: {__typename: "PullRequest", number, url, state,
+                        repository: {nameWithOwner: $repository}};
+                    def closer:
+                        if . == null then null
+                        elif type == "number" then . as $number
+                            | $seeds | map(select(.number == $number) | pull_request) | first
+                        else {__typename: "Commit", oid: ., url: "https://github.com/\($repository)/commit/\(.)",
+                            repository: {nameWithOwner: $repository}} end;
+                    ($numbers | split("\n") | map(select(length > 0) | split("\t"))) as $asked
+                    | ($asked | map((.[1] | tonumber) as $number | [.[0],
+                        (($seeds | map(select(.number == $number) | pull_request + {title}) | first)
+                        // ($issues | map(select(.number == $number)
+                            | {__typename: "Issue", number, title, url, state,
+                               repository: {nameWithOwner: $repository},
+                               stateReason: (.stateReason // (if .state == "CLOSED" then "COMPLETED" else null end)),
+                               timelineItems: {nodes: (if .state == "CLOSED" then
+                                   [{__typename: "ClosedEvent", closer: (.fixtureClosedBy | closer)}] else [] end)},
+                               closedByPullRequestsReferences: {
+                                   nodes: ($seeds | map(select(.state != "CLOSED" and any(closes[]; . == $number))
+                                       | pull_request)),
+                                   pageInfo: {hasNextPage: false}}}) | first))])) as $found
+                    | {data: {repository: ({nameWithOwner: $repository}
+                        + ($found | map({key: .[0], value: .[1]}) | from_entries))}}
                     + (($found | map(select(.[1] == null)
                         | {type: "NOT_FOUND", path: ["repository", .[0]],
                            message: "Could not resolve to an issue or pull request."})) as $errors

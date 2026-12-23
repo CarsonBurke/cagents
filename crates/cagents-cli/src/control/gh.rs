@@ -1,28 +1,51 @@
 use super::*;
 use cagents::{
+    github::issue_status::{self, Answer, FinishedBy, Kind, PullRequestReference, Status},
     github_identity::{GitHubRepoKey, PullRequestKey},
     github_status as pr_status,
+    work::IssueState,
 };
 
 pub(super) fn execute(command: GhCommand) -> Result<CommandOutput, AppError> {
-    let GhCommand::PrStatus {
-        number,
-        repository,
-        hostname,
-    } = command;
-    let key = target(&repository, &hostname, number)
-        .map_err(|error| AppError::new("github_status", error))?;
-    let report = pr_status::read(&key, &cagents::process::CancellationToken::new())
-        .map_err(|error| AppError::new("github_status", error))?;
-    Ok(CommandOutput {
-        command: "gh.pr_status",
-        human: human(&report),
-        data: serde_json::to_value(report)
-            .map_err(|error| AppError::new("github_status", error))?,
-    })
+    let failed = |error: String| AppError::new("github_status", error);
+    let cancellation = cagents::process::CancellationToken::new();
+    match command {
+        GhCommand::PrStatus {
+            number,
+            repository,
+            hostname,
+        } => {
+            let key = target(&repository, &hostname, number).map_err(failed)?;
+            let report = pr_status::read(&key, &cancellation).map_err(failed)?;
+            Ok(CommandOutput {
+                command: "gh.pr_status",
+                human: human(&report),
+                data: serde_json::to_value(report).map_err(|error| failed(error.to_string()))?,
+            })
+        }
+        GhCommand::IssueStatus {
+            numbers,
+            repository,
+            hostname,
+        } => {
+            let repository = repository_key(&repository, &hostname).map_err(failed)?;
+            let report =
+                issue_status::read(&repository, &numbers, &cancellation).map_err(failed)?;
+            Ok(CommandOutput {
+                command: "gh.issue_status",
+                human: issues_human(&report),
+                data: serde_json::to_value(report).map_err(|error| failed(error.to_string()))?,
+            })
+        }
+    }
 }
 
 fn target(repository: &str, hostname: &str, number: u64) -> Result<PullRequestKey, String> {
+    let repository = repository_key(repository, hostname)?;
+    PullRequestKey::new(repository, number).map_err(|error| error.to_string())
+}
+
+fn repository_key(repository: &str, hostname: &str) -> Result<GitHubRepoKey, String> {
     let (owner, name) = repository
         .split_once('/')
         .ok_or("Use --repo OWNER/REPOSITORY")?;
@@ -36,14 +59,144 @@ fn target(repository: &str, hostname: &str, number: u64) -> Result<PullRequestKe
     {
         return Err("Use a GitHub hostname without a path or credentials".into());
     }
-    let repository = GitHubRepoKey::new(
+    GitHubRepoKey::new(
         url.host_str().ok_or("Missing GitHub hostname")?,
         url.port(),
         owner,
         name,
     )
-    .map_err(|error| error.to_string())?;
-    PullRequestKey::new(repository, number).map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())
+}
+
+/// One line per number, under how many stand where. Of what others wrote, only
+/// the titles are in it.
+fn issues_human(report: &issue_status::Report) -> String {
+    let mut counts = [
+        (0, "finished"),
+        (0, "open"),
+        (0, "closed without a merged change"),
+        (0, "not found"),
+        (0, "unknown"),
+    ];
+    for item in &report.items {
+        let place = match item.answer.status {
+            Status::Finished { .. } => 0,
+            Status::Open => 1,
+            Status::Closed { .. } => 2,
+            Status::NotFound => 3,
+            Status::Unknown { .. } => 4,
+        };
+        counts[place].0 += 1;
+    }
+    let counts = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, state)| format!("{count} {state}"))
+        .collect::<Vec<_>>();
+    let oldest = report
+        .items
+        .iter()
+        .filter_map(|item| item.age_seconds)
+        .max();
+    let mut result = format!(
+        "{}: {}{}",
+        report.repository.gh_selector(),
+        counts.join(" · "),
+        oldest.map_or_else(String::new, |age| format!(
+            " ({}, read up to {age}s ago)",
+            report.source
+        ))
+    );
+    for item in &report.items {
+        result.push_str(&format!("\n#{} ", item.number));
+        let Status::Unknown { error } = &item.answer.status else {
+            result.push_str(&standing(&item.answer, &report.repository));
+            continue;
+        };
+        result.push_str("unknown");
+        // What stopped the whole read is said once, at the end.
+        if report.error.as_ref() != Some(error) {
+            result.push_str(&format!(": {}", printable(error)));
+        }
+        if let Some(last) = &item.last_read {
+            result.push_str(&format!(
+                "; {}, it was {}",
+                format::relative_time(last.fetched_at.saturating_mul(1000), sessions::now_ms()),
+                standing(&last.answer, &report.repository)
+            ));
+        }
+    }
+    if let Some(error) = &report.error {
+        result.push_str(&format!("\nGitHub was not read: {}", printable(error)));
+    }
+    if let Some(due) = report.retry_at {
+        result.push_str(&format!(
+            "\nNext network attempt after Unix timestamp {due}"
+        ));
+    }
+    result
+}
+
+/// Where an issue or pull request of `home` stands, and its title.
+fn standing(answer: &Answer, home: &GitHubRepoKey) -> String {
+    let change = |change: &PullRequestReference| {
+        let repository = elsewhere(&change.repository, home).unwrap_or_default();
+        format!("pull request {repository}#{}", change.number)
+    };
+    let mut text: String = match (&answer.status, answer.kind) {
+        (Status::Open, Some(Kind::PullRequest)) => "pull request, open".into(),
+        (Status::Finished { .. }, Some(Kind::PullRequest)) => "pull request, merged".into(),
+        (Status::Closed { .. }, Some(Kind::PullRequest)) => {
+            "pull request, closed without merging".into()
+        }
+        (Status::Open, _) => {
+            let mut text = String::from("open");
+            let closing = answer
+                .open_pull_requests
+                .iter()
+                .map(change)
+                .collect::<Vec<_>>();
+            if !closing.is_empty() {
+                text.push_str(&format!(", {} would close it", closing.join(" or ")));
+            }
+            if !answer.open_pull_requests_complete {
+                text.push_str(", with more linked pull requests than were read");
+            }
+            text
+        }
+        (Status::Finished { finished_by }, _) => match finished_by {
+            FinishedBy::PullRequest(merged) => format!("finished by {}", change(merged)),
+            FinishedBy::Commit {
+                repository, sha, ..
+            } => {
+                let short = sha.get(..12).unwrap_or(sha);
+                match elsewhere(repository, home) {
+                    Some(repository) => format!("finished by commit {repository}@{short}"),
+                    None => format!("finished by commit {short}"),
+                }
+            }
+        },
+        (Status::Closed { closed_as }, _) => {
+            let reason = match closed_as {
+                Some(IssueState::NotPlanned) => ", as not planned",
+                Some(IssueState::Duplicate) => ", as a duplicate",
+                _ => "",
+            };
+            format!("closed without a merged change{reason}")
+        }
+        (Status::NotFound, _) => "not found".into(),
+        (Status::Unknown { .. }, _) => "unknown".into(),
+    };
+    if let Some(title) = answer.title.as_deref().and_then(format::shown) {
+        text.push_str(&format!(": {title}"));
+    }
+    text
+}
+
+/// `repository`, unless it is `home`, where a number or commit needs no name.
+fn elsewhere<'a>(repository: &'a str, home: &GitHubRepoKey) -> Option<&'a str> {
+    (!repository.eq_ignore_ascii_case(&format!("{}/{}", home.owner, home.name)))
+        .then_some(repository)
 }
 
 fn human(report: &pr_status::Report) -> String {
@@ -167,6 +320,194 @@ mod tests {
             .command;
         assert!(!staged_command_requires_daemon(&command));
         assert!(!routes_to_staged_owner(&command));
+    }
+
+    #[test]
+    fn issue_status_takes_many_numbers_of_a_named_repository() {
+        let command = Cli::try_parse_from([
+            "cagents",
+            "gh",
+            "issue-status",
+            "2",
+            "5",
+            "-R",
+            "o/r",
+            "--json",
+        ])
+        .unwrap()
+        .command;
+        assert!(!staged_command_requires_daemon(&command));
+        assert!(!routes_to_staged_owner(&command));
+        assert!(matches!(
+            command,
+            TopCommand::Gh { command: GhCommand::IssueStatus { numbers, .. } } if numbers == [2, 5]
+        ));
+        for arguments in [&["2"][..], &["-R", "o/r"], &["0", "-R", "o/r"]] {
+            let arguments = ["cagents", "gh", "issue-status"]
+                .iter()
+                .chain(arguments)
+                .copied();
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
+
+    fn change(repository: &str, number: u64) -> serde_json::Value {
+        serde_json::json!({"repository": repository, "number": number,
+            "url": format!("https://github.com/{repository}/pull/{number}")})
+    }
+
+    fn item(number: u64, answer: serde_json::Value) -> issue_status::Item {
+        issue_status::Item {
+            number,
+            answer: serde_json::from_value(answer).unwrap(),
+            fetched_at: Some(100),
+            age_seconds: Some(number),
+            last_read: None,
+        }
+    }
+
+    #[test]
+    fn issue_status_says_what_finished_each_and_never_concludes_from_a_failure() {
+        let answer = |status: serde_json::Value,
+                      kind: &str,
+                      title: &str,
+                      open: &[serde_json::Value],
+                      complete: bool| {
+            let mut answer = serde_json::json!({"kind": kind, "title": title,
+                "url": "https://github.com/Owner/Repo/issues/1",
+                "open_pull_requests": open, "open_pull_requests_complete": complete});
+            answer
+                .as_object_mut()
+                .unwrap()
+                .extend(status.as_object().unwrap().clone());
+            answer
+        };
+        let by =
+            |by: serde_json::Value| serde_json::json!({"state": "finished", "finished_by": by});
+        let merged = |repository: &str, number: u64| {
+            let mut change = change(repository, number);
+            change["kind"] = "pull_request".into();
+            by(change)
+        };
+        let commit = by(
+            serde_json::json!({"kind": "commit", "repository": "owner/repo",
+            "sha": "0123456789abcdef", "url": "https://github.com/owner/repo/commit/0123456789abcdef"}),
+        );
+        let open = serde_json::json!({"state": "open"});
+        let unknown = |number, error: &str| issue_status::Item {
+            fetched_at: None,
+            age_seconds: None,
+            ..item(
+                number,
+                serde_json::json!({"state": "unknown", "error": error, "kind": null, "title": null,
+                    "url": null, "open_pull_requests": [], "open_pull_requests_complete": false}),
+            )
+        };
+        let mut before = unknown(9, "GitHub is away");
+        before.last_read = Some(issue_status::Read {
+            answer: serde_json::from_value(answer(open.clone(), "issue", "Ninth", &[], true))
+                .unwrap(),
+            fetched_at: 0,
+        });
+        let mut report = issue_status::Report {
+            repository: repository_key("Owner/Repo", "github.com").unwrap(),
+            items: vec![
+                item(
+                    1,
+                    answer(
+                        merged("Owner/Repo", 40),
+                        "issue",
+                        "First\u{1b}[31m\u{202e}",
+                        &[],
+                        true,
+                    ),
+                ),
+                item(
+                    2,
+                    answer(merged("other/fork", 41), "issue", "Second", &[], true),
+                ),
+                item(3, answer(commit, "issue", "Third", &[], true)),
+                item(
+                    4,
+                    answer(merged("Owner/Repo", 4), "pull_request", "Fourth", &[], true),
+                ),
+                item(
+                    5,
+                    answer(
+                        open,
+                        "issue",
+                        "Fifth",
+                        &[change("Owner/Repo", 42), change("other/fork", 43)],
+                        false,
+                    ),
+                ),
+                item(
+                    6,
+                    answer(
+                        serde_json::json!({"state": "closed", "closed_as": "not_planned"}),
+                        "issue",
+                        "Sixth",
+                        &[],
+                        true,
+                    ),
+                ),
+                item(
+                    7,
+                    serde_json::json!({"state": "not_found", "kind": null, "title": null,
+                    "url": null, "open_pull_requests": [], "open_pull_requests_complete": true}),
+                ),
+                unknown(8, "Something\u{1b} of its own"),
+                before,
+            ],
+            source: "network",
+            outcome: "failed",
+            error: Some("GitHub is away".into()),
+            retry_at: Some(500),
+        };
+        let text = issues_human(&report);
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines[..9],
+            [
+                "github.com/Owner/Repo: 4 finished · 1 open · 1 closed without a merged change · \
+                 1 not found · 2 unknown (network, read up to 7s ago)",
+                "#1 finished by pull request #40: First [31m",
+                "#2 finished by pull request other/fork#41: Second",
+                "#3 finished by commit 0123456789ab: Third",
+                "#4 pull request, merged: Fourth",
+                "#5 open, pull request #42 or pull request other/fork#43 would close it, \
+                 with more linked pull requests than were read: Fifth",
+                "#6 closed without a merged change, as not planned: Sixth",
+                "#7 not found",
+                "#8 unknown: Something\\u{1b} of its own",
+            ]
+        );
+        assert!(lines[9].starts_with("#9 unknown; "), "{}", lines[9]);
+        assert!(
+            lines[9].ends_with(" ago, it was open: Ninth"),
+            "{}",
+            lines[9]
+        );
+        assert_eq!(
+            lines[10..],
+            [
+                "GitHub was not read: GitHub is away",
+                "Next network attempt after Unix timestamp 500",
+            ]
+        );
+        let output = |report: &issue_status::Report| CommandOutput {
+            command: "gh.issue_status",
+            human: String::new(),
+            data: serde_json::to_value(report).unwrap(),
+        };
+        let data = output(&report).data;
+        assert_eq!(data["items"][0]["state"], "finished");
+        assert_eq!(data["items"][0]["finished_by"]["number"], 40);
+        assert_eq!(data["items"][8]["state"], "unknown");
+        assert_eq!(data["items"][8]["last_read"]["state"], "open");
+        assert_eq!(output(&report).exit_code(), ExitCode::from(4));
+        report.outcome = "succeeded";
+        assert_eq!(output(&report).exit_code(), ExitCode::SUCCESS);
     }
 
     #[test]
