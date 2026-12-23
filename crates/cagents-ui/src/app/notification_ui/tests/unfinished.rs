@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     chat::{
         Session,
-        unfinished::{CUT_OFF, Chat, FAILED, Fact, Reply},
+        unfinished::{CONSOLE_DISCONNECTED, CUT_OFF, Chat, FAILED, Fact, Reply},
     },
     model::WorktreeId,
     sidebar::{AttentionState, ChatRow, Failure, SelectionRow, SidebarFilter, SidebarWorktree},
@@ -109,7 +109,9 @@ impl Window {
             .lock()
             .unwrap()
             .settled
-            .clone()
+            .keys()
+            .copied()
+            .collect()
     }
 }
 
@@ -118,6 +120,7 @@ fn cut_off(session: TerminalId, provider: Provider, conversation: Option<&str>) 
         session,
         provider,
         conversation: conversation.map(str::to_owned),
+        title: None,
         fact: Fact {
             kind: CUT_OFF.into(),
             words: "cut off".into(),
@@ -166,6 +169,58 @@ fn a_chats_row_shows_what_it_left_unfinished() {
     assert_eq!(window.outside(), [None, None]);
 }
 
+/// The row of an agent whose console is disconnected says so and why. Only
+/// reconnecting it ends that, so nothing marks it as done.
+#[test]
+fn a_disconnected_consoles_row_says_so_until_it_reconnects() {
+    let mut window = Window::new();
+    let session = window.session();
+    let mut told = cut_off(session.id, session.launch.provider, None);
+    told.fact.kind = CONSOLE_DISCONNECTED.into();
+    told.fact.words = "console disconnected".into();
+    told.fact.unfinished = false;
+    told.fact.detail = Some("It did not start".into());
+    Arc::make_mut(&mut window.app.durable)
+        .cards
+        .iter_mut()
+        .find(|card| card.id == window.card)
+        .unwrap()
+        .kind = CardKind::Terminal(
+        crate::terminal_ipc::TerminalDescriptor::relaunchable(
+            session.id,
+            session.launch.recipe.clone(),
+            None,
+        )
+        .session,
+    );
+    // Only a disconnected console is a terminal pane's to say.
+    window.told(vec![cut_off(session.id, session.launch.provider, None)]);
+    assert_eq!(window.channel(), None);
+
+    window.told(vec![told]);
+    assert_eq!(
+        window.channel(),
+        Some("Console disconnected. It did not start")
+    );
+    let left = window.app.sidebar_model.projects[0].channels[0]
+        .unfinished
+        .clone()
+        .unwrap();
+    assert_eq!(left.words.as_deref(), Some("console disconnected"));
+    assert!(!left.settles);
+    let channel = SelectionRow::Channel(window.app.durable.channels[0].id);
+    drop(
+        window
+            .app
+            .update(Message::Sidebar(SidebarAction::MarkDone(channel))),
+    );
+    assert!(window.channel().is_some());
+    assert!(window.settled().is_empty());
+
+    window.told(Vec::new());
+    assert_eq!(window.channel(), None);
+}
+
 /// Reading a chat settles nothing; "Mark as done" does at once, and tells
 /// the daemon which session it settled.
 #[test]
@@ -195,6 +250,10 @@ fn only_mark_as_done_settles_what_a_row_shows() {
     done(&mut window, SelectionRow::Channel(channel));
     assert_eq!(window.channel(), None);
     assert_eq!(window.settled(), BTreeSet::from([earlier]));
+    // And which of its failures that was.
+    let pending = window.app.notification_ui.pending.lock().unwrap();
+    assert_eq!(pending.settled[&earlier], left[0].seen());
+    drop(pending);
 
     Arc::make_mut(&mut window.app.durable).channels.clear();
     window.told(left);

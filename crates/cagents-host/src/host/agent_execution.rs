@@ -979,7 +979,7 @@ fn start_with_interrupt(
     {
         announce(host, &registry);
     }
-    let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes) = {
+    let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes, cut_off) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
         let dispatched_head = match behind {
@@ -996,6 +996,7 @@ fn start_with_interrupt(
             store.agent_run_is_held(id)?,
             store.held_run_goes_on_in(id)?,
             store.agent_run_resumes_after_update(id)?,
+            store.agent_run_was_cut_off(id)?,
         )
     };
     let fail = |error: String| {
@@ -1086,6 +1087,10 @@ fn start_with_interrupt(
             {
                 refuse_limited(usage_limit(host, &registry, agent.id)?.as_ref()).map_err(&fail)?;
             }
+            if cut_off {
+                // It was opened again without this, as for a person to read.
+                continuation::owe_chosen_mode(host, &agent).map_err(&fail)?;
+            }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
         }
@@ -1093,11 +1098,20 @@ fn start_with_interrupt(
             Err(fail("its conversation's process has stopped".into()))
         }
         Some(Provider::Gone(source)) => {
+            // A process this daemon never had left no settings with it.
+            let unseen = !host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .chats
+                .contains_key(&source.id);
             resume(host, &registry, &agent, &source).map_err(&fail)?;
             let agent = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .agent(agent.id)?;
+            if cut_off || (unseen && !resumes) {
+                continuation::owe_chosen_mode(host, &agent).map_err(&fail)?;
+            }
             dispatch_accepted(host, current(agent))?;
             host.execution().remember_reopened_run(id, REOPENED_KEPT);
             Ok((Start::Sent { resumed: true }, None))
@@ -3348,7 +3362,12 @@ pub(super) fn close_owned(
                         .map_err(|error| error.message)?
                 };
                 if let Some(target) = hosted {
-                    super::chat::close_captured(host, target).map_err(|error| error.message)?;
+                    // Its process can end long before this has closed it.
+                    super::unfinished::ask_agent_to_stop(host, session.id, true);
+                    super::chat::close_captured(host, target).map_err(|error| {
+                        super::unfinished::ask_agent_to_stop(host, session.id, false);
+                        error.message
+                    })?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     super::chat::close_retained_native(host, session)?;
                 } else if lost_with_earlier_boot(host, &agent, pending.as_ref()) {
@@ -3815,6 +3834,29 @@ fn hide_secrets(requests: &mut [chat::Request]) {
     }
 }
 
+/// The background subagents of a conversation whose turn has ended, where its
+/// provider can stop each on its own. One that waits for a decision keeps the
+/// conversation busy with no turn under way.
+fn subagents_left_running(handle: &chat::runtime::Handle) -> Vec<String> {
+    let stops = handle.background_stops();
+    if stops.separately && (!stops.turn || !handle.requests().is_empty()) {
+        stops.subagents
+    } else {
+        Vec::new()
+    }
+}
+
+/// Stops each of `subagents`, going on past one that can't be stopped so the
+/// rest still are, and says why that one wasn't.
+fn stop_subagents(handle: &chat::runtime::Handle, subagents: Vec<String>) -> Result<(), String> {
+    let mut stopped = Ok(());
+    for id in subagents {
+        let stop = handle.command(Command::StopSubagent { id });
+        stopped = stopped.and(stop);
+    }
+    stopped
+}
+
 /// Interrupts or answers an owned agent's provider without a console. The
 /// owner acts as the agent's caller, not as a person taking it over, so the
 /// agent stays under its owner's control afterwards. Both act only on the
@@ -3904,13 +3946,26 @@ fn control(
                 .iter()
                 .zip(&queued)
                 .find_map(|(run, queued)| (*queued == Queued::No).then_some(run.id));
+            // What it left in the background outlives its run, and has no
+            // turn left for an interrupt to end.
+            let left_running = handle
+                .as_ref()
+                .filter(|_| active.is_none())
+                .map(subagents_left_running)
+                .unwrap_or_default();
+            let stops_subagents = including_subagents && !left_running.is_empty();
             // An earlier Stop may have withdrawn a newer prompt while the
             // provider still owns the preceding run.
-            if run.state.is_terminal() && !forgone && active.is_none() {
-                return Err(format!(
-                    "The agent has no active run; its latest is {:?}",
-                    run.state
-                ));
+            if run.state.is_terminal() && !forgone && active.is_none() && !stops_subagents {
+                let mut error =
+                    format!("The agent has no active run; its latest is {:?}", run.state);
+                if let Some(handle) = handle.as_ref().filter(|_| !left_running.is_empty()) {
+                    error = format!(
+                        "{error}. {} Use --including-subagents to stop what it left running.",
+                        handle.work_hold().subagents().detail()
+                    );
+                }
+                return Err(error);
             }
             let mut withdrawn = 0;
             for (run, queued) in unfinished.iter().zip(queued) {
@@ -3961,6 +4016,9 @@ fn control(
                             interrupted => interrupted.map_err(stopped)?,
                         }
                     }
+                }
+                (None, Some(handle)) if stops_subagents => {
+                    stop_subagents(handle, left_running).map_err(stopped)?;
                 }
                 // The withdrawn prompts waited on a turn no run started.
                 (None, Some(handle)) if !handle.is_idle() => {

@@ -2210,15 +2210,26 @@ impl Cagents {
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
                 let turn = runtime.snapshot.turn_generation;
+                let written = (runtime.composer.text(), runtime.attachments.len());
                 let before = runtime.withdraw_before_turn();
+                let returned = written != (runtime.composer.text(), runtime.attachments.len());
                 // What is held from here on was written after this Stop.
                 runtime.release_followups(turn.wrapping_add(u64::from(before)));
                 // Nothing written before it starts by itself, so the rest of
                 // the queue comes back too. The provider hears of the Stop
                 // first, and starts nothing it still holds.
                 let stop = self.chat_send(target, Command::Interrupt, false);
-                let back = self.take_back_queue(target).unwrap_or_else(Task::none);
-                return Task::batch([stop, back]);
+                let back = self.take_back_queue(target);
+                // The keyboard goes where the text went, as when the queue
+                // is taken back without a Stop.
+                let focus = if (returned || back.is_some())
+                    && self.workspace.focused() == Some(target.card)
+                {
+                    dictation::focus_composer(target)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([stop, focus, back.unwrap_or_else(Task::none)]);
             }
             Action::SendQueuedNow(target) => {
                 let Some(runtime) = self
@@ -2715,9 +2726,6 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let again = answers
-                    .iter()
-                    .any(|(_, became)| *became == chat::sent::Became::Pending);
                 let changed = answers
                     .iter()
                     .any(|(_, became)| *became != chat::sent::Became::Pending);
@@ -2742,6 +2750,7 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
+                let again = runtime.commands.schedule_delivering();
                 if changed {
                     self.persist();
                 }
@@ -2826,7 +2835,7 @@ impl Cagents {
                 let answer_session = runtime.session.id;
                 let answer_ok = result.is_ok();
                 let mut followups_sent = false;
-                let mut doubted = false;
+                let mut resave = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. A copy of
@@ -2912,7 +2921,7 @@ impl Cagents {
                         // nothing of its first sending: it goes back to
                         // being not confirmed, as it was.
                         runtime.commands.return_unconfirmed(outgoing, command);
-                        doubted = true;
+                        resave = true;
                         runtime.prepare_local_prompt();
                         runtime.note(error);
                         None
@@ -2926,7 +2935,7 @@ impl Cagents {
                         // are in it now.
                         runtime.commands.hold_unconfirmed(outgoing, command);
                         runtime.let_go_as_unconfirmed(&mut pending);
-                        doubted = true;
+                        resave = true;
                         // An outcome about the conversation is its state too.
                         if !outcome.notice {
                             runtime.note(error.clone());
@@ -3057,6 +3066,7 @@ impl Cagents {
                             }
                             (None, _) if !pending.followups.is_empty() => {
                                 runtime.restore_followups();
+                                resave = true;
                             }
                             (None, _) => {}
                         }
@@ -3092,7 +3102,8 @@ impl Cagents {
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
                 // was one now in doubt, which is no longer to be offered.
-                if followups_sent || doubted {
+                // Those that came back are the draft's again.
+                if followups_sent || resave {
                     self.persist();
                 }
                 if let Some((prompt, has_image)) = first_prompt {
@@ -4310,12 +4321,17 @@ impl Cagents {
                     }
                     let written_in = view::denial_note_id(target, &request);
                     runtime.denial_notes.insert(request);
+                    // The box moves the answers, and an Enter pressed twice
+                    // must not send the note it opened.
+                    runtime.request_cards.moved();
                     return iced::widget::operation::focus(written_in).map(cosmic::Action::App);
                 }
                 runtime.denial_notes.remove(&request);
                 runtime
                     .answers
                     .remove(&(request, chat::DENIAL_NOTE.to_owned()));
+                runtime.request_cards.moved();
+                runtime.rest_composer_keys();
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
@@ -4354,33 +4370,20 @@ impl Cagents {
                 }
             }
             Action::Answer(submission) => {
-                if self.validate_answer_submission(&submission).is_err() {
-                    return Task::none();
-                }
-                let target = submission.target;
-                let request_id = submission.request.id.clone();
-                let Some(runtime) = self.chat_runtime(target) else {
-                    return Task::none();
-                };
-                let answers = runtime.answers_with(&submission.request, &submission.action);
-                let command = Command::Answer {
-                    request_id: request_id.clone(),
-                    action: submission.action,
-                    answers,
-                };
-                if let Some(task) = self.enqueue_chat_command(
-                    target,
-                    command,
-                    Carrying::Nothing,
-                    None,
-                    LatestReader::Follow,
-                ) {
-                    self.decision_inbox
-                        .note_answer_sent(submission.session, &request_id);
-                    return task;
-                }
-                return Task::none();
+                return self.answer_request(*submission).unwrap_or_else(Task::none);
             }
+            Action::CloseDenialNote(target, request) => {
+                return self.close_denial_note(target, &request);
+            }
+            Action::FocusRequest(target) => return self.focus_request(target),
+            Action::RefuseRequest(target, serial) => return self.refuse_request(target, serial),
+            Action::RequestKeyboard(target, serial, focus) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.note_request_keyboard(serial, focus);
+                }
+            }
+            Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
+            Action::RequestKeyIgnored => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();

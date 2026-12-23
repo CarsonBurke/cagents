@@ -1396,6 +1396,30 @@ fn a_window_replays_its_startup_progress_to_the_successor() {
     });
 }
 
+/// A device window names no window of this computer, so the one it was opened
+/// from is found among those it could have been (#9114).
+#[cfg(feature = "ui")]
+#[test]
+fn a_device_window_finds_the_open_window_it_was_opened_from() {
+    let runtime = tempfile::tempdir().unwrap();
+    let beside = |device: &str, name: &str| {
+        let scoped = crate::device::scoped_window_slot("build-host", name);
+        window_beside_in(runtime.path(), device, &scoped).unwrap()
+    };
+    // The primary window is where this computer opens, so it needn't be open.
+    assert_eq!(
+        beside("build-host", PRIMARY_WINDOW).as_deref(),
+        Some(PRIMARY_WINDOW)
+    );
+    assert_eq!(beside("laptop", PRIMARY_WINDOW), None);
+    assert_eq!(beside("build-host", "second"), None);
+    let second = WindowLease::acquire_in(runtime.path(), true, Some("second")).unwrap();
+    assert_eq!(beside("build-host", "second").as_deref(), Some("second"));
+    assert_eq!(beside("build-host", "third"), None);
+    drop(second);
+    assert_eq!(beside("build-host", "second"), None);
+}
+
 #[test]
 fn a_check_for_windows_waits_for_a_window_another_launch_is_starting() {
     let runtime = tempfile::tempdir().unwrap();

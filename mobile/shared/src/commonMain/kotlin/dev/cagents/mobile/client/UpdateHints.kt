@@ -15,6 +15,9 @@ fun imageHint(computer: String): String = "Images need a newer cagents on ${name
 /** For attaching a photo. */
 fun photoHint(computer: String): String = "Update cagents on ${named(computer)} to send photos."
 
+/** For attaching a file. */
+fun fileHint(computer: String): String = "Update cagents on ${named(computer)} to send files."
+
 /** Where the changes and pull requests in progress would be listed. */
 fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."
 

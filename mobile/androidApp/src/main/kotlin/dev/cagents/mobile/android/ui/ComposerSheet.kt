@@ -19,6 +19,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PhotoCamera
@@ -45,11 +46,13 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.client.fileHint
 import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
 
 /** Where the sheet was opened: the composer's + adds to the message; the conversation's settings only change it. */
 internal enum class SheetFrom { Composer, Settings }
@@ -65,17 +68,20 @@ internal class SheetOffer(conversation: Conversation, caps: Capabilities) {
     val photo = caps.can(Feature.ConversationDetails) && state.canAttachImage
     /** The computer that would offer photos once updated, while it doesn't. */
     val photosOn = if (photo) null else caps.updateFor(Feature.ConversationDetails)
+    val files = caps.can(Feature.AttachFiles) && state.canAttachImage
+    /** The computer that would take files once updated, while it takes only photos. */
+    val filesOn = if (photo) caps.updateFor(Feature.AttachFiles) else null
     val compact = settings && state.controls?.compact == true
     private val commands = caps.can(Feature.SlashCommands)
     val skills = commands && catalog.skills.isNotEmpty()
     /** Commands, skills, or compacting, whichever the computer runs. */
     val typed = commands && (catalog.commands.isNotEmpty() || catalog.skills.isNotEmpty() || compact)
-    val any get() = photo || settings || typed
+    val any get() = photo || files || settings || typed
 }
 
 /**
  * What can be added to the next message and changed about the conversation:
- * a photo, a command or skill, the model and its reasoning, the permission
+ * a photo, a file, a command or skill, the model and its reasoning, the permission
  * mode, fast mode, and compacting. Opened from the composer's +, with all of
  * it, or from the conversation's settings, with only what changes the
  * conversation. Each choice shows what the computer last confirmed, so a
@@ -95,6 +101,8 @@ internal fun ComposerSheet(
     photos: PhotoSources,
     /** How many photos one message takes here. */
     photoLimit: Int,
+    /** Opens the phone's files, which lives with the screen too. */
+    chooseFiles: () -> Unit,
 ) {
     val state = conversation.state
     val catalog = conversation.catalog
@@ -125,6 +133,17 @@ internal fun ComposerSheet(
                 ) {
                     close()
                     photos.choosePhotos()
+                }
+            }
+            if (composing && offer.files) {
+                val full = watch.files.size + watch.preparingFiles >= MAX_UPLOAD_FILES
+                Action(
+                    Icons.Outlined.AttachFile, "Choose files",
+                    if (full) fileLimitNote else "Such as a log or a PDF, up to $MAX_UPLOAD_FILES with one message",
+                    enabled = !watch.sending && !full,
+                ) {
+                    close()
+                    chooseFiles()
                 }
             }
             if (composing && offer.typed) {
@@ -216,6 +235,7 @@ internal fun ComposerSheet(
                 SheetHint("Update cagents on ${computer.ifBlank { "this computer" }} to change the model and permissions from here.")
             }
             offer.photosOn?.takeIf { composing }?.let { SheetHint(photoHint(it)) }
+            offer.filesOn?.takeIf { composing }?.let { SheetHint(fileHint(it)) }
             Spacer(Modifier.height(8.dp))
         }
     }

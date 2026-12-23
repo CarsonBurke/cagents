@@ -47,6 +47,7 @@ fn finish(app: &mut Cagents, response: Response) {
 fn a_row_says_what_the_command_runs_on_or_asks_for() {
     let here = Context {
         project: Some("/work/app".into()),
+        repository: None,
         label: Some("app · main".into()),
         pull_request: Some(42),
     };
@@ -75,6 +76,7 @@ fn a_row_says_what_the_command_runs_on_or_asks_for() {
 fn a_command_on_the_worktrees_pull_request_runs_without_asking() {
     let context = Context {
         project: Some("/work/app".into()),
+        repository: None,
         label: None,
         pull_request: Some(42),
     };
@@ -367,6 +369,7 @@ fn a_daemon_refusal_of_what_was_entered_asks_again() {
 fn a_link_from_another_repository_is_not_sent_with_the_selected_project() {
     let context = Context {
         project: Some("/work/app".into()),
+        repository: None,
         label: None,
         pull_request: None,
     };
@@ -802,7 +805,7 @@ fn leaving_the_window_keeps_an_argument_being_typed() {
 /// Ctrl+P on a saved command's argument page closes the palette, as on the
 /// commands' page, but what was typed comes back with the next Ctrl+P, as
 /// it does from the palette's other page, or after a click away. A command
-/// that changed since, or a run from another project, starts afresh.
+/// that changed since, or a run from another project, waits to be chosen.
 #[test]
 fn the_commands_shortcut_keeps_an_argument_being_typed() {
     use super::super::Action as Palette;
@@ -835,7 +838,7 @@ fn the_commands_shortcut_keeps_an_argument_being_typed() {
     let _ = app.update_palette(Palette::Close);
     let _ = app.update_palette(Palette::OpenCommands);
     assert!(app.palette.command_run.is_none(), "nothing was set aside");
-    // A command changed since it was set aside starts afresh.
+    // A command changed since it was set aside waits in the list.
     let _ = app.update_palette(Palette::Close);
     open_typed(&mut app);
     let _ = app.update_palette(Palette::Close);
@@ -846,16 +849,17 @@ fn the_commands_shortcut_keeps_an_argument_being_typed() {
         "the list, not a stale run"
     );
     // A pull request opened for the worktree meanwhile keeps a question
-    // that doesn't take one; another project starts afresh.
+    // that doesn't take one; another project does not.
     let _ = app.update_command_run(Action::Choose(ask.id));
-    let _ = app.update_command_run(Action::Input("why is CI red".into()));
+    assert_eq!(flow(&app).input, "why is CI red", "chosen, it has the text");
+    assert_eq!(flow(&app).command.revision, 2, "and runs as it is now");
     let _ = app.update_palette(Palette::Close);
-    let aside = app.palette.run_aside.as_ref().expect("set aside");
+    let aside = app.palette.runs_aside.last().expect("set aside");
     let mut moved = aside.context.clone();
     moved.pull_request = Some(7);
     assert!(aside.still_applies(&moved), "a new pull request keeps it");
     moved.project = Some("/elsewhere".into());
-    assert!(!aside.still_applies(&moved), "another project drops it");
+    assert!(!aside.still_applies(&moved), "another project does not");
     let _ = app.update_palette(Palette::OpenCommands);
     assert_eq!(flow(&app).input, "why is CI red");
     let _ = app.update_palette(Palette::Close);
@@ -866,6 +870,115 @@ fn the_commands_shortcut_keeps_an_argument_being_typed() {
     let _ = app.update_palette(Palette::Close);
     let _ = app.update_palette(Palette::OpenCommands);
     assert!(app.palette.command_run.is_none());
+}
+
+/// What was typed for a command waits for it while others are run, in other
+/// projects too, and comes back in the window opened after this one.
+#[test]
+fn what_was_typed_for_a_command_waits_until_it_is_chosen_again() {
+    use super::super::Action as Palette;
+    let ask = summary("Ask", Accepts::Nothing, Some("Question"));
+    let mut fix = summary("Fix", Accepts::Issue, Some("Focus"));
+    fix.id = Uuid::from_u128(50);
+    let mut tidy = summary("Tidy up", Accepts::Nothing, None);
+    tidy.id = Uuid::from_u128(51);
+    let commands = vec![ask.clone(), fix.clone(), tidy.clone()];
+    let mut app = app_with(commands.clone());
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_command_run(Action::Input("why is CI red".into()));
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_palette(Palette::Open);
+    let _ = app.update_command_run(Action::Choose(fix.id));
+    let _ = app.update_command_run(Action::Subject("42".into()));
+    let _ = app.update_command_run(Action::Input("the parser".into()));
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_palette(Palette::Open);
+    let _ = app.update_command_run(Action::Choose(tidy.id));
+    let _ = app.update_palette(Palette::Close);
+    let saved = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(saved.runs.len(), 2, "{saved:?}");
+    assert_eq!(app.window_update_blocker(), None);
+
+    let _ = app.update_palette(Palette::Open);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    assert_eq!(flow(&app).input, "why is CI red");
+
+    let restored = || {
+        let mut app = app_with(commands.clone());
+        app.restore_unsent_text(saved.clone());
+        app
+    };
+    let mut app = restored();
+    let _ = app.update_palette(Palette::Open);
+    let _ = app.update_command_run(Action::Choose(fix.id));
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)), "not sent");
+    assert_eq!(flow(&app).subject, "42");
+    assert_eq!(flow(&app).input, "the parser");
+
+    // The number is another issue in another project; the words still hold.
+    let mut app = restored();
+    app.palette.unsent_runs.get_mut(&fix.id).unwrap().project = Some("/elsewhere".into());
+    let _ = app.update_palette(Palette::Open);
+    let _ = app.update_command_run(Action::Choose(fix.id));
+    assert_eq!(flow(&app).subject, "");
+    assert_eq!(flow(&app).input, "the parser");
+    // It waits for that project, whatever becomes of the words here.
+    let _ = app.update_command_run(Action::Input("the lexer".into()));
+    let kept = &app.persistent_workspace().unsent_text.runs[&fix.id];
+    assert_eq!(kept.subject, Some((SubjectKind::Issue, "42".into())));
+    assert_eq!(kept.project, Some("/elsewhere".into()));
+    assert_eq!(kept.input, "the lexer");
+}
+
+/// A bare number means the same in every worktree of a project.
+#[test]
+fn a_number_typed_in_one_worktree_is_there_in_another_of_its_project() {
+    let on = |project: &str, repository: &str| {
+        Flow::new(
+            chosen("Fix", Accepts::Issue, Some("Focus")),
+            Context {
+                project: Some(project.into()),
+                repository: Some(repository.into()),
+                label: None,
+                pull_request: None,
+            },
+        )
+    };
+    let mut typed = on("/work/app", "/work/app/.git");
+    typed.subject = "42".into();
+    let unsent = typed.unsent();
+
+    let mut beside = on("/work/app-2", "/work/app/.git");
+    assert_eq!(beside.take_up(unsent.clone()), None);
+    assert_eq!(beside.subject, "42");
+
+    let mut elsewhere = on("/work/other", "/work/other/.git");
+    assert_eq!(elsewhere.take_up(unsent.clone()), Some(unsent));
+    assert_eq!(elsewhere.subject, "");
+}
+
+/// A run nobody had confirmed when its window went is sent again as the same
+/// request, so it runs at most once.
+#[test]
+fn an_unconfirmed_run_is_sent_again_as_the_same_request_after_a_restart() {
+    use super::super::Action as Palette;
+    let ask = summary("Ask", Accepts::Nothing, Some("Question"));
+    let mut app = app_with(vec![ask.clone()]);
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_command_run(Action::Input("why is CI red".into()));
+    let _ = app.update_command_run(Action::Submit);
+    let sent = flow(&app).last.clone();
+    let saved = app.persistent_workspace().unsent_text.clone();
+
+    let mut app = app_with(vec![ask.clone()]);
+    app.restore_unsent_text(saved);
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    let _ = app.update_command_run(Action::Submit);
+    assert_eq!(flow(&app).last, sent);
 }
 
 /// What was typed for a run comes back until the run starts: after a refusal,
@@ -957,7 +1070,7 @@ fn an_argument_is_kept_until_its_run_starts() {
     let _ = app.update_command_run(Action::Submit);
     finish(&mut app, Response::Refused(RunError::NoFocusedProject));
     let _ = app.update_command_run(Action::OpenProject);
-    let aside = app.palette.run_aside.as_mut().expect("set aside");
+    let aside = app.palette.runs_aside.last_mut().expect("set aside");
     aside.context.project = Some("/elsewhere".into());
     let here = app.command_context();
     let _ = app.update_palette(Palette::OpenCommands);
@@ -999,8 +1112,8 @@ fn an_argument_is_kept_until_its_run_starts() {
     answer(&mut app, Err("the connection closed".into()));
     let sent = app
         .palette
-        .run_aside
-        .as_ref()
+        .runs_aside
+        .last()
         .and_then(|flow| flow.last.clone());
     let _ = app.update_palette(Palette::OpenCommands);
     let _ = app.update_command_run(Action::Retry);
@@ -1022,6 +1135,7 @@ fn a_filled_in_pull_request_stays_with_its_project() {
         Chosen::from_summary(&review),
         Context {
             project: Some("/work/closed".into()),
+            repository: None,
             label: None,
             pull_request: Some(42),
         },
@@ -1031,7 +1145,7 @@ fn a_filled_in_pull_request_stays_with_its_project() {
         project: "/work/closed".into(),
     });
     flow_there.ask_again();
-    app.palette.run_aside = Some(flow_there);
+    app.palette.runs_aside.push(flow_there);
     let now = app.command_context();
     let _ = app.update_palette(Palette::OpenCommands);
     assert_eq!(flow(&app).input, "the parser");

@@ -124,6 +124,9 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
         else -> suite
     }
 
+    // Asked to search from beside or over Projects, whose field finds everything.
+    var searchAsked by remember { mutableStateOf(false) }
+
     val openUsage: () -> Unit = { if (navigator.top != UsageRoute) navigator.push(UsageRoute) }
     val listDetail = rememberListDetailSceneStrategy<NavKey>()
     val provider = entryProvider {
@@ -136,6 +139,9 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     snackbar = snackbar,
                     selected = (navigator.stacks.getValue(Destination.Projects).last() as? ChannelRoute)?.place,
                     onOpen = navigator::openChannel,
+                    onOpenSession = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
+                    searchAsked = searchAsked,
+                    onSearching = { searchAsked = false },
                     onHistory = { if (navigator.top != HistoryRoute) navigator.push(HistoryRoute) },
                     onSettings = { navigator.select(Destination.Settings) },
                 )
@@ -183,6 +189,10 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     snackbar = snackbar,
                     onBack = if (besideList) null else navigator::back,
                     onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
+                    onSearch = {
+                        if (!besideList) navigator.back()
+                        searchAsked = true
+                    },
                     onSettings = { navigator.select(Destination.Settings) },
                 )
             }

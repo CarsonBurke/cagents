@@ -431,7 +431,7 @@ impl Defaults {
             choice.model = Some(preference.model().to_owned());
             choice.reasoning = preference.reasoning().map(str::to_owned);
         }
-        for (key, mode) in &settings.chat_permission_modes {
+        for (key, mode) in settings.new_agent_permission_modes() {
             choices.entry(key.clone()).or_default().permission_mode = Some(mode.clone());
         }
         Self {

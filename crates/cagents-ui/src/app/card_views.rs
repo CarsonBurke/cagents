@@ -787,6 +787,9 @@ impl Cagents {
                 let state = self.terminal_rejoin_state(id).expect("checked above");
                 self.terminal_rejoin_view(id, state)
             }
+            Some(CardRuntime::Failed(_)) if self.disconnected_console(id).is_some() => self
+                .disconnected_console_view(id)
+                .expect("a disconnected console's pane has its own state"),
             Some(CardRuntime::Failed(message)) => widget::container(
                 widget::container(
                     widget::column::with_children(vec![

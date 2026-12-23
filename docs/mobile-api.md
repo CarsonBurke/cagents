@@ -25,6 +25,8 @@ agent printed above its screen. With `history`, it can find the conversations
 the computer's providers keep, open or not, and go on with one. With
 `usage`, it can read what the computer's accounts have left, and with
 `limit_waits`, how a conversation that ran out of usage goes on.
+the computer's providers keep, open or not, and go on with one. With
+`attach_files`, it can send files that aren't images with a message.
 
 ## Connecting
 
@@ -250,6 +252,7 @@ Decide by features, never by comparing `server_version`.
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
+| `attach_files` | `file.stage`, `file.discard` and `conversation.send_files`: up to 5 files that aren't images, such as a log or a PDF, with one message. See [Files](#files). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
@@ -348,6 +351,9 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.set_model` | `session`, `model`, `reasoning` | Switches to a catalog model, with one of its reasoning levels or, without `reasoning`, the provider's default. |
 | `conversation.set_permission_mode` | `session`, `mode` | Switches to a catalog permission mode. |
 | `conversation.set_fast_mode` | `session`, `enabled` | Turns fast mode on or off. |
+| `file.stage` | `upload`, `name`, `total`, `sha256`, `offset`, `base64` | Sends the computer one part of a file to go with a message. Needs `attach_files`. See [Files](#files). |
+| `file.discard` | `uploads` | Drops files staged on this connection that no message will carry. |
+| `conversation.send_files` | `session`, `text`, `mode`, `images`, `files` | Sends 1 to 5 staged files, and up to 5 PNGs as `conversation.send_images` takes them, with a message when the conversation has `can_attach_image` set. |
 | `conversation.compact` | `session` | Summarises the history to free context. |
 | `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
@@ -875,6 +881,45 @@ a small request with `unknown_op` rather than sending the message without
 its images, but closes the connection on a line over its 1 MiB limit, which
 two large images exceed.
 
+### Files
+
+On a computer with the `attach_files` feature, a message can carry files that
+aren't images. Each is sent ahead of the message with `file.stage`, in parts,
+since a client line holds only so much and a slow link must stay free for
+answers between them:
+
+```json
+{"type":"request","id":90,"op":"file.stage","params":{"upload":"5b1c…","name":"build.log","total":300000,"sha256":"7ba4…","offset":0,"base64":"…"}}
+{"type":"ok","id":90}
+{"type":"request","id":91,"op":"file.stage","params":{"upload":"5b1c…","name":"build.log","total":300000,"sha256":"7ba4…","offset":262144,"base64":"…"}}
+{"type":"ok","id":91}
+{"type":"request","id":92,"op":"conversation.send_files","params":{"session":"0b5f…","text":"Why does it fail?","files":["5b1c…"]}}
+{"type":"ok","id":92}
+```
+
+- `upload` is a fresh UUID for each file. `name`, `total` (the file's size)
+  and `sha256` (lowercase hex) are the same with every part.
+- A part carries up to 256 KiB before base64. Send the next once the last was
+  answered; parts go in order, with none left out. An `error` ends the file,
+  and it starts over under a new `upload`.
+- A file is 1 byte to 32 MiB, and a connection holds at most 5 files, and 64
+  MiB, that it hasn't sent. The computer also refuses one its disk has no room
+  for. The message of each refusal says why.
+- `name` is up to 255 bytes. The person and the agent see it; the computer
+  never uses it as a path.
+
+`conversation.send_files` sends the message with the files, in order, after
+any `images`. Files reach the agent as those attached on the desktop do: what
+the provider takes in a message goes in it, and it reads the rest from where
+the computer stored them.
+
+A staged file belongs to the connection that sent it. A message takes its
+files with it, so repeating the request is refused with `not_found` rather
+than sending it twice. A message refused before it reached the agent, such as
+one to a conversation that has ended, leaves them staged. The computer removes
+those dropped with `file.discard` or still staged when the connection ends, so
+a client keeps its own copy until the message is sent.
+
 ### Terminal screens
 
 Clients can follow one terminal per connection. Use the listed session's
@@ -1148,10 +1193,12 @@ the account it runs on.
 provider's `default_permission_mode`, `model` and `reasoning`, or what the
 person chose instead. An absent `model` or `reasoning` is the provider's own
 default, never what the computer remembers, so send what was shown. An absent
-`permission_mode` is the default the person set for new chats, or the nearest
-stricter one. Where new chats start with what was used last instead, it is the
-provider's own default: the mode last used is only ever offered, as
-`default_permission_mode` and never a loose one, and never applied unseen. `permission_mode` must
+`permission_mode` is the provider's own default. Where the person has set a
+default for new chats, such a start is `not_allowed`, since the phone never
+showed that mode, as when it was set after the phone read `work.options`: read
+them again and have the person look before starting. The mode used last is only
+ever offered, as `default_permission_mode` and never a loose one, and never
+applied unseen. `permission_mode` must
 be one the provider offers, and a mode policy forbids is `not_allowed`.
 `model` must be one the provider lists or, while the computer doesn't know
 its list, the `model` `work.options` offered, and `reasoning` an effort that
@@ -1230,6 +1277,7 @@ Each conversation has:
 | `title` | What it was named, or its first message; it can be empty. |
 | `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout, and the Git branch it was last on. |
 | `updated_at`, `messages` | When it last changed, in Unix milliseconds, and how many messages it holds. |
+| `model` | The model it last ran on, as people call it, such as `Opus 5.6`. Computers from before it leave it out. |
 | `last_prompt`, `last_reply` | The start of the person's last message and of the agent's last reply. |
 | `passage` | What was said around a word of `query`, when the title and place don't have it. |
 | `session` | The session it is open in on the computer. |

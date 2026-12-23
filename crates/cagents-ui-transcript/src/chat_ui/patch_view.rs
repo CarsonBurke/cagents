@@ -14,11 +14,14 @@
 use crate::chat;
 use crate::design::{self, space};
 use crate::diff_view::{self, DiffPalette, DiffRowKind, DiffSyntax};
+use crate::text_selection::document::{self, Column, Document, Selection, Side};
 use cosmic::Element;
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The rows a patch shows before the reader asks for more. A folded run is
@@ -525,6 +528,9 @@ pub struct ViewState {
     /// How many times the reader asked for more: each shows up to
     /// [`MORE_LINES`] lines in all, and the first opens every fold.
     more: usize,
+    /// What is selected, which the drawn text changes without a message.
+    selection: Cell<Option<Selection>>,
+    keyboard: Cell<bool>,
 }
 
 /// What a reader asked of a drawn patch.
@@ -582,51 +588,71 @@ pub enum Sides {
     Versions,
 }
 
-/// One line of code to draw, for the caller's code-text builder.
-pub struct Code<'a, Link> {
-    /// Its row's index in the model's rows.
-    #[expect(
-        dead_code,
-        reason = "the transcript's selectable code text (#3452) maps selection by row"
-    )]
-    pub(crate) row: usize,
-    #[expect(
-        dead_code,
-        reason = "the transcript's selectable code text (#3452) maps selection by row"
-    )]
-    pub(crate) line: &'a Line,
-    /// The line, coloured and emphasised as it is drawn, in the monospace
-    /// family.
-    pub(crate) spans: Vec<Span<'a, Link>>,
-    /// Whether the line wraps under its own text: the view is too narrow to
-    /// scroll it sideways.
-    pub(crate) wrap: bool,
+/// A drawn patch as text to select: its lines, by row, with what is selected
+/// kept in the view's state. A copy takes the code alone, and the lines of a
+/// fold inside the selection with it.
+struct PatchText<'a> {
+    model: &'a PatchModel,
+    state: &'a ViewState,
+    /// How many rows are drawn or folded; the rest wait to be asked for.
+    rows: usize,
 }
 
-pub(crate) type Span<'a, Link> = iced::widget::text::Span<'a, Link>;
+impl Document for PatchText<'_> {
+    fn rows(&self) -> usize {
+        self.rows
+    }
 
-/// The code text for a view that only shows the patch.
-pub fn plain<'a, M: 'a>(code: Code<'a, ()>) -> Element<'a, M> {
-    code_text(code.spans, code.wrap)
-}
+    fn line(&self, _side: Side, row: usize) -> Option<&str> {
+        match self.model.rows.as_ref()?.rows.get(row)? {
+            Row::Line(line) => self.model.text.get(line.text.clone()),
+            Row::Gap { .. } => None,
+        }
+    }
 
-/// `spans` drawn at the patch's size and spacing.
-pub(crate) fn code_text<'a, Link: Clone + 'static, M: 'a>(
-    spans: Vec<Span<'a, Link>>,
-    wrap: bool,
-) -> Element<'a, M> {
-    iced::widget::rich_text(spans)
-        .size(CODE_SIZE)
-        .font(iced::Font::MONOSPACE)
-        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
-            LINE_HEIGHT,
-        )))
-        .wrapping(if wrap {
-            iced::widget::text::Wrapping::WordOrGlyph
+    fn neighbour(&self, row: usize, forward: bool) -> Option<usize> {
+        if forward {
+            Some(row + 1).filter(|row| *row < self.rows())
         } else {
-            iced::widget::text::Wrapping::None
-        })
-        .into()
+            row.checked_sub(1)
+        }
+    }
+
+    fn extent(&self, row: usize) -> (f32, f32) {
+        (row as f32 * LINE_HEIGHT, LINE_HEIGHT)
+    }
+
+    fn selection(&self) -> Option<Selection> {
+        self.state.selection.get()
+    }
+
+    fn select(&self, selection: Option<Selection>) {
+        self.state.selection.set(selection);
+    }
+
+    fn has_keyboard(&self) -> bool {
+        self.state.keyboard.get()
+    }
+
+    fn set_keyboard(&self, held: bool) {
+        self.state.keyboard.set(held);
+    }
+
+    /// The patch is drawn whole inside a view that scrolls, so a caret could
+    /// be moved out of sight.
+    fn has_caret(&self) -> bool {
+        false
+    }
+
+    fn row_id(&self, _side: Side, row: usize) -> widget::Id {
+        widget::Id::new(format!("{}.{row}", self.name()))
+    }
+}
+
+impl PatchText<'_> {
+    fn name(&self) -> String {
+        format!("patch.{:p}", Arc::as_ptr(&self.model.text))
+    }
 }
 
 /// A row as the view shows it: a line, or a fold or gap in its place.
@@ -724,15 +750,11 @@ impl PatchModel {
 
     /// The patch drawn as rows, or `None` for text that is to be shown as
     /// it is.
-    ///
-    /// `code` builds each line's text from its spans, so a caller can make
-    /// it selectable or searchable; [`plain`] only draws it.
-    pub fn view<'a, M: Clone + 'static, Link: Clone + 'static>(
+    pub fn view<'a, M: Clone + 'static>(
         &'a self,
-        state: &ViewState,
+        state: &'a ViewState,
         options: Options,
         on_event: impl Fn(Event) -> M,
-        code: impl Fn(Code<'a, Link>) -> Element<'a, M>,
     ) -> Option<Element<'a, M>> {
         let rows = self.rows.as_ref()?;
         let theme = cosmic::theme::active();
@@ -790,8 +812,23 @@ impl PatchModel {
             .width(MARKER_WIDTH)
             .into()
         };
-        let line_code = |index: usize, line: &'a Line| {
-            let spans = diff_view::styled_line_spans(
+        let patch = PatchText {
+            model: self,
+            state,
+            rows: shown
+                .iter()
+                .rev()
+                .find_map(|shown| match *shown {
+                    Shown::Line(index) => Some(index + 1),
+                    Shown::Fold { fold, .. } => Some(rows.folds[fold].end),
+                    Shown::Gap(_) => None,
+                })
+                .unwrap_or(0),
+        };
+        let name = widget::Id::new(patch.name());
+        let patch: Rc<dyn Document + 'a> = Rc::new(patch);
+        let line_code = |index: usize, line: &'a Line| -> Element<'a, M> {
+            let spans = diff_view::styled_line_spans::<()>(
                 &self.text[line.text.clone()],
                 &line.changed,
                 if syntax {
@@ -807,12 +844,19 @@ impl PatchModel {
                 &palette,
                 Some(iced::font::Family::Monospace),
             );
-            code(Code {
-                row: index,
-                line,
-                spans,
-                wrap: narrow,
-            })
+            crate::text_selection::rich(spans)
+                .size(CODE_SIZE)
+                .font(iced::Font::MONOSPACE)
+                .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
+                    LINE_HEIGHT,
+                )))
+                .wrapping(if narrow {
+                    iced::widget::text::Wrapping::WordOrGlyph
+                } else {
+                    iced::widget::text::Wrapping::None
+                })
+                .row(Rc::clone(&patch), 0, index)
+                .into()
         };
         let line_of = |index: usize| match &rows.rows[index] {
             Row::Line(line) => line,
@@ -850,6 +894,10 @@ impl PatchModel {
             .on_press(on_event(Event::Unfold(fold)))
             .into()
         };
+        let washed = |fold: usize, row: Element<'a, M>| -> Element<'a, M> {
+            let hidden = rows.folds[fold].clone();
+            iced::widget::stack([row, document::wash(Rc::clone(&patch), hidden)]).into()
+        };
         let gap = |hidden: Option<u32>| -> Element<'a, M> {
             widget::container(design::caption(gap_label(hidden)))
                 .padding([0.0, space::XS])
@@ -878,12 +926,13 @@ impl PatchModel {
                         .width(Length::Fill)
                         .into()
                     }
-                    Shown::Fold { fold, hidden } => {
+                    Shown::Fold { fold, hidden } => washed(
+                        fold,
                         tinted(fold_button(fold, hidden), separator_background)
                             .padding(iced::Padding::ZERO.left(gutter_width))
                             .width(Length::Fill)
-                            .into()
-                    }
+                            .into(),
+                    ),
                     Shown::Gap(hidden) => tinted(gap(hidden), separator_background)
                         .padding(iced::Padding::ZERO.left(gutter_width))
                         .width(Length::Fill)
@@ -959,7 +1008,8 @@ impl PatchModel {
                                 .into(),
                             );
                         }
-                        code_cells.push(
+                        code_cells.push(washed(
+                            fold,
                             tinted(
                                 widget::button::custom(design::caption(fold_label(hidden)))
                                     .name(format!("Show {}", fold_label(hidden)))
@@ -971,7 +1021,7 @@ impl PatchModel {
                             )
                             .width(code_width)
                             .into(),
-                        );
+                        ));
                     }
                     Shown::Gap(hidden) => {
                         if gutters != Gutters::None {
@@ -1018,6 +1068,17 @@ impl PatchModel {
                 .width(Length::Fill)
                 .into()
         };
+        let body = document::document(
+            body,
+            Rc::clone(&patch),
+            name,
+            "Changes".to_owned(),
+            vec![Column {
+                side: 0,
+                left: gutter_width,
+                right: f32::INFINITY,
+            }],
+        );
         let mut parts = vec![body];
         if capped {
             parts.push(
@@ -1300,6 +1361,31 @@ mod tests {
         state.apply(Event::ShowMore);
         let (shown, lines, capped) = patch.shown(rows, &state);
         assert_eq!((shown.len(), lines, capped), (41, 41, false));
+    }
+
+    /// A copy takes the code of what is selected, with the lines of a fold in
+    /// it and without any that the view has not shown yet.
+    #[test]
+    fn a_copy_includes_a_fold_and_nothing_past_what_is_shown() {
+        let text = format!("@@ -1,21 +1,21 @@\n-old\n+new\n{}", context(2..=21));
+        let patch = file(&text);
+        let state = ViewState::default();
+        let document = |rows| PatchText {
+            model: &patch,
+            state: &state,
+            rows,
+        };
+        let all = document(patch.rows().len());
+        all.select(document::everything(&all, 0));
+        let copied = all.selected_text().unwrap();
+        assert!(copied.starts_with("old\nnew\n"));
+        assert_eq!(copied.lines().count(), 22);
+        let fold = patch.rows.as_ref().unwrap().folds[0].clone();
+        assert!(all.covers(&fold));
+
+        let shown = document(2);
+        shown.select(document::everything(&shown, 0));
+        assert_eq!(shown.selected_text().as_deref(), Some("old\nnew"));
     }
 
     #[test]

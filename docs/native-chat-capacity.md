@@ -4,7 +4,9 @@ The daemon keeps a bounded number of resident native chat handles that can run
 a provider. A pane that only shows saved history, such as one an update paused,
 holds no slot, so a full daemon still opens saved conversations. Nor does a
 chat whose provider stopped with nothing unsettled; resuming it takes a slot
-again. This limit is separate from account usage allowances and provider plan
+again. An agent whose console could not reconnect after an update keeps its
+slot while it still runs, so Retry on its pane works however many chats were
+opened since. This limit is separate from account usage allowances and provider plan
 quotas.
 
 ## Making room
@@ -39,7 +41,8 @@ Run `cagents chat capacity` to see used admission slots, resident handles, pendi
 spawns and the configured limit. Its compact resident table includes completed
 handles that ordinary session listings may omit. The table shows at most 4096
 rows and reports any omitted count; it does not load transcripts or establish
-release eligibility. A pending recovery can refer to an existing resident, so the
+release eligibility. An agent whose console could not reconnect is listed as
+"console disconnected". A pending recovery can refer to an existing resident, so the
 used count can be lower than resident plus spawning. `cagents chat capacity set 256` persists a new limit on the
 selected daemon. The default is 128; accepted values are 1 through 4096. The
 upper bound limits an accidental configuration change and does not guarantee
@@ -57,7 +60,8 @@ the new limit takes effect and the CLI reports a durability warning.
 
 Cooperative upgrades and retained recovery inventories use the same 4096-chat
 ceiling for stored inventory. Recovery still obeys the destination admission
-preference when it creates resident handles; set that preference high enough
+preference when it creates resident handles, without counting the slots that
+agents with a disconnected console keep; set that preference high enough
 for the inventory being restored. The checkpoint and each recovery evidence
 file still have an 8 MiB limit; source inspection retains its
 4 MiB response limit and 30-second deadline. Large launch environments or long

@@ -386,6 +386,58 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             })),
         ),
         (
+            "file.stage",
+            request(
+                90,
+                Call::StageFile(FilePart {
+                    upload: "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into(),
+                    name: "build.log".into(),
+                    total: 11,
+                    sha256: "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55"
+                        .into(),
+                    offset: 6,
+                    base64: "ZXJyb3I=".into(),
+                }),
+            ),
+        ),
+        (
+            "file.discard",
+            request(
+                91,
+                Call::DiscardFiles {
+                    uploads: vec!["5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into()],
+                },
+            ),
+        ),
+        (
+            "conversation.send_files",
+            request(
+                92,
+                Call::SendFiles {
+                    session: session(),
+                    text: "Why does the build fail?".into(),
+                    images: vec![ImageUpload {
+                        name: "screen.png".into(),
+                        png_base64: "c2NyZWVu".into(),
+                    }],
+                    files: vec!["5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into()],
+                    mode: SendMode::Queue,
+                },
+            ),
+        ),
+        (
+            "welcome attach files",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::AttachFiles],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
             "ok output page",
             server(ServerLine::Ok { id: 20, reply: Reply { page: Some(Box::new(DetailPage {
                     body: DetailBody::Output {
@@ -2429,6 +2481,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 branch: Some("fix/totals".into()),
                                 updated_at: 1_700_000_000_000,
                                 messages: 24,
+                                model: Some("Opus 5.6".into()),
                                 last_prompt: Some("Does it round half up?".into()),
                                 last_reply: Some("It does now, in both places.".into()),
                                 passage: Some("…the invoice rounding differs by a cent".into()),
@@ -2446,6 +2499,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 branch: None,
                                 updated_at: 1_690_000_000_000,
                                 messages: 2,
+                                model: None,
                                 last_prompt: None,
                                 last_reply: None,
                                 passage: None,

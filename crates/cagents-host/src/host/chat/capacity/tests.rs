@@ -736,6 +736,96 @@ fn a_full_daemon_refuses_unreserved_native_adoption_over_a_history_reader() {
     assert_eq!(usage(&state), 1);
 }
 
+fn hold_agent(state: &mut HostState, source: &Session, helper: i32) {
+    use crate::daemon::holder_registry::Process;
+    state.hold_agent(
+        source.id,
+        super::super::super::state::HeldAgent {
+            agent: None,
+            title: None,
+            reason: "the console did not start".into(),
+            helper: Process::read(helper).unwrap_or(Process {
+                pid: helper,
+                start: 1,
+            }),
+            sources: vec![source.clone()],
+            runs: None,
+        },
+    );
+}
+
+#[test]
+fn a_held_agent_keeps_one_place_until_it_is_closed_or_its_helper_dies() {
+    let host = host();
+    let source = session();
+    let running = std::process::id() as i32;
+    let mut state = host.lock().unwrap();
+    state.native_chat_capacity = 1;
+    hold_agent(&mut state, &source, running);
+    assert_eq!(usage(&state), 1);
+    let refused = require_available(&state).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::ChatCapacity);
+    let status = status_from_state(&state);
+    assert_eq!((status.used, status.resident), (1, 1));
+    assert_eq!(status.residents.len(), 1);
+    assert_eq!(status.residents[0].chat_id, source.id);
+    assert_eq!(status.residents[0].status, "console disconnected");
+
+    // Failing to reconnect again doesn't take another, nor does the attempt.
+    hold_agent(&mut state, &source, running);
+    assert_eq!(usage(&state), 1);
+    state.chat_spawning.insert(source.id, source.clone());
+    assert_eq!(usage(&state), 1);
+    let status = status_from_state(&state);
+    assert_eq!((status.used, status.resident), (1, 0));
+    state.chat_spawning.clear();
+
+    state.settle_native_adoption(source.id);
+    assert_eq!(usage(&state), 0);
+    assert!(require_available(&state).is_ok());
+
+    hold_agent(&mut state, &source, i32::MAX - 1);
+    assert_eq!(usage(&state), 0, "a dead helper runs no provider");
+    assert!(status_from_state(&state).residents.is_empty());
+}
+
+#[test]
+fn a_full_daemon_still_reconnects_a_held_agent_and_adopts_other_retained_ones() {
+    let host = host();
+    let mut held = session();
+    held.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut retained = session();
+    retained.native_continuity = held.native_continuity.clone();
+    {
+        let mut state = host.lock().unwrap();
+        state.native_chat_capacity = 1;
+        hold_agent(&mut state, &held, std::process::id() as i32);
+    }
+    let restore = |source: &Session| {
+        super::super::native_recovery::restore_with_admission_for_start(&host, 1, source, None)
+            .unwrap_err()
+    };
+    // Neither has a helper to authenticate here, so each fails after the
+    // limit was judged.
+    for source in [&retained, &held] {
+        let failed = restore(source);
+        assert_ne!(failed.code, ProtocolErrorCode::ChatCapacity, "{failed:?}");
+    }
+    // Chats opened since then fill the daemon, and only the held agent, which
+    // kept its place, may still come back.
+    let occupied = session();
+    host.lock()
+        .unwrap()
+        .chat_spawning
+        .insert(occupied.id, occupied);
+    let failed = restore(&held);
+    assert_ne!(failed.code, ProtocolErrorCode::ChatCapacity, "{failed:?}");
+    assert_eq!(restore(&retained).code, ProtocolErrorCode::ChatCapacity);
+    let state = host.lock().unwrap();
+    assert!(state.held_agent(held.id).is_some());
+    assert_eq!(usage(&state), 2);
+}
+
 #[test]
 fn a_full_daemon_still_admits_a_history_reader() {
     let host = host();

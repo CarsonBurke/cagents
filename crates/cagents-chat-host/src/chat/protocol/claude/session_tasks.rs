@@ -303,7 +303,7 @@ impl Claude {
 
     /// The task an agent runs as: Claude Code names an agent's task by the
     /// agent ID it gave the agent.
-    fn agent_task(&self, tool: &str) -> Option<&str> {
+    pub(super) fn agent_task(&self, tool: &str) -> Option<&str> {
         self.agent_task_calls
             .iter()
             .rev()

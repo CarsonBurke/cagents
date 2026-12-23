@@ -27,6 +27,8 @@ Pane membership has two writers:
   `windows/<slot>/`). A new window is seeded by `VACUUM INTO` from another
   window's store (`SessionRuntime::initialize_window`), then saves
   independently. A reused slot restores the old copy, never a fresh one.
+  Text typed outside chats and not sent (`unsent_text`) stays out of the
+  copy, and a stale device window's store that holds any is kept.
 
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
@@ -100,6 +102,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Pane membership, order, width, titles, worktree filing, descriptor | daemon | yes | `workspace-model.sqlite3` |
 | Closed-pane history (resume, reopen, identity fences) | daemon | yes | `workspace-model.sqlite3` |
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
+| Feedback on candidates and what was typed for saved commands, until sent (`unsent_text`) | window | no | window store |
 | Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
@@ -679,6 +682,25 @@ stores, so an old copy can never feed a later upgrade or seed.
   schema 18 migration, the converter validates every pane first and refuses
   the whole rollback if one is invalid or both open and closed in its view,
   where the schema 26 daemon would refuse only edits to that view.
+- A JSON record can gain something older daemons can't read without the layout
+  changing, such as a new enum variant. The step that converts to the last
+  schema of those daemons then rewrites it, since a record that fails to decode
+  can fail a whole listing. Protocol 325's `Destination::Saved` in
+  `agent_runs.request`, an agent started on a saved conversation, is rewritten
+  from 68 to 67: the request becomes a new agent's, and the conversation moves
+  to a `saved_conversation` field, which older daemons ignore and the upgrade
+  puts back. A prompt not yet sent to an agent without a session ends as
+  cancelled, with the reason. Daemons at schema 68 read the variant, so between
+  them there is nothing to convert.
+- Schema 69 marks runs that were cut off with their process
+  (`agent_run_limits.cut`) and those someone asked to stop
+  (`agent_runs.stop_asked`), and keeps the permission mode an agent had when
+  last at work, or that a person chose for it since. An older daemon would carry such a run on as one a usage limit stopped,
+  so the 69 → 68 step ends each still waiting as interrupted.
+- An added field needs no step: a reader skips it. Protocol 326's
+  `chat::Request::subject` is stored only in JSON (settled permission prompts,
+  final chat snapshots), and its `Command::RevisePlan` is never stored, so 325
+  reads a store 326 wrote.
 - The wire changes (scope revisions on edits, `ReadWorkspaceView`, draft
   edits) bump `PROTOCOL_VERSION`. Window and daemon versions are a matched set,
   so the in-app update performs a full daemon upgrade, with its existing

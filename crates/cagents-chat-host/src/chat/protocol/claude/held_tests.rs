@@ -356,6 +356,19 @@ fn a_stop_spares_background_agents_where_the_release_can() {
     };
     let spares = |stop: Step| stop.writes[0]["request"]["spare_background_tasks"] == true;
 
+    // A release that names no version, or none that can be read, is taken to
+    // end them, so nobody's subagents end unasked.
+    for unknown in ["", "nightly"] {
+        assert!(release(unknown).capabilities().interrupt_stops_background);
+    }
+    let mut unnamed = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    unnamed.activity.set_reserved(true);
+    assert!(unnamed.capabilities().interrupt_stops_background);
+    assert!(!spares(unnamed.interrupt_by_reader().unwrap()));
+
     let mut older = release("2.1.322");
     assert!(older.capabilities().interrupt_stops_background);
     assert!(!spares(older.interrupt_by_reader().unwrap()));
@@ -368,4 +381,50 @@ fn a_stop_spares_background_agents_where_the_release_can() {
         let stop = current.interrupt_by_owner(None, subagents).unwrap();
         assert_eq!(spares(stop), spared, "including subagents: {subagents}");
     }
+}
+
+/// Claude Code has accepted a Stop that left the background agents running
+/// when someone asks for them to end too: another interrupt has no turn to
+/// end, so each is stopped by its own task, once.
+#[test]
+fn subagents_a_stop_spared_can_still_be_stopped_before_the_turn_ends() {
+    let mut adapter = working();
+    adapter.receive(json!({"type":"assistant","uuid":"launch","message":{"id":"launch-message","content":[
+        {"type":"tool_use","id":"tool-one","name":"Agent","input":{"run_in_background":true}},
+        {"type":"tool_use","id":"tool-two","name":"Agent","input":{"run_in_background":true}},
+        {"type":"tool_use","id":"tool-done","name":"Agent","input":{"run_in_background":true}}
+    ]}})).unwrap();
+    for (task, tool) in [
+        ("a-one", "tool-one"),
+        ("a-two", "tool-two"),
+        ("a-done", "tool-done"),
+    ] {
+        adapter.receive(json!({"type":"user","uuid":format!("launched-{task}"),"tool_use_result":{"status":"async_launched","agentId":task},"message":{"content":[{"type":"tool_result","tool_use_id":tool,"content":"Launched"}]}})).unwrap();
+        adapter.receive(json!({"type":"system","subtype":"task_started","task_id":task,"tool_use_id":tool,"task_type":"local_agent"})).unwrap();
+    }
+    adapter.receive(json!({"type":"system","subtype":"task_notification","uuid":"done","task_id":"a-done","tool_use_id":"tool-done","status":"completed"})).unwrap();
+
+    let stop = adapter.interrupt_by_owner(None, false).unwrap();
+    let id = stop.writes[0]["request_id"].clone();
+    adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}}))
+        .unwrap();
+    let again = adapter.interrupt_by_owner(None, false).unwrap();
+    assert!(again.writes.is_empty(), "nobody asked for them to end");
+
+    let stopped = adapter.interrupt_by_owner(None, true).unwrap();
+    let asked: Vec<_> = stopped
+        .writes
+        .iter()
+        .map(|write| write["request"].clone())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            json!({"subtype":"stop_task","task_id":"a-one"}),
+            json!({"subtype":"stop_task","task_id":"a-two"}),
+        ]
+    );
+    let again = adapter.interrupt_by_owner(None, true).unwrap();
+    assert!(again.writes.is_empty(), "each is on its way out already");
 }

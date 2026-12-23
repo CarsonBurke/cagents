@@ -366,6 +366,7 @@ fn assert_ended_queue(save: EndedSave) {
     restarted
         .commit(
             &original,
+            None,
             chat::exited_queue_fingerprint([queued[0].id.as_str()]),
         )
         .unwrap();

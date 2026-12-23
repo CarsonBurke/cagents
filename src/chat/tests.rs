@@ -130,6 +130,12 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         Some(ItemContent::Delivery { summary, .. })
             if summary == super::CONTINUED_PAST_LIMIT_NOTICE
     ));
+    assert!(super::CONTINUE_AFTER_CUT.contains(CARRY_ON));
+    assert!(matches!(
+        internal_prompt(&item(super::CONTINUE_AFTER_CUT)),
+        Some(ItemContent::Delivery { summary, .. })
+            if summary == super::CONTINUED_AFTER_CUT_NOTICE
+    ));
 }
 
 /// The prompt the daemon sends to carry on a turn an update stopped

@@ -762,6 +762,57 @@ fn a_chat_left_for_this_window_is_saved_before_its_source_hears() {
     assert!(saved.load_card(card, None).unwrap().is_some());
 }
 
+/// A device lists its projects before their checkouts, and a chat placed
+/// between the two could work in the wrong folder (#9115).
+#[test]
+fn a_devices_window_takes_no_chat_until_it_has_read_the_checkouts() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        directory.path().join("state.sqlite3"),
+        crate::model::BootId::new("device-reception"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let api = add_project(&mut app, "acme-api", API);
+    let shop = add_project(&mut app, "web-shop", "/workspace/web-shop");
+    let on_device =
+        |app: &Cagents, waited: u64| app.new_chat_reception_in(Duration::from_secs(waited), true);
+    let place = |app: &Cagents, id: ProjectId| {
+        let mut projects = app.sidebar_model.projects.iter();
+        projects.position(|project| project.id == id).unwrap()
+    };
+
+    assert_eq!(on_device(&app, 0), Reception::Wait);
+    // As long as it waits for the projects themselves, and no longer.
+    assert_eq!(on_device(&app, 16), Reception::Open);
+    // This computer's windows read their own.
+    assert_eq!(
+        app.new_chat_reception_in(Duration::ZERO, false),
+        Reception::Open
+    );
+
+    // By then only an ordinary checkout's key says which folder it is.
+    let slow = place(&app, shop);
+    let project = &mut app.sidebar_model.projects[slow];
+    let rows = std::mem::take(&mut project.worktrees);
+    let key = std::mem::replace(&mut project.repository, "/super/.git/modules/shop".into());
+    assert!(checkout_unread(project));
+    project.repository = "/workspace/web-shop/.git".into();
+    assert!(!checkout_unread(project));
+    project.repository = key;
+    project.worktrees = rows;
+
+    let read = place(&app, api);
+    app.sidebar_model.projects[read].device_primary = Some(API.into());
+    assert_eq!(on_device(&app, 0), Reception::Wait);
+    // One the device can't read has nothing more to wait for.
+    let gone = place(&app, shop);
+    app.sidebar_model.projects[gone].unreachable = Some("Its disk isn't mounted.".into());
+    assert_eq!(on_device(&app, 0), Reception::Open);
+}
+
 #[test]
 fn a_window_takes_no_chat_until_it_knows_its_projects() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

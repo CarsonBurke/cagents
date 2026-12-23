@@ -2184,9 +2184,18 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         entered: crossbeam_channel::Sender<()>,
         release: crossbeam_channel::Receiver<()>,
         interrupts: Arc<std::sync::atomic::AtomicUsize>,
+        included: crossbeam_channel::Sender<bool>,
         started: bool,
     }
     impl Adapter for GatedBackground {
+        fn interrupt_by_owner(
+            &mut self,
+            _: Option<crate::model::RunId>,
+            subagents: bool,
+        ) -> Result<Step, String> {
+            self.included.send(subagents).unwrap();
+            self.command(Command::Interrupt)
+        }
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 events: vec![
@@ -2264,6 +2273,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     let interrupts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (included, asked) = crossbeam_channel::unbounded();
     let spec = ProcessSpec {
         stdout_noise: None,
         followed: false,
@@ -2277,6 +2287,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         environment: BTreeMap::new(),
     };
     let mut adapter = GatedBackground {
+        included,
         entered: entered_tx,
         release: release_rx,
         interrupts: interrupts.clone(),
@@ -2378,6 +2389,11 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         interrupts.load(Ordering::Relaxed),
         2,
         "completed tasks no longer require consent"
+    );
+    assert_eq!(
+        asked.try_iter().collect::<Vec<_>>(),
+        [true, false],
+        "the adapter is told whether subagents were asked for"
     );
     handle.close().unwrap();
 }

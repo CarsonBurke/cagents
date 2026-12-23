@@ -216,6 +216,23 @@ pub fn window_slot() -> &'static str {
         .unwrap_or(PRIMARY_WINDOW)
 }
 
+/// Whether opening the app, or this window's device, opens this window again
+/// with what it saved. Any other window comes back only when it is asked for
+/// by name, or when a new one happens to take its slot.
+pub fn window_comes_back() -> bool {
+    slot_comes_back(
+        window_slot(),
+        crate::device::selected().map(|device| device.name.as_str()),
+    )
+}
+
+fn slot_comes_back(slot: &str, device: Option<&str>) -> bool {
+    match device {
+        None => slot == PRIMARY_WINDOW,
+        Some(device) => slot == crate::device::scoped_window_slot(device, PRIMARY_WINDOW),
+    }
+}
+
 pub fn validate_window_slot(slot: &str) -> io::Result<()> {
     if slot == "update"
         || slot.is_empty()
@@ -1128,6 +1145,27 @@ pub fn running_local_window_database_paths() -> io::Result<Vec<PathBuf>> {
         .filter(|slot| !slot.starts_with("device-"))
         .map(|slot| window_database_path(&slot))
         .collect()
+}
+
+/// The window of this computer that window `scoped` of `device` stands in
+/// for, by the name they share: this computer's primary window, or another
+/// open now.
+#[cfg(feature = "ui")]
+pub fn window_beside(device: &str, scoped: &str) -> io::Result<Option<String>> {
+    window_beside_in(&runtime_directory()?, device, scoped)
+}
+
+#[cfg(feature = "ui")]
+fn window_beside_in(runtime: &Path, device: &str, scoped: &str) -> io::Result<Option<String>> {
+    let shares_name = |slot: &String| crate::device::scoped_window_slot(device, slot) == scoped;
+    let primary = PRIMARY_WINDOW.to_owned();
+    if shares_name(&primary) {
+        return Ok(Some(primary));
+    }
+    Ok(running_window_slots(runtime)?
+        .into_iter()
+        .filter(|slot| !slot.starts_with("device-"))
+        .find(shares_name))
 }
 
 fn window_database_paths_at(primary: PathBuf, include_devices: bool) -> io::Result<Vec<PathBuf>> {
@@ -3131,6 +3169,23 @@ mod tests;
 #[cfg(all(test, feature = "ui"))]
 mod startup_update_tests {
     use super::*;
+
+    /// Only the first window, here or on a device, opens again by itself: a
+    /// second one and a device's fresh ones don't.
+    #[test]
+    fn only_the_primary_window_comes_back_by_itself() {
+        let device = Some("build-host");
+        let on_device = |slot| crate::device::scoped_window_slot("build-host", slot);
+        assert!(slot_comes_back(PRIMARY_WINDOW, None));
+        assert!(slot_comes_back(&on_device(PRIMARY_WINDOW), device));
+        assert!(!slot_comes_back("window-2", None));
+        assert!(!slot_comes_back(&on_device("window-2"), device));
+        assert!(!slot_comes_back(
+            &crate::device::fresh_window_slot(),
+            device
+        ));
+    }
+
     #[test]
     fn held_update_fence_is_typed_and_readonly_probe_preserves_original_ownership() {
         let runtime = tempfile::tempdir().unwrap();

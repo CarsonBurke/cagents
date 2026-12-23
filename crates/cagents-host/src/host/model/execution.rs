@@ -2,7 +2,7 @@
 
 mod admission;
 pub(super) mod limits;
-mod saved_conversation;
+pub(super) mod saved_conversation;
 
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
@@ -671,7 +671,8 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
         .ok_or("Agent run revision exhausted")?;
     let id = run.id.to_string();
     tx.execute(
-        "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3 WHERE id = ?1",
+        "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3, stop_asked = 0
+         WHERE id = ?1",
         params![id, run.revision, encode(&run)?],
     )?;
     let resumption =
@@ -3474,7 +3475,8 @@ impl Registry {
                         run.result.diagnostic = Some("The provider was retired before its launch could be bound; no prompt was submitted".into());
                     } else if let Some(limited) = limited {
                         changed = true;
-                        run.result = limited.end(State::Cancelled, ResultSummary::default());
+                        (run.state, run.result) =
+                            limited.end(State::Cancelled, ResultSummary::default());
                     } else if end == ProcessEnd::Stopped && unsent {
                         changed = true;
                         run.result.diagnostic = Some(
@@ -3995,8 +3997,8 @@ impl Registry {
             // its agent goes on to its queued prompts either way.
             // So does one sent to carry on such a turn before it started:
             // it is sent again, unless its owner interrupted it meanwhile.
-            // One sent to carry on past a usage limit may have started, like
-            // any prompt whose daemon was lost.
+            // Any other that its provider had was cut off, and goes on once
+            // its conversation is open again, where the daemon decides that.
             // One the update stopped before its provider started it goes
             // back to the queue, to be sent after the update, unless a
             // retained helper this daemon did not adopt may already have it.
@@ -4021,6 +4023,9 @@ impl Registry {
                 )?;
                 continue;
             }
+            if suspension.is_none() && self.cut_off_agent_run(&run, now_ms)? {
+                continue;
+            }
             let (state, diagnostic) = if let Some(suspension) = suspension {
                 (State::Cancelled, suspension.unconfirmed())
             } else {
@@ -4043,6 +4048,17 @@ impl Registry {
             )?;
         }
         Ok(())
+    }
+
+    /// Has `run` go on from where it was cut off. False where it can't.
+    fn cut_off_agent_run(&mut self, run: &Run, now_ms: u64) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let goes_on = limits::cut_off(&tx, run, now_ms)?.is_some();
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(goes_on)
     }
 
     /// Advance only the exact observed revision. Duplicate provider outcomes
@@ -4372,13 +4388,10 @@ fn apply_run_update(
                 STOPPED_FOR_UPDATE
             };
             let (state, mut result) = match state {
-                State::Failed | State::Cancelled if limited.is_some() => (
-                    state,
-                    match limited {
-                        Some(limited) => limited.end(state, result),
-                        None => result,
-                    },
-                ),
+                State::Failed | State::Cancelled if limited.is_some() => match limited {
+                    Some(limited) => limited.end(state, result),
+                    None => (state, result),
+                },
                 // The turn a confirmed update stopped says why it stopped,
                 // and a provider lost meanwhile is no unexplained loss.
                 // One withdrawn while waiting to carry on an update's stopped

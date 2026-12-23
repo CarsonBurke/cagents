@@ -22,10 +22,12 @@ data class AgentsTree(
 ) {
     val isEmpty: Boolean get() = projects.isEmpty() && elsewhere.isEmpty()
 
+    /** Every session listed that no other listed one started, with the agents it started. */
+    val entries: List<SessionEntry> get() =
+        projects.flatMap { project -> project.channels.flatMap { it.entries } + project.loose } + elsewhere
+
     /** Every session listed, agents included. */
-    val sessions: List<Session> get() =
-        (projects.flatMap { project -> project.channels.flatMap { it.entries } + project.loose } + elsewhere)
-            .flatMap { listOf(it.session) + it.agents }
+    val sessions: List<Session> get() = entries.flatMap { listOf(it.session) + it.agents }
 
     /** How many providers run its sessions: the provider tells rows apart only when there are several. */
     val providers: Int get() = sessions.mapNotNullTo(HashSet()) { it.providerLabel?.takeIf(String::isNotBlank) }.size

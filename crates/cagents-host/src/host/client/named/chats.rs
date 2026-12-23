@@ -32,6 +32,31 @@ pub(super) fn unfinished(
     reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
 }
 
+pub(super) fn settle(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatSettle(seen) = payload::<ChatSettle>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // As the person acknowledging a notification.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::AcknowledgeNotification {
+            id: uuid::Uuid::nil(),
+        },
+    )?;
+    let answer = host
+        .services()
+        .unfinished()
+        .map(|unfinished| unfinished.settle(host, &seen))
+        .unwrap_or_default();
+    reply::<ChatSettle>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
+}
+
 pub(super) fn limit_waits(
     host: &SharedHost,
     client_id: ClientId,

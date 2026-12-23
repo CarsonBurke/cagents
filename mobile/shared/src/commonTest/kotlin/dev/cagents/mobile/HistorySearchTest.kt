@@ -84,6 +84,22 @@ class HistorySearchTest {
     }
 
     @Test
+    fun aSearchClearedShowsNothingAndDropsTheAnswerOnItsWay() = runTest {
+        val search = search()
+        search.ask(HistoryQuery("invoice"))
+        runCurrent()
+        search.forget()
+        asked.single().answer.complete(found("invoice"))
+        runCurrent()
+        assertNull(search.results.value.answers)
+        assertFalse(search.results.value.searching)
+        // The same words are looked for afresh.
+        search.ask(HistoryQuery("invoice"))
+        runCurrent()
+        assertEquals(2, asked.size)
+    }
+
+    @Test
     fun asksAgainWhileTheComputerReadsItsHistories() = runTest {
         val search = search()
         search.ask(HistoryQuery("totals"))

@@ -199,8 +199,8 @@ struct Pending {
     presence: Option<Presence>,
     preferences: Option<Preferences>,
     acknowledged: BTreeSet<uuid::Uuid>,
-    /// Chats the person says left nothing to do.
-    settled: BTreeSet<TerminalId>,
+    /// Chats the person says left nothing to do, each with what they saw.
+    settled: BTreeMap<TerminalId, crate::chat::unfinished::Seen>,
 }
 
 pub(super) struct Preview {
@@ -567,7 +567,9 @@ fn deliver_control(
             newer.presence = newer.presence.take().or(requests.presence);
             newer.preferences = newer.preferences.or(requests.preferences);
             newer.acknowledged.extend(requests.acknowledged);
-            newer.settled.extend(requests.settled);
+            for (chat, seen) in requests.settled {
+                newer.settled.entry(chat).or_insert(seen);
+            }
             drop(newer);
             if let Some(error) = undelivered.notice
                 && last_error.as_ref() != Some(&error)
@@ -657,9 +659,8 @@ fn deliver(client: &mut ControlClient, requests: &Pending) -> Result<(), Undeliv
             .map_err(|error| Undelivered::of(&error, Some(error.to_string())))?;
     }
     if !requests.settled.is_empty() {
-        let settled = requests.settled.iter().copied().collect();
         client
-            .chat_unfinished(crate::chat::unfinished::Request::Settle(settled))
+            .settle_chats(requests.settled.values().cloned().collect())
             .map_err(|error| Undelivered::of(&error, Some(error.to_string())))?;
     }
     Ok(())

@@ -104,6 +104,25 @@ impl ControlClient {
             .map(|reply| reply.0))
     }
 
+    /// Settles what the person saw stopped agents leave, as the person; see
+    /// [`crate::chat::unfinished::Seen`]. A daemon that predates that settles
+    /// whatever those chats have left by now. `Ok(None)` from one that settles
+    /// nothing.
+    pub fn settle_chats(
+        &mut self,
+        seen: Vec<crate::chat::unfinished::Seen>,
+    ) -> Result<Option<crate::chat::unfinished::Reply>, ControlError> {
+        // A connection waiting for notifications reads without a deadline.
+        self.stream
+            .set_read_timeout(Some(super::io_timeout()))
+            .map_err(ControlError::Configure)?;
+        let sessions = seen.iter().map(|seen| seen.session).collect();
+        match self.request_named(crate::terminal_ipc::named::ChatSettle(seen))? {
+            Some(reply) => Ok(Some(reply.0)),
+            None => self.chat_unfinished(crate::chat::unfinished::Request::Settle(sessions)),
+        }
+    }
+
     /// Reads what each chat was last asked and last said, as far as it changed
     /// since `since`; see [`crate::chat::latest`]. `Ok(None)` from a daemon
     /// that keeps no such record.
@@ -209,7 +228,7 @@ impl ControlClient {
     /// wherever `request` leaves something out, and says what stood in for
     /// one that is gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that
     /// predates it starts one on the provider's own defaults, as it always
-    /// has.
+    /// has, so its caller names the permission mode the person fixed.
     pub fn start_agent(
         &mut self,
         authority: crate::agent_execution::Authority,

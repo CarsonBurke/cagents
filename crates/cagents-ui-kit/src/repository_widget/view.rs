@@ -64,15 +64,15 @@ pub fn preview_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.preview"))
 }
 
-/// Focus target of the find strip's query input, derived from the card for
-/// the same reason [`editor_focus_id`] is: the focus operation the open
-/// action returns is performed on a later frame than the one that asked for
-/// it.
 /// The focus target of the comparison's text.
 pub fn diff_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.diff-text.{card}"))
 }
 
+/// Focus target of the find strip's query input, derived from the card for
+/// the same reason [`editor_focus_id`] is: the focus operation the open
+/// action returns is performed on a later frame than the one that asked for
+/// it.
 pub fn find_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.find"))
 }
@@ -750,26 +750,28 @@ pub(super) fn find_strip<'a>(
     if !runtime.find_open || !runtime.find_available() {
         return None;
     }
-    // Over the preview, Find reads the rendered text: there is nothing there
-    // to replace, and no buffer selection to search within.
-    let preview = runtime.preview_surface_visible();
-    let (index, total, error) = if preview {
-        (
-            runtime.preview_find.current(),
-            runtime.preview_find.total(),
-            runtime.preview_find.error(),
-        )
+    // Over the preview or a comparison there is nothing to replace, and no
+    // buffer selection to search within.
+    let diff = runtime.diff_text_visible();
+    let buffer = !diff && !runtime.preview_surface_visible();
+    let (index, total, error, searching) = if diff {
+        let find = &runtime.diff_find;
+        (find.current(), find.total(), find.error(), find.searching())
+    } else if !buffer {
+        let find = &runtime.preview_find;
+        (find.current(), find.total(), find.error(), false)
     } else {
         (
             runtime.find_index,
             runtime.find_total,
             runtime.find_error.as_deref(),
+            runtime.find_cache.as_ref() != runtime.wanted_find().as_ref(),
         )
     };
     let matched = total != 0;
     let has_editor_results = runtime.has_editor_results();
     let mut row: Vec<Element<'a, RepositoryAction>> = Vec::new();
-    if !preview {
+    if buffer {
         row.push(
             icon_button(Icon::Search, "Find and replace")
                 .selected(runtime.replace_open)
@@ -778,18 +780,25 @@ pub(super) fn find_strip<'a>(
         );
     }
     row.push(crate::interaction::focused_key(
-        crate::ui_controls::field::search("Find in file", &runtime.find_query)
-            .id(find_focus_id(card))
-            .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
-            .on_focus(RepositoryAction::FindInputFocus {
-                card,
-                focused: true,
-            })
-            .on_unfocus(RepositoryAction::FindInputFocus {
-                card,
-                focused: false,
-            })
-            .width(Length::Fill),
+        crate::ui_controls::field::search(
+            if diff {
+                "Find in changes"
+            } else {
+                "Find in file"
+            },
+            &runtime.find_query,
+        )
+        .id(find_focus_id(card))
+        .on_input(move |query| RepositoryAction::FindQueryChanged { card, query })
+        .on_focus(RepositoryAction::FindInputFocus {
+            card,
+            focused: true,
+        })
+        .on_unfocus(RepositoryAction::FindInputFocus {
+            card,
+            focused: false,
+        })
+        .width(Length::Fill),
         move |event| {
             let keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(key),
@@ -827,7 +836,7 @@ pub(super) fn find_strip<'a>(
         row.push(
             crate::design::caption(if error.is_some() {
                 "Invalid expression".into()
-            } else if !preview && runtime.find_cache.as_ref() != runtime.wanted_find().as_ref() {
+            } else if searching {
                 "Searching…".to_owned()
             } else if matched {
                 format!("{} of {}", index + 1, total)
@@ -875,7 +884,7 @@ pub(super) fn find_strip<'a>(
             enabled,
         },
     )];
-    if preview {
+    if !buffer {
         strips.push(
             widget::row::with_children(options)
                 .spacing(space::S)
@@ -2800,16 +2809,17 @@ pub(super) fn diff_model_view<'a>(
                                 first.1.unwrap_or(0)..=last.1.unwrap_or(0),
                             )
                         });
-                        let wash = Element::new(diff_selection::FoldWash {
-                            document: runtime,
-                            rows: hidden.clone(),
-                        });
+                        let wash = crate::text_selection::document::wash(
+                            std::rc::Rc::new(runtime),
+                            hidden.clone(),
+                        );
                         let row = diff_fold_row(
                             card,
                             runtime,
                             model,
                             DiffFold {
                                 fold,
+                                matches: runtime.matches_in_fold(fold, &hidden),
                                 hidden,
                                 discussions,
                             },
@@ -2949,7 +2959,7 @@ pub(super) fn diff_model_view<'a>(
             });
             let body = crate::text_selection::document::document(
                 observed,
-                runtime,
+                std::rc::Rc::new(runtime),
                 diff_focus_id(card),
                 format!("Changes from {old_label} to {new_label}"),
                 diff_selection::columns(
@@ -2964,6 +2974,17 @@ pub(super) fn diff_model_view<'a>(
         .into()
     };
     rows
+}
+
+/// How much of a hunk's first row [`hunk_controls`] covers.
+pub(super) fn hunk_controls_width(offers: HunkOffers) -> f32 {
+    let buttons = usize::from(offers.revert) + usize::from(offers.stage.is_some());
+    if buttons == 0 {
+        return 0.0;
+    }
+    buttons as f32 * crate::design::COMPACT_CONTROL_SIZE
+        + space::XXS * (buttons + 1) as f32
+        + space::S
 }
 
 /// The first row of a hunk, with the hunk's own actions at the viewport's
@@ -3157,6 +3178,8 @@ pub(super) struct DiffFold {
     pub(super) hidden: Range<usize>,
     /// Review discussions anchored to hidden lines.
     pub(super) discussions: usize,
+    /// Find's matches in them.
+    pub(super) matches: usize,
 }
 
 /// The row that stands in for folded unchanged lines.
@@ -3241,6 +3264,10 @@ pub(super) fn diff_fold_row<'a>(
             .class(cosmic::theme::Text::Custom(crate::design::muted_text))
             .into(),
     ];
+    let accent = |theme: &cosmic::Theme| iced::widget::text::Style {
+        color: Some(crate::design::accent_color(theme)),
+        ..Default::default()
+    };
     if fold.discussions > 0 {
         label.push(
             line(if fold.discussions == 1 {
@@ -3248,12 +3275,18 @@ pub(super) fn diff_fold_row<'a>(
             } else {
                 format!("· {} comments", fold.discussions)
             })
-            .class(cosmic::theme::Text::Custom(|theme| {
-                iced::widget::text::Style {
-                    color: Some(crate::design::accent_color(theme)),
-                    ..Default::default()
-                }
-            }))
+            .class(cosmic::theme::Text::Custom(accent))
+            .into(),
+        );
+    }
+    if fold.matches > 0 {
+        label.push(
+            line(if fold.matches == 1 {
+                "· 1 match".to_owned()
+            } else {
+                format!("· {} matches", fold.matches)
+            })
+            .class(cosmic::theme::Text::Custom(accent))
             .into(),
         );
     }
@@ -3678,7 +3711,9 @@ fn diff_text<'a>(
         .line_height(typography.line_box())
         .wrapping(iced::widget::text::Wrapping::None);
     if let Some((document, side, row)) = document {
-        code = code.row(document, side, row);
+        code = code
+            .row(std::rc::Rc::new(document), side, row)
+            .marks(document.diff_marks(side, row));
     }
     Element::new(DiffHorizontalContent {
         content: widget::container(code)
