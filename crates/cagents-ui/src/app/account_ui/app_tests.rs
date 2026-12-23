@@ -4505,6 +4505,7 @@ fn an_account_found_on_the_shells_path_gets_its_cached_figures_late() {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         },
     };
     let judged = |present| {

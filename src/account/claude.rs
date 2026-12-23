@@ -335,6 +335,7 @@ pub fn parse_usage(response: &Value, observed_at: u64) -> UsageSnapshot {
         plan_display_name: metadata.display_name,
         rate_limit_tier: metadata.rate_limit_tier,
         detail,
+        resets_unread: None,
     }
 }
 
@@ -419,12 +420,12 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
             && future_start.is_none()
             && (!requires_limit.unwrap_or(true) || at_limit == Some(true));
         let restriction = if !eligible {
-            None
+            program_restriction(program, now_secs)
         } else if paused {
             Some(ResetRestriction::Paused)
         } else if let Some(start) = future_start {
             Some(ResetRestriction::StartsAt(start))
-        } else if requires_limit == Some(true) && at_limit == Some(false) {
+        } else if requires_limit == Some(true) && at_limit != Some(true) {
             Some(ResetRestriction::RequiresLimit)
         } else {
             None
@@ -457,11 +458,28 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
             expires_at: session["weekly_resets_at"].as_str().and_then(parse_rfc3339),
             usable: available && session["eligible"].as_bool() == Some(true),
             unused_limit_hold: None,
-            restriction: None,
+            restriction: (available && session["eligible"].as_bool() != Some(true))
+                .then(|| program_restriction(session, now_secs))
+                .flatten(),
             claude_usage: None,
         });
     }
     resets
+}
+
+/// Why Claude offers none of a reset program's grants, where it says so in
+/// terms this build knows.
+fn program_restriction(program: &Value, now_secs: u64) -> Option<super::resets::ResetRestriction> {
+    use super::resets::ResetRestriction;
+    if let Some(end) = program["cooldown_until"]
+        .as_str()
+        .and_then(parse_rfc3339)
+        .filter(|&end| end > now_secs as i64)
+    {
+        return Some(ResetRestriction::StartsAt(end));
+    }
+    (program["ineligible_reason"].as_str() == Some("not_at_wall"))
+        .then_some(ResetRestriction::RequiresLimit)
 }
 
 pub(super) fn valid_grant_id(id: &str) -> bool {
@@ -2110,7 +2128,7 @@ mod reset_tests {
             assert!(!reset.is_available(1_000));
             assert!(!reset.tracks_unused_limits());
             assert_eq!(
-                inventory_lines(&resets, 1_000),
+                inventory_lines(&resets, false, 1_000),
                 ["2 Unknown scope resets · can't be used from cagents"]
             );
         }
@@ -2230,21 +2248,66 @@ mod reset_tests {
         let soon = parse_rfc3339(soon).unwrap();
         let later = parse_rfc3339(later).unwrap();
         assert_eq!(
-            inventory_lines(&resets, now),
+            inventory_lines(&resets, false, now),
             [
-                format!("1 Weekly reset · starts {}", format_local_moment(soon, now)),
                 format!(
-                    "1 Weekly reset · starts {}",
+                    "1 Weekly reset · usable from {}",
+                    format_local_moment(soon, now)
+                ),
+                format!(
+                    "1 Weekly reset · usable from {}",
                     format_local_moment(later, now)
                 ),
-                "1 Weekly reset · not usable now".into(),
+                "1 Weekly reset · not offered by the provider now".into(),
             ]
         );
         assert!(resets.iter().all(|reset| !reset.is_available(later)));
         assert_eq!(
-            inventory_lines(&resets, later),
-            ["3 Weekly resets · not usable now"]
+            inventory_lines(&resets, false, later),
+            [
+                "2 Weekly resets · was due to start, check again",
+                "1 Weekly reset · not offered by the provider now",
+            ]
         );
+    }
+
+    #[test]
+    fn a_program_claude_does_not_offer_says_why_when_it_reports_a_known_reason() {
+        use super::super::resets::ResetRestriction;
+
+        let now = parse_rfc3339("2027-01-01T00:00:00Z").unwrap();
+        let end = "2027-01-02T00:00:00Z";
+        for (reason, cooldown, restriction) in [
+            (
+                json!("not_at_wall"),
+                json!(null),
+                Some(ResetRestriction::RequiresLimit),
+            ),
+            (
+                json!("cooldown"),
+                json!(end),
+                Some(ResetRestriction::StartsAt(parse_rfc3339(end).unwrap())),
+            ),
+            (json!("cooldown"), json!("2026-12-31T00:00:00Z"), None),
+            (json!("something_new"), json!(null), None),
+        ] {
+            let resets = parse_resets(
+                &json!({
+                    "cedar_ember": {"eligible": false, "ineligible_reason": reason,
+                        "cooldown_until": cooldown,
+                        "grants": [{"id":"grant","resets_left":1,"clears":["seven_day"],
+                                    "usable_now":true}]},
+                    "juniper_tide": {"eligible": false, "ineligible_reason": reason,
+                        "cooldown_until": cooldown, "arm": "reset", "available": true},
+                }),
+                now as u64,
+            );
+            assert_eq!(resets.len(), 2);
+            for reset in resets {
+                assert_eq!(reset.restriction, restriction, "{reason}");
+                assert!(!reset.is_available(now));
+            }
+        }
     }
 
     #[test]
@@ -2274,7 +2337,7 @@ mod reset_tests {
         assert_eq!(usage.resets.len(), 3);
         assert!(usage.resets.iter().all(|reset| !reset.is_available(1)));
         assert_eq!(
-            inventory_lines(&usage.resets, 1),
+            inventory_lines(&usage.resets, false, 1),
             [
                 "1 Fable reset · nothing to refill yet",
                 "1 Fable reset · paused by Claude",
@@ -2300,7 +2363,7 @@ mod reset_tests {
         assert!(usage.resets[0].is_available(1));
         assert!(usage.resets[1..].iter().all(|reset| !reset.is_available(1)));
         assert_eq!(
-            inventory_lines(&usage.resets, 1),
+            inventory_lines(&usage.resets, false, 1),
             [
                 "1 Fable reset",
                 "1 Fable reset · paused by Claude",

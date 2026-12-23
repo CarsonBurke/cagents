@@ -2886,33 +2886,37 @@ fn account_gauge(
     // Each kind of reset is a row of its own: what it clears, how many, and
     // when the first expires and whether it can be spent.
     rows.extend(
-        account::resets::inventory_groups(&snapshot.resets, now_seconds)
-            .into_iter()
-            .map(|group| {
-                let scope = account::resets::inventory_scope(&group.scopes);
-                let mut letters = scope.chars();
-                let label = format!(
-                    "{}{} reset{}",
-                    letters
-                        .next()
-                        .map(|first| first.to_uppercase().to_string())
-                        .unwrap_or_default(),
-                    letters.as_str(),
-                    if group.count == 1 { "" } else { "s" }
-                );
-                let row = TipRow::new(label, group.count.to_string());
-                let expiry = account::resets::inventory_expiry(&group, now_seconds);
-                match group.availability.qualifier(now_seconds) {
-                    None => row.detail_maybe(expiry),
-                    Some(qualifier) => {
-                        let detail = match expiry {
-                            Some(expiry) => format!("{qualifier} · {expiry}"),
-                            None => qualifier.into_owned(),
-                        };
-                        row.detail(detail).secondary()
-                    }
+        account::resets::inventory_groups(
+            &snapshot.resets,
+            snapshot.unread_resets().is_some(),
+            now_seconds,
+        )
+        .into_iter()
+        .map(|group| {
+            let scope = account::resets::inventory_scope(&group.scopes);
+            let mut letters = scope.chars();
+            let label = format!(
+                "{}{} reset{}",
+                letters
+                    .next()
+                    .map(|first| first.to_uppercase().to_string())
+                    .unwrap_or_default(),
+                letters.as_str(),
+                if group.count == 1 { "" } else { "s" }
+            );
+            let row = TipRow::new(label, group.count.to_string());
+            let expiry = account::resets::inventory_expiry(&group, now_seconds);
+            match group.availability.qualifier(now_seconds) {
+                None => row.detail_maybe(expiry),
+                Some(qualifier) => {
+                    let detail = match expiry {
+                        Some(expiry) => format!("{qualifier} · {expiry}"),
+                        None => qualifier.into_owned(),
+                    };
+                    row.detail(detail).secondary()
                 }
-            }),
+            }
+        }),
     );
     let mut notes = Vec::new();
     if limited {
