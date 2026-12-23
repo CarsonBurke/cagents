@@ -2501,6 +2501,24 @@ impl SavedHistoryChat {
     }
 }
 
+/// What a person typed in this window outside its chats and has not sent, so
+/// that it comes back however the window went.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentText {
+    /// Feedback, by the candidate it is on.
+    #[serde(default)]
+    pub feedback: BTreeMap<crate::candidates::CandidateId, crate::candidates::UnsentFeedback>,
+    /// What saved commands were to run on and with, by the command.
+    #[serde(default)]
+    pub runs: BTreeMap<Uuid, crate::commands::UnsentRun>,
+}
+
+impl UnsentText {
+    pub fn is_empty(&self) -> bool {
+        self.feedback.is_empty() && self.runs.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub schema_version: u32,
@@ -2561,6 +2579,9 @@ pub struct WorkspaceState {
     /// card, so reopening the conversation brings it back to the composer.
     #[serde(default)]
     pub kept_chat_drafts: HashMap<CardId, KeptChatDraft>,
+    /// What was typed outside the chats and not sent: see [`UnsentText`].
+    #[serde(default, skip_serializing_if = "UnsentText::is_empty")]
+    pub unsent_text: UnsentText,
     /// Complete final queues recovered from exact historical panes. A new
     /// checkpoint names its recipient until the writer has saved its draft.
     #[serde(skip)]
@@ -2700,6 +2721,7 @@ impl Default for WorkspaceState {
             chat_unconfirmed: HashMap::new(),
             recovered_chat_prompts: Vec::new(),
             kept_chat_drafts: HashMap::new(),
+            unsent_text: UnsentText::default(),
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),
             device_layouts: BTreeMap::new(),

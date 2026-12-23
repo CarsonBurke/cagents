@@ -212,6 +212,35 @@ fn unsent_comments_are_shown_where_they_were_written() {
     assert_eq!(page.tab, PageTab::Files);
 }
 
+/// Escape closes the comment being written without losing what it says; only
+/// Cancel drops it.
+#[test]
+fn escape_keeps_the_comment_being_written() {
+    for escape in [Action::CloseDraft, Action::Dismiss(widget::Id::unique())] {
+        let mut page = page_showing(&["src/lib.rs"]);
+        page.update(Action::Comment(0, 2), true);
+        write(&mut page, "Rename this");
+        page.update(escape.clone(), true);
+        assert!(page.editing.is_none());
+        assert_eq!(drafts(&page), [("src/lib.rs", 2, "Rename this")]);
+
+        // Emptied and then left, the comment saved before stays.
+        page.update(Action::EditDraft(0), true);
+        page.update(Action::Draft(text_editor::Action::SelectAll), true);
+        page.update(
+            Action::Draft(text_editor::Action::Edit(text_editor::Edit::Delete)),
+            true,
+        );
+        page.update(escape, true);
+        assert_eq!(drafts(&page), [("src/lib.rs", 2, "Rename this")]);
+
+        page.update(Action::Comment(0, 3), true);
+        write(&mut page, "Never mind");
+        page.update(Action::CancelDraft, true);
+        assert_eq!(drafts(&page), [("src/lib.rs", 2, "Rename this")]);
+    }
+}
+
 /// Removing every comment of a review that failed leaves nothing unsent.
 #[test]
 fn a_failed_review_goes_with_its_last_comment() {
@@ -234,7 +263,7 @@ fn a_failed_review_goes_with_its_last_comment() {
         true,
     );
     page.update(Action::SaveDraft, true);
-    assert!(!page.has_unsent());
+    assert!(page.unsent().is_none());
 }
 
 /// Pending comments can be sent, changed or removed whatever became of the
@@ -254,7 +283,7 @@ fn comments_still_list_when_there_are_no_changes_to_show() {
         assert_eq!(drafts(&page), [("src/lib.rs", 2, "Rename this")]);
         page.update(Action::RemoveDraft(0), true);
         assert!(page.lines.is_empty());
-        assert!(!page.has_unsent());
+        assert!(page.unsent().is_none());
     }
 }
 

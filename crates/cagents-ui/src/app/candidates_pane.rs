@@ -68,6 +68,11 @@ impl Cagents {
     }
 
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        let task = self.apply_candidates_action(action);
+        Task::batch([task, self.save_unsent_text_soon()])
+    }
+
+    fn apply_candidates_action(&mut self, action: Action) -> Task<Message> {
         if !self.candidates_enabled() {
             return self.finish_candidates_change(action);
         }
@@ -164,11 +169,11 @@ impl Cagents {
         Task::batch([layout, opened, shown, page])
     }
 
-    /// Why the window can't go yet without losing feedback written on a
-    /// candidate. Turned off, candidates are nowhere to send it from.
+    /// Why closing the window would lose feedback written on a candidate: it
+    /// is saved with the window, and nothing opens this one again by itself.
     pub(super) fn feedback_close_blocker(&self) -> Option<&'static str> {
-        self.candidates_enabled()
-            .then(|| self.candidates_ui.draft_close_blocker())
+        (!self.window_comes_back)
+            .then(|| self.candidates_ui.unsent_blocker())
             .flatten()
     }
 
@@ -1024,26 +1029,66 @@ mod tests {
         assert!(app.candidates_ui.page().is_none());
     }
 
-    /// Only the window has feedback that isn't sent, so neither closing it
-    /// nor an update takes it without asking.
+    /// Feedback that isn't sent is saved with the window, so neither closing
+    /// it, an update, a crash nor turning candidates off loses it.
     #[test]
-    fn closing_the_window_asks_about_feedback_that_is_not_sent() {
+    fn feedback_that_is_not_sent_is_saved_with_the_window() {
         use cosmic::iced::widget::text_editor;
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.settings.candidates_enabled = true;
+        drop(app.sync_candidates_enabled());
+        let id = CandidateId::from(uuid::Uuid::from_u128(7));
+        drop(app.open_candidates(Some(id)));
+        app.navigation_save = None;
+        drop(app.update_candidates_ui(Action::Page(PageAction::Compose(
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+                "Split this function".into(),
+            ))),
+        ))));
+        assert!(app.navigation_save.is_some(), "typing alone saves it");
+        assert_eq!(app.window_close_transient_blocker(), None);
+        assert_eq!(app.window_update_blocker(), None);
+        assert_eq!(
+            app.persistent_workspace().unsent_text.feedback[&id].comment,
+            "Split this function"
+        );
+
+        // Turned off, there is nowhere to show it, and it is still kept.
+        app.settings.candidates_enabled = false;
+        drop(app.sync_candidates_enabled());
+        let saved = app.persistent_workspace().unsent_text.clone();
+        assert_eq!(saved.feedback[&id].comment, "Split this function");
+
+        // The window that comes back shows it where it was written.
+        let mut back = crate::app::tests::context_inspector_test_app(false);
+        back.settings.candidates_enabled = true;
+        back.restore_unsent_text(saved);
+        drop(back.open_candidates(Some(id)));
+        let page = back.candidates_ui.page().expect("the page it was on");
+        assert_eq!(page.composer_text().trim(), "Split this function");
+    }
+
+    /// Nothing opens this window again by itself, so closing it would lose
+    /// the feedback it saves: it asks. An update opens it again, and doesn't.
+    #[test]
+    fn a_window_that_will_not_come_back_asks_about_feedback_that_is_not_sent() {
+        use cosmic::iced::widget::text_editor;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.window_comes_back = false;
+        app.settings.candidates_enabled = true;
+        drop(app.sync_candidates_enabled());
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
         let id = CandidateId::from(uuid::Uuid::from_u128(7));
         drop(app.open_candidates(Some(id)));
-        assert_eq!(app.draft_blocker(), None);
+        assert_eq!(app.window_close_transient_blocker(), None);
         drop(app.update_candidates_ui(Action::Page(PageAction::Compose(
             text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
                 "Split this function".into(),
             ))),
         ))));
         drop(app.update_candidates_ui(Action::Back));
-        assert!(app.draft_blocker().is_some());
-        assert_eq!(app.window_update_blocker(), app.draft_blocker());
+        assert_eq!(app.window_update_blocker(), None);
 
         drop(app.update(Message::WindowCloseRequested(window)));
         assert_eq!(app.dialogs.transient_work_close, Some(window));
@@ -1066,8 +1111,32 @@ mod tests {
         );
         drop(app.update(Message::DiscardFeedbackAndClose(asked)));
         assert_eq!(app.dialogs.transient_work_close, None);
-        assert_eq!(app.draft_blocker(), None);
-        assert_eq!(app.window_update_blocker(), None);
+        assert_eq!(app.window_close_transient_blocker(), None);
+        assert!(app.persistent_workspace().unsent_text.feedback.is_empty());
+    }
+
+    /// Whether feedback on its way arrives is not known yet, so the window
+    /// waits for it, with candidates on or off.
+    #[test]
+    fn the_window_waits_for_feedback_on_its_way() {
+        use cosmic::iced::widget::text_editor;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        drop(app.sync_candidates_enabled());
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        drop(app.open_candidates(Some(CandidateId::from(uuid::Uuid::from_u128(7)))));
+        drop(app.update_candidates_ui(Action::Page(PageAction::Compose(
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+                "Split this function".into(),
+            ))),
+        ))));
+        drop(app.update_candidates_ui(Action::Page(PageAction::Send)));
+        app.settings.candidates_enabled = false;
+        drop(app.sync_candidates_enabled());
+        assert!(app.window_update_blocker().is_some());
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
     }
 
     /// The list opens on pull requests. Another choice stays when the pane is

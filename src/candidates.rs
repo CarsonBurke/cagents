@@ -102,6 +102,32 @@ pub enum FeedbackDestination {
     },
 }
 
+/// What a person wrote on a candidate and has not sent, as their window saves
+/// it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentFeedback {
+    pub comment: String,
+    /// Who it goes to, once the person chose.
+    #[serde(default)]
+    pub destination: Option<FeedbackDestination>,
+    #[serde(default)]
+    pub review: Vec<InlineComment>,
+    #[serde(default)]
+    pub unconfirmed: Option<UnconfirmedFeedback>,
+}
+
+/// Feedback that was sent and that nobody has said arrived. Sent again under
+/// the same ID, the daemon takes it once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnconfirmedFeedback {
+    pub id: Uuid,
+    pub feedback: Feedback,
+    pub destination: FeedbackDestination,
+    /// Why it failed, or nothing while its answer was still to come.
+    #[serde(default)]
+    pub failure: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FeedbackDelivery {
     Pending,

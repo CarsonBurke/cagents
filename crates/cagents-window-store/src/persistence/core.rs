@@ -297,6 +297,7 @@ pub struct WorkspaceManifest {
     pub chat_unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
     pub recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
+    pub unsent_text: crate::model::UnsentText,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub device_layouts: BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>,
     /// How many devices' stored layouts this build could not read. Storage
@@ -1015,6 +1016,8 @@ impl StateStore {
 
     /// Copies a live store through SQLite's transactionally consistent VACUUM
     /// snapshot. The source is never startup-reconciled or checkpointed here.
+    /// What was typed and not sent stays with the window it was typed in: in
+    /// both, it could be sent from both.
     pub fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
         enforce_private_database(source)?;
         let parent = destination
@@ -1035,6 +1038,14 @@ impl StateStore {
             [crate::secure_file::sqlite_path(temporary.path())
                 .to_string_lossy()
                 .as_ref()],
+        )?;
+        Connection::open_with_flags(
+            crate::secure_file::sqlite_path(temporary.path()),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+        .execute(
+            "DELETE FROM metadata WHERE key LIKE ?1",
+            [unsent_text_key("%")],
         )?;
         temporary.as_file().sync_all()?;
         temporary
@@ -2627,6 +2638,7 @@ impl StateStore {
             chat_unconfirmed: manifest.chat_unconfirmed,
             recovered_chat_prompts: manifest.recovered_chat_prompts,
             kept_chat_drafts: manifest.kept_chat_drafts,
+            unsent_text: manifest.unsent_text,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
             device_layouts: manifest.device_layouts,

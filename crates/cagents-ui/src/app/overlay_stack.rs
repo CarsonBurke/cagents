@@ -721,12 +721,15 @@ impl Cagents {
             }
         }
         if self.feedback_close_blocker().is_some() {
-            controls.push(
-                crate::ui_controls::button::primary("Return to feedback")
-                    .on_press(Message::ReturnToFeedbackBeforeClose)
-                    .into(),
-            );
-            if self.candidates_ui.can_discard_draft() {
+            // Turned off, candidates are nowhere to return to.
+            if self.candidates_enabled() {
+                controls.push(
+                    crate::ui_controls::button::primary("Return to feedback")
+                        .on_press(Message::ReturnToFeedbackBeforeClose)
+                        .into(),
+                );
+            }
+            if self.candidates_ui.close_blocker().is_none() {
                 controls.push(
                     crate::ui_controls::button::destructive(
                         if self.candidates_ui.unsent_candidates().nth(1).is_some() {
