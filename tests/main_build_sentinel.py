@@ -2552,7 +2552,13 @@ for name in BINS:
         path = self.origin / ".github/workflows/release.yml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
+        self.declare("0.2.11")
         return self.commit("feat: release workflow")
+
+    def declare(self, version):
+        manifest = self.origin / "Cargo.toml"
+        workspace = manifest.read_text().partition("\n[package]\n")[0]
+        manifest.write_text(f'{workspace}\n[package]\nname = "cagents"\nversion = "{version}"\n')
 
     def dispatched(self):
         """The commits release qualification was asked for, in order."""
@@ -2621,7 +2627,13 @@ for name in BINS:
         self.tick()
         self.assertEqual(self.dispatched(), [passing, passing])
         self.assertEqual(self.saved()["qualified_dispatched"], passing)
-        self.assertNotIn("qualify_retry_after", self.saved())
+        # A wall clock stepped back does not stretch the pause.
+        state = dict(self.saved(), qualify_retry_after=self.now + 2 * sentinel.QUALIFY_RETRY_COOLDOWN)
+        del state["qualified_dispatched"], state["qualified_dispatched_at"]
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual(len(self.dispatched()), 3)
+        self.assertNotIn("qualify_retry_after", state)
 
     def test_qualification_can_be_turned_off(self):
         self.release_workflow()
@@ -2669,12 +2681,14 @@ for name in BINS:
         self.release_workflow()
         with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
             self.tick()
+        # Origin alone has it, as after a merge during the test pass.
         self.release_workflow("name: Release\n# changed\n")
-        subprocess.run(["git", "-C", str(self.repo), "fetch", "-q", "origin"], check=True)
         sentinel.dispatch_release_qualification(self.repo, self.state, self.saved())
         self.assertEqual(self.dispatched(), [])
 
     def test_a_commit_without_the_release_workflow_is_not_qualified(self):
+        self.declare("0.2.11")
+        self.commit("feat: a version without a release workflow")
         self.tick()
         self.assertEqual(self.saved()["checks_passed"], [self.saved()["tests_last_good"]])
         self.assertEqual(self.dispatched(), [])
@@ -2695,25 +2709,38 @@ for name in BINS:
             self.rust_commit("fn dropped() {}")
             self.next_tick()
         kept = self.saved()["checks_passed"][-2]
-        subprocess.run(["git", "-C", str(self.repo), "update-ref", "refs/remotes/origin/main", kept], check=True)
+        subprocess.run(["git", "-C", str(self.origin), "reset", "-q", "--hard", kept], check=True)
         sentinel.dispatch_release_qualification(self.repo, self.state, self.saved())
         self.assertEqual(self.dispatched(), [kept])
 
-    def test_a_released_commit_is_not_qualified(self):
+    def test_only_a_version_newer_than_the_newest_release_is_qualified(self):
         released = self.release_workflow()
         tag = ["git", "-C", str(self.origin), "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
                "-c", "tag.gpgSign=false", "tag"]
-        # The newest by version, not by name, and annotated.
-        subprocess.run([*tag, "-am", "v0.2.10", "v0.2.10", released], check=True)
-        subprocess.run([*tag, "v0.2.9", f"{released}~1"], check=True)
-        subprocess.run([*tag, "v0.3.0-rc1", f"{released}~1"], check=True)
+        # The newest by version, not by name.
+        subprocess.run([*tag, "-am", "v0.2.11", "v0.2.11", released], check=True)
+        for name in ("v0.2.9", "v0.3.0-rc1"):
+            subprocess.run([*tag, name, f"{released}~1"], check=True)
         self.tick()
         self.assertEqual(self.saved()["tests_last_good"], released)
         self.assertEqual(self.dispatched(), [])
         self.assertEqual(self.saved()["qualify_retry_after"], self.now + sentinel.QUALIFY_RETRY_COOLDOWN)
-        newer = self.rust_commit("fn newer() {}")
+        # Not in the release, but its version is taken.
+        after = self.rust_commit("fn after() {}")
         self.next_tick(sentinel.QUALIFY_RETRY_COOLDOWN)
-        self.assertEqual(self.dispatched(), [newer])
+        self.assertEqual(self.saved()["tests_last_good"], after)
+        self.assertEqual(self.dispatched(), [])
+        self.declare("0.2.12")
+        started = self.rust_commit("fn started() {}")
+        self.next_tick(sentinel.QUALIFY_RETRY_COOLDOWN)
+        self.assertEqual(self.dispatched(), [started])
+
+    def test_a_commit_declaring_no_version_is_not_qualified(self):
+        self.release_workflow()
+        self.declare("next")
+        self.commit("feat: no version")
+        self.tick()
+        self.assertEqual(self.dispatched(), [])
 
     def test_an_unreadable_verdict_does_not_stop_qualification(self):
         passing = self.release_workflow()

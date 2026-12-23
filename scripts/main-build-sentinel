@@ -207,7 +207,8 @@ QUALIFY_RETRY_COOLDOWN = 10 * 60
 # How many commits that passed every check are remembered: a test pass ends
 # hours after its commit's checks, with newer commits checked meanwhile.
 CHECKS_PASSED_KEPT = 50
-RELEASE_TAG = re.compile(r"refs/tags/v([0-9]+)\.([0-9]+)\.([0-9]+)(?:\^\{\})?")
+RELEASE_VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+RELEASE_TAG = re.compile(r"refs/tags/v" + RELEASE_VERSION.pattern)
 # native-evidence's task for these builds: its path must be short, for sockets.
 EVIDENCE_TASK = Path.home() / ".local/state/cev-main-sentinel"
 
@@ -1465,17 +1466,20 @@ def start_prebuild():
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def newest_release_commit(repository):
-    """The commit of origin's newest release tag, or None before the first."""
-    tags = {}
-    for line in run("git", "-C", str(repository), "ls-remote", "--tags", "origin", "refs/tags/v*",
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    timeout=60).stdout.splitlines():
-        sha, _, ref = line.partition("\t")
-        if version := RELEASE_TAG.fullmatch(ref):
-            # An annotated tag's own object is listed before its commit.
-            tags[tuple(map(int, version.groups()))] = sha
-    return tags[max(tags)] if tags else None
+def newest_release(repository):
+    """The version of origin's newest release tag, or None before the first."""
+    refs = run("git", "-C", str(repository), "ls-remote", "--tags", "--refs", "origin", "refs/tags/v*",
+               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60).stdout
+    return max((tuple(map(int, tag.groups())) for line in refs.splitlines()
+                if (tag := RELEASE_TAG.fullmatch(line.partition("\t")[2]))), default=None)
+
+
+def declared_version(repository, sha):
+    """The release a commit would be cut as, or None if it names none."""
+    manifest = tomllib.loads(git(repository, "show", f"{sha}:Cargo.toml"))
+    version = manifest.get("package", {}).get("version")
+    found = RELEASE_VERSION.fullmatch(version) if isinstance(version, str) else None
+    return tuple(map(int, found.groups())) if found else None
 
 
 def qualifiable(repository, directory, state):
@@ -1514,19 +1518,27 @@ def dispatch_release_qualification(repository, directory, state):
     if os.environ.get("CAGENTS_SENTINEL_NO_QUALIFY") == "1":
         return
     now = time.time()
-    if now < state.get("qualify_retry_after", 0):
+    if 0 < state.get("qualify_retry_after", 0) - now <= QUALIFY_RETRY_COOLDOWN:
         return
     last_dispatched = state.get("qualified_dispatched_at")
     if type(last_dispatched) in (int, float) and 0 <= now - last_dispatched < QUALIFY_INTERVAL:
         return
     sha = None
     try:
+        if next(qualifiable(repository, directory, state), None) is None:
+            return
+        # The run compares the commit with main as it is now, which a test pass
+        # of hours may have left behind.
+        run("git", "-C", str(repository), "fetch", "--quiet", "--no-tags", "origin", "main",
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
         sha = next(qualifiable(repository, directory, state), None)
         if sha is None:
             return
-        if is_ancestor(repository, sha, newest_release_commit(repository)):
-            # Already released, so nothing older is left either until a newer
-            # commit passes. Asking origin again can wait.
+        version, released = declared_version(repository, sha), newest_release(repository)
+        if version is None or (released and version <= released):
+            # In the newest release, or before main took the next version: no
+            # release can be cut from it, nor from an older commit. A newer one
+            # has to pass first, so asking origin again can wait.
             state["qualify_retry_after"] = now + QUALIFY_RETRY_COOLDOWN
             save(directory / "state.json", state)
             return
@@ -1535,7 +1547,7 @@ def dispatch_release_qualification(repository, directory, state):
             "-R", state["github_repository"], "--ref", "main", "-f", f"commit={sha}", "-f", "verify_macos=true",
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
         )
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else repr(error)
         print(f"main-build-sentinel: release qualification dispatch failed for {(sha or 'main')[:12]}: {detail}",
               flush=True)

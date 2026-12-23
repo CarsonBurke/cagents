@@ -768,7 +768,8 @@ because the workflow only admits commits in main's history.
    dispatch it by hand while fw16 tests a candidate; without `commit` it
    qualifies the tip. The run refuses a commit that is not on `main`, that the
    newest release tag contains, or whose `release.yml` differs from the one
-   running, and the sentinel dispatches none of these.
+   running. The sentinel passes over these, and over commits from before `main`
+   took a version newer than the newest release's.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
    a passing fw16 verdict and qualified Actions bundles (preferring commits
