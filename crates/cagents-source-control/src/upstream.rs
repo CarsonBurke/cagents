@@ -10,6 +10,7 @@ use cagents::{
     worktree_cleanup,
 };
 use std::{
+    ffi::OsString,
     path::Path,
     sync::{LazyLock, mpsc},
     time::{Duration, Instant},
@@ -111,27 +112,16 @@ fn pull_with_grace<E: ProcessExecutor>(
             branch.as_str()
         )));
     }
-    // The user's settings for either command could stash uncommitted work
-    // around it, and leave conflict markers in that work with nothing to
-    // abort.
-    let arguments: &[&str] = match how {
-        PullHow::FastForward => &["merge", "--no-autostash", "--ff-only", "@{upstream}"],
-        PullHow::Merge => &[
-            "merge",
-            "--no-autostash",
-            "--ff",
-            "--no-edit",
-            "@{upstream}",
-        ],
-        // Git may otherwise judge from the reflog that the remote dropped
-        // some of these commits, and leave them out without saying so.
-        PullHow::Rebase => &["rebase", "--no-autostash", "--no-fork-point", "@{upstream}"],
-    };
     let command = repository
-        .running_hooks(repository.git_mutation(worktree, arguments.iter().copied()))
+        .running_hooks(repository.git_mutation(worktree, join_arguments(how).iter().copied()))
         .env("GIT_EDITOR", "true")
         .env("GIT_SEQUENCE_EDITOR", "true");
     let before = repository.resolve_head(worktree, cancellation)?;
+    let upstream = repository.run_checked(
+        &repository.git_literal_read(worktree, ["rev-parse", "--verify", "@{upstream}"]),
+        cancellation,
+    )?;
+    let upstream = String::from_utf8_lossy(&upstream.stdout).trim().to_owned();
     if cancellation.is_cancelled() {
         return Ok(rejected("It was cancelled.".into()));
     }
@@ -167,9 +157,18 @@ fn pull_with_grace<E: ProcessExecutor>(
         // that commit, so what was begun is undone rather than offered.
         MutationOutcome::OutcomeUnknown { failure } => {
             // Git runs the last hook once the branch has moved, and for a
-            // merge before it clears away what `--abort` looks for.
+            // merge before it clears away what `--abort` looks for. The
+            // branch is asked and not HEAD, which a rebase detaches.
             let joined = || -> Result<bool, RepositoryError> {
-                Ok(repository.resolve_head(worktree, observation)? != before)
+                let lacking = format!("^{}", branch.full_ref());
+                let missing = repository.run_checked(
+                    &repository.git_literal_read(
+                        worktree,
+                        ["rev-list", "--max-count=1", &upstream, &lacking],
+                    ),
+                    observation,
+                )?;
+                Ok(missing.stdout.is_empty())
             };
             let hook_stopped = || MutationOutcome::PartiallyApplied {
                 paths: Vec::new(),
@@ -217,12 +216,46 @@ fn pull_with_grace<E: ProcessExecutor>(
     }
 }
 
+/// How Git joins the branch checked out with its upstream.
+///
+/// The user's settings for either command could stash uncommitted work around
+/// it, and leave conflict markers in that work with nothing to abort.
+pub(crate) fn join_arguments(how: PullHow) -> &'static [&'static str] {
+    match how {
+        PullHow::FastForward => &["merge", "--no-autostash", "--ff-only", "@{upstream}"],
+        PullHow::Merge => &[
+            "merge",
+            "--no-autostash",
+            "--ff",
+            "--no-edit",
+            "@{upstream}",
+        ],
+        // The other backend, which the user may have set, can be cut off with
+        // HEAD detached and nothing for `--abort` to go by. And Git may judge
+        // from the reflog that the remote dropped some of these commits, and
+        // leave them out without saying so.
+        PullHow::Rebase => &[
+            "rebase",
+            "--merge",
+            "--no-autostash",
+            "--no-fork-point",
+            "@{upstream}",
+        ],
+    }
+}
+
 /// Whether `command` is a pull's second step, joining the branches.
 pub(crate) fn is_join(command: &CommandSpec) -> bool {
-    command
-        .arguments
-        .iter()
-        .any(|argument| argument == "--no-autostash")
+    [PullHow::FastForward, PullHow::Merge, PullHow::Rebase]
+        .into_iter()
+        .any(|how| {
+            command.arguments.ends_with(
+                &join_arguments(how)
+                    .iter()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+            )
+        })
 }
 
 fn rejected(reason: String) -> MutationOutcome {

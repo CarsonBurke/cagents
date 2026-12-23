@@ -3352,8 +3352,10 @@ fn pull_choice<'a>(
         return refused.then(|| {
             let advice = if new > 0 {
                 format!(
-                    "It also has {} from elsewhere, which a force push would delete.",
-                    digest::commits(new)
+                    "A force push would also delete {} from elsewhere, so cherry-pick {} onto {} first, in a terminal.",
+                    digest::commits(new),
+                    if new == 1 { "it" } else { "them" },
+                    branch.as_str()
                 )
             } else {
                 // The lease alone is no protection once a fetch has read

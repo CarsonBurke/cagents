@@ -1315,7 +1315,7 @@ impl MutationReport {
                             format!("Skipped a step{in_loc}, then stopped.")
                         }
                         MutationOperation::Pull => {
-                            format!("Pulled{in_loc}, but it didn't finish cleanly.")
+                            format!("The pull{in_loc} didn't finish cleanly.")
                         }
                         _ => format!("Only part of the operation finished{in_loc}."),
                     }

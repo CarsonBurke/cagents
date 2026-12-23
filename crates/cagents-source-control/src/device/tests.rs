@@ -376,6 +376,7 @@ fn an_expired_device_push_does_not_start_another_git_command() {
 #[test]
 fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
+    use cagents::repository::PullHow;
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + UNDO_JOIN,
         per_command: std::time::Duration::from_secs(60),
@@ -386,9 +387,11 @@ fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
         command.arguments = arguments.iter().map(Into::into).collect();
         executor.execute(&command, &CancellationToken::new())
     };
-    let failure = run(&["merge", "--no-autostash", "@{upstream}"]).unwrap_err();
-    assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
-    assert!(!failure.started);
+    for how in [PullHow::FastForward, PullHow::Merge, PullHow::Rebase] {
+        let failure = run(crate::upstream::join_arguments(how)).unwrap_err();
+        assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
+        assert!(!failure.started);
+    }
     run(&["merge", "--abort"]).unwrap();
 }
 

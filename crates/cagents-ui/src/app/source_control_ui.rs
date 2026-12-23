@@ -471,7 +471,8 @@ impl Cagents {
             _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
             MutationKind::Commit => Some("The commit finished before it could be cancelled"),
             MutationKind::Push => Some("The push finished before it could be cancelled"),
-            MutationKind::Pull => Some("The pull finished before it could be cancelled"),
+            // It may have stopped at a conflict rather than finished.
+            MutationKind::Pull => Some("The pull was too far along to cancel"),
             _ => None,
         };
         let notice_key = match kind {

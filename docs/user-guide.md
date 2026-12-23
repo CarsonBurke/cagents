@@ -286,11 +286,11 @@ The Source control and Files views:
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,
-  wait their turn instead. **Cancel** stops a commit, push or fetch. Cancelling
-  a pull stops its fetch; once the commits have arrived, Git has ten seconds to
-  finish joining them. After that it is stopped, and a rebase or merge left half
-  done is undone. If only a hook that runs after a merge was left, the commits
-  stay.
+  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
+  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  the commits have arrived, Git has ten seconds to finish joining them. After
+  that it is stopped, and a rebase or merge left half done is undone. If only a
+  hook that runs after a merge was left, the commits stay.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
 
 File lists support **Tree** and **Flat** modes, and filters open from their

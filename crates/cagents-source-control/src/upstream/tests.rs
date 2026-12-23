@@ -364,9 +364,14 @@ fn pull_cancelled_in_hook(fixture: &Fixture, how: PullHow, hook: &str) -> Mutati
 fn a_join_cut_off_in_a_hook_is_undone() {
     for (how, hook) in [
         (PullHow::Rebase, "post-commit"),
+        // The first thing a rebase runs, with HEAD already detached.
+        (PullHow::Rebase, "post-checkout"),
         (PullHow::Merge, "commit-msg"),
     ] {
         let fixture = Fixture::new();
+        // The user's own setting, with which Git has nothing to abort yet
+        // when that hook runs.
+        git_output(&fixture.work, &["config", "rebase.backend", "apply"]);
         fixture.advance("theirs", "theirs\n");
         commit(&fixture.work, "ours", "ours\n");
         commit(&fixture.work, "more", "more\n");

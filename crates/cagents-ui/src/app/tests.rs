@@ -13260,7 +13260,7 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
     source_control_mutated(&mut app, &key, pull, None, false);
     assert_eq!(
         app.status.as_ref().map(|notice| notice.message.as_str()),
-        Some("The pull finished before it could be cancelled")
+        Some("The pull was too far along to cancel")
     );
 }
 
