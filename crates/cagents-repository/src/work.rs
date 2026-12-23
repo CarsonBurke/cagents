@@ -394,6 +394,30 @@ pub struct Board<S> {
     pub linear_unavailable: Option<String>,
 }
 
+impl<S: Clone> Board<S> {
+    /// The board without when it was assembled and when each fact on it was
+    /// read. Two boards alike in this say the same of the work; only one
+    /// vouches for it later than the other.
+    pub fn without_read_times(&self) -> Self {
+        let mut board = self.clone();
+        board.generated_at_unix_ms = 0;
+        for project in &mut board.projects {
+            project.scanned_at_unix_ms = project.scanned_at_unix_ms.map(|_| 0);
+            if let Forge::Synced { at_unix_ms, .. } = &mut project.forge {
+                *at_unix_ms = 0;
+            }
+        }
+        let reads = board
+            .items
+            .iter_mut()
+            .filter_map(|item| item.pull_request.as_mut()?.read.as_mut());
+        for read in reads {
+            read.at_unix_ms = 0;
+        }
+        board
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     /// The project's key in the shared workspace model (its Git common dir).
