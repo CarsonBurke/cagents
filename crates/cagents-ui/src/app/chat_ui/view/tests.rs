@@ -4394,6 +4394,7 @@ fn drive_deep_find(append_target: bool) {
                 },
             );
             let pending = runtime.find_navigation.pending();
+            navigated |= pending;
             if visible.sample.is_some() {
                 last_geometry = visible.sample;
             }
@@ -4534,7 +4535,11 @@ fn drive_deep_find(append_target: bool) {
                 // handoff to the process-owned std reclaimer.
                 preparation::retirement_barrier();
             }
-            if !pending && visible.found && (!append_target || accepted_publications == 24) {
+            if navigated
+                && !pending
+                && visible.found
+                && (!append_target || accepted_publications == 24)
+            {
                 seen = true;
                 break;
             }

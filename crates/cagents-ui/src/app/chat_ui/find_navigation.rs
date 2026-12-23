@@ -525,7 +525,7 @@ impl Cagents {
         } else {
             runtime.scroll_memory.cancel_history_wheel();
             runtime.find_navigation.cancel_navigation();
-            self.start_raw_find(target).unwrap_or_else(Task::none)
+            self.search_window(target).unwrap_or_else(Task::none)
         };
         Task::batch([
             window,
@@ -1951,8 +1951,12 @@ fn matches_checked(
 }
 impl Cagents {
     fn start_raw_find(&mut self, target: Target) -> Option<Task<Message>> {
+        self.chat_runtime_mut(target)?.refresh_find_work();
+        self.search_window(target)
+    }
+    /// Searches the window its sources were last proven for.
+    fn search_window(&mut self, target: Target) -> Option<Task<Message>> {
         let runtime = self.chat_runtime_mut(target)?;
-        runtime.refresh_find_work();
         if runtime.find.as_ref().is_none_or(|query| query.is_empty())
             || !runtime.visible.load(Ordering::Relaxed)
         {
