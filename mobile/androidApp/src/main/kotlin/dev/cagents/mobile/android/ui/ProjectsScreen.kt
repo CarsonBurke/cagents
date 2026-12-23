@@ -42,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -124,6 +125,14 @@ fun ProjectsScreen(
     val list = rememberLazyListState()
     val finding = rememberSaveable(saver = Finding.Saver) { Finding() }
     var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
+    // One chosen on another computer isn't gone on with on this one.
+    var chosenOn by rememberSaveable { mutableStateOf(settings.computer) }
+    LaunchedEffect(settings.computer) {
+        if (chosenOn != settings.computer) {
+            chosenOn = settings.computer
+            chosen = null
+        }
+    }
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val frame by vm.link.collectAsStateWithLifecycle()
