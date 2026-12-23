@@ -356,7 +356,7 @@ fn a_refused_update_shows_its_reasons_not_a_cancellation() {
     // Another attempt takes over from what this one said.
     let mut next = job.clone();
     next.id = uuid::Uuid::new_v4().to_string();
-    next.phase = UpdatePhase::Preparing;
+    next.phase = UpdatePhase::Starting;
     next.refusal = None;
     drop(app.update(Message::UpdateUi(Action::Applied(Ok(Box::new(next))))));
     assert!(app.notices.recent().next().is_none());
