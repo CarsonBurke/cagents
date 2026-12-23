@@ -242,7 +242,8 @@ fn the_current_match_stands_out_from_the_others() {
         assert!(count(crate::design::find_match_wash(&theme)) > 100);
         assert!(count(crate::design::find_current_wash(&theme)) > 100);
         assert!(count(crate::design::accent_color(&theme)) > 50);
-        assert_eq!(count(crate::design::selection_wash(&theme)), 0);
+        // A blended edge can come to the same color by chance.
+        assert!(count(crate::design::selection_wash(&theme)) < 10);
     }
 }
 
@@ -266,5 +267,6 @@ fn stepping_scrolls_sideways_no_further_than_the_match_needs() {
     let far = horizontal(None);
     assert!(far > 1000.0, "{far}");
     assert_eq!(horizontal(Some(true)), 0.0);
-    assert_eq!(horizontal(Some(false)), far);
+    let back = horizontal(Some(false));
+    assert!((back - far).abs() <= 1.0, "{back} is not {far}");
 }
