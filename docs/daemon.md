@@ -187,6 +187,7 @@ cagents daemon stop --confirm
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the daemon at boot through a systemd user unit, and optionally resume stopped sessions when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the daemon and wait for exit (see below) |
+| `daemon restart [--check \| --confirm DAEMON]` | Stop the daemon and start it again, even when it doesn't answer (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Checkpoint resumable sessions and stop for a full upgrade |
 | `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it |
@@ -219,6 +220,12 @@ cagents daemon stop --confirm
   `cagents daemon preflight` instead: `--confirm "$(cagents daemon preflight)"`.
   Either way the confirmation is bound to that daemon and inventory and is
   valid for 60 seconds; inventory changes require a new one.
+- `daemon restart` says how many sessions stop and asks first. It finds the
+  daemon through its lock rather than its replies, so it also works on one that
+  hangs; the counts are then unknown, and it says so. The daemon gets five
+  seconds to exit before that same process is killed. `--check` reports without
+  changing anything, and names the daemon for a script to pass to `--confirm`;
+  if another daemon has started since, nothing is stopped.
 - After shutdown is accepted, `daemon stop` waits up to 30 seconds for that
   daemon process to exit, so `cagents daemon stop && cagents daemon start` can
   restart it after its listener and inventory lease drain. A timeout fails

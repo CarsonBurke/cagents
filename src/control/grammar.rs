@@ -720,6 +720,19 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Stop the daemon and start it again, even when it doesn't answer.
+    #[command(
+        after_help = "Says what stops and asks first. The daemon gets five seconds to exit before that same process is killed. \
+            A script passes the `daemon` that --check names to --confirm; one that changed since is left alone."
+    )]
+    Restart {
+        /// Report what a restart would stop, and change nothing.
+        #[arg(long, conflicts_with = "confirm")]
+        check: bool,
+        /// Restart this daemon, named by --check, without asking.
+        #[arg(long, value_name = "DAEMON")]
+        confirm: Option<String>,
+    },
     /// Print a short-lived shutdown capability for `daemon stop --confirm`.
     Preflight,
     /// Checkpoint resumable sessions and stop for a full application upgrade.

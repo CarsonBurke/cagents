@@ -209,6 +209,17 @@ started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
 
+### When the device's daemon doesn't answer
+
+The banner's **Restart daemon** asks the device over SSH what its daemon runs,
+says how many terminals and conversations would stop, and restarts it once you
+confirm. A daemon too stuck to say is reported as one whose work can't be
+counted. The device checks that the daemon you confirmed is still the one
+running before it stops it. This runs `cagents daemon restart` there, which a
+device with an older cagents doesn't have; the dialog says so. While a device's
+daemon restores its conversations, its window says it is restoring rather than
+that panes failed to reconnect.
+
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes
