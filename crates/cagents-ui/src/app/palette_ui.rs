@@ -3173,23 +3173,13 @@ impl Cagents {
     /// wherever it was closed. Closing a channel's last tab leaves the
     /// channel, so undoing it has to work from where that lands.
     fn latest_reopen_candidate(&self) -> Option<CardId> {
-        self.put_away
-            .closes()
-            .find(|card| {
-                self.is_put_away(*card)
-                    || self.recently_closed.iter().any(|(closed, destination)| {
-                        closed.id == *card && self.reopens_from_anywhere(*destination)
-                    })
-            })
-            .map(|card| self.returned_reopen_origin(card))
-            .or_else(|| self.latest_reopen_candidate_here())
-            .or_else(|| {
-                self.put_away
-                    .cards()
-                    .iter()
-                    .rfind(|card| self.is_put_away(**card))
-                    .copied()
-            })
+        let recent = self
+            .recently_closed
+            .iter()
+            .rposition(|(_, destination)| self.reopens_from_anywhere(*destination));
+        self.last_put_away(recent)
+            .or_else(|| recent.map(|at| self.returned_reopen_origin(&self.recently_closed[at].0)))
+            .or_else(|| self.latest_kept_chat_here())
     }
 
     /// Whether a pane closed in `destination` reopens there whatever this
@@ -3206,39 +3196,26 @@ impl Cagents {
     }
 
     /// The draft a closed terminal came from, where it is kept, or `card`.
-    fn returned_reopen_origin(&self, card: CardId) -> CardId {
-        self.recently_closed
-            .iter()
-            .rfind(|(closed, _)| closed.id == card)
-            .and_then(|(closed, _)| match &closed.kind {
-                CardKind::Terminal(terminal) => self
-                    .terminal_return_draft(terminal.id, None)
-                    .filter(|origin| self.kept_chat_entry(*origin).is_some()),
-                _ => None,
-            })
-            .unwrap_or(card)
+    fn returned_reopen_origin(&self, card: &CardState) -> CardId {
+        match &card.kind {
+            CardKind::Terminal(terminal) => self
+                .terminal_return_draft(terminal.id, None)
+                .filter(|origin| self.kept_chat_entry(*origin).is_some())
+                .unwrap_or(card.id),
+            _ => card.id,
+        }
     }
 
-    fn latest_reopen_candidate_here(&self) -> Option<CardId> {
+    /// The chat last saved with unsent work that belongs here.
+    fn latest_kept_chat_here(&self) -> Option<CardId> {
         let scope = self.active_workspace_destination();
-        // The latest pane closed here, or in a channel that retired when it
-        // closed, which reopening brings back.
-        let recent = self.recently_closed.iter().rfind(|(_, saved_scope)| {
-            *saved_scope == scope
-                || matches!(saved_scope, Some(WorkspaceDestination::Channel(id))
-                    if self.closed_channel_reopens_from(*id, scope))
-        });
-        recent
-            .map(|(card, _)| self.returned_reopen_origin(card.id))
-            .or_else(|| {
-                self.durable
-                    .kept_chat_drafts
-                    .keys()
-                    .filter_map(|id| self.kept_chat_entry(*id))
-                    .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
-                    .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
-                    .map(|entry| entry.card)
-            })
+        self.durable
+            .kept_chat_drafts
+            .keys()
+            .filter_map(|id| self.kept_chat_entry(*id))
+            .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
+            .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
+            .map(|entry| entry.card)
     }
 
     fn can_reopen_kept_chat_here(

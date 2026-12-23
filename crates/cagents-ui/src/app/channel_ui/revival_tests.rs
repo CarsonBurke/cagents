@@ -1621,24 +1621,21 @@ fn a_channel_deleted_elsewhere_is_not_revived() {
     assert_eq!(fixture.resumed().title, TITLE);
 }
 
-/// Reopening revives a retired channel only from its own project's
-/// worktrees: not from another project, nor from another channel.
+/// Reopening brings back the pane this window closed last wherever the window
+/// is by then: closing a channel's last pane leaves the channel, and undoing
+/// that has to work from where it lands.
 #[test]
-fn reopening_in_another_project_leaves_a_retired_channel_alone() {
+fn reopening_from_another_project_or_channel_revives_the_retired_channel() {
     let mut fixture = fixture();
     fixture.close_card();
     fixture.retire();
     let _other = fixture.enter_other_project();
-    let cards = fixture.app.durable.cards.len();
-
     fixture.reopen_pane();
+    assert_eq!(fixture.active_channel().title, "Investigation");
 
-    assert!(fixture.app.durable.channels.is_empty());
-    assert_eq!(fixture.app.durable.cards.len(), cards);
-    assert_eq!(fixture.app.recently_closed.len(), 1);
-
-    // Nor from another channel, even in its own project: that channel
-    // reopens its own panes.
+    let mut fixture = self::fixture();
+    fixture.close_card();
+    fixture.retire();
     let path = fixture.directory.path().to_path_buf();
     drop(fixture.app.select_worktree(path, false));
     let other = fixture
@@ -1647,14 +1644,6 @@ fn reopening_in_another_project_leaves_a_retired_channel_alone() {
         .unwrap();
     drop(fixture.app.select_channel(other));
     assert_eq!(fixture.app.durable.active_channel, Some(other));
-    fixture.reopen_pane();
-    assert_eq!(fixture.app.durable.active_channel, Some(other));
-    assert_eq!(fixture.app.durable.channels.len(), 1);
-    assert_eq!(fixture.app.recently_closed.len(), 1);
-
-    // Back in its own project, it still reopens into its channel.
-    let path = fixture.directory.path().to_path_buf();
-    drop(fixture.app.select_worktree(path, false));
     fixture.reopen_pane();
     assert_eq!(fixture.active_channel().title, "Investigation");
 }

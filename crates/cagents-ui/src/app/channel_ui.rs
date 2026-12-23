@@ -1640,7 +1640,7 @@ impl Cagents {
         )
     }
 
-    /// Whether a card closed in channel `id` reopens from `scope`: from the
+    /// Whether a chat kept from channel `id` reopens from `scope`: from the
     /// channel it now resolves to, or, once that channel retired, from the
     /// project's worktrees, where the window fell back to when it retired.
     /// Another channel keeps reopening its own panes.

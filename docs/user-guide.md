@@ -2254,8 +2254,23 @@ and path so the producer can supply a concrete supported image.
 ### Chats in the background, closing and reconnecting
 
 Chat work keeps running in the background when you switch worktrees or close
-the window. **Stop and close chat** interrupts active work and waits for the
-daemon before removing the pane. A chat that loses its connection, as when the
+the window.
+
+Closing a tab never stops a chat. One that is working, waiting for you,
+scheduled, or has something you haven't seen only loses its tab: it stays in
+the sidebar and carries on, and nothing of it is deleted. To get the tab back,
+click its row in the sidebar, press **Ctrl+Shift+Z**, which works from
+wherever you are, or go to it from a notification or search. While its channel
+has other tabs, the button after them, such as **2 more chats**, lists the
+chats without one. A chat that is done and that you have seen closes for good,
+and stays in **Resume conversation**.
+
+**End chat**, in a tab's menu, the command palette and that list, stops a chat
+that is still working. It asks first; **Stop it** in the notice after closing
+a tab doesn't. A terminal that runs an agent follows the same rule while the
+agent is known to be working or waiting for you.
+
+A chat that loses its connection, as when the
 daemon restarts, keeps its draft and reconnects by itself: the chats on screen
 first, a few at a time, waiting longer after each failed attempt. Its pane
 shows **Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat

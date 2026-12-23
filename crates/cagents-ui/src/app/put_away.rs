@@ -23,16 +23,18 @@ pub(super) const CONTROL_ID: &str = "chrome.put-away";
 #[derive(Default)]
 pub(super) struct State {
     /// The panes without a tab, in the order they were put away.
-    cards: Vec<CardId>,
-    /// This window's closes, put away or closed for good, newest last: what
-    /// Reopen closed pane goes back through.
-    closes: Vec<CardId>,
+    cards: Vec<Away>,
     /// The one chat the notice names, and what kept it going then.
     told: Option<(CardId, Keeps)>,
 }
 
-/// How many closes Reopen closed pane goes back through.
-const CLOSES: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Away {
+    card: CardId,
+    /// The pane this window had closed last by then, which Reopen closed pane
+    /// orders the two by.
+    after: Option<CardId>,
+}
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -100,35 +102,24 @@ impl Keeps {
 
 impl State {
     pub(super) fn restore(&mut self, cards: Vec<CardId>) {
-        self.cards = cards;
+        self.cards = cards
+            .into_iter()
+            .map(|card| Away { card, after: None })
+            .collect();
     }
 
-    pub(super) fn cards(&self) -> &[CardId] {
-        &self.cards
+    pub(super) fn cards(&self) -> impl DoubleEndedIterator<Item = CardId> + '_ {
+        self.cards.iter().map(|away| away.card)
     }
 
     pub(super) fn holds(&self, card: CardId) -> bool {
-        self.cards.contains(&card)
-    }
-
-    /// Records that `card`'s tab closed, for Reopen closed pane.
-    pub(super) fn note_close(&mut self, card: CardId) {
-        self.closes.retain(|closed| *closed != card);
-        self.closes.push(card);
-        if self.closes.len() > CLOSES {
-            self.closes.remove(0);
-        }
-    }
-
-    /// This window's closes, the newest first.
-    pub(super) fn closes(&self) -> impl Iterator<Item = CardId> + '_ {
-        self.closes.iter().rev().copied()
+        self.cards().any(|away| away == card)
     }
 
     /// Takes `card` off the list, as its tab comes back or it ends.
     pub(super) fn remove(&mut self, card: CardId) -> bool {
         let held = self.holds(card);
-        self.cards.retain(|away| *away != card);
+        self.cards.retain(|away| away.card != card);
         held
     }
 }
@@ -177,6 +168,27 @@ impl Cagents {
             }
             _ => None,
         }
+    }
+
+    /// The chat whose tab was closed last, if that was after the pane at
+    /// `reopenable` in the closed ones ended.
+    pub(super) fn last_put_away(&self, reopenable: Option<usize>) -> Option<CardId> {
+        let away = self
+            .put_away
+            .cards
+            .iter()
+            .rfind(|away| self.is_put_away(away.card))?;
+        let newer = match (away.after, reopenable) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            // A pane reopened since had closed after all that are left.
+            (Some(after), Some(reopenable)) => self
+                .recently_closed
+                .iter()
+                .position(|(closed, _)| closed.id == after)
+                .is_none_or(|at| at >= reopenable),
+        };
+        newer.then_some(away.card)
     }
 
     /// Whether `card` runs an agent, natively or in a terminal, which End chat
@@ -269,8 +281,8 @@ impl Cagents {
     /// workspace.
     fn hide_tab(&mut self, card: CardId) -> Task<Message> {
         self.put_away.remove(card);
-        self.put_away.cards.push(card);
-        self.put_away.note_close(card);
+        let after = self.recently_closed.last().map(|(closed, _)| closed.id);
+        self.put_away.cards.push(Away { card, after });
         if self.slots_shown() {
             return if self.is_workspace_slot(card) {
                 self.handle_slots(slots::Action::Remove(card))
@@ -323,8 +335,8 @@ impl Cagents {
         if self.slots_ui.installed {
             return;
         }
-        for card in &self.put_away.cards {
-            let _ = self.workspace.hide_card(*card);
+        for away in &self.put_away.cards {
+            let _ = self.workspace.hide_card(away.card);
         }
     }
 
@@ -348,10 +360,8 @@ impl Cagents {
     /// asking, then one with news, then one at work.
     fn neediest_put_away(&self, channel: &ProjectChannel) -> Option<CardId> {
         self.put_away
-            .cards
-            .iter()
+            .cards()
             .rev()
-            .copied()
             .filter(|card| channel.cards.contains(card) && self.is_put_away(*card))
             .min_by_key(|card| {
                 let attention = self.sidebar_state.card_attention(*card);
@@ -400,7 +410,7 @@ impl Cagents {
 
     /// The chats of the strip on screen that have no tab.
     pub(super) fn put_away_here(&self) -> impl Iterator<Item = CardId> + '_ {
-        self.put_away.cards.iter().copied().filter(|card| {
+        self.put_away.cards().filter(|card| {
             !self.slots_ui.installed && self.workspace.is_hidden(*card) && self.is_put_away(*card)
         })
     }
@@ -493,11 +503,11 @@ impl Cagents {
     pub(super) fn settle_put_away(&mut self) {
         if !self.put_away.cards.is_empty() {
             let durable = &self.durable;
-            self.put_away.cards.retain(|card| {
+            self.put_away.cards.retain(|away| {
                 durable
                     .cards
                     .iter()
-                    .any(|state| state.id == *card && state.existence.is_open())
+                    .any(|state| state.id == away.card && state.existence.is_open())
             });
         }
         if self.put_away.cards.is_empty() {
@@ -615,3 +625,6 @@ impl Cagents {
 
 /// The button's width, which the tabs leave free.
 pub(super) const PUT_AWAY_CONTROL_WIDTH: f32 = 148.0;
+
+#[cfg(test)]
+mod tests;
