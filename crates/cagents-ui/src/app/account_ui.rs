@@ -48,6 +48,7 @@ use cagents_ui_accounts::probe::{
 };
 
 use crate::account::login::{login_arguments, sign_in_provider};
+use crate::account::routing::Hold;
 use crate::account::{
     self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource,
     UsageStatus, UsageWindow,
@@ -899,26 +900,60 @@ impl State {
         {
             return None;
         }
+        let default = self.reader_default(provider);
         Some(StartsNewWork {
             account: self.new_work_account(provider, now).id(),
-            automatic: self.registry.automatic(provider),
+            default_signed_out: default
+                .as_ref()
+                .and_then(|default| self.account(default))
+                .is_some_and(|default| self.signed_out(default, now)),
+            default,
         })
     }
 
+    /// The account the reader set as `provider`'s default, or None where they
+    /// leave the choice to cagents.
+    fn reader_default(&self, provider: Provider) -> Option<AccountId> {
+        (!self.registry.automatic(provider)).then(|| self.chosen_account(provider).id())
+    }
+
+    /// Whether cagents picks an account for some of `provider`'s work, by
+    /// what each has left: always, or while the reader's default is out.
+    fn chooses_account(&self, provider: Provider) -> bool {
+        self.registry.automatic(provider) || self.another_account(&self.chosen_account(provider))
+    }
+
+    /// Whether work on `current` has another listed account it could go to,
+    /// whatever that one has left.
+    fn another_account(&self, current: &Account) -> bool {
+        self.alternate_accounts(current)
+            .any(|candidate| table::listed(self, candidate))
+    }
+
+    /// Whether `account` can take no work for want of a sign-in, rather than
+    /// of usage.
+    fn signed_out(&self, account: &AccountState, now: Millis) -> bool {
+        self.routing_blocked(&account.account, now)
+            && account
+                .probe
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.status != UsageStatus::Limited)
+    }
+
     /// The account `provider` starts new work on outside a project at
-    /// `now`: the default, or while cagents chooses, the account it has
-    /// moved to once the default ran out.
+    /// `now`: the default, or while it is out, the one automatic switching
+    /// moves to.
     fn new_work_account(&self, provider: Provider, now: Millis) -> Account {
-        let preferred = self.registry.default_account(provider, self.homes.as_ref());
-        let preferred = self
-            .account(&preferred.id())
-            .map_or(preferred.clone(), |state| state.account.clone());
-        if self.registry.automatic(provider) {
-            self.automatic_alternate(&preferred, now)
-                .unwrap_or(preferred)
-        } else {
-            preferred
-        }
+        let chosen = self.chosen_account(provider);
+        self.automatic_alternate(&chosen, now).unwrap_or(chosen)
+    }
+
+    /// The account chosen for `provider`'s new work outside a project,
+    /// whether or not it can take any now.
+    fn chosen_account(&self, provider: Provider) -> Account {
+        let chosen = self.registry.default_account(provider, self.homes.as_ref());
+        self.account(&chosen.id())
+            .map_or(chosen, |state| state.account.clone())
     }
 
     /// The account automatic switching moves to from `current` at `now`,
@@ -2695,35 +2730,84 @@ fn window_row_at(
     }
 }
 
-/// The account new work starts on, for its tag in the pane and switcher.
+/// Where new work starts, for the tags in the pane and switcher.
 pub(super) struct StartsNewWork {
+    /// The account it starts on now.
     account: AccountId,
-    /// Whether cagents chooses it, and moves on once it runs out, rather
-    /// than the reader having set it as the default.
-    automatic: bool,
+    /// The account the reader set as the default, which new work leaves
+    /// only while it is out. None while cagents chooses.
+    default: Option<AccountId>,
+    /// Whether that default is out for want of a sign-in, rather than of
+    /// usage.
+    default_signed_out: bool,
 }
 
 impl StartsNewWork {
-    /// `id`'s tag and what it means, if new work starts on it.
-    pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
-        (&self.account == id).then_some(if self.automatic {
-            (
-                "Used for new chats",
-                "New conversations start on this account until it runs out; then cagents picks another. Set an account as the default to stay on it.",
-            )
-        } else {
-            ("Default", "New conversations start on this account.")
+    /// The reader's default alone, where it says nothing of where new work
+    /// starts now.
+    fn default_only(self) -> Option<Self> {
+        self.default.map(|default| Self {
+            account: default.clone(),
+            default: Some(default),
+            default_signed_out: self.default_signed_out,
         })
+    }
+
+    /// Whether new work starts on `id` by cagents' choice, rather than the
+    /// reader's.
+    pub(super) fn chose(&self, id: &AccountId) -> bool {
+        &self.account == id && self.default.as_ref() != Some(id)
+    }
+
+    /// `id`'s tag and what it means, if it is the default or new work
+    /// starts on it.
+    pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
+        const USED: &str = "Used for new chats";
+        let used = &self.account == id;
+        match &self.default {
+            // The daemon compares every account when a conversation starts, so
+            // only a terminal is sure to start here.
+            None => used.then_some((
+                "Automatic",
+                "cagents picks the account for each new conversation by what every account has left. Terminals start on this one until it runs out. Set an account as the default to start on it first.",
+            )),
+            Some(default) if default == id => Some((
+                "Default",
+                if used {
+                    "New conversations start on this account. While it is out, they start on another."
+                } else if self.default_signed_out {
+                    "This account isn't signed in, so new conversations start on another until it is."
+                } else {
+                    "This account is out, so new conversations start on another until it has usage again."
+                },
+            )),
+            Some(_) => used.then_some((
+                USED,
+                if self.default_signed_out {
+                    "Your default account isn't signed in, so new conversations start here until it is."
+                } else {
+                    "Your default account is out, so new conversations start here until it has usage again."
+                },
+            )),
+        }
+    }
+
+    /// Why new work starts on another account than the reader's default,
+    /// where it does and `id` is either of the two.
+    fn rerouted(&self, id: &AccountId) -> Option<&'static str> {
+        self.default
+            .as_ref()
+            .is_some_and(|default| default != &self.account)
+            .then(|| self.tag(id))?
+            .map(|(_, why)| why)
     }
 
     /// `id`'s tag on a row whose check already marks it as where new work
     /// starts: nothing for a default the reader set, which the check says,
-    /// but that cagents chooses, which it does not.
+    /// but why it is another account, which it does not.
     pub(super) fn checked_tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
-        self.automatic
-            .then(|| self.tag(id))
-            .flatten()
-            .map(|(_, why)| ("Automatic", why))
+        let (tag, why) = self.tag(id)?;
+        (self.default.as_ref() != Some(id)).then_some((tag, why))
     }
 }
 
@@ -3417,6 +3501,19 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
     }
 }
 
+/// Whose choice keeps a conversation on its account while that account is
+/// out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeldBy {
+    /// Someone picked the account for the conversation.
+    Conversation,
+    /// Someone chose the account for the conversation's project.
+    Project,
+    /// Someone chose another account for the conversation's project, which
+    /// keeps cagents from choosing one for its work.
+    ProjectElsewhere,
+}
+
 /// The account picker a conversation's composer shows.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ChatAccounts<'a> {
@@ -3428,6 +3525,12 @@ pub(super) struct ChatAccounts<'a> {
     /// only for its usage, and offers no picker.
     pub choosable: bool,
     pub choices: AccountChoices<'a>,
+    /// What keeps the conversation on this account, or None where it goes
+    /// on under another one while this is out.
+    pub held: Option<HeldBy>,
+    /// Why a new conversation starts on another account than the reader's
+    /// default, where this is that default or the account in its place.
+    pub rerouted: Option<&'static str>,
 }
 
 fn missing_device_cli(provider: Provider, device: &str) -> String {
