@@ -314,8 +314,11 @@ pub enum DelegateRequest {
         text: String,
     },
     ClipboardClear,
+    /// The page opened a window. `window` is the one the browser has open
+    /// for it, which a card shows; without one, a card opens `url` afresh.
     NewWindow {
         url: Option<Url>,
+        window: Option<super::PageWindow>,
     },
 }
 

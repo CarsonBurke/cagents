@@ -267,6 +267,7 @@ mod tests {
                 profile: None,
                 driven: false,
                 agent_connected: false,
+                opener: None,
             })),
         );
         (app, card)

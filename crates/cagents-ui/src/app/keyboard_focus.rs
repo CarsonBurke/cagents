@@ -494,9 +494,9 @@ impl Cagents {
         // Letting go of a dictation shortcut held down ends push-to-talk,
         // whatever has the keyboard now.
         if let keyboard::Event::KeyReleased { physical_key, .. } = &event
-            && let Some(task) = self.dictation_key_released(*physical_key)
+            && self.dictation_key_released(*physical_key)
         {
-            return (task, Projection::Full);
+            return (Task::none(), Projection::Full);
         }
         // The viewer dialog, a modal, takes every key. Its own Escape and an
         // open context menu's are answered in `Gallery::dialog_view`.

@@ -67,12 +67,10 @@ pub(in crate::host) struct PresentationWorker {
     /// Settings-derived permission ceiling captured at launch, mirrored from
     /// `TerminalRecord::launched_ceiling`.
     pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
-    /// The last agent observed here, as its resume hint, so transcript lookups
-    /// never serialize on `HostMutex<HostState>`. Unlike the live
-    /// `TerminalRecord::session.resume_hint`, which relaunch and recovery act
-    /// on, it outlives the agent: a shell the agent was typed into still shows
-    /// its conversation. Nothing may resume an agent from it.
-    last_agent_hint: Option<String>,
+    /// The last resume hint this terminal's record had. It can name a
+    /// conversation the worker can't see, such as one an earlier daemon saw or
+    /// a person confirmed; read it through [`Self::last_agent_hint`].
+    recorded_hint: Option<String>,
     /// Latest provider-reported conversation title for terminal notifications,
     /// mirrored from `TerminalRecord::conversation_title`.
     pub(in crate::host) conversation_title: Option<String>,
@@ -88,6 +86,27 @@ pub(in crate::host) struct PresentationWorker {
     /// Finite presentation revisions outlive disconnected viewports. Hidden
     /// reconnects suppress replay instead of sending their retained revision.
     pub(super) watermark: u64,
+}
+
+impl PresentationWorker {
+    /// The agent observed here, or the last one, as its resume hint, in the
+    /// conversation it was last seen in once it has left. Transcript lookups
+    /// never serialize on `HostMutex<HostState>`. Unlike the live
+    /// `TerminalRecord::session.resume_hint`, which relaunch and recovery act
+    /// on, it outlives the agent: a shell the agent was typed into still shows
+    /// its conversation. Nothing may resume an agent from it.
+    fn last_agent_hint(&self) -> Option<String> {
+        use crate::model::agent_recovery::recipe_from_hint;
+        let names_conversation = |hint: &String| recipe_from_hint(hint).is_some();
+        let seen = self.handle.last_agent_hint();
+        if seen.as_ref().is_some_and(names_conversation) {
+            return seen;
+        }
+        self.recorded_hint
+            .clone()
+            .filter(|recorded| seen.is_none() || names_conversation(recorded))
+            .or(seen)
+    }
 }
 
 /// The last agent observed in a hosted terminal.
@@ -168,7 +187,7 @@ impl SharedPresentation {
                 execution_launch: record.execution_launch().clone(),
                 session_launch: record.session.launch.clone(),
                 launched_ceiling: record.launched_ceiling.clone(),
-                last_agent_hint: record.session.resume_hint.clone(),
+                recorded_hint: record.session.resume_hint.clone(),
                 conversation_title: record.conversation_title().map(str::to_owned),
                 display_title: record.display_title.clone(),
                 is_console_agent: crate::agent_execution::console_agent(&record.session.launch)
@@ -194,7 +213,7 @@ impl SharedPresentation {
             .get_mut(&id)
             .filter(|worker| worker.handle.same_worker(expected))
         {
-            worker.last_agent_hint = Some(hint);
+            worker.recorded_hint = Some(hint);
         }
     }
 
@@ -222,7 +241,7 @@ impl SharedPresentation {
     ) -> Option<(TerminalHandle, Option<String>)> {
         let inner = self.lock();
         let worker = inner.workers.get(&id)?;
-        Some((worker.handle.clone(), worker.last_agent_hint.clone()))
+        Some((worker.handle.clone(), worker.last_agent_hint()))
     }
 
     /// Returns the worker handle of a non-completed terminal without acquiring
@@ -273,7 +292,7 @@ impl SharedPresentation {
         inner
             .workers
             .iter()
-            .filter_map(|(&id, worker)| Some((id, worker.last_agent_hint.clone()?)))
+            .filter_map(|(&id, worker)| Some((id, worker.last_agent_hint()?)))
             .collect()
     }
 
@@ -291,7 +310,7 @@ impl SharedPresentation {
             .filter_map(|(&id, worker)| {
                 Some(LastAgent {
                     id,
-                    hint: worker.last_agent_hint.clone()?,
+                    hint: worker.last_agent_hint()?,
                     title: worker.conversation_title.clone(),
                     directory: worker.working_directory.clone(),
                     handle: worker.handle.clone(),
