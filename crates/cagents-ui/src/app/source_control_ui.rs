@@ -205,6 +205,7 @@ impl Cagents {
         // A worktree's first read decides which Git view it opens on.
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);
+            self.sidebar_state.settle_pull_choice(source);
             self.sidebar_state.adopt_operation_message(source);
         }
         let branch = self.refresh_branch_changes(&snapshot);

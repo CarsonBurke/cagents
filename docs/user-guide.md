@@ -817,8 +817,8 @@ Its `holder` is the [session that holds it](#who-holds-a-card): `id`, `provider`
 `by_subagent` where only its subagents did the work, and `moved_on`. Its
 `state` is `working`, `waiting` for the user, `background` while something it
 started still runs, `scheduled` when it goes on by itself later, `idle`,
-`limited`, `exited` when only the agent is gone, `closed` when its tab is too,
-or `unknown`. Its `sent_back` says what became of its pull request's
+`limited`, `exited` when its agent has ended, `closed` when you closed it, its tab
+or its channel, or `unknown`. Its `sent_back` says what became of its pull request's
 [problems](#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
 when nothing more happens without you.
 `--fields` names the fields of each card to keep and prints only the cards,

@@ -175,6 +175,29 @@ fn closing_other_panes_says_once_how_many_carry_on() {
     assert!(app.put_away_actions().is_empty(), "it names no one chat");
 }
 
+/// Another window moving a pane out of this strip and back brings no tab that
+/// was closed here.
+#[test]
+fn a_pane_another_window_puts_back_stays_without_a_tab() {
+    use crate::workspace_model::views::Pane;
+    let mut app = context_inspector_test_app(false);
+    let working = working_chat(&mut app, "working");
+    let other = live_chat(&mut app, Some("other"));
+    in_channels(&mut app, &[working, other], &[]);
+    drop(app.update(Message::CloseCard(working)));
+    let [first, second] =
+        [working, other].map(|card| Pane::from_card(app.card_state(card).unwrap(), None).unwrap());
+
+    let none = HashSet::new();
+    app.project_shared_strip(std::slice::from_ref(&second), &[other], &none, None);
+    assert!(!app.workspace.order().any(|card| card == working));
+    app.project_shared_strip(&[first, second], &[working, other], &none, None);
+    assert!(app.workspace.order().any(|card| card == working));
+    assert!(!has_tab(&app, working));
+    assert_eq!(app.workspace.focused(), Some(other));
+    assert_eq!(app.put_away_here().collect::<Vec<_>>(), [working]);
+}
+
 /// Which chats have no tab is saved with the window.
 #[test]
 fn a_window_remembers_which_chats_have_no_tab() {

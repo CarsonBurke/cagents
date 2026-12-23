@@ -3436,6 +3436,7 @@ fn inspector_fit_round_trips_and_an_unusable_one_is_refused() {
         narrow_width: Some(210.0),
         medium_width: None,
         wide_width: Some(300.0),
+        wider_width: Some(320.0),
         floating_width: Some(260.0),
     };
     let settings = AppSettings {

@@ -277,8 +277,8 @@ impl<E: ProcessExecutor> Watcher<E> {
         let told = work
             .store(|store| store.told(&names))
             .ok_or("what was sent back could not be read")?;
-        let sessions = Sessions::read(host)?;
         let agents = candidates.iter().flat_map(|candidate| &candidate.chain);
+        let sessions = Sessions::read(host, agents.clone().map(|(lineage, _)| *lineage))?;
         self.at_rest
             .retain(|lineage, _| agents.clone().any(|(known, _)| known == lineage));
         self.note_rest(host, &registry, &sessions, agents, now_unix_ms)?;
@@ -602,8 +602,19 @@ impl<E: ProcessExecutor> Watcher<E> {
         let [(holder, agent), ..] = chain else {
             return Ok(Readiness::Wait(None));
         };
+        // One this daemon still has a record of may have been put away too.
+        let is_closed = |registry: &Registry, lineage: Lineage, agent: &Agent| {
+            Ok::<_, String>(
+                sessions.standing_of(lineage) == Standing::Closed
+                    || registry.was_put_away(agent)?,
+            )
+        };
+        let holder_is_closed = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            is_closed(&registry, *holder, agent)?
+        };
         let session = match &agent.session {
-            _ if agent.closed || sessions.standing_of(*holder) == Standing::Closed => {
+            _ if holder_is_closed => {
                 return Ok(Readiness::NeedsYou(SendBack::AgentClosed));
             }
             Some(HostedSession::Chat(session)) => session.id,
@@ -620,7 +631,7 @@ impl<E: ProcessExecutor> Watcher<E> {
                 let Some(session) = &agent.session else {
                     continue;
                 };
-                if agent.closed || sessions.standing_of(*lineage) == Standing::Closed {
+                if is_closed(&registry, *lineage, agent)? {
                     continue;
                 }
                 match unfinished::is_halted(host, &registry, session.id())? {
@@ -702,7 +713,6 @@ impl<E: ProcessExecutor> Watcher<E> {
             return Ok(Attempt::Later);
         }
 
-        let sessions = Sessions::read(host)?;
         let Some(&(holder, _)) = candidate.chain.first() else {
             return Ok(Attempt::Later);
         };
@@ -725,6 +735,7 @@ impl<E: ProcessExecutor> Watcher<E> {
         else {
             return Ok(Attempt::Later);
         };
+        let sessions = Sessions::read(host, agents.iter().map(|(lineage, _)| *lineage))?;
         self.note_rest(host, registry, &sessions, agents.iter(), now_unix_ms)?;
         match self.readiness(host, registry, &sessions, agents, now_unix_ms)? {
             Readiness::Ready { .. } => {}
