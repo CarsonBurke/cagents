@@ -1111,12 +1111,7 @@ impl Runtime {
         cached: &CachedItem,
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
-        self.step_row(
-            item,
-            cached,
-            settings,
-            self.step_status(item).map(Into::into),
-        )
+        self.step_row(item, cached, settings, self.step_mark(item))
     }
 
     /// A group's only work step, drawn directly on the timeline. A strip over
@@ -1428,7 +1423,7 @@ impl Runtime {
         cached: &CachedItem,
         open: bool,
     ) -> Element<'static, Message> {
-        self.step_button(item, cached, open, self.step_status(item).map(Into::into))
+        self.step_button(item, cached, open, self.step_mark(item))
     }
 
     /// The verb and file of a step on one file, the file named the way the
@@ -1542,6 +1537,20 @@ impl Runtime {
             Some(open),
             Some(Action::Toggle(target, self.row_target(item))),
         )
+    }
+
+    /// How a step's row stands: held until the person answers what it asks,
+    /// or as its own status says.
+    pub(super) fn step_mark(&self, item: &chat::Item) -> Option<disclosure::Status> {
+        // A subagent's steps are in a transcript of their own, and what it
+        // asks is matched to none of them.
+        let wait = if self.selected_subagent.is_none() {
+            self.step_wait(item)
+        } else {
+            None
+        };
+        wait.map(disclosure::Status::Waiting)
+            .or_else(|| self.step_status(item).map(Into::into))
     }
 
     /// What a step's row draws for its status. A step inside a strip leaves
