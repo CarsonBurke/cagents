@@ -46,6 +46,7 @@ pub(crate) fn main_with_before_start(
         cagents::account::detach_inherited_selections();
         cagents::agent::detach_session_environment();
     }
+    cagents::heap::share_arenas();
     // Before any mode dispatch. A starting window refuses beside any process
     // still named `cagents-ui`. The helper modes never take the window lease,
     // so they would not otherwise rename themselves, and a window refused at
