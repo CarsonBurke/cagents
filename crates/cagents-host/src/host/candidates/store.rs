@@ -683,7 +683,9 @@ fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {
 
 /// Opens every candidate that was queued for an agent to steward, which nothing
 /// does any more, and drops what the queue kept of them. An older daemon can
-/// have queued more since this last ran.
+/// have queued more since this last ran. Its history says so now, while the
+/// candidate keeps when it last changed: its work is as old as it was, so it
+/// neither moves up the list nor reads as unseen.
 fn reopen_queued(tx: &Transaction<'_>) -> Result<()> {
     let queued = tx
         .prepare(&format!("SELECT record FROM candidates WHERE {QUEUED}"))
@@ -696,18 +698,18 @@ fn reopen_queued(tx: &Transaction<'_>) -> Result<()> {
         let State::Queued { attempt, .. } = candidate.state else {
             continue;
         };
-        touch(&mut candidate);
         candidate.state = State::Open;
+        save(tx, &candidate)?;
+        touch(&mut candidate);
         for kind in [
             EventKind::StewardingFinished {
                 attempt,
-                detail: Some("No agent took it, and the steward queue was removed".into()),
+                detail: Some("the queue was removed before an agent took it".into()),
             },
             EventKind::StateChanged(State::Open),
         ] {
             event(tx, &candidate, &kind, None, None)?;
         }
-        save(tx, &candidate)?;
     }
     tx.execute_batch("DROP TABLE IF EXISTS candidate_steward_attempts;")
         .map_err(database)

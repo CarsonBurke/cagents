@@ -671,8 +671,8 @@ impl Page {
                 Icon::Check,
                 vec![
                     muted(match detail {
-                        Some(detail) => format!("Stewarding finished: {detail}"),
-                        None => "Stewarding finished".to_owned(),
+                        Some(detail) => format!("Stewarding ended: {detail}"),
+                        None => "Stewarding ended".to_owned(),
                     })
                     .into(),
                 ],

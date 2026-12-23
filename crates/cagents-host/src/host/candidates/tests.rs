@@ -1643,10 +1643,9 @@ fn a_candidate_an_older_daemon_queued_opens_again_with_its_history() {
         timeline(&host, queued.id, None, 50)
     };
     let events = reopen().events;
-    assert_eq!(
-        show(&host, Request::Show { id: queued.id }).state,
-        State::Open
-    );
+    let reopened = show(&host, Request::Show { id: queued.id });
+    assert_eq!(reopened.state, State::Open);
+    assert_eq!(reopened.updated_ms, queued.updated_ms);
     let kinds: Vec<_> = events
         .iter()
         .rev()
