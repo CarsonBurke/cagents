@@ -526,11 +526,16 @@ impl Continuations {
             .keys()
             .filter_map(|id| {
                 let (provider, handle) = presentation.provider_and_handle(*id)?;
-                matches!(provider, Provider::Claude | Provider::Codex).then_some((
-                    *id,
-                    Turn::of(host, *id)?,
-                    handle.finished_at()?,
-                ))
+                if !matches!(provider, Provider::Claude | Provider::Codex) {
+                    return None;
+                }
+                let turn = Turn::of(host, *id)?;
+                let at = handle.finished_at()?;
+                // `limits` was read earlier in the pass. A turn that began
+                // since, and may have ended, is not the one that ran out.
+                (super::directory::chat_limit(provider, &handle, || None, now).is_some()
+                    && Turn::of(host, *id) == Some(turn))
+                .then_some((*id, turn, at))
             })
             .collect();
         let mut state = self.state();

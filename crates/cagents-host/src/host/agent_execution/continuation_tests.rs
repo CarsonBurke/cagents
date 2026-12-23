@@ -176,6 +176,8 @@ impl Limited {
             handle
                 .failure()
                 .is_some_and(|failure| failure.contains("limit"))
+                // The turn settles after its failure is known.
+                && handle.finished_at().is_some()
         });
     }
 
@@ -1079,6 +1081,39 @@ fn a_message_lined_up_before_the_limit_follows_the_old_task() {
     eventually("the conversation being asked to go on", || {
         chat.prompts().len() == 2
     });
+}
+
+/// The courier reads the limits before it looks at the turns they stopped. A
+/// turn the person began and finished in between is not the one that ran out.
+#[test]
+fn a_turn_finished_since_the_limits_were_read_is_not_carried_on() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_finished_since_the_limits_were_read_is_not_carried_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    let id = chat.chat.id;
+    let limits = std::collections::BTreeMap::from([(
+        id,
+        UsageLimit {
+            summary: "Claude usage limit reached".into(),
+            reset: None,
+            resets_at: None,
+        },
+    )]);
+    let ran_out = Turn::of(&chat.host, id).unwrap();
+    chat.prompt(id, "something else");
+    let handle = chat.handle(id);
+    eventually("the person's turn finishing", || {
+        Turn::of(&chat.host, id) != Some(ran_out) && handle.finished_at().is_some()
+    });
+    chat.hold(false);
+    let courier = chat.continuations();
+    courier
+        .continuations()
+        .step(&courier, &chat.host, &limits, now());
+    chat.assert_stays(2);
 }
 
 /// The person's own switch can end the original while a move that was not yet
