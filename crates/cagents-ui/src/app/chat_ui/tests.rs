@@ -40104,7 +40104,7 @@ fn what_leaves_the_queue_leaves_storage() {
         drop(app.handle_chat_ui(if remove {
             Action::RemoveQueued(target, entry)
         } else {
-            Action::TakeBackQueued(target, entry)
+            Action::TakeBackQueued(target, Some(entry))
         }));
         assert_eq!(
             waiting_for(&app.durable.chat_update_held[&card]),
