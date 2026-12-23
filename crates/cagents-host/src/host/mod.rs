@@ -1948,6 +1948,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .inspect_err(|error| tracing::warn!(%error, "merged worktree alerts are unavailable"))
             .ok()
     };
+    agent_execution::account_selection::recall_reported_limits(&host);
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
     } else {

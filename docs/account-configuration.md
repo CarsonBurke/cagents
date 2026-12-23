@@ -230,12 +230,18 @@ Agents and commands arrive many at a time and nobody watches them, so they also
 spread. An account whose agents, with the subagents they run, will use up its
 session or week before it resets gets no more of them while another has room. An
 agent that has yet to start counts for as many subagents as agents have run so
-far. An account last read too long ago is read again first. If it can't be, it
-takes agents only once the accounts with a current reading are full, by what it
-last had left. The same choice is made when an agent moves on at a usage limit,
-so it stops there only if no other account it may use has room. An account named
-for an agent, its project or an automation is kept, and a default is used until
-it runs out. Resets that a person can use are neither used nor counted.
+far, and for ten minutes after its start for no fewer than that. An account last
+read too long ago is read again first. If it can't be, it takes agents only once
+the accounts with a current reading are full, by what it last had left. One that
+was used up then, or has refused work since, comes last until it is read again
+or its reset has passed. One that was never read takes new agents only as the
+first choice, and moves on to no agent.
+
+The same choice is made when an agent moves on at a usage limit. It waits there
+if every other account it may use is used up or was never read, or if a reset is
+due within half an hour and only an old reading shows room elsewhere. An account
+named for an agent, its project or an automation is kept, and a default is used
+until it runs out. Resets that a person can use are neither used nor counted.
 
 How fast work draws on an allowance starts from a conservative estimate. The
 daemon measures how long each account's conversations work between usage

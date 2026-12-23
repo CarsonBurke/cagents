@@ -1384,6 +1384,24 @@ fn an_old_reading_is_used_once_no_current_one_has_room_and_a_missing_one_last() 
     out.windows[0].used = 1.0;
     out.status = UsageStatus::Limited;
     assert_eq!(choose(Some(&out), &crowded, true), measured);
+    assert_eq!(choose(Some(&out), &spent, true), measured, "that has some");
+
+    // Work already there counts against one never read.
+    for (there, chosen) in [(3, &unknown), (4, &measured)] {
+        let there = busy(there);
+        let accounts = [
+            CommandAccount {
+                sessions: &there,
+                ..account(&unknown, Provider::Codex, None)
+            },
+            CommandAccount {
+                sessions: &sessions,
+                ..account(&measured, Provider::Codex, Some(&spent))
+            },
+        ];
+        let decision = route(&[variant(Provider::Codex)], &accounts, None, NOW);
+        assert_eq!(&decision.chosen().unwrap().account, chosen);
+    }
 
     // Among several, the one with the least at work.
     let accounts = [

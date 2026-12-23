@@ -3,8 +3,17 @@
 //!
 //! A provider refuses work the moment an allowance is spent, while its
 //! accounts are read minutes apart. Until an account is read again, what its
-//! conversations were told is what is known of it.
-use std::collections::{BTreeMap, BTreeSet};
+//! conversations were told is what is known of it. That is kept beside the
+//! readings, so a daemon that starts again knows it too.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::OpenOptions,
+    io::{self, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
 
 use super::{
     Account, AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind,
@@ -16,11 +25,18 @@ use super::{
 };
 use crate::{agent::Provider, chat::failure};
 
-/// The limits reported since the daemon started, the latest of each kind.
-#[derive(Debug, Default)]
+const FILE_NAME: &str = "account-limits.json";
+const MAX_BYTES: u64 = 1024 * 1024;
+
+/// No provider's allowance runs longer than a week, so a limit has reset by
+/// then where nobody knows when.
+const LONGEST_PERIOD: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// The limits reported, the latest of each kind.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReportedLimits(Vec<Report>);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Report {
     account: AccountId,
     /// What the provider said was reached: `weekly`, `usage`, or a model's
@@ -42,6 +58,7 @@ impl ReportedLimits {
     /// that resets at `resets_at`, where that is known by now.
     /// `model` tells which model it ran; it is asked for only once a report,
     /// since the reader can choose another while the conversation is stopped.
+    /// Returns whether that says something new.
     pub fn report(
         &mut self,
         provider: Provider,
@@ -50,50 +67,61 @@ impl ReportedLimits {
         at: u64,
         resets_at: Option<u64>,
         model: impl FnOnce() -> Option<String>,
-    ) {
+    ) -> bool {
         // The others give no readings that could end what they report.
         if !matches!(
             provider,
             Provider::Claude | Provider::Codex | Provider::Antigravity
         ) {
-            return;
+            return false;
         }
         let Some(limit) = failure::reached_limit_name(summary) else {
-            return;
+            return false;
         };
         if let Some(known) = self
             .0
             .iter_mut()
             .find(|known| known.account == *account && known.limit == limit && known.at == at)
         {
-            known.dated(resets_at);
-            return;
+            return known.dated(resets_at);
         }
-        let report = Report {
+        self.remember(Report {
             account: account.clone(),
             limit: limit.to_owned(),
             // Claude names the model a limit is for.
             model: (provider != Provider::Claude).then(model).flatten(),
             at,
             resets_at,
-        };
-        match self.0.iter_mut().find(|known| {
+        })
+    }
+
+    /// Keeps `report` unless a later one of its kind is known. Returns whether
+    /// that says something new.
+    fn remember(&mut self, report: Report) -> bool {
+        let Some(known) = self.0.iter_mut().find(|known| {
             known.account == report.account
                 && known.limit == report.limit
                 && known.model == report.model
-        }) {
-            Some(known) => {
-                known.at = known.at.max(at);
-                known.dated(resets_at);
-            }
-            None => self.0.push(report),
+        }) else {
+            self.0.push(report);
+            return true;
+        };
+        if report.at < known.at {
+            return known.resets_at.is_none() && known.dated(report.resets_at);
         }
+        let later = report.at > known.at;
+        known.at = report.at;
+        known.dated(report.resets_at) || later
     }
 
     /// Has `readings`, by account home, say what conversations on `accounts`
     /// were told since each was taken, as far as that still holds at `now`.
     /// Returns the homes it changed, which are due another reading however
     /// recent theirs is.
+    ///
+    /// A limit whose reset nobody knows stops counting against the account
+    /// after a while, but still says that what an older reading showed left
+    /// is gone.
     pub fn apply(
         &self,
         accounts: &[Account],
@@ -106,7 +134,7 @@ impl ReportedLimits {
             let mut reports: Vec<_> = self
                 .0
                 .iter()
-                .filter(|known| known.account == id && known.holds(now))
+                .filter(|known| known.account == id && known.stands(now))
                 .collect();
             if reports.is_empty() {
                 continue;
@@ -120,7 +148,10 @@ impl ReportedLimits {
                 .map(RoutingEntry::snapshot)
                 .filter(|snapshot| snapshot.status != UsageStatus::Unavailable)
                 .map(|snapshot| snapshot.observed_at);
-            reports.retain(|report| read.is_none_or(|read| read < report.at));
+            reports.retain(|report| match read {
+                Some(read) => read < report.at,
+                None => report.holds(now),
+            });
             if reports.is_empty() {
                 continue;
             }
@@ -132,27 +163,92 @@ impl ReportedLimits {
                 })
             });
             // A model's first: what the whole account was told dates the rest.
-            reports.sort_by_key(|report| (!failure::model_limit(&report.limit), report.at));
-            let mut told = false;
+            // What no longer counts by itself comes before all that does.
+            reports.sort_by_key(|report| {
+                (
+                    report.holds(now),
+                    !failure::model_limit(&report.limit),
+                    report.at,
+                )
+            });
+            let (mut told, mut counts) = (false, false);
             for report in reports {
-                told |= report.tell(account.provider, &mut reading.entry.snapshot);
+                if report.tell(account.provider, &mut reading.entry.snapshot) {
+                    told = true;
+                    counts |= report.holds(now);
+                }
+            }
+            if counts {
+                changed.insert(key.clone());
             }
             if told {
-                readings.insert(key.clone(), reading);
-                changed.insert(key);
+                readings.insert(key, reading);
             }
         }
         changed
     }
+
+    /// Adds these to the ones kept in `directory`, as far as they still say
+    /// something at `now`. The caller holds the lock on that file.
+    pub(super) fn keep(mut self, directory: &Path, now: u64) -> io::Result<()> {
+        for report in Self::kept(directory).0 {
+            self.remember(report);
+        }
+        self.0.retain(|report| report.stands(now));
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".account-limits.")
+            .permissions(std::fs::Permissions::from_mode(0o600))
+            .tempfile_in(directory)?;
+        temporary.write_all(&serde_json::to_vec(&self)?)?;
+        temporary
+            .persist(path(directory))
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    /// The ones kept in `directory`. A missing, oversized or damaged file
+    /// reads as none.
+    pub(super) fn kept(directory: &Path) -> Self {
+        let read = || -> Option<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path(directory))
+                .ok()?;
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file() || metadata.len() > MAX_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        };
+        read().unwrap_or_default()
+    }
+}
+
+fn path(directory: &Path) -> PathBuf {
+    directory.join(FILE_NAME)
 }
 
 impl Report {
     /// Learns when it resets, unless that is not known now either. A reset
-    /// before the refusal is not the one that ends it.
-    fn dated(&mut self, resets_at: Option<u64>) {
-        self.resets_at = resets_at
+    /// before the refusal is not the one that ends it. Returns whether that
+    /// says something new.
+    fn dated(&mut self, resets_at: Option<u64>) -> bool {
+        let resets_at = resets_at
             .or(self.resets_at)
             .filter(|resets_at| *resets_at > self.at);
+        let new = self.resets_at != resets_at;
+        self.resets_at = resets_at;
+        new
+    }
+
+    /// Whether the limit may not have reset by `now`.
+    fn stands(&self, now: u64) -> bool {
+        now < self
+            .resets_at
+            .unwrap_or(self.at.saturating_add(LONGEST_PERIOD))
     }
 
     /// Whether the account is still to be taken as out at `now` where no
@@ -439,6 +535,66 @@ mod tests {
         report(&mut limits, NOW + 2 * DAY, None);
         assert!(refused(&limits, NOW + 2 * DAY));
         assert!(!refused(&limits, NOW + 2 * DAY + DISPLAY_STALE_AFTER));
+    }
+
+    /// An older reading that shows room is no reason to go back to an account
+    /// that has refused work since, however long ago, also for a daemon that
+    /// starts again. The next reading decides.
+    #[test]
+    fn a_refusal_outlasts_the_room_an_older_reading_showed() {
+        let account = Account::managed(
+            Provider::Claude,
+            uuid::Uuid::from_u128(1),
+            std::path::PathBuf::from("/nonexistent/account"),
+        );
+        let key = account.cache_key().unwrap();
+        let at = NOW - 2 * DISPLAY_STALE_AFTER;
+        let mut limits = ReportedLimits::default();
+        let mut report = |at, resets_at| {
+            limits.report(
+                Provider::Claude,
+                &account.id(),
+                "Claude weekly limit reached",
+                at,
+                resets_at,
+                || None,
+            )
+        };
+        assert!(report(at, None));
+        assert!(!report(at, None), "told already");
+        assert!(!report(at - 1, None), "a later one is known");
+        let directory = tempfile::tempdir().unwrap();
+        limits.clone().keep(directory.path(), NOW).unwrap();
+
+        let shows = |limits: &ReportedLimits, read_at, now| {
+            let mut readings = BTreeMap::from([(
+                key.clone(),
+                RoutingEntry::of(Entry {
+                    identity: None,
+                    snapshot: read(UsageStatus::Ok, read_at, Vec::new()),
+                    inventory_observed_at: None,
+                }),
+            )]);
+            let changed = limits.apply(std::slice::from_ref(&account), &mut readings, now);
+            assert!(changed.is_empty(), "it no longer counts by itself");
+            assert!(!routing::refuses(
+                &account,
+                &readings[&key],
+                now,
+                None,
+                None
+            ));
+            readings[&key].snapshot().status
+        };
+        for limits in [&limits, &ReportedLimits::kept(directory.path())] {
+            assert_eq!(shows(limits, at - 1, NOW), UsageStatus::Limited);
+            assert_eq!(shows(limits, at + 1, NOW), UsageStatus::Ok);
+            assert_eq!(shows(limits, at - 1, at + 7 * DAY), UsageStatus::Ok);
+        }
+
+        // One that has reset is not kept.
+        limits.keep(directory.path(), at + 7 * DAY).unwrap();
+        assert!(ReportedLimits::kept(directory.path()).0.is_empty());
     }
 
     #[test]

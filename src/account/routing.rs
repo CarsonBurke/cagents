@@ -220,7 +220,28 @@ impl CapacityScore {
 }
 
 /// Which group an eligible candidate is in, then where it stands there.
-type Rank = (u8, (bool, i64, i32));
+type Rank = (Standing, (bool, i64, i32));
+
+/// How an eligible candidate stands beside the others, the last to use first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Standing {
+    /// Spent when it was last read, long ago, and not known to be back.
+    Out,
+    /// No usable figures, and more at work there than on an account that
+    /// could be measured.
+    Loaded,
+    /// Likely to run out before its reset.
+    Risky,
+    /// No usable figures.
+    Unmeasured,
+    /// Likely to run out before its reset, though not for a while.
+    Brief,
+    /// It had room when it was last read, however long ago.
+    WasOpen,
+    /// Safe, though its present work uses it up before its reset.
+    InUse,
+    Safe,
+}
 
 /// How an eligible candidate ranks: a safe measured account, then one
 /// with no usable figures, then a measured account likely to run out.
@@ -229,42 +250,52 @@ type Rank = (u8, (bool, i64, i32));
 /// when an account runs out. A safe account whose present work uses it up
 /// before its reset gives way to one it doesn't. One that had room when it was
 /// last read, however long ago, comes after those: before more is piled on an
-/// account likely to run out, the least used of the old ones takes it.
+/// account likely to run out, the least used of the old ones takes it. One
+/// that was spent then comes last, and one never read takes no more than the
+/// least that is at work on a measured account, `crowd`.
 fn rank(
     basis: &RoutingBasis,
     variant: &CommandVariant<'_>,
     account: &CommandAccount<'_>,
     proposal: Proposal,
+    crowd: Option<i64>,
     now: u64,
 ) -> Rank {
     match basis {
         RoutingBasis::Capacity(score) => {
-            let group = match (score.safe(), proposal.autonomous) {
-                (true, true) if score.runs_out => 4,
-                (true, _) => 5,
-                (false, true) if score.has_room => 2,
-                (false, _) => 0,
+            let standing = match (score.safe(), proposal.autonomous) {
+                (true, true) if score.runs_out => Standing::InUse,
+                (true, _) => Standing::Safe,
+                (false, true) if score.has_room => Standing::Brief,
+                (false, _) => Standing::Risky,
             };
-            (group, score.rank())
+            (standing, score.rank())
         }
-        RoutingBasis::Unmeasured(UsageGap::Stale)
-            if proposal.autonomous
-                && account
-                    .usage
-                    .is_some_and(|snapshot| had_room(variant, snapshot, now)) =>
-        {
+        RoutingBasis::Unmeasured(gap) if proposal.autonomous => {
             // How much is left by now is anyone's guess, so only what cagents
             // itself has at work there tells them apart.
-            let at_work: i64 = account
-                .sessions
-                .iter()
-                .filter(|session| session.working)
-                .map(|session| 1 + i64::from(session.subagents))
-                .sum();
-            (3, (false, -at_work, 0))
+            let at_work = at_work(account);
+            let old = account.usage.filter(|_| *gap == UsageGap::Stale);
+            let standing = match old {
+                Some(old) if had_room(variant, old, now) => Standing::WasOpen,
+                Some(old) if was_spent(variant, old, now) => Standing::Out,
+                _ if crowd.is_some_and(|crowd| at_work > crowd) => Standing::Loaded,
+                _ => Standing::Unmeasured,
+            };
+            (standing, (false, -at_work, 0))
         }
-        RoutingBasis::Unmeasured(_) => (1, (false, 0, 0)),
+        RoutingBasis::Unmeasured(_) => (Standing::Unmeasured, (false, 0, 0)),
     }
+}
+
+/// How many agents and subagents cagents has at work on `account`.
+fn at_work(account: &CommandAccount<'_>) -> i64 {
+    account
+        .sessions
+        .iter()
+        .filter(|session| session.working)
+        .map(|session| 1 + i64::from(session.subagents))
+        .sum()
 }
 
 /// Whether `snapshot`, too old to go by, showed room for this work, and
@@ -276,19 +307,26 @@ fn had_room(variant: &CommandVariant<'_>, snapshot: &UsageSnapshot, now: u64) ->
     {
         return false;
     }
-    let spent: Vec<_> = snapshot
+    !was_spent(variant, snapshot, now)
+        && match snapshot.status {
+            UsageStatus::Ok | UsageStatus::Warning => available(snapshot, snapshot.observed_at),
+            UsageStatus::Limited => true,
+            _ => false,
+        }
+}
+
+/// Whether `snapshot`, too old to go by, showed an allowance of this work
+/// spent that isn't known to have reset since.
+fn was_spent(variant: &CommandVariant<'_>, snapshot: &UsageSnapshot, now: u64) -> bool {
+    let mut spent = snapshot
         .windows
         .iter()
         .filter(|window| window.used >= 1.0 && command_window_kind(variant, None, window).is_some())
-        .collect();
-    let back = spent
-        .iter()
-        .all(|window| window.reset_ms().is_some_and(|reset| reset <= now));
-    back && match snapshot.status {
-        UsageStatus::Ok | UsageStatus::Warning => available(snapshot, snapshot.observed_at),
-        UsageStatus::Limited => !spent.is_empty(),
-        _ => false,
+        .peekable();
+    if spent.peek().is_none() {
+        return snapshot.status == UsageStatus::Limited;
     }
+    spent.any(|window| window.reset_ms().is_none_or(|reset| reset > now))
 }
 
 /// One window that binds a candidate, as the capacity model sees it.
@@ -405,8 +443,8 @@ impl RoutingEvaluation {
                             }
                         }
                         RoutingBasis::Capacity(_)
-                            if candidate.rank.map(|(group, _)| group)
-                                < best.rank.map(|(group, _)| group) =>
+                            if candidate.rank.map(|(standing, _)| standing)
+                                < best.rank.map(|(standing, _)| standing) =>
                         {
                             RoutingAlternative::InUse
                         }
@@ -447,8 +485,7 @@ pub fn route_command(
     proposal: Proposal,
     now: u64,
 ) -> RoutingEvaluation {
-    let mut candidates = Vec::new();
-    let mut best: Option<(usize, Rank)> = None;
+    let mut considered = Vec::new();
     for (variant_index, variant) in (0..=u32::MAX).zip(variants) {
         for account in accounts
             .iter()
@@ -459,26 +496,38 @@ pub fn route_command(
             } else {
                 command_basis(variant, account, proposal, now)
             };
-            let rank = outcome
-                .as_ref()
-                .ok()
-                .map(|basis| rank(basis, variant, account, proposal, now));
-            if let Some(rank) = rank
-                && best.is_none_or(|(_, best_rank)| rank > best_rank)
-            {
-                best = Some((candidates.len(), rank));
-            }
-            candidates.push(RoutingCandidate {
-                account: account.id.clone(),
-                provider: account.provider,
-                label: account.label.map(str::to_owned),
-                variant_index,
-                model: variant.model.map(str::to_owned),
-                effort: variant.effort.map(str::to_owned),
-                outcome,
-                rank,
-            });
+            considered.push((variant_index, variant, account, outcome));
         }
+    }
+    let crowd = considered
+        .iter()
+        .filter(|(.., outcome)| {
+            matches!(outcome, Ok(RoutingBasis::Capacity(score)) if !score.safe() && !score.has_room)
+        })
+        .map(|(_, _, account, _)| at_work(account))
+        .min();
+    let mut candidates = Vec::with_capacity(considered.len());
+    let mut best: Option<(usize, Rank)> = None;
+    for (variant_index, variant, account, outcome) in considered {
+        let rank = outcome
+            .as_ref()
+            .ok()
+            .map(|basis| rank(basis, variant, account, proposal, crowd, now));
+        if let Some(rank) = rank
+            && best.is_none_or(|(_, best_rank)| rank > best_rank)
+        {
+            best = Some((candidates.len(), rank));
+        }
+        candidates.push(RoutingCandidate {
+            account: account.id.clone(),
+            provider: account.provider,
+            label: account.label.map(str::to_owned),
+            variant_index,
+            model: variant.model.map(str::to_owned),
+            effort: variant.effort.map(str::to_owned),
+            outcome,
+            rank,
+        });
     }
     RoutingEvaluation {
         candidates,

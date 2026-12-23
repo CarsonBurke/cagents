@@ -40,6 +40,10 @@ pub(in crate::host) const LOGIN_RECHECK: u64 = 5 * 60_000;
 /// that, in milliseconds, while it can't be read again.
 const STOP_HOLDS: u64 = 24 * 60 * 60_000;
 
+/// How long after its start an agent may have yet to start its subagents, in
+/// milliseconds.
+const STARTING_MS: u64 = 10 * 60_000;
+
 /// How long a native chat's reservation outlives a start that never
 /// produced its conversation, in milliseconds. A window starts the chat
 /// within seconds of routing it, unless it refuses the send instead.
@@ -52,6 +56,30 @@ pub(in crate::host) type SharedReservations = Arc<Mutex<Reservations>>;
 
 /// What hosted conversations reported of their accounts' limits.
 pub(in crate::host) type SharedReportedLimits = Arc<Mutex<ReportedLimits>>;
+
+/// Has `host` know the limits that conversations of earlier daemons ran into.
+pub(in crate::host) fn recall_reported_limits(host: &SharedHost) {
+    if let Some(cache) = Cache::installation() {
+        *host
+            .reported_limits()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = cache.reported_limits();
+    }
+}
+
+/// Keeps what `host`'s conversations reported for a daemon that starts later.
+pub(in crate::host) fn keep_reported_limits(host: &SharedHost) {
+    let limits = host
+        .reported_limits()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(cache) = Cache::installation()
+        && let Err(error) = cache.keep_reported_limits(limits)
+    {
+        tracing::debug!(%error, "the limits that conversations ran into could not be kept");
+    }
+}
 
 #[derive(Debug, Default)]
 pub(in crate::host) struct Reservations {
@@ -477,10 +505,18 @@ type Delegated<'a> = dyn Fn(Option<&AccountId>) -> Option<f64> + 'a;
 #[derive(Debug, Default)]
 pub(in crate::host) struct Load(BTreeMap<AccountId, Vec<capacity::Session>>);
 
+/// Work found on an account.
+struct Found {
+    account: AccountId,
+    session: capacity::Session,
+    /// Whether it is an agent that may have yet to start its subagents.
+    starting: bool,
+}
+
 impl Load {
     /// Reads the hosted conversations without holding the host while
-    /// resolving their accounts' homes. With `delegated`, agents about to
-    /// start count for the subagents they are likely to run.
+    /// resolving their accounts' homes. With `delegated`, agents that start
+    /// now or just did count for the subagents they are likely to run.
     pub(in crate::host) fn observe(
         host: &SharedHost,
         accounts: Vec<Account>,
@@ -491,7 +527,7 @@ impl Load {
         let chats = host.chat_presentation().running_provider_handles();
         // An agent's conversation works through its prompts without anyone
         // replying in between; any other is someone's interactive chat.
-        let autonomous: BTreeSet<_> = super::registry(host)
+        let agents: BTreeMap<_, _> = super::registry(host)
             .and_then(|registry| {
                 registry
                     .lock()
@@ -500,45 +536,68 @@ impl Load {
             })
             .unwrap_or_default()
             .iter()
-            .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
+            .filter_map(|agent| Some((agent.session.as_ref()?.id(), agent.created_ms)))
             .collect();
         let running: BTreeSet<TerminalId> = chats.iter().map(|(id, ..)| *id).collect();
         let candidates = super::account_info::Candidates::new(accounts);
-        let mut load = Self::default();
+        let mut found = Vec::new();
         for (id, provider, handle) in chats {
             let Some(account) = candidates.select_running(provider, &handle) else {
                 continue;
             };
-            load.0
-                .entry(account.id())
-                .or_default()
-                .push(capacity::Session {
-                    working: handle.activity().goes_on(),
+            let created = agents.get(&id);
+            let working = handle.activity().goes_on();
+            found.push(Found {
+                account: account.id(),
+                session: capacity::Session {
+                    working,
                     began_at: None,
                     finished_at: handle.finished_at(),
-                    autonomous: autonomous.contains(&id),
+                    autonomous: created.is_some(),
                     subagents: u32::try_from(handle.background_subagents().len())
                         .unwrap_or(u32::MAX),
-                });
+                },
+                starting: working
+                    && created.is_some_and(|created| now.saturating_sub(*created) < STARTING_MS),
+            });
         }
         // A routed chat the daemon now hosts counts above for itself.
         reservations.settle_chats(host, &running);
         reservations.retain_current(now);
-        let reserved: Vec<_> = reservations
-            .entries
-            .iter()
-            .map(|entry| {
-                let mut session = capacity::Session::proposed(entry.at, entry.autonomous);
-                if let Some(delegated) = delegated.filter(|_| entry.autonomous) {
-                    session.subagents = load.expected_subagents(&entry.account, delegated);
-                }
-                (entry.account.clone(), session)
-            })
-            .collect();
-        for (account, session) in reserved {
-            load.0.entry(account).or_default().push(session);
+        found.extend(reservations.entries.iter().map(|entry| Found {
+            account: entry.account.clone(),
+            session: capacity::Session::proposed(entry.at, entry.autonomous),
+            starting: entry.autonomous,
+        }));
+        Self::counting(found, delegated)
+    }
+
+    /// Counts what was `found`, and with `delegated` an agent that is starting
+    /// for no fewer subagents than those here are likely to run, so that agents
+    /// started one after another count as much as ones started together.
+    fn counting(found: Vec<Found>, delegated: Option<&Delegated<'_>>) -> Self {
+        let mut known = Self::default();
+        for one in &found {
+            // One that has yet to start any says nothing of how many it will.
+            if !one.starting || one.session.subagents > 0 {
+                known.add(one.account.clone(), one.session);
+            }
+        }
+        let mut load = Self::default();
+        for mut one in found {
+            if one.starting
+                && let Some(delegated) = delegated
+            {
+                let expected = known.expected_subagents(&one.account, delegated);
+                one.session.subagents = one.session.subagents.max(expected);
+            }
+            load.add(one.account, one.session);
         }
         load
+    }
+
+    fn add(&mut self, account: AccountId, session: capacity::Session) {
+        self.0.entry(account).or_default().push(session);
     }
 
     /// How many subagents an agent about to start on `account` is likely to
@@ -3279,6 +3338,110 @@ done
         assert_eq!(on(true), Ok(other.id()));
         let start = take(&host, &Work::Start(&spec), true).unwrap();
         assert_eq!(start.account.id(), other.id());
+    }
+
+    /// Two accounts that refused work, and can't be read since, don't hand an
+    /// agent back and forth on what each showed before, also after the daemon
+    /// restarts.
+    #[test]
+    fn accounts_that_refused_work_since_they_were_read_are_not_tried_in_turn() {
+        if isolated("accounts_that_refused_work_since_they_were_read_are_not_tried_in_turn")
+            .is_none()
+        {
+            return;
+        }
+        let (host, ..) = fixture();
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let minutes_ago = |minutes: u64| accounts.now - minutes * 60_000;
+        for account in [default, other] {
+            accounts.reported(account, UsageStatus::Ok, 0.05, 0.0, minutes_ago(9 * 60));
+        }
+        let on_from = |account: &Account| {
+            let left = BTreeSet::from([account.id()]);
+            let work = Work::GoOn {
+                provider: Accounts::PROVIDER,
+                left: &left,
+                model: None,
+                reasoning_effort: None,
+            };
+            take(&host, &work, true)
+                .ok()
+                .map(|taken| taken.account.id())
+        };
+        assert_eq!(on_from(default), Some(other.id()));
+        for account in [default, other] {
+            host.reported_limits().lock().unwrap().report(
+                Accounts::PROVIDER,
+                &account.id(),
+                "Codex usage limit reached",
+                minutes_ago(30),
+                None,
+                || None,
+            );
+        }
+        keep_reported_limits(&host);
+        for restarted in [false, true] {
+            if restarted {
+                *host.reported_limits().lock().unwrap() = Default::default();
+                recall_reported_limits(&host);
+            }
+            assert_eq!(on_from(default), None, "{restarted}");
+            assert_eq!(on_from(other), None, "{restarted}");
+        }
+        // Read since, though not lately.
+        accounts.reported(other, UsageStatus::Ok, 0.05, 0.0, minutes_ago(25));
+        assert_eq!(on_from(default), Some(other.id()));
+        assert_eq!(on_from(other), None);
+    }
+
+    /// One that started moments ago still counts for the subagents it is
+    /// likely to run, and doesn't make agents look like ones that run none.
+    #[test]
+    fn an_agent_that_just_started_counts_the_subagents_it_has_yet_to_start() {
+        let accounts = [1, 2].map(|id| {
+            Account::managed(
+                Provider::Claude,
+                uuid::Uuid::from_u128(id),
+                std::path::PathBuf::from(format!("/nonexistent/{id}")),
+            )
+            .id()
+        });
+        let found = |account: usize, subagents, starting| Found {
+            account: accounts[account].clone(),
+            session: capacity::Session {
+                working: true,
+                began_at: None,
+                finished_at: None,
+                autonomous: true,
+                subagents,
+            },
+            starting,
+        };
+        let counts = |found: Vec<Found>, delegated: Option<&Delegated<'_>>| {
+            let load = Load::counting(found, delegated);
+            accounts.each_ref().map(|account| {
+                let sessions = load.sessions(account).into_iter();
+                sessions
+                    .map(|session| session.subagents)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let work = || {
+            vec![
+                found(0, 6, false),
+                found(0, 0, true),
+                found(0, 9, true),
+                found(1, 0, true),
+                found(1, 0, false),
+            ]
+        };
+        let (unknown, twelve): (&Delegated<'_>, &Delegated<'_>) = (&|_| None, &|_| Some(12.0));
+        // By those at work there, or by all work so far where that is more.
+        assert_eq!(counts(work(), Some(unknown)), [vec![6, 8, 9], vec![0, 0]]);
+        assert_eq!(counts(work(), Some(twelve)), [vec![6, 12, 12], vec![12, 0]]);
+        // A person's own chat goes by what runs now.
+        assert_eq!(counts(work(), None), [vec![6, 0, 9], vec![0, 0]]);
     }
 
     /// An agent that has yet to start counts for the subagents it is likely

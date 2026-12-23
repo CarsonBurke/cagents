@@ -1319,6 +1319,26 @@ impl Cache {
         super::forecasts::write(&self.directory, &mut forecasts)
     }
 
+    /// Keeps `limits`, which conversations ran into, for a daemon that starts
+    /// later; see [`super::reported_limits`].
+    #[cfg(feature = "host")]
+    pub fn keep_reported_limits(
+        &self,
+        limits: super::reported_limits::ReportedLimits,
+    ) -> io::Result<()> {
+        crate::secure_file::prepare_private_directory(&self.directory)?;
+        let _lock = self.lock(libc::LOCK_EX)?;
+        let now = crate::chat::now_ms()
+            .ok_or_else(|| io::Error::other("The system clock is before the Unix epoch"))?;
+        limits.keep(&self.directory, now)
+    }
+
+    /// The limits that conversations of earlier daemons ran into.
+    #[cfg(feature = "host")]
+    pub fn reported_limits(&self) -> super::reported_limits::ReportedLimits {
+        super::reported_limits::ReportedLimits::kept(&self.directory)
+    }
+
     /// Path of the usage history file, whose modification time says when
     /// [`Cache::history`] has something new.
     pub fn history_path(&self) -> PathBuf {

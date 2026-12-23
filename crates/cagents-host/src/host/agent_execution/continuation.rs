@@ -85,6 +85,9 @@ const RECHECK: Duration = Duration::from_secs(60);
 const ATTEMPTS: u8 = 4;
 /// How long an account whose reset is unknown counts as used up.
 const UNKNOWN_RESET: Duration = Duration::from_secs(60 * 60);
+/// A reset due within this is waited for, rather than trying an account that
+/// only an old reading shows to have room.
+const NEAR_RESET: Duration = Duration::from_secs(30 * 60);
 /// How long the move waits to be admitted before the original closes.
 const PATIENCE: Duration = Duration::from_secs(35);
 /// How long the successor's provider has to become ready, and to confirm the
@@ -1421,7 +1424,8 @@ impl<'a> Attempt<'a> {
     /// Where the conversation can go on now: under its own account where that
     /// has room again, or else under another. Where what is known of the
     /// others shows none with room, reads their usage once for each stop, and
-    /// once more for each reset that has passed since.
+    /// once more for each reset that has passed since. One that could not be
+    /// read is used by what an old reading showed, unless a reset is near.
     fn choose(
         &self,
         source: &chat::Session,
@@ -1508,7 +1512,7 @@ impl<'a> Attempt<'a> {
                         reservation,
                     };
                     // One chosen by an old reading is read again first.
-                    if unattended && old && refreshed.is_none() {
+                    if unattended && old {
                         unread = Some(choice);
                     } else {
                         return Ok(Go::Elsewhere(choice));
@@ -1543,9 +1547,6 @@ impl<'a> Attempt<'a> {
                     continue;
                 }
             }
-            if let Some(choice) = unread {
-                return Ok(Go::Elsewhere(choice));
-            }
             let mut first = own_back.map(|at| (at, current.as_ref().map(Account::id)));
             if !own {
                 for other in &others {
@@ -1556,6 +1557,12 @@ impl<'a> Attempt<'a> {
                         first = Some((at, Some(other.id())));
                     }
                 }
+            }
+            let near = first
+                .as_ref()
+                .is_some_and(|(at, _)| *at <= after(accounts.now(), NEAR_RESET));
+            if let Some(choice) = unread.filter(|_| self.begin.pressed || !near) {
+                return Ok(Go::Elsewhere(choice));
             }
             let (until_ms, account) = first.map_or_else(
                 || (None, current.as_ref().filter(|_| own).map(Account::id)),
