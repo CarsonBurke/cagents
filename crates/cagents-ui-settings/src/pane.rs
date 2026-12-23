@@ -2456,7 +2456,7 @@ fn shortcut_input<'a>(
                     .compact()
                     .on_press_maybe((value != default).then_some(Action::SettingsDraftChanged {
                         field,
-                        value: default,
+                        value: default.clone(),
                     }))
                     .into(),
             ])
