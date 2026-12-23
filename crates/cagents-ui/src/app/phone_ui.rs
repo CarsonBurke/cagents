@@ -140,6 +140,29 @@ fn cannot(allowed: Option<&Allowed>) -> &'static str {
     }
 }
 
+/// What the person is asked before a phone `allowed` this gets all of
+/// [`Allowed::asked`]: everything it doesn't have yet, so the question never
+/// names less than its answer gives.
+fn allow_question(name: &str, allowed: Option<&Allowed>) -> String {
+    let Some(allowed) = allowed else {
+        return format!("Allow {name} to connect?");
+    };
+    let mut gains: Vec<_> = Ability::ALL
+        .iter()
+        .filter(|ability| !allowed.allows(**ability))
+        .flat_map(|ability| match ability {
+            Ability::StartWork => &["start agents"][..],
+            Ability::Publish => &["commit", "push", "open pull requests"],
+        })
+        .copied()
+        .collect();
+    let last = gains.pop().unwrap_or("connect");
+    if gains.is_empty() {
+        return format!("Let {name} {last}?");
+    }
+    format!("Let {name} {} and {last}?", gains.join(", "))
+}
+
 /// What the person agrees to by allowing a phone: all of [`Allowed::asked`].
 /// A phone allowed by other words than these isn't allowed more until the
 /// person is asked again.
@@ -1104,11 +1127,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                 ),
                 Question::Allow => (
                     vec![
-                        design::heading(match allowed {
-                            Some(_) => format!("Let {} start agents?", phone.name),
-                            None => format!("Allow {} to connect?", phone.name),
-                        })
-                        .into(),
+                        design::heading(allow_question(&phone.name, allowed.as_ref())).into(),
                         design::body(allows()).into(),
                     ]
                     .into_iter()
@@ -1655,6 +1674,14 @@ mod tests {
         let earlier: Allowed = [Ability::StartWork].into_iter().collect();
         assert!(can(&earlier).ends_with(" and start agents in your projects, as you"));
         assert_eq!(cannot(Some(&earlier)), "Can't commit or push");
+        assert_eq!(
+            allow_question("Pixel", Some(&earlier)),
+            "Let Pixel commit, push and open pull requests?"
+        );
+        assert_eq!(
+            allow_question("Pixel", Some(&Allowed::follow())),
+            "Let Pixel start agents, commit, push and open pull requests?"
+        );
         assert!(allows().contains(&asked));
     }
 }
