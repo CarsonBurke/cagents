@@ -435,7 +435,7 @@ import os, shlex, subprocess, sys
 for name in ("waits", "fails", "crashes"):
     print("Running", name, flush=True)
     status = subprocess.run([*shlex.split(os.environ[RUNNER]), HERE + "/" + name, "--show-output"],
-                            cwd=HERE + "/in", env={**os.environ, "CARGO_PKG_NAME": name}).returncode
+                            cwd=HERE + "/in", env={**os.environ, "CARGO_PKG_NAME": name, "CARGO_BIN_EXE_my-tool": "x"}).returncode
     print("ended", status, flush=True)
 """
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, mock.patch.object(ci, "USER_SCOPE", ()), \
@@ -445,7 +445,7 @@ for name in ("waits", "fails", "crashes"):
             # `waits` ends only once the others have started.
             for name, does in (("waits", 'until [ -e fails ] && [ -e crashes ]; do sleep 0.1; done'),
                                ("fails", ": > fails; exit 101"), ("crashes", ": > crashes; kill -ABRT $$")):
-                Path(home, name).write_text(f'#!/bin/sh\n{does}\n'.replace("; exit", '; echo "$CARGO_PKG_NAME $1 ${%s-none}"; exit'
+                Path(home, name).write_text(f'#!/bin/sh\n{does}\n'.replace("; exit", '; echo "$CARGO_PKG_NAME $1 ${%s-none}"; env | grep ^CARGO_BIN; exit'
                                                                              % ci.RUNNER))
             for name in ("cargo", "waits", "fails", "crashes"):
                 Path(home, name).chmod(0o755)
@@ -457,8 +457,9 @@ for name in ("waits", "fails", "crashes"):
             # A job stopped while they run must not leave an exit status, which would be a verdict.
             # The two that failed ran again.
             self.assertEqual(started, [False] * 5)
-            self.assertEqual((status, log.read_text()), (0, "Running waits\nended 0\nRunning fails\nfails --show-output none\n"
-                                                            "alone| fails --show-output none\nrust-ci: fails: failed both times\n"
+            self.assertEqual((status, log.read_text()), (0, "Running waits\nended 0\nRunning fails\nfails --show-output none\nCARGO_BIN_EXE_my-tool=x\n"
+                                                            "alone| fails --show-output none\nalone| CARGO_BIN_EXE_my-tool=x\n"
+                                                            "rust-ci: fails: failed both times\n"
                                                             "ended 101\nRunning crashes\n\nrust-ci: crashes: failed both times\n"
                                                             "ended -6\n"))
             self.assertFalse(Path(home, "programs").exists())
