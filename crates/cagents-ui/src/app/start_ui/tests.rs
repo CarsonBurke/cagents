@@ -388,6 +388,7 @@ fn projects_with_none_chosen_are_offered_by_name() {
     app.sidebar_model = sidebar::test_support::panel_model();
     app.active_workspace = None;
     let name = app.sidebar_model.projects[0].name.clone();
+    app.sidebar_model.projects[0].repository = "/repo/cagents/.git".into();
     for state in [
         sidebar::SidebarDataState::Ready,
         sidebar::SidebarDataState::Loading,
@@ -400,5 +401,7 @@ fn projects_with_none_chosen_are_offered_by_name() {
         let (buttons, text) = page(&app);
         assert!(buttons.contains(&format!("Open {name}")), "{buttons:?}");
         assert!(text.contains(&"Choose a project".to_owned()), "{text:?}");
+        // The folder the person opened, not where Git keeps its own files.
+        assert!(text.contains(&"/repo/cagents".to_owned()), "{text:?}");
     }
 }
