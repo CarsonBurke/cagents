@@ -593,7 +593,7 @@ pub enum DaemonCommand {
     Start,
     /// Start the daemon when this computer boots, before anyone logs in.
     #[command(
-        after_help = "Installs a systemd user unit that runs `cagents daemon start` at boot, beside the graphical-login autostart; whichever runs first starts the daemon. The user manager starts at boot only with lingering on (`loginctl enable-linger`), which `status` reports."
+        after_help = "Installs a systemd user unit that runs `cagents daemon start` at boot, beside the graphical-login autostart; whichever runs first starts the background service. The user manager starts at boot only with lingering on (`loginctl enable-linger`), which `status` reports."
     )]
     Boot {
         #[command(subcommand)]

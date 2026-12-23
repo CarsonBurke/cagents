@@ -2088,7 +2088,7 @@ fn inspect_existing_daemon(
 /// failed restore; the daemon's own reason goes beneath it as details.
 /// The hold lasts as long as its daemon, which admits fresh work beside it
 /// and stops only once no held original owns work, so its steps end there.
-const RETAINED_NOTICE: &str = "The update couldn't reopen every saved session, so cagents is holding them as they were. Their original processes are still running, and nothing was closed or deleted. New conversations and terminals can start meanwhile. To end the hold, let the held sessions finish or close them, then run `cagents daemon stop` and reopen cagents. The update has not been verified.";
+const RETAINED_NOTICE: &str = "The update couldn't reopen every saved chat and terminal, so cagents is holding them as they were. Their original processes are still running, and nothing was closed or deleted. New chats and terminals can start meanwhile. To end the hold, let the held chats finish or close them, then run `cagents daemon stop` and reopen cagents. The update has not been verified.";
 
 fn retained_notice(detail: &str) -> TransientNotice {
     TransientNotice::warning(Raised::Background, RETAINED_NOTICE)

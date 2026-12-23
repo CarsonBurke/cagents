@@ -926,7 +926,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
         assert!(output.human.lines().any(|line| line ==
             "On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`."));
         assert!(output.human.lines().any(|line| line
-            == "The daemon retries automatically. To retry now, run `cagents daemon stop`."));
+            == "The background service retries automatically. To retry now, run `cagents daemon stop`."));
         assert!(output.human.contains("`daemon-events/`"));
         for _ in [266, 267] {
             let legacy = super::execute_daemon(super::DaemonCommand::Status).unwrap();

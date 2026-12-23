@@ -2030,9 +2030,9 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             }
             if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
                 human.push_str(
-                    "\nThe daemon still holds the lock that keeps another daemon from starting. It could not confirm that all session processes have closed.\n\
+                    "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that all session processes have closed.\n\
                      On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`.\n\
-                     The daemon retries automatically. To retry now, run `cagents daemon stop`.\n\
+                     The background service retries automatically. To retry now, run `cagents daemon stop`.\n\
                      Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
                 );
             }
@@ -2388,7 +2388,7 @@ fn finish_daemon_stop(
         };
         if io::stderr().is_terminal() {
             eprintln!(
-                "Shutdown accepted; waiting up to {} seconds for the daemon to exit…",
+                "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
                 timeout.as_secs()
             );
         }
@@ -2400,7 +2400,7 @@ fn finish_daemon_stop(
             return Err(AppError {
                 kind: "shutdown_timeout",
                 message: format!(
-                    "Shutdown was accepted, but the daemon did not exit within {} seconds; it may still be draining. Check `cagents daemon status` before restarting.",
+                    "Shutdown was accepted, but the background service did not exit within {} seconds; it may still be draining. Check `cagents daemon status` before restarting.",
                     timeout.as_secs()
                 ),
                 details: Some(output.data),

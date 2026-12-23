@@ -530,7 +530,9 @@ impl Connection {
                 }
                 Ok(Input::Frame(frame)) => match *frame {
                     Ok(Some(envelope)) => self.envelope(&mut followed, envelope),
-                    Ok(None) => Err(End::Daemon("The computer's cagents daemon stopped.".into())),
+                    Ok(None) => Err(End::Daemon(
+                        "The computer's cagents background service stopped.".into(),
+                    )),
                     Err(error) => Err(End::Daemon(lost(&error))),
                 },
             };
@@ -571,7 +573,9 @@ impl Connection {
         let message = match end {
             End::Phone => "The chat stopped being followed before the computer answered.",
             End::Conversation(_) => "The chat ended before the computer answered.",
-            End::Daemon(_) => "The computer's cagents daemon stopped before it answered.",
+            End::Daemon(_) => {
+                "The computer's cagents background service stopped before it answered."
+            }
         };
         let pending = std::mem::take(&mut self.pending);
         let requests = pending
@@ -1011,7 +1015,7 @@ impl Connection {
                 .ok_or_else(|| {
                     api_error(
                         api::ErrorCode::Unavailable,
-                        "The computer's cagents daemon stopped.",
+                        "The computer's cagents background service stopped.",
                     )
                 })?;
             if envelope.proof != self.proof {

@@ -532,7 +532,7 @@ fn starting(status: &Status) -> Vec<String> {
         )];
     }
     if !status.installed {
-        return vec!["The daemon starts at a graphical login, not at boot. `cagents daemon boot enable` starts it at boot."
+        return vec!["The background service starts at a graphical login, not at boot. `cagents daemon boot enable` starts it at boot."
             .to_owned()];
     }
     let mut lines = vec![match (status.enabled, status.linger) {
