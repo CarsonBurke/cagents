@@ -27290,6 +27290,64 @@ fn reasoning_action_draft(app: &mut Cagents, provider: Provider) -> CardId {
     card
 }
 
+/// Choosing only an effort leaves the model to the settings that name it:
+/// `opus[1m]` is listed as `opus`, which would drop its context size. A
+/// model no list has keeps the effort control too.
+#[test]
+fn an_effort_alone_leaves_a_drafts_model_to_claudes_settings() {
+    for (configured, listed) in [("opus[1m]", "opus"), ("opusplan", "default")] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.observe_listed_models(
+            Provider::Claude,
+            vec![
+                fixture_model("default", &["low", "high"]),
+                fixture_model("opus", &["low", "high"]),
+            ],
+            None,
+        ));
+        let card = draft_chat_for_provider(&mut app, Provider::Claude);
+        let target = chat_runtime(&app, card).target;
+        let runtime = chat_runtime_mut(&mut app, card);
+        let launch = runtime.session.launch.clone();
+        runtime.configured_model.ask(&launch);
+        runtime
+            .configured_model
+            .answer(&launch, Some(configured.into()));
+        let remembered = app
+            .settings
+            .chat_model_preference(Provider::Claude)
+            .map(|(model, _)| model.to_owned());
+
+        drop(app.update(Message::ChatUi(Action::Reasoning(
+            target,
+            listed.into(),
+            Some("high".into()),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.chosen_model().id, None, "{configured}");
+        assert_eq!(runtime.chosen_model().reasoning, Some("high"));
+        assert_eq!(
+            app.settings
+                .chat_model_preference(Provider::Claude)
+                .map(|(model, _)| model.to_owned()),
+            remembered
+        );
+
+        write(&mut app, card, "hello");
+        submit(&mut app, card);
+        let queued = chat_runtime(&app, card).queued.as_ref().unwrap();
+        assert_eq!(queued.model, None, "no switch once it has started");
+        let arguments = &queued.draft.launch.recipe.arguments;
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair == ["--effort", "high"]),
+            "{arguments:?}"
+        );
+        assert!(!arguments.iter().any(|argument| argument == "--model"));
+    }
+}
+
 /// Picking an effort keeps the model picker open where the reader was, so
 /// fast mode and the model can still be set in the same visit.
 #[test]

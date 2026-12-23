@@ -1923,6 +1923,27 @@ impl Runtime {
         }
     }
 
+    /// The model whose efforts the effort control offers: the one shown, or
+    /// where a draft's settings name one the list lacks, such as `opusplan`,
+    /// the default.
+    pub(super) fn effort_model(&self) -> Option<&chat::Model> {
+        self.shown_model()
+            .model(&self.snapshot)
+            .or_else(|| self.chosen_model().model(&self.snapshot))
+    }
+
+    /// Whether a draft's model is left to its provider's settings, which
+    /// spell it their way: `opus[1m]` is listed as `opus`, which would lose
+    /// its context size if chosen in its place.
+    pub(super) fn keeps_configured_model(&self) -> bool {
+        self.is_draft()
+            && self.chosen_model().id.is_none()
+            && self
+                .configured_model
+                .of(self.session.launch.provider)
+                .is_some()
+    }
+
     /// The permission mode the reader last chose, as [`Self::chosen_model`].
     pub(super) fn chosen_permission_mode(&self) -> Option<&str> {
         self.commands

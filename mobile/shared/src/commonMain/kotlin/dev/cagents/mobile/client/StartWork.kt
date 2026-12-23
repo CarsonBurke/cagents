@@ -642,8 +642,13 @@ data class StartChoices(
     fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices =
         copy(model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }))
 
-    /** Chooses the reasoning effort [level] of the model [shown], or with null that model's own. */
-    fun withReasoning(level: String?, shown: ResolvedStart): StartChoices = copy(model = ModelPick(shown.modelRow.id, level))
+    /**
+     * Chooses the reasoning effort [level] of the model [shown], or with null
+     * that model's own. A model Claude's settings name is left unnamed: its
+     * list calls `opus[1m]` just `opus`, which would lose its context size.
+     */
+    fun withReasoning(level: String?, shown: ResolvedStart): StartChoices =
+        copy(model = ModelPick(shown.model ?: shown.modelRow.id.takeIf { it == DEFAULT_ALIAS }, level))
 
     /** What starts, by these choices and [options]'s defaults. */
     fun resolve(options: WorkOptions): ResolvedStart {
@@ -853,7 +858,9 @@ fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
     fun row(model: ModelChoice) = ModelRow(model.id, model.label, reasoning = model.reasoning, defaultReasoning = model.defaultReasoning)
     return buildList {
         add(ModelRow(alias?.id, label, isDefault = true, default?.reasoning.orEmpty(), default?.defaultReasoning))
-        if (alias != null && defaultModel == null) add(ModelRow(null, "Set in Claude's settings"))
+        if (alias != null && defaultModel == null) {
+            add(ModelRow(null, "Set in Claude's settings", reasoning = alias.reasoning, defaultReasoning = alias.defaultReasoning))
+        }
         models.filter { it != alias && (it.id == chosen || "Default (${it.label})" != label) }.mapTo(this, ::row)
         if (chosen != null && none { it.id == chosen }) add(ModelRow(chosen, chosen))
     }.distinctBy { it.id }.map { row ->

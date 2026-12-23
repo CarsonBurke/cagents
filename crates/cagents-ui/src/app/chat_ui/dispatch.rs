@@ -4238,10 +4238,7 @@ impl Cagents {
                 };
                 // The effort is a setting beside the model list, as fast mode
                 // is, so the picker stays open showing the level now chosen.
-                let Some(model) = runtime
-                    .shown_model()
-                    .model(&runtime.snapshot)
-                    .filter(|model| model.id == model_id)
+                let Some(model) = runtime.effort_model().filter(|model| model.id == model_id)
                 else {
                     runtime.model_picker = None;
                     runtime.note_attempt(
@@ -4275,16 +4272,19 @@ impl Cagents {
                         runtime.note_attempt(refusal);
                         return Task::none();
                     }
+                    // Only the effort was chosen, so settings that name the
+                    // model go on naming it.
+                    let chosen = (!runtime.keeps_configured_model()).then(|| model.clone());
                     runtime.draft_model_chosen = true;
                     let snapshot = Arc::make_mut(&mut runtime.snapshot);
-                    snapshot.selected_model = Some(model.clone());
-                    snapshot.reasoning = reasoning.clone();
-                    draft_choice::set(
-                        &mut runtime.session,
-                        &(Some(model.clone()), reasoning.clone()),
-                    );
+                    snapshot.selected_model.clone_from(&chosen);
+                    snapshot.reasoning.clone_from(&reasoning);
+                    draft_choice::set(&mut runtime.session, &(chosen.clone(), reasoning.clone()));
                     let session = runtime.session.clone();
-                    let remember = self.remember_chat_model(provider, Some(model), reasoning);
+                    // An effort is remembered with a model, and none was chosen.
+                    let remember = chosen.map_or_else(Task::none, |model| {
+                        self.remember_chat_model(provider, Some(model), reasoning)
+                    });
                     self.replace_chat_conversation(target.card, session);
                     return Task::batch([self.save_snapshot_soon(), remember, refocus]);
                 }

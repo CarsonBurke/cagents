@@ -789,6 +789,20 @@ class StartWorkTest {
     }
 
     @Test
+    fun anEffortAloneLeavesTheModelToClaudesSettings() {
+        val models = twoAccounts.models.map { it.copy(reasoning = listOf("low", "high")) }
+        fun chosen(defaultModel: String?): Pair<String?, String?> {
+            val options = WorkOptions(listOf(claude.copy(models = models, defaultModel = defaultModel)), defaultProvider = "claude")
+            val own = StartChoices().resolve(options)
+            return StartChoices().withReasoning("high", own).resolve(options).let { it.model to it.reasoning }
+        }
+        // One the settings name, listed or not.
+        assertEquals(null to "high", chosen("haiku"))
+        assertEquals(null to "high", chosen(null))
+        assertEquals("default" to "high", chosen("default"))
+    }
+
+    @Test
     fun choicesTheComputerNoLongerOffersFallBack() {
         val stale = StartChoices(permissionMode = "yolo", checkout = CheckoutChoice.Worktree("gone"))
         val resolved = stale.resolve(options)

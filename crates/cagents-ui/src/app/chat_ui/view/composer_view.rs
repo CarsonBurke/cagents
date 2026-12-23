@@ -1543,7 +1543,7 @@ impl Runtime {
         let own = searching || browsing == provider;
         if own
             && self.snapshot.capabilities.reasoning_selection
-            && let Some(model) = self.shown_model().model(&self.snapshot)
+            && let Some(model) = self.effort_model()
             && !model.reasoning.is_empty()
         {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);

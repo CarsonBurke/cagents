@@ -807,6 +807,18 @@ impl Cagents {
         // The start names the chosen model and effort; the started chat's
         // launch, which identity checks compare, keeps no draft choice.
         candidate.launch.draft_model = None;
+        // With no model named, nothing sets the effort once the chat has
+        // started, so it goes with the launch and the model stays the
+        // settings' own.
+        if candidate.launch.provider == Provider::Claude
+            && runtime.draft_model_chosen
+            && runtime.snapshot.selected_model.is_none()
+        {
+            set_launch_effort(
+                &mut candidate.launch.recipe,
+                runtime.snapshot.reasoning.as_deref(),
+            );
+        }
         let text = runtime.composer.text();
         let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
         let resolved_text =
@@ -3728,5 +3740,30 @@ impl Cagents {
             _ => false,
         };
         local.then(|| self.apply_chat_ui_action(action))
+    }
+}
+
+/// Names `effort` for a Claude launch of `recipe`, in place of any it named.
+pub(super) fn set_launch_effort(recipe: &mut LaunchRecipe, effort: Option<&str>) {
+    let arguments = &mut recipe.arguments;
+    let mut end = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    let mut index = 0;
+    while index < end {
+        let length = if arguments[index] == "--effort" {
+            2.min(end - index)
+        } else if arguments[index].starts_with("--effort=") {
+            1
+        } else {
+            index += 1;
+            continue;
+        };
+        arguments.drain(index..index + length);
+        end -= length;
+    }
+    if let Some(effort) = effort {
+        arguments.splice(end..end, ["--effort".to_owned(), effort.to_owned()]);
     }
 }

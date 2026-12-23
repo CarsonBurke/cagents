@@ -2477,6 +2477,13 @@ impl Runtime {
         if let Some(recipe) = queued.device_draft_recipe.take() {
             queued.draft.launch.recipe = recipe;
         }
+        // The effort the start put in the launch is the draft's to change.
+        if queued.draft.launch.provider == Provider::Claude
+            && self.draft_model_chosen
+            && queued.chosen.0.is_none()
+        {
+            super::draft_start::set_launch_effort(&mut queued.draft.launch.recipe, None);
+        }
         Some(queued.draft)
     }
     /// A conversation that has not started, showing `snapshot` until it does.

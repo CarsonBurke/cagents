@@ -1442,13 +1442,24 @@ fn submission(
         )));
     }
     // An effort the model lists, or, with no list or model to check it
-    // against, the one the desktop would start on.
+    // against, the one the desktop would start on. A start that names no
+    // model runs the settings' one, or else the provider's default.
     if let Some(effort) = &choices.reasoning {
         let checked = catalog.and_then(|catalog| {
+            let configured = runs_as.configured_model(provider, &directory);
             choices
                 .model
-                .as_ref()
-                .or(catalog.default_model.as_ref())
+                .as_deref()
+                .or_else(|| {
+                    draft_model::listed(&catalog.models, configured.as_deref()?)
+                        .map(|model| model.id.as_str())
+                })
+                .or(catalog.default_model.as_deref())
+                // Claude lists its default as a model of its own.
+                .or_else(|| {
+                    let lists = catalog.models.iter().any(|model| model.id == "default");
+                    lists.then_some("default")
+                })
                 .map(|model| catalog.takes_reasoning(provider, model, effort))
         });
         let taken = checked.unwrap_or_else(|| {
