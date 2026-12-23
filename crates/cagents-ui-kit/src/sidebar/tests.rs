@@ -10452,7 +10452,10 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
     let place = "fix-sidebar-and-a-long-checkout-name";
     let width = natural + 40.0;
     for query in ["", "review"] {
-        let texts = drawn_texts(titled_label(title, Some(place), query, RowInk::Full), width);
+        let texts = drawn_texts(
+            titled_label(title, Some(place), query, RowInk::Full, TitleWeight::Row),
+            width,
+        );
         let (_, bounds) = texts
             .iter()
             .find(|(text, _)| text.starts_with(" · "))
