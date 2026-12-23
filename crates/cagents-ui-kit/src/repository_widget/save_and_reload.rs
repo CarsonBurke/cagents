@@ -337,11 +337,13 @@ impl RepositoryRuntime {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 operation.start();
-                // A broken link says nothing of the file it led to, which an
-                // ordinary save then takes, held to the text last read.
+                // The file may be there after all: come back, or never gone,
+                // where only a link to it broke. An ordinary save takes it,
+                // held to the text last read, and creating it anew refuses
+                // to replace one nobody has been shown.
                 if recreate
-                    && (!linked
-                        || !attested
+                    && (!attested
+                        || (overwrite && !linked)
                         || crate::editor::retained_save::target_is_missing(&root, &destination))
                 {
                     let result = crate::editor::retained_save::recreate_file_at(

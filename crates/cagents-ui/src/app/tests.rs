@@ -4395,7 +4395,7 @@ impl CloseSaveFixture {
         std::fs::remove_file(&self.path).unwrap();
         let completed = task_app_message(task);
         let Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         }) = &completed
         else {
@@ -4859,7 +4859,7 @@ fn a_failed_save_repaints_the_dirty_close_dialog() {
     assert!(matches!(
         &failed,
         Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         })
     ));

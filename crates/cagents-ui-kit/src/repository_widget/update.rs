@@ -1385,7 +1385,10 @@ impl RepositoryRuntime {
                         }
                         // Gone since it was last read: ask before creating
                         // it again, as when the watch sees it first.
-                        Err(FileIoError::Missing(_)) if !document.deleted_on_disk() => {
+                        Err(FileIoError::Missing(_))
+                            if !document.deleted_on_disk()
+                                && document.durability_warning.is_none() =>
+                        {
                             let problem = if document.source == document.path {
                                 DiskProblem::Deleted
                             } else {
