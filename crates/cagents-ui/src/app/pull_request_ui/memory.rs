@@ -1196,6 +1196,34 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_worked_on_what_it_opened_rather_than_what_it_named() {
+        let mut memory = Memory::default();
+        let conversation = TerminalId::new();
+        let mut mentioned = row(7, "https://github.com/owner/repo/pull/7");
+        assert!(memory.remember(conversation, &list(1, vec![mentioned.clone()])));
+        assert_eq!(memory.worked_on(conversation, 2), None);
+
+        mentioned.relation = Relation::Reviewed;
+        let mut opened = row(8, "https://github.com/owner/repo/pull/8");
+        opened.relation = Relation::Created;
+        assert!(memory.remember(
+            conversation,
+            &list(2, vec![mentioned.clone(), opened.clone()])
+        ));
+        let on = memory.worked_on(conversation, 3).unwrap();
+        assert_eq!(
+            (on.number, on.state),
+            (8, Some(WorktreePullRequestState::Merged))
+        );
+
+        // An open one may have closed since.
+        opened.pull_request.as_mut().unwrap().state = PullRequestState::Open;
+        assert!(memory.remember(conversation, &list(3, vec![mentioned, opened])));
+        let on = memory.worked_on(conversation, 4).unwrap();
+        assert_eq!((on.number, on.state), (8, None));
+    }
+
+    #[test]
     fn quitting_flushes_the_scheduled_changes_after_an_unacknowledged_save() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(PullRequestMemoryStore::at(

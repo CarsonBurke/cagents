@@ -1,6 +1,6 @@
 #!/bin/bash
 # The Work pane's Agents view with something in every group, then with
-# hundreds of agents: chats waiting on a question and an approval, out of
+# many more agents: chats waiting on a question and an approval, out of
 # usage, failed, working and done, one whose three helpers are still at it
 # (one of them asking something), across five projects.
 #
@@ -308,5 +308,5 @@ case ${1:-} in
     open) cmd_open ;;
     theme) cmd_theme "${2:?dark or light}" ;;
     width) cmd_width "${2:?a width in pixels}" ;;
-    *) sed -n '2,25p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,/^set /{/^#/p}' "$0" >&2; exit 2 ;;
 esac

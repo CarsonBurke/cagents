@@ -37,7 +37,9 @@ pub struct Pane {
     /// It has news the person has not read.
     pub unread: bool,
     /// It left something unfinished when it stopped.
-    pub stopped: Option<Stopped>,
+    pub stopped: Option<Fact>,
+    /// The chat it shows, once its conversation has begun.
+    pub chat: Option<Chat>,
     /// One its conversation opened, pushed or edited, as last listed for it.
     pub pull_request: Option<PullRequest>,
 }
@@ -60,11 +62,10 @@ impl std::fmt::Display for PullRequest {
     }
 }
 
-/// A stopped chat, with what its row needs when the daemon no longer lists
-/// it, as after its provider crashed.
+/// What a chat's row needs where the daemon doesn't list it: its provider
+/// crashed, or the daemon started again without it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stopped {
-    pub fact: Fact,
+pub struct Chat {
     pub provider: Provider,
     pub title: String,
     pub project: Option<String>,
@@ -191,11 +192,14 @@ impl Agents {
             .iter()
             .map(|(member, provider)| row(member, *provider, known))
             .collect();
-        // Those that stopped and are no longer listed.
-        rows.extend(window.panes.iter().filter_map(|(id, pane)| {
-            let stopped = pane.stopped.as_ref()?;
-            (stopped.fact.unfinished && !seen.contains(id)).then(|| unlisted(*id, pane, stopped))
-        }));
+        // The daemon lists what it runs. A chat it doesn't is still open here.
+        rows.extend(
+            window
+                .panes
+                .iter()
+                .filter(|(id, _)| !seen.contains(id))
+                .filter_map(|(id, pane)| Some(unlisted(*id, pane, pane.chat.as_ref()?, known))),
+        );
         let by_lineage: HashMap<Lineage, usize> = members
             .iter()
             .enumerate()
@@ -441,9 +445,7 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
     let (group, mark, text) = standing(member, provider, stopped, known.now_ms);
     let text = text.or_else(|| match group {
         Group::Working => latest.and_then(asked),
-        Group::Done => latest
-            .map(|latest| latest.answered.clone())
-            .filter(|answered| !answered.is_empty()),
+        Group::Done => latest.and_then(answered),
         Group::NeedsYou | Group::NotFinished => None,
     });
     let project = session.project_name.clone();
@@ -456,7 +458,7 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
         Group::NeedsYou => last_asked_its_model,
         Group::NotFinished | Group::Done => latest
             .and_then(|latest| latest.finished_at)
-            .or_else(|| stopped.and_then(|stopped| stopped.fact.at_ms))
+            .or_else(|| stopped.and_then(|fact| fact.at_ms))
             .or(last_asked_its_model),
     };
     // The branch it works on says it best, and is read as Projects is; a chat
@@ -490,23 +492,43 @@ fn row(member: &Member, provider: Provider, known: &Known) -> Row {
     }
 }
 
-/// A chat the daemon no longer lists, by what it left unfinished.
-fn unlisted(id: TerminalId, pane: &Pane, stopped: &Stopped) -> Row {
-    let title = pane.name.clone().unwrap_or_else(|| stopped.title.clone());
-    let text = Some(left(&stopped.fact));
+/// A chat the daemon doesn't list, which nothing is running for.
+fn unlisted(id: TerminalId, pane: &Pane, chat: &Chat, known: &Known) -> Row {
+    let title = pane.name.clone().unwrap_or_else(|| chat.title.clone());
+    let latest = known.latest.get(&id);
+    let cut_off = pane.stopped.as_ref().filter(|fact| fact.unfinished);
+    let text = match cut_off {
+        Some(fact) => Some(left(fact)),
+        None => latest.and_then(answered),
+    };
+    let pull_request = pane
+        .pull_request
+        .filter(|_| cut_off.is_none())
+        .map(|pull_request| pull_request.to_string());
     Row {
         id,
-        provider: stopped.provider,
-        search: search(&[Some(&title), text.as_deref(), stopped.project.as_deref()]),
+        provider: chat.provider,
+        search: search(&[
+            Some(&title),
+            text.as_deref(),
+            chat.project.as_deref(),
+            pull_request.as_deref(),
+        ]),
         title,
         text,
-        project: stopped.project.clone(),
-        pull_request: None,
-        mark: Some(AttentionState::Unconfirmed),
+        project: chat.project.clone(),
+        pull_request,
+        mark: cut_off.map(|_| AttentionState::Unconfirmed),
         unread: pane.unread,
         helps: None,
-        at: stopped.fact.at_ms,
-        group: Group::NotFinished,
+        at: latest
+            .and_then(|latest| latest.finished_at)
+            .or_else(|| pane.stopped.as_ref().and_then(|fact| fact.at_ms)),
+        group: if cut_off.is_some() {
+            Group::NotFinished
+        } else {
+            Group::Done
+        },
     }
 }
 
@@ -520,6 +542,10 @@ fn asked(latest: &Latest) -> Option<String> {
     (!latest.asked.is_empty()).then(|| latest.asked.clone())
 }
 
+fn answered(latest: &Latest) -> Option<String> {
+    (!latest.answered.is_empty()).then(|| latest.answered.clone())
+}
+
 /// What a stopped chat left unfinished, as the sidebar describes it.
 fn left(fact: &Fact) -> String {
     crate::sidebar::Unfinished::of([fact])
@@ -531,7 +557,7 @@ fn left(fact: &Fact) -> String {
 fn standing(
     member: &Member,
     provider: Provider,
-    left_off: Option<&Stopped>,
+    left_off: Option<&Fact>,
     now_ms: u64,
 ) -> (Group, Option<AttentionState>, Option<String>) {
     let waits = match member.session.state {
@@ -556,11 +582,11 @@ fn standing(
     if let Some((mark, why)) = stopped(member, provider, now_ms) {
         return (Group::NotFinished, Some(mark), Some(why));
     }
-    if let Some(stopped) = left_off.filter(|stopped| stopped.fact.unfinished) {
+    if let Some(fact) = left_off.filter(|fact| fact.unfinished) {
         return (
             Group::NotFinished,
             Some(AttentionState::Unconfirmed),
-            Some(left(&stopped.fact)),
+            Some(left(fact)),
         );
     }
     // An agent in a terminal that hasn't said what it is doing is running, so

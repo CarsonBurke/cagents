@@ -10,7 +10,7 @@ use crate::agent_execution::{
     directory::{Listed, Listing, Scope, Sessions},
 };
 use crate::{
-    agents_ui::{Action, Effect, Pane, PullRequest, Read, Stopped, Window},
+    agents_ui::{Action, Chat, Effect, Pane, PullRequest, Read, Window},
     chat::latest::Mark,
 };
 
@@ -84,10 +84,12 @@ impl Cagents {
     /// says what it was started as, and a renamed channel's first chat has the
     /// channel's name there.
     pub(super) fn agents_window(&self) -> Window {
+        let mut channels_of = HashMap::new();
         let mut titled_channels = HashMap::new();
         for channel in &self.durable.channels {
-            if !channel.title.is_empty() {
-                for card in &channel.cards {
+            for card in &channel.cards {
+                channels_of.entry(*card).or_insert(channel);
+                if !channel.title.is_empty() {
                     titled_channels.entry(*card).or_insert(channel);
                 }
             }
@@ -118,7 +120,12 @@ impl Cagents {
                     }),
                     untitled,
                     unread: self.sidebar_state.has_card_update(card.id),
-                    stopped: self.stopped_chat(card),
+                    stopped: self.notification_ui.unfinished.fact(card).cloned(),
+                    chat: self.begun_chat(
+                        card,
+                        channels_of.get(&card.id).copied(),
+                        titled_channels.get(&card.id).copied(),
+                    ),
                     pull_request: self.pull_request_memory.worked_on(session, now),
                 };
                 (pane != Pane::default()).then_some((session, pane))
@@ -134,23 +141,25 @@ impl Cagents {
         Window { panes, channels }
     }
 
-    fn stopped_chat(&self, card: &CardState) -> Option<Stopped> {
+    /// The chat `card` shows, unless its first message is still to be sent.
+    fn begun_chat(
+        &self,
+        card: &CardState,
+        channel: Option<&crate::model::ProjectChannel>,
+        titled: Option<&crate::model::ProjectChannel>,
+    ) -> Option<Chat> {
         let CardKind::Chat(session) = &card.kind else {
             return None;
         };
-        let fact = self.notification_ui.unfinished.fact(card)?.clone();
-        let project = self
-            .durable
-            .channels
-            .iter()
-            .find(|channel| channel.cards.contains(&card.id))
-            .and_then(|channel| self.sidebar_model.project(channel.project_id))
-            .map(|project| project.name.clone());
-        Some(Stopped {
-            fact,
+        session.launch.session_id.as_ref()?;
+        Some(Chat {
             provider: session.launch.provider,
-            title: self.card_own_title(card).to_owned(),
-            project,
+            title: self
+                .card_own_title_with_chat_title(card, || self.chat_channel_title(card, titled))
+                .to_owned(),
+            project: channel
+                .and_then(|channel| self.sidebar_model.project(channel.project_id))
+                .map(|project| project.name.clone()),
         })
     }
 

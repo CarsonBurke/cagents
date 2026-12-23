@@ -365,8 +365,7 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
 }
 
-/// A daemon restart keeps what each chat was asked and answered, for when
-/// the chat is listed again.
+/// A daemon restart keeps what each chat was asked and answered.
 #[test]
 fn the_latest_exchange_outlives_the_daemon() {
     use crate::chat::latest::Latest;
@@ -387,11 +386,9 @@ fn the_latest_exchange_outlives_the_daemon() {
     };
     assert_eq!(first.chats.len(), 1);
     let (handle, _writer) = Handle::at(&path).unwrap();
-    let since = |mark| handle.latest_since(crate::chat::latest::Request { since: Some(mark) });
-    let restarted = since(first.mark);
+    let restarted = handle.latest_since(crate::chat::latest::Request {
+        since: Some(first.mark),
+    });
     assert!(restarted.all, "another daemon's count means nothing here");
-    assert!(restarted.chats.is_empty());
-    handle.exchange(|exchanges| exchanges.listed(chat));
-    let listed = since(restarted.mark);
-    assert_eq!(listed.chats[0].latest, latest);
+    assert_eq!(restarted.chats, first.chats);
 }

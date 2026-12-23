@@ -23,7 +23,7 @@ use cosmic::{
 };
 
 use list::{Agents, Item, Known};
-pub use list::{Pane, PullRequest, Stopped, Window};
+pub use list::{Chat, Pane, PullRequest, Window};
 
 use crate::{
     agent_execution::directory::Sessions,

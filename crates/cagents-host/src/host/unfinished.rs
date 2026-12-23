@@ -551,7 +551,6 @@ impl Handle {
     /// The chat left the daemon's list.
     #[must_use = "a change is announced to the windows"]
     pub(super) fn removed(&self, id: TerminalId) -> bool {
-        self.lock().latest.left(id);
         self.change_chat(id, |record| {
             record.removed(id);
             false
@@ -705,10 +704,7 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
         return;
     };
     let handle = record.handle();
-    unfinished.exchange(|exchanges| {
-        exchanges.listed(id);
-        exchanges.observe(id, &handle.latest());
-    });
+    unfinished.latest(id, &handle.latest());
     if handle.is_ending() || handle.is_read_only_history() {
         return;
     }

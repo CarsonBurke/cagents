@@ -11,6 +11,9 @@ const SCHEMA_VERSION: i32 = 2;
 const KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// How long a chat nobody asked anything of keeps its latest exchange.
 const LATEST_KEPT_MS: u64 = 180 * 24 * 60 * 60 * 1000;
+/// The most exchanges a daemon starts with, the latest ones: each client
+/// reads them all once.
+const LATEST_LOADED: i64 = 1_024;
 
 pub(super) struct Store(Connection);
 
@@ -173,12 +176,12 @@ impl Store {
             .0
             .prepare(
                 "SELECT session, asked, answered, started_at_unix_ms, finished_at_unix_ms
-                 FROM latest",
+                 FROM latest ORDER BY changed_at_unix_ms DESC LIMIT ?1",
             )
             .map_err(failed)?;
         let time = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![LATEST_LOADED], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     Latest {

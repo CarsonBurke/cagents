@@ -13,9 +13,6 @@ use crate::{
 pub(super) struct Exchanges {
     /// Each with the change that brought it, by this daemon's count.
     entries: BTreeMap<TerminalId, (u64, Latest)>,
-    /// The sessions the daemon lists. Those of an earlier daemon are kept for
-    /// when they are, and told to nobody until then.
-    listed: BTreeSet<TerminalId>,
     unwritten: BTreeSet<TerminalId>,
     mark: Mark,
 }
@@ -24,7 +21,6 @@ impl Default for Exchanges {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
-            listed: BTreeSet::new(),
             unwritten: BTreeSet::new(),
             mark: Mark {
                 daemon: uuid::Uuid::new_v4(),
@@ -53,7 +49,6 @@ impl Exchanges {
     }
 
     fn put(&mut self, id: TerminalId, latest: Latest) {
-        self.listed.insert(id);
         if self
             .entries
             .get(&id)
@@ -89,26 +84,9 @@ impl Exchanges {
                 finished_at: Some(now),
                 ..Latest::default()
             },
-            _ => {
-                self.listed(id);
-                return;
-            }
+            _ => return,
         };
         self.put(id, latest);
-    }
-
-    /// The daemon lists `id` from now on, with what was saved of it.
-    pub(super) fn listed(&mut self, id: TerminalId) {
-        if self.listed.insert(id) && self.entries.contains_key(&id) {
-            let change = self.change();
-            if let Some((at, _)) = self.entries.get_mut(&id) {
-                *at = change;
-            }
-        }
-    }
-
-    pub(super) fn left(&mut self, id: TerminalId) {
-        self.listed.remove(&id);
     }
 
     /// The exchanges changed since `mark`, which cost a look at each entry's
@@ -122,9 +100,7 @@ impl Exchanges {
         } else {
             self.entries
                 .iter()
-                .filter(|(id, (change, _))| {
-                    known.is_none_or(|known| *change > known) && self.listed.contains(id)
-                })
+                .filter(|(_, (change, _))| known.is_none_or(|known| *change > known))
                 .map(|(&session, (_, latest))| Chat {
                     session,
                     latest: latest.clone(),
@@ -201,29 +177,22 @@ mod tests {
     }
 
     #[test]
-    fn what_was_saved_is_told_once_its_chat_is_listed_again() {
-        let mut exchanges =
-            Exchanges::restored(vec![(id(1), asked("One", 1)), (id(2), asked("Two", 1))]);
-        let before = exchanges.since(None);
-        assert!(before.chats.is_empty());
-        exchanges.listed(id(1));
-        // It has read nothing, and then its history, whose times are not all
-        // known.
+    fn what_was_saved_outlasts_a_restart_and_what_history_says() {
+        let mut exchanges = Exchanges::restored(vec![(id(1), asked("One", 1))]);
+        assert_eq!(told(&exchanges.since(None)), [id(1)]);
+        // Its process has read nothing, and then its history, whose times are
+        // not all known.
         let read_back = Latest {
             asked: "One, read back".into(),
             ..Latest::default()
         };
         exchanges.observe(id(1), &Latest::default());
         exchanges.observe(id(1), &read_back);
-        let after = exchanges.since(Some(before.mark));
-        assert_eq!(told(&after), [id(1)]);
-        assert_eq!(after.chats[0].latest.asked, "One");
+        assert_eq!(exchanges.since(None).chats[0].latest.asked, "One");
         assert!(!exchanges.has_unwritten());
-        exchanges.left(id(1));
-        assert!(exchanges.since(None).chats.is_empty());
         // Of a chat from before exchanges were kept, history is all there is.
-        exchanges.observe(id(3), &read_back);
-        assert_eq!(told(&exchanges.since(None)), [id(3)]);
+        exchanges.observe(id(2), &read_back);
+        assert_eq!(told(&exchanges.since(None)), [id(1), id(2)]);
         assert!(exchanges.has_unwritten());
     }
 

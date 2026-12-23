@@ -944,15 +944,15 @@ fn a_row_says_what_a_working_agent_was_asked_and_how_a_finished_one_answers() {
 #[test]
 fn a_chat_that_was_cut_off_is_not_finished_even_when_it_is_no_longer_listed() {
     let stopped = |unfinished| Pane {
-        stopped: Some(Stopped {
-            fact: crate::chat::unfinished::Fact {
-                kind: crate::chat::unfinished::CUT_OFF.into(),
-                words: "cut off".into(),
-                unfinished,
-                at_ms: Some(NOW - 60_000),
-                detail: Some("1 command was still running: Build".into()),
-                pull_request: None,
-            },
+        stopped: Some(crate::chat::unfinished::Fact {
+            kind: crate::chat::unfinished::CUT_OFF.into(),
+            words: "cut off".into(),
+            unfinished,
+            at_ms: Some(NOW - 60_000),
+            detail: Some("1 command was still running: Build".into()),
+            pull_request: None,
+        }),
+        chat: Some(Chat {
             provider: Provider::Claude,
             title: "Export taxes".into(),
             project: Some("acme".into()),
@@ -963,10 +963,27 @@ fn a_chat_that_was_cut_off_is_not_finished_even_when_it_is_no_longer_listed() {
     state.set_window(window([
         (1, stopped(true)),
         (2, stopped(true)),
-        // A draft pull request is no work cut short.
-        (3, stopped(false)),
+        // A draft pull request is no work cut short, nor is a chat that has
+        // only ended. One nobody has asked anything isn't an agent yet.
+        (
+            3,
+            Pane {
+                name: Some("Audit".into()),
+                ..stopped(false)
+            },
+        ),
+        (4, Pane::default()),
     ]));
-    assert_eq!(lines(&state), ["Not finished 2", "Export taxes", "Prorate"]);
+    assert_eq!(
+        lines(&state),
+        [
+            "Not finished 2",
+            "Export taxes",
+            "Prorate",
+            "Done 1",
+            "Audit"
+        ]
+    );
     for title in ["Export taxes", "Prorate"] {
         assert_eq!(
             row(&state, title).text.as_deref(),
@@ -979,6 +996,56 @@ fn a_chat_that_was_cut_off_is_not_finished_even_when_it_is_no_longer_listed() {
         NOW,
     ));
     assert_eq!(row(&state, "Prorate").group, list::Group::Working);
+}
+
+#[test]
+fn a_finished_agent_says_which_pull_request_its_work_is_in() {
+    use crate::ui_controls::WorktreePullRequestState::{Draft, Merged};
+    let at = |checkout: &str, mut member: Member| {
+        member.session.worktree = Some(checkout.into());
+        member
+    };
+    let mut state = listing(vec![
+        at("/src/fix", chat(1, "Fix", ActivityState::Idle, 1)),
+        at("/src/fix", chat(2, "Review", ActivityState::Working, 1)),
+        chat(3, "Steer", ActivityState::Idle, 2),
+        chat(4, "Discuss", ActivityState::Idle, 3),
+    ]);
+    state.set_window(window([(
+        3,
+        Pane {
+            pull_request: Some(PullRequest {
+                number: 7,
+                state: Some(Merged),
+            }),
+            ..Pane::default()
+        },
+    )]));
+    let draft = || {
+        HashMap::from([(
+            "/src/fix".into(),
+            PullRequest {
+                number: 42,
+                state: Some(Draft),
+            },
+        )])
+    };
+    state.set_pull_requests(1, draft);
+    let says = |state: &State, title: &str| row(state, title).pull_request.clone();
+    assert_eq!(says(&state, "Fix").as_deref(), Some("#42 draft"));
+    // One at work is said by what it is doing.
+    assert_eq!(says(&state, "Review"), None);
+    assert_eq!(says(&state, "Steer").as_deref(), Some("#7 merged"));
+    assert_eq!(says(&state, "Discuss"), None);
+    assert!(draw(&state, 1200.0).iter().any(|text| text == "#42 draft"));
+
+    // They are read again only once the projects changed.
+    let builds = state.builds;
+    state.set_pull_requests(1, || unreachable!("the projects are the same"));
+    state.set_pull_requests(2, draft);
+    assert_eq!(state.builds, builds, "it said the same");
+    state.set_pull_requests(3, HashMap::new);
+    assert_eq!(says(&state, "Fix"), None);
 }
 
 #[test]
