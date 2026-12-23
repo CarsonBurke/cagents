@@ -877,6 +877,14 @@ impl RemoteActor {
         Arc::make_mut(remote.state.get_mut().unwrap()).requests = requests;
         actor
     }
+    /// [`Self::current_fixture`] at rest since its provider refused a turn with
+    /// `failure`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn refused_fixture(failure: &str) -> Self {
+        let actor = Self::current_fixture(Vec::new());
+        Arc::make_mut(&mut actor.0.state.lock().unwrap()).failure = Some(failure.into());
+        actor
+    }
     /// A fixture proxy for `source`'s retained actor, held under `scope`, whose
     /// helper socket is `socket`. Its holder record names `source`'s terminal
     /// and boot, so the daemon can register and settle its exact ownership.

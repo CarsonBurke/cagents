@@ -144,6 +144,11 @@ impl Handle {
     pub fn fixture_idle_remote() -> Self {
         Self(Owner::Remote(RemoteActor::current_fixture(Vec::new())))
     }
+    /// One whose last turn the provider refused with `failure`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_refused_remote(failure: &str) -> Self {
+        Self(Owner::Remote(RemoteActor::refused_fixture(failure)))
+    }
     /// One whose provider waits for the answers to `requests`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {

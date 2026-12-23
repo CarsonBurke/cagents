@@ -33,15 +33,14 @@ struct Child {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(Chat::fixture_idle_remote())
+    }
+
+    fn with(parent: Chat) -> Self {
         let daemon = Daemon::new();
         let (chats, writer) = unfinished::Handle::at(&daemon.root.join("chats.sqlite3")).unwrap();
         daemon.host.services().set_unfinished(Some(chats));
-        let parent = daemon.host_chat(
-            Provider::Claude,
-            "parent",
-            &daemon.root.join("app"),
-            Chat::fixture_idle_remote(),
-        );
+        let parent = daemon.host_chat(Provider::Claude, "parent", &daemon.root.join("app"), parent);
         let mut fixture = Self {
             daemon,
             watcher: Watcher::default(),
@@ -487,6 +486,25 @@ fn a_conversation_the_person_stopped_closed_or_saw_fail_is_not_woken() {
         end(&fixture);
         fixture.look(62);
         assert!(fixture.reads(fixture.parent).is_empty());
+    }
+}
+
+/// The mailbox keeps the message until the conversation can go on.
+#[test]
+fn a_conversation_at_a_usage_limit_is_told() {
+    let failures = [
+        ("Claude AI usage limit reached", 1),
+        ("API Error: 500 Internal server error", 0),
+    ];
+    for (failure, told) in failures {
+        let mut fixture = Fixture::with(Chat::fixture_refused_remote(failure));
+        let host = fixture.daemon.host.clone();
+        let session = host.lock().unwrap().chats[&fixture.parent].current_session();
+        unfinished::failed(&host, &session);
+        let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+        fixture.ends(&mut child, State::Succeeded, at(61));
+        fixture.look(62);
+        assert_eq!(fixture.reads(fixture.parent).len(), told, "{failure}");
     }
 }
 
