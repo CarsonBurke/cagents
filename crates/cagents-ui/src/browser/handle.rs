@@ -46,6 +46,15 @@ pub(crate) enum Command {
     /// See [`BrowserHandle::reload_fresh`].
     FreshReload,
     Stop,
+    Find {
+        text: String,
+        match_case: bool,
+        forward: bool,
+        next: bool,
+    },
+    StopFinding,
+    /// Zooms the page by this many steps, or back to its own size.
+    Zoom(i8),
     Hibernate,
     Restore,
     Input(BrowserInput),
@@ -388,6 +397,8 @@ enum EventKind {
     Url,
     History,
     Title,
+    Found,
+    Zoomed,
     Scroll,
     Load,
     Focus,
@@ -410,6 +421,8 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::UrlChanged(_) => Some(EventKind::Url),
         BrowserEvent::HistoryChanged { .. } => Some(EventKind::History),
         BrowserEvent::TitleChanged(_) => Some(EventKind::Title),
+        BrowserEvent::Found { .. } => Some(EventKind::Found),
+        BrowserEvent::Zoomed(_) => Some(EventKind::Zoomed),
         BrowserEvent::ScrollChanged { .. } => Some(EventKind::Scroll),
         BrowserEvent::LoadStateChanged(_) => Some(EventKind::Load),
         BrowserEvent::FocusChanged(_) => Some(EventKind::Focus),
@@ -748,6 +761,33 @@ impl BrowserHandle {
 
     pub fn stop(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Stop)
+    }
+
+    /// Finds `text` in the page, or, as `next`, goes to the match after the
+    /// selected one, or before it. Answered with [`BrowserEvent::Found`].
+    pub fn find(
+        &self,
+        text: String,
+        match_case: bool,
+        forward: bool,
+        next: bool,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::Find {
+            text,
+            match_case,
+            forward,
+            next,
+        })
+    }
+
+    pub fn stop_finding(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::StopFinding)
+    }
+
+    /// Shows the page one step larger (`1`) or smaller (`-1`), or at its own
+    /// size (`0`). Answered with [`BrowserEvent::Zoomed`].
+    pub fn zoom(&self, step: i8) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::Zoom(step))
     }
 
     /// Answers the page's context menu `id`, which waits for it.
