@@ -149,7 +149,7 @@ impl Handle {
         }
     }
 
-    fn publish(&self, shown: Shown) {
+    fn publish_sends(&self, shown: Shown) {
         let mut before = self.0.send_back.shown();
         if *before == shown {
             return;
@@ -255,7 +255,7 @@ impl<E: ProcessExecutor> Watcher<E> {
         };
         if handed_over.is_empty() {
             self.at_rest.clear();
-            work.publish(Shown::new());
+            work.publish_sends(Shown::new());
             return Ok(None);
         }
         // Until then the holder may be an earlier one.
@@ -307,7 +307,7 @@ impl<E: ProcessExecutor> Watcher<E> {
             }
             next = [next, again].into_iter().flatten().min();
         }
-        work.publish(shown);
+        work.publish_sends(shown);
         Ok(next)
     }
 
