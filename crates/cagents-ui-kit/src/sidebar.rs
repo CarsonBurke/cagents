@@ -468,6 +468,7 @@ impl SidebarModel {
             external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
+            beside_start_page: false,
         }
     }
 
@@ -495,6 +496,7 @@ impl SidebarModel {
             external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
+            beside_start_page: false,
         }
     }
 

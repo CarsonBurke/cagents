@@ -63,6 +63,9 @@ pub(super) struct State {
 struct SigningIn {
     account: AccountId,
     terminal: Option<TerminalId>,
+    /// It succeeded, and its terminal is about to close. What the project
+    /// waited for is still wanted until then.
+    succeeded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +87,9 @@ pub enum Action {
     },
     /// An agent became ready in a project that waited for one.
     AgentReady,
+    /// Every agent turned out to need installing or signing in to, after a
+    /// conversation had opened by itself.
+    NoAgentUsable,
 }
 
 impl Action {
@@ -201,6 +207,7 @@ impl Cagents {
                 self.start_ui.signing_in = Some(SigningIn {
                     account: account.clone(),
                     terminal: None,
+                    succeeded: false,
                 });
                 self.update_account_ui(account_ui::Action::SignIn(account))
             }
@@ -225,7 +232,7 @@ impl Cagents {
                 self.account_ui.look_again();
                 self.accounts_pane_shown_again()
             }
-            Action::LookForInstalled => self.locate_accounts(),
+            Action::LookForInstalled => self.watch_for_installed(),
             Action::SignedIn { account, card } => {
                 // The terminal is what says the sign-in finished, so that is
                 // recorded before it goes.
@@ -244,7 +251,27 @@ impl Cagents {
                     Task::none()
                 }
             }
+            Action::NoAgentUsable => {
+                let Some(card) = self.default_chat_without_agent() else {
+                    return Task::none();
+                };
+                let _ = self.discard_unused_default_chats();
+                let removed = self.workspace.remove_cards(&HashSet::from([card]));
+                self.apply_viewport(removed, true, DurableChange::None)
+            }
         }
+    }
+
+    /// The conversation that opened by itself and holds nothing yet, alone
+    /// in its project, where no agent could answer it. It was opened before
+    /// that was known, and hides the page that says how to put it right.
+    fn default_chat_without_agent(&self) -> Option<CardId> {
+        if self.slots_shown() || self.modal_is_open() {
+            return None;
+        }
+        let mut panes = self.workspace.order();
+        let card = panes.next().filter(|_| panes.next().is_none())?;
+        (self.chat_is_unused_default(card) && self.no_agent_usable()).then_some(card)
     }
 
     /// Follows what this update left the page about. It runs after
@@ -258,6 +285,9 @@ impl Cagents {
         let mut tasks = Vec::new();
         tasks.extend(self.follow_sign_in());
         tasks.extend(self.follow_agent_wait(page));
+        if self.default_chat_without_agent().is_some() {
+            tasks.push(cosmic::task::message(Message::Start(Action::NoAgentUsable)));
+        }
         let lists_agents = self.start_page_lists_agents();
         if lists_agents && !self.start_ui.lists_agents {
             tasks.push(cosmic::task::message(Message::Start(Action::AgentsShown)));
@@ -302,13 +332,20 @@ impl Cagents {
             _ => None,
         });
         let succeeded = match pane {
+            Some(_) if signing_in.succeeded => return None,
             Some((_, session)) if !terminal_ended(session) => return None,
             Some((card, session)) => account_ui::signed_in(session).then_some(card),
             None => None,
         };
-        self.start_ui.signing_in = None;
-        succeeded
-            .map(|card| cosmic::task::message(Message::Start(Action::SignedIn { account, card })))
+        let Some(card) = succeeded else {
+            self.start_ui.signing_in = None;
+            return None;
+        };
+        self.start_ui.signing_in.as_mut()?.succeeded = true;
+        Some(cosmic::task::message(Message::Start(Action::SignedIn {
+            account,
+            card,
+        })))
     }
 
     /// Opens the conversation a project waited for, once an agent is ready
@@ -523,9 +560,14 @@ impl Cagents {
         let mut content: Vec<Element<'_, Message>> =
             vec![heading.into(), self.scope_actions(needs_agent)];
         if needs_agent {
+            let all_off = !Account::REPORTED
+                .into_iter()
+                .any(|provider| self.account_ui.uses(provider));
             content.push(section(
                 "No agent is ready yet",
-                Some("Sign in to one, or install it, to start a conversation here."),
+                // The list says so itself where every agent is turned off.
+                (!all_off)
+                    .then_some("Sign in to one, or install it, to start a conversation here."),
                 self.agent_list(self.agent_to_fix()),
             ));
         }
@@ -722,10 +764,19 @@ impl Cagents {
             }
             Readiness::Unconfirmed {
                 signed_in_at: Some(_),
-            } => button("Check again")
-                .name(format!("Check {name} again"))
-                .on_press(Message::Start(Action::CheckAgain(account())))
-                .into(),
+            } => {
+                let account = account();
+                let ready = account
+                    .as_ref()
+                    .is_none_or(|account| self.account_ui.can_check_again(account));
+                button("Check again")
+                    .name(format!("Check {name} again"))
+                    .disabled_reason("Checked a moment ago. Try again in a minute.")
+                    .on_press_maybe(
+                        ready.then(|| Message::Start(Action::CheckAgain(account.clone()))),
+                    )
+                    .into()
+            }
             Readiness::Unknown => button("Check again")
                 .name(format!("Look for {name} again"))
                 .on_press(Message::Start(Action::CheckAgain(None)))

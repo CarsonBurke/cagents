@@ -180,7 +180,7 @@ impl State {
         if host.is_empty() {
             Some("Enter the SSH address first")
         } else if host.starts_with('-') || host.contains(char::is_whitespace) {
-            Some("Enter only the address, without ssh or its options")
+            Some("Enter only the address. A port or other option goes in ~/.ssh/config")
         } else if self.config_name.trim().is_empty() {
             Some("Give the device a name first")
         } else if self.config_executable.trim().is_empty() {
@@ -3696,6 +3696,7 @@ impl Cagents {
                     "SSH address",
                     crate::ui_controls::field::text("you@192.168.1.20", &state.config_host)
                         .id(widget::Id::new(CONNECT_ADDRESS_ID))
+                        .name("SSH address")
                         .on_input(|value| Message::Device(Action::ConfigHost(value)))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(note(
@@ -3705,6 +3706,7 @@ impl Cagents {
                 field(
                     "Name",
                     crate::ui_controls::field::text("build-box", &state.config_name)
+                        .name("Name")
                         .on_input(|value| Message::Device(Action::ConfigName(value)))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(match state.connection_name_problem() {
@@ -3717,6 +3719,7 @@ impl Cagents {
                 field(
                     "Location of cagents on that device",
                     crate::ui_controls::field::text(DEFAULT_EXECUTABLE, &state.config_executable)
+                        .name("Location of cagents on that device")
                         .on_input(|value| Message::Device(Action::ConfigExecutable(value)))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(note(

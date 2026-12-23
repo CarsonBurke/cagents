@@ -220,8 +220,7 @@ impl Cagents {
         if crate::device::is_remote() {
             return self.load_device_accounts(crate::device_service::Operation::AccountsRead);
         }
-        self.account_ui.discovery_generation = self.account_ui.discovery_generation.wrapping_add(1);
-        let generation = self.account_ui.discovery_generation;
+        let generation = self.account_ui.begin_discovery();
         let store = self.account_ui.store.clone();
         let homes = self.account_ui.homes.clone();
         let cache = self.account_ui.cache.clone();
@@ -302,6 +301,18 @@ impl Cagents {
         self.locate_accounts_for(None)
     }
 
+    /// Looks whether an agent the person is installing is there yet, unless a
+    /// look is already under way: one begun over another would drop its
+    /// answer, and a slow device would never give one.
+    pub(in crate::app) fn watch_for_installed(&mut self) -> Task<Message> {
+        if self.account_ui.discovery_running.is_some() {
+            return Task::none();
+        }
+        let look = self.locate_accounts();
+        self.account_ui.discovery_running = Some(Discovery::Watching);
+        look
+    }
+
     pub(super) fn locate_accounts_for(
         &mut self,
         manual: Option<(AccountId, u64)>,
@@ -314,8 +325,7 @@ impl Cagents {
         if crate::device::is_remote() {
             return self.load_device_accounts(crate::device_service::Operation::AccountsRefresh);
         }
-        self.account_ui.discovery_generation = self.account_ui.discovery_generation.wrapping_add(1);
-        let generation = self.account_ui.discovery_generation;
+        let generation = self.account_ui.begin_discovery();
         let owners = self.account_ui.discovery_owners();
         let accounts: Vec<Account> = self
             .account_ui
@@ -350,8 +360,7 @@ impl Cagents {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Task<Message> {
-        self.account_ui.discovery_generation = self.account_ui.discovery_generation.wrapping_add(1);
-        let generation = self.account_ui.discovery_generation;
+        let generation = self.account_ui.begin_discovery();
         cosmic::task::future(async move {
             let result =
                 tokio::task::spawn_blocking(move || {
@@ -1524,12 +1533,18 @@ impl Cagents {
                 if generation != self.account_ui.discovery_generation {
                     return Task::none();
                 }
+                let watching =
+                    self.account_ui.discovery_running.take() == Some(Discovery::Watching);
                 let snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
+                        if watching && !requested {
+                            tracing::debug!(%error, "couldn't look for an agent on the device");
+                            return Task::none();
+                        }
                         self.status = Some(
                             TransientNotice::failure(
                                 "Couldn't read the device's accounts. Try again.",
@@ -1645,6 +1660,7 @@ impl Cagents {
                 let now = now_ms();
                 let current_discovery = loaded.generation == self.account_ui.discovery_generation;
                 if current_discovery {
+                    self.account_ui.discovery_running = None;
                     self.account_ui.installed = loaded.installed;
                     self.account_ui.installed_provisional = loaded.provisional;
                 }
@@ -1718,6 +1734,7 @@ impl Cagents {
                     // A newer discovery is in flight and drains manual intent.
                     return Task::none();
                 }
+                self.account_ui.discovery_running = None;
                 if owners != self.account_ui.discovery_owners() {
                     // Accounts changed while this ran, so its result may
                     // describe a removed or replaced row. Ask again rather than

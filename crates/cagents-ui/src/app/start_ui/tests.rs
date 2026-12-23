@@ -266,6 +266,51 @@ fn a_project_that_waited_opens_its_conversation_once_an_agent_is_ready() {
     assert_eq!(app.start_ui.waiting_in, None);
 }
 
+/// The first check can end after the folder was opened. The conversation
+/// nothing can answer gives way to the page, unless it is being used.
+#[test]
+fn a_conversation_opened_before_the_agents_answered_gives_way_to_the_page() {
+    let opened = |typed: Option<char>| {
+        let mut app = app_with(&[]);
+        app.account_ui.set_cli_for_test(Provider::Codex, true);
+        app.account_ui.look_again();
+        app.active_workspace = Some("/fixture".into());
+        let _ = app.ensure_default_pane();
+        let card = app.workspace.focused().expect("a new conversation");
+        assert!(app.chat_is_unused_default(card));
+        if let Some(typed) = typed {
+            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+                panic!("a chat");
+            };
+            runtime.composer_action(iced::widget::text_editor::Action::Edit(
+                iced::widget::text_editor::Edit::Insert(typed),
+            ));
+        }
+        answer_with(&mut app, Provider::Codex, UsageStatus::NeedsLogin);
+        let asked = messages(app.sync_start_page())
+            .iter()
+            .any(|message| matches!(message, Message::Start(Action::NoAgentUsable)));
+        let _ = app.update(Message::Start(Action::NoAgentUsable));
+        (app, asked)
+    };
+    let (app, asked) = opened(None);
+    assert!(asked);
+    assert_eq!(app.start_page(), Some(Page::Scoped));
+    assert_eq!(app.start_ui.waiting_in, app.active_workspace);
+    let (app, asked) = opened(Some('F'));
+    assert!(!asked);
+    assert_eq!(app.start_page(), None);
+}
+
+/// Looking for an agent being installed waits for the last look, as a slow
+/// device would otherwise never give an answer that counts.
+#[test]
+fn a_look_for_an_installed_agent_waits_for_the_one_before() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    assert_eq!(app.watch_for_installed().units(), 1);
+    assert_eq!(app.watch_for_installed().units(), 0);
+}
+
 /// Where the person chose a terminal to open first, an agent becoming ready
 /// starts no conversation on its own.
 #[test]

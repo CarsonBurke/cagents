@@ -118,7 +118,7 @@ pub(super) fn ssh_remedy(reason: &str, host: &str) -> String {
         // SSH lists the ways the device would have let it in.
         if methods.contains("password") || methods.contains("keyboard-interactive") {
             format!(
-                "It wants a password, which can't be asked for here. Run `ssh-copy-id {host}` in a terminal to sign in with a key instead, then try again."
+                "It wanted a password, which can't be asked for here. Run `ssh-copy-id {host}` in a terminal to sign in with a key instead, after `ssh-keygen` if you have no key. If your key has a passphrase, unlock it with `ssh-add`. Then try again."
             )
         } else {
             format!(

@@ -4108,7 +4108,7 @@ impl State {
                             listing.push(if self.has_targets {
                                 add
                             } else {
-                                crate::interaction::tooltip(add, NEEDS_PROJECT)
+                                crate::interaction::disabled_tooltip(add, NEEDS_PROJECT)
                             });
                         }
                     }

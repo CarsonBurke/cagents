@@ -198,6 +198,21 @@ impl State {
         self.looking_since = self.now_ms;
     }
 
+    /// Counts a read of the accounts and their CLIs, whose answer alone is
+    /// taken from now on.
+    pub(super) fn begin_discovery(&mut self) -> u64 {
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        self.discovery_running = Some(Discovery::Asked);
+        self.discovery_generation
+    }
+
+    /// Whether `account` can be asked again now. One just asked is left alone
+    /// for a moment, by whatever asks.
+    pub(in crate::app) fn can_check_again(&self, account: &AccountId) -> bool {
+        self.account(account)
+            .is_none_or(|state| state.schedule().manual_ready(self.now_ms))
+    }
+
     /// The terminal the sign-in to `account` runs in, until its end is
     /// noticed.
     pub(in crate::app) fn sign_in_terminal_of(&self, account: &AccountId) -> Option<TerminalId> {

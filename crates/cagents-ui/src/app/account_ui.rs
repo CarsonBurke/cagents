@@ -149,6 +149,15 @@ pub(super) fn account_popover_width() -> f32 {
 /// words, so the bar never pushes against the window edge.
 const COMPACT_WIDTH: f32 = design::OVERLAY_DOCK_BREAKPOINT;
 
+/// Whom a read of the accounts and their CLIs answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    Asked,
+    /// The start page looks for an agent being installed again and again. A
+    /// look that fails is followed by another, so it says nothing.
+    Watching,
+}
+
 pub(super) struct State {
     address_display: AddressDisplay,
     accounts: Vec<AccountState>,
@@ -158,6 +167,8 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
+    /// The read `discovery_generation` counts, until it answers.
+    discovery_running: Option<Discovery>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -412,6 +423,7 @@ impl State {
             installed: BTreeMap::new(),
             installed_provisional: false,
             discovery_generation: 0,
+            discovery_running: None,
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,

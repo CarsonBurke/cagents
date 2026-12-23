@@ -6476,9 +6476,13 @@ fn connecting_waits_for_an_address_and_a_name_the_device_list_takes() {
     assert!(
         enter("ssh me@studio", "studio")
             .unwrap()
-            .contains("without ssh")
+            .contains("only the address")
     );
-    assert!(enter("-p 22", "studio").unwrap().contains("without ssh"));
+    assert!(
+        enter("-p 22", "studio")
+            .unwrap()
+            .contains("only the address")
+    );
     assert!(enter("me@studio", "").unwrap().contains("name"));
     assert!(
         enter("me@studio", "local")
