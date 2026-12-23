@@ -562,7 +562,8 @@ impl Runtime {
     }
     /// Whether this card can ask its daemon to resume the stopped actor.
     /// Retained Claude communicates exit through its attachment. A failed
-    /// account or terminal handoff confirms the stop in its refusal.
+    /// account or terminal handoff confirms the stop in its refusal. An ACP
+    /// provider that stopped for its sign-in starts again in the same pane.
     pub(in crate::app) fn resumes_in_place(&self) -> bool {
         self.session.proof.is_some()
             && !self.has_connected_saved_history(&self.snapshot)
@@ -571,7 +572,20 @@ impl Runtime {
                 || (self.connected()
                     && self.snapshot.exited
                     && (self.snapshot.provider_parked
-                        || self.session.native_continuity.is_retained_actor())))
+                        || self.session.native_continuity.is_retained_actor()
+                        || self.stopped_for_sign_in())))
+    }
+    /// Whether the provider ended because its account wasn't signed in, in a
+    /// conversation the daemon starts again where it was.
+    fn stopped_for_sign_in(&self) -> bool {
+        let provider = self.session.launch.provider;
+        provider.speaks_acp()
+            && self.session.terminal.is_none()
+            && self
+                .snapshot
+                .error
+                .as_deref()
+                .is_some_and(|error| chat::requires_sign_in(provider, error))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     pub(in crate::app) fn connected(&self) -> bool {

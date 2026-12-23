@@ -349,8 +349,9 @@ over `ssh` or `--device`.
 Until you do, Antigravity conversations ask you to sign in, even on a desktop
 whose keyring is unlocked. The prompt says that agents in cagents read the
 sign-in from a file, not the keyring. Once signed in, choose **Resume chat** on
-the prompt of a conversation that is still running, and your next message uses
-the new sign-in.
+the prompt. A conversation that is still running uses the new sign-in from your
+next message; one that stopped starts again in the same pane, with its history
+and your draft.
 
 Antigravity 1.5.18 is the first version known to support the variable. Version
 1.5.15 does not; 1.5.16 and 1.5.17 were not checked. An older Antigravity still

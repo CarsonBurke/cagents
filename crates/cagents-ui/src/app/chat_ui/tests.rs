@@ -32191,11 +32191,57 @@ fn a_signed_out_draft_with_nothing_to_send_offers_only_sign_in() {
 }
 
 /// A conversation that stopped for its sign-in while the daemon still holds it
-/// can't start again in its pane (#4482): reconnecting would attach to the
-/// same stopped view. Its sign-in bar offers no Resume chat and says to start
-/// a new chat; once the daemon connection is gone, resuming starts it again.
+/// starts again in its pane (#4482). Reconnecting would attach to the same
+/// stopped view, so its Resume chat asks for the stopped conversation instead,
+/// and what the reader was writing stays in the composer.
 #[test]
-fn a_stopped_conversation_the_daemon_still_holds_offers_no_resume_after_sign_in() {
+fn a_conversation_that_stopped_for_its_sign_in_resumes_in_its_pane() {
+    for named in [true, false] {
+        let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+        if !named {
+            // It failed on its first prompt, before the provider named it.
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .session
+                .launch
+                .session_id = None;
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some(format!(
+                "{}: sign in to Antigravity from cagents, then try again.",
+                chat::ACP_SIGN_IN_PREFIX
+            ));
+            snapshot.exited = true;
+            snapshot.session_id = None;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.session.launch.session_id = named.then(|| KNOWN_THREAD.to_owned());
+        assert!(!runtime.is_draft());
+        runtime.replace_draft(text_editor::Content::with_text("written while signing in"));
+        assert!(app.chat_auth_resume_enabled(target));
+        let buttons = super::blocked_recovery_tests::buttons(&app, card);
+        assert!(
+            buttons
+                .iter()
+                .any(|(label, enabled)| label == "Resume chat" && *enabled),
+            "{buttons:?}"
+        );
+        drop(app.handle_chat_ui(Action::ResumeAfterSignIn(target)));
+        let attempt = app.chat_ui.attempt(card).expect("it starts again");
+        assert_eq!(attempt.intent, chat::Intent::Resume);
+        assert_eq!(attempt.session.launch.session_id.is_some(), named);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "written while signing in"
+        );
+    }
+}
+
+/// The daemon starts a stopped conversation again only for the exact process it
+/// recorded. A pane that never learned which that was says to start a new
+/// chat, until its daemon connection is gone and reconnecting starts it again.
+#[test]
+fn a_stopped_conversation_without_its_daemon_record_offers_no_resume_after_sign_in() {
     let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.error = Some(format!(
@@ -32204,6 +32250,7 @@ fn a_stopped_conversation_the_daemon_still_holds_offers_no_resume_after_sign_in(
         ));
         snapshot.exited = true;
     });
+    app.chat_runtime_mut(target).unwrap().session.proof = None;
     assert!(!chat_runtime(&app, card).is_draft());
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_some());
     assert!(!app.chat_auth_resume_enabled(target));
