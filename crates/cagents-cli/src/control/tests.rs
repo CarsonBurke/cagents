@@ -1331,7 +1331,7 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
         Some(Path::new("/data/daemon-upgrade.unattached.json")),
     );
     assert!(
-        one.starts_with("1 retained native conversation could not be reattached"),
+        one.starts_with("1 retained chat could not be reattached"),
         "{one}"
     );
     assert!(one.contains("Nothing was restarted or resent"), "{one}");
@@ -1369,12 +1369,12 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
     let mixed = describe_unattached(&[conversation("unavailable"), stopped], None);
     let lines = mixed.lines().collect::<Vec<_>>();
     assert!(
-        lines[0].starts_with("1 retained native conversation could not be reattached"),
+        lines[0].starts_with("1 retained chat could not be reattached"),
         "{mixed}"
     );
     assert!(lines[1].ends_with(": unavailable"), "{mixed}");
     assert!(
-        lines[2].starts_with("1 native conversation could not be restarted"),
+        lines[2].starts_with("1 chat could not be restarted"),
         "{mixed}"
     );
     assert!(lines[2].contains("Each restart was stopped"), "{mixed}");

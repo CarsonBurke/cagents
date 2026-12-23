@@ -170,7 +170,7 @@ https://github.com/acme/app/pull/7
 
 No session on this computer is known to have worked on it.
 
-The daemon is still reading what earlier sessions did, so someone may be missing.
+The background service is still reading what earlier sessions did, so someone may be missing.
 GitHub could not be read, so this may be out of date: could not resolve host"
     );
     let json = show_json(&unknown, NOW);

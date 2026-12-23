@@ -595,15 +595,15 @@ fn render(program: &Path) -> Result<String, AppError> {
         "\
 {HEADER}
 [Unit]
-Description=cagents background service
+Description=cagents daemon
 Documentation=https://github.com/CarsonBurke/cagents/blob/main/docs/daemon.md
 ConditionFileIsExecutable={condition}
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart={program} background service start
-# The background service then takes a graphical login's display and agent variables from
+ExecStart={program} daemon start
+# The daemon then takes a graphical login's display and agent variables from
 # the user manager for each terminal, rather than keeping these from boot.
 Environment={at_boot}=1
 KillMode=process
