@@ -3482,6 +3482,7 @@ fn provider_drops(
             snapshot.queue_removals.push(chat::QueueRemoval {
                 id: id.into(),
                 removed,
+                unsupported: false,
             });
         }
     });

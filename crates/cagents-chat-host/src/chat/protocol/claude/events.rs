@@ -749,6 +749,7 @@ impl Claude {
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id: id.into(),
                         removed: false,
+                        unsupported: false,
                     }));
                     return Ok(step);
                 }
@@ -1642,6 +1643,7 @@ impl Claude {
                                 step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                                     id: id.into(),
                                     removed: true,
+                                    unsupported: false,
                                 }));
                             }
                         }

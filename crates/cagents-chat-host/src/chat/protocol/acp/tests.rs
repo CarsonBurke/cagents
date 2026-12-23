@@ -2206,6 +2206,7 @@ fn a_queued_message_can_be_removed_before_it_goes() {
             .contains(&Event::QueueRemoval(chat::QueueRemoval {
                 id: dropped.clone(),
                 removed: true,
+                unsupported: false,
             }))
     );
     assert_eq!(queue_listing(&step), Some(vec![(kept.as_str(), "keep")]));
@@ -2220,6 +2221,7 @@ fn a_queued_message_can_be_removed_before_it_goes() {
             .contains(&Event::QueueRemoval(chat::QueueRemoval {
                 id: dropped,
                 removed: false,
+                unsupported: false,
             }))
     );
     acp.receive(reply(&request, json!({"stopReason": "end_turn"})))
@@ -2873,6 +2875,7 @@ fn a_steer_waiting_to_be_read_cannot_be_removed_or_moved() {
             .contains(&Event::QueueRemoval(chat::QueueRemoval {
                 id: id.clone(),
                 removed: false,
+                unsupported: false,
             }))
     );
     assert_eq!(

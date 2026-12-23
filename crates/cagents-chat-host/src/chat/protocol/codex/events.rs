@@ -294,12 +294,18 @@ impl Codex {
                     self.model_events(&mut step);
                 }
                 if let Pending::QueueDelete(id) = &pending {
+                    let unsupported = error["code"].as_i64() == Some(-32601);
                     // Whatever the queue holds now, this entry was not taken
                     // out of it by the request.
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id: id.clone(),
                         removed: false,
+                        unsupported,
                     }));
+                    if unsupported {
+                        self.queue_delete_unsupported = true;
+                        step.events.push(Event::Capabilities(self.capabilities()));
+                    }
                     self.read_queue(&mut step)?;
                     // That answers the reader's take-back or removal, which
                     // says so where it was asked; the conversation did
@@ -999,6 +1005,7 @@ impl Codex {
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
                         removed: true,
+                        unsupported: false,
                     }));
                     self.read_queue(&mut step)?;
                 }
