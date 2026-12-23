@@ -1704,3 +1704,81 @@ fn a_reveal_that_fails_after_its_handover_keeps_the_action() {
     let notice = app.status.as_ref().unwrap();
     assert_eq!(notice.message, failed.to_string());
 }
+
+/// The pane of an agent the daemon holds without its console says that the
+/// agent still runs and why its console doesn't show it, before and after a
+/// Retry that couldn't reconnect it.
+#[test]
+fn a_disconnected_console_says_its_agent_still_runs_and_why() {
+    use crate::chat::unfinished::{CONSOLE_DISCONNECTED as KIND, Chat, Fact, Reply};
+    let (mut app, card, session) = app_and_session();
+    let CardKind::Terminal(saved) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    // A live proof keeps the identity across presses, as after a restart.
+    saved.continuity = TerminalContinuity::Live {
+        host_session_id: crate::model::HostSessionId::new("old-host"),
+        boot_id: crate::model::BootId::new("old-boot"),
+        host_incarnation: crate::model::HostIncarnation::new("old"),
+    };
+    let told = |reason: &str| {
+        let chat = Chat {
+            session: session.id,
+            provider: crate::agent::Provider::Claude,
+            conversation: None,
+            title: None,
+            fact: Fact {
+                kind: KIND.into(),
+                words: "console disconnected".into(),
+                unfinished: false,
+                at_ms: None,
+                detail: Some(reason.into()),
+                pull_request: None,
+            },
+        };
+        Message::NotificationUi(notification_ui::Action::Unfinished(Reply {
+            chats: vec![chat],
+            ..Reply::default()
+        }))
+    };
+    let labels = |app: &Cagents| {
+        rendered_nodes(app, card)
+            .into_iter()
+            .map(|(_, label, ..)| label)
+            .collect::<Vec<_>>()
+    };
+    app.fail_runtime(card, TERMINAL_DAEMON_RESTARTED.into());
+    drop(app.update(told("the first reason")));
+    let shown = labels(&app);
+    let says = |shown: &[String], text: &str| shown.iter().any(|label| label.contains(text));
+    assert!(says(&shown, "This agent is still running."), "{shown:?}");
+    assert!(says(&shown, "the first reason"), "{shown:?}");
+    assert!(!says(&shown, "daemon restarted"), "{shown:?}");
+    assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+    assert!(rendered_button(&app, card, "Close").is_some());
+    let copied = app.terminal_details(card).unwrap().copy_text();
+    assert!(copied.contains("Retry reconnects the console."), "{copied}");
+    assert!(!copied.contains("the first reason"), "{copied}");
+
+    drop(app.retry_card(card));
+    let attempt = app.terminal_failure.attempts[&card].clone();
+    assert_eq!(attempt.details.attempt_title(), "Reconnecting console…");
+    drop(app.update_terminal_failure(Action::RetryFinished {
+        card,
+        operation: attempt.operation,
+        terminal: session.id,
+        result: Err("the daemon's refusal".into()),
+    }));
+    let notice = app.status.take().unwrap();
+    assert!(
+        notice
+            .message
+            .ends_with("Retry couldn't reconnect the console."),
+        "{}",
+        notice.message
+    );
+    assert_eq!(notice.details.as_deref(), Some("the daemon's refusal"));
+    drop(app.update(told("the second reason")));
+    let shown = labels(&app);
+    assert!(says(&shown, "the second reason"), "{shown:?}");
+}

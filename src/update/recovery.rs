@@ -370,6 +370,36 @@ impl Census {
         )
     }
 
+    /// `outcome`, saying first which of the agents this census lists run on
+    /// without their consoles: those are what the serving daemon left out of
+    /// its inventory, and the person can reconnect them.
+    fn naming_consoles(
+        &self,
+        mut outcome: Outcome,
+        mut disconnected: Vec<crate::chat::unfinished::Chat>,
+    ) -> Outcome {
+        use crate::chat::unfinished;
+        /// Enough of a reason to act on; the pane shows all of it.
+        const REASON_CHARS: usize = 300;
+        disconnected.retain(|chat| {
+            self.terminal_sources()
+                .any(|terminal| terminal.id == chat.session)
+                || self.chats.iter().any(|known| known.id == chat.session)
+        });
+        if let Outcome::Unverified { detail, .. } = &mut outcome
+            && let Some(mut said) = unfinished::disconnected_consoles(&disconnected)
+        {
+            if let [chat] = disconnected.as_slice()
+                && let Some(reason) = &chat.fact.detail
+            {
+                let reason = unfinished::one_line(reason, REASON_CHARS);
+                said.push_str(&format!(" Why: {}.", reason.trim_end_matches('.')));
+            }
+            *detail = format!("{said} Press Retry in the pane to reconnect. {detail}");
+        }
+        outcome
+    }
+
     /// Reads the serving inventory, asking a busy daemon again within `busy`.
     pub fn verify(&self, busy: BusyPatience) -> Result<Receipt, UpdateError> {
         self.verify_mode(busy, false)
@@ -429,9 +459,22 @@ impl Census {
                     };
                 Ok((lineage, prepared, paused_ready))
             })();
-            Ok(evidence)
+            // A disconnected console is never listed, so a whole roster needs
+            // no such question.
+            let whole = self
+                .terminal_sources()
+                .all(|saved| terminals.iter().any(|listed| listed.session.id == saved.id));
+            let disconnected = if whole {
+                Vec::new()
+            } else {
+                client.disconnected_consoles()
+            };
+            Ok((evidence, disconnected))
         }) {
-            Ok(((proof, terminals, chats, readiness), Ok((lineage, prepared, paused_ready)))) => {
+            Ok((
+                (proof, terminals, chats, readiness),
+                (Ok((lineage, prepared, paused_ready)), disconnected),
+            )) => {
                 let mut outcome = compare_with_recovery(
                     self,
                     &proof,
@@ -447,11 +490,11 @@ impl Census {
                         _=>Outcome::Unverified {serving:Some(proof),readiness:Some(readiness),surviving_terminals:self.terminals.len(),expected_terminals:self.terminals.len(),missing:vec![],unexpected:vec![],changed:vec![],detail:"The listed inventory matches but the daemon is not Ready; recovery is unverified".into()},
                     };
                 }
-                self.receipt(outcome)
+                self.receipt(self.naming_consoles(outcome, disconnected))
             }
-            Ok((observation, Err(error))) => {
-                self.receipt(unverified_evidence(self, observation, error))
-            }
+            Ok((observation, (Err(error), disconnected))) => self.receipt(
+                self.naming_consoles(unverified_evidence(self, observation, error), disconnected),
+            ),
             Err(error) => self.unobserved(&error),
         }
     }
@@ -2619,6 +2662,58 @@ mod tests {
         let lineage = store.recovered_chats().unwrap();
         assert_eq!(lineage.retired_count(), 1);
         assert!(lineage.proves_retired(&reviewer, &serving));
+    }
+
+    /// An agent the update left without its console is named, by the pane that
+    /// can reconnect it. One the census doesn't list explains nothing here.
+    #[test]
+    fn update_recovery_names_the_agent_whose_console_is_disconnected() {
+        use crate::chat::unfinished::{CONSOLE_DISCONNECTED, Chat, Fact};
+        let console = terminal();
+        let census = census(&console);
+        let disconnected = |session, title: &str| Chat {
+            session,
+            provider: crate::agent::Provider::Claude,
+            conversation: None,
+            title: Some(title.into()),
+            fact: Fact {
+                kind: CONSOLE_DISCONNECTED.into(),
+                words: "console disconnected".into(),
+                unfinished: false,
+                at_ms: None,
+                detail: Some("the console did not start.".into()),
+                pull_request: None,
+            },
+        };
+        let told = vec![
+            disconnected(crate::model::TerminalId::new(), "Another agent"),
+            disconnected(console.session.id, "Fix sign-in"),
+        ];
+        let observation = || (proof(), Vec::new(), Vec::new(), StartupState::Ready);
+        let outcome = census.naming_consoles(
+            unverified_evidence(&census, observation(), invalid("the lists differ")),
+            told.clone(),
+        );
+        assert!(
+            matches!(&outcome, Outcome::Unverified { missing, .. } if *missing == [console.session.id])
+        );
+        let failure = census.receipt(outcome).unwrap().failure().to_string();
+        assert!(
+            failure.contains(
+                "Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: the console did not start. Press Retry in the pane to reconnect. The daemon is Ready"
+            ),
+            "{failure}"
+        );
+        assert!(!failure.contains("Another agent"), "{failure}");
+
+        let usable = Outcome::Usable {
+            serving: proof(),
+            terminals: 1,
+            chats: 0,
+            paused_terminals: vec![],
+            paused_chats: vec![],
+        };
+        assert_eq!(census.naming_consoles(usable.clone(), told), usable);
     }
 
     /// A daemon that answered only that it stayed busy is serving: its
