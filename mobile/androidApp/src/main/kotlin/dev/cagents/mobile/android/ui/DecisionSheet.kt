@@ -492,6 +492,10 @@ private fun questionLine(decision: Decision): String = when (decision.kind) {
         ?: decision.headline
 }
 
+/** What a note refuses, as its answer names it, where the request itself has no room: `Deny: cargo publish`. */
+internal fun refusalLine(decision: Decision, refusal: Choice): String =
+    "${refusal.label.ifBlank { refusal.id }}: ${questionLine(decision)}"
+
 /** A decision's kind, by the desktop's mark for what waits on the person. */
 @Composable
 private fun kindIcon(kind: DecisionKind) = when (kind) {
@@ -631,16 +635,20 @@ private fun DecisionPanel(
         return
     }
 
+    // A note that takes the whole sheet says in a line what it refuses.
+    val refusing = state.notingFor(request.id)
+        ?.takeIf { room.keep(noting = true) == 0.dp }
+        ?.let { id -> decision.refusals.firstOrNull { it.id == id } }
     RequestOverAnswers(
         keep = room.keep(noting),
         modifier = Modifier
             .heightIn(max = room.limit)
-            .padding(top = 12.dp)
+            .padding(top = if (refusing != null) 6.dp else 12.dp)
             .then(if (fit == Fit.Stacked) Modifier.animateContentSize() else Modifier),
         // On a tall sheet the header stays put while the request scrolls
         // beneath it; on a short one it scrolls away with the request.
         header = {
-            if (fit == Fit.Stacked) {
+            if (fit == Fit.Stacked && refusing == null) {
                 Column {
                     Column(Modifier.weight(1f, fill = false).verticalScroll(headScroll)) { header(null) }
                     MoreBelow(headScroll, held = 0, files = 0, style = MaterialTheme.typography.titleLarge)
@@ -648,7 +656,9 @@ private fun DecisionPanel(
             }
         },
         body = {
-            if (fit == Fit.Stacked) {
+            if (refusing != null) {
+                // The note has all the room there is.
+            } else if (fit == Fit.Stacked) {
                 inline(Modifier.heightIn(max = room.preferred).verticalScroll(scroll))
             } else {
                 Column(Modifier.verticalScroll(scroll)) {
@@ -660,7 +670,18 @@ private fun DecisionPanel(
         answers = {
             Column {
                 if (decision.readFirst && !noting) MoreBelow(scroll, held, decision.files.size)
-                HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                if (refusing != null) {
+                    Text(
+                        refusalLine(decision, refusing),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                    )
+                } else {
+                    HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                }
                 actions(Modifier)
             }
         },

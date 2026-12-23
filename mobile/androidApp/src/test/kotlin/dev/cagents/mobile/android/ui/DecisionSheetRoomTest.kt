@@ -2,6 +2,10 @@ package dev.cagents.mobile.android.ui
 
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.protocol.Choice
+import dev.cagents.mobile.protocol.PendingRequest
+import dev.cagents.mobile.protocol.RequestKind
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -82,6 +86,19 @@ class DecisionSheetRoomTest {
             assertTrue(header + answers + minOf(keep, most - header - answers) <= most, "most=$most")
             assertTrue(most - header - answers > 0, "the request's body keeps some of $most")
         }
+    }
+
+    @Test
+    fun aNoteWithTheWholeSheetNamesWhatItRefuses() {
+        val deny = Choice("deny", "Deny")
+        val command = PendingRequest(
+            id = "1",
+            kind = RequestKind.Approval,
+            title = "Claude: Bash",
+            description = "```sh\ncargo publish\n```",
+            actions = listOf(Choice("allow", "Allow once"), deny),
+        )
+        assertEquals("Deny: cargo publish", refusalLine(Decision(command), deny))
     }
 
     private operator fun Dp.div(by: Int): Dp = this / by.toFloat()
