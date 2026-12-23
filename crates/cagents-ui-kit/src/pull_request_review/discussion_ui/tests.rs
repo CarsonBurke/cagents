@@ -977,6 +977,19 @@ fn dismissing_the_review_returns_to_its_control() {
     assert!(!state.discussion.review_open);
 }
 
+/// The popover opens with the keyboard in the review's summary, so Tab goes
+/// on to its choices and Submit rather than to the pane behind it.
+#[test]
+fn opening_the_review_takes_the_keyboard() {
+    use crate::ui_controls::accessibility_probe::keyboard_enters;
+    let mut state = ready();
+    let popup = state.question_ids.review_popup.clone();
+    let task = state.update_discussion(Action::ToggleReview);
+    assert!(keyboard_enters(state.review_control(false), task, &popup));
+    let task = state.update_discussion(Action::ToggleReview);
+    assert!(!keyboard_enters(state.review_control(false), task, &popup));
+}
+
 #[test]
 fn a_discard_detour_from_the_composer_returns_there_however_it_ends() {
     let mut state = ready();

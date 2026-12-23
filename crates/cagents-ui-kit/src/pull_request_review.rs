@@ -58,6 +58,8 @@ struct QuestionIds {
     submit: widget::Id,
     /// Review / Finish review, which opens the review popover.
     review: widget::Id,
+    /// That popover, where the keyboard goes with it.
+    review_popup: widget::Id,
     /// The existing-checkout offer's answers, asked beneath the summary
     /// while the review popover may ask its own, and Check out pull
     /// request, which asks it.
@@ -75,6 +77,7 @@ impl Default for QuestionIds {
             discard_in_composer: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
+            review_popup: widget::Id::unique(),
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
             checkout: widget::Id::unique(),
