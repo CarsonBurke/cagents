@@ -174,14 +174,14 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         earlier: Earlier::None,
     };
     loop {
-        // An answer always covers something, so that asking again ends.
-        if found.next != from && (budget.spent() || found.matches.len() >= MATCH_LIMIT) {
-            return Ok(found);
-        }
         let Some(row) = rows.next()? else {
             found.done = true;
             return Ok(found);
         };
+        // An answer always covers something, so that asking again ends.
+        if found.next != from && (budget.spent() || found.matches.len() >= MATCH_LIMIT) {
+            return Ok(found);
+        }
         let ordinal: i64 = row.get(1)?;
         let metadata = row
             .get_ref(2)?
@@ -522,10 +522,7 @@ mod tests {
             from = Start::Before(found.next);
         }
         assert_eq!(matches, whole.matches);
-        assert_eq!(
-            answers, 41,
-            "each answer covers one item, and the last none"
-        );
+        assert_eq!(answers, 40, "each answer covers one item");
     }
 
     #[test]
