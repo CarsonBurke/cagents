@@ -154,7 +154,7 @@ fn heading(query: &Query) -> String {
         )
     };
     if !query.outside {
-        heading.push_str(", without what ran outside cagents");
+        heading.push_str(", in cagents chats only");
     }
     heading
 }
