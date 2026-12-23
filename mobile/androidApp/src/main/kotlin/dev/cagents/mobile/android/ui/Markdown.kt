@@ -53,6 +53,8 @@ internal sealed interface MarkdownBlock {
         val alignments: List<CellAlignment>,
         val rows: List<List<String>>,
         val depth: Int = 0,
+        /** Whether a row had more cells than [header], which are left out. */
+        val cut: Boolean = false,
     ) : MarkdownBlock
 }
 
@@ -81,18 +83,52 @@ internal fun markdownBlocks(text: String, finished: Boolean = false): List<Markd
 /**
  * [text] as blocks that show everything it says, or null when only the text
  * itself does. Markdown passes over some of it: where a link leads, the words
- * after a fence's language, a table row's cells past its last column. A
- * person must see those before they agree to them. Punctuation is left out
- * of account, since most of it is the markup itself.
+ * after a fence's language, a table row's cells past its last column, and the
+ * stars of `*.log *.tmp`, which read as emphasis. A person must see those
+ * before they agree to them.
  */
 internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
     val blocks = markdownBlocks(text, finished = true)
+    if (!blocks.all { it.drawsAll() }) return null
     val drawn = buildString { blocks.forEach { said(it) } }
-    return blocks.takeIf { words(drawn) == words(text) }
+    return blocks.takeIf { said(drawn) == said(text) }
 }
 
-private fun words(text: String): String =
-    text.filterNot { it.isWhitespace() || (it.code < 0x80 && !it.isLetterOrDigit()) }
+/** What [text] says, without the marks that only set it. */
+private fun said(text: String): String = text.filterNot { it.isWhitespace() || it in MARKS }
+
+private const val MARKS = "*_`#>-+|:~=\\"
+
+/** The most columns a phone's width has room for with none out of sight. */
+private const val WHOLE_TABLE_COLUMNS = 4
+
+private fun MarkdownBlock.drawsAll(): Boolean = when (this) {
+    is MarkdownBlock.Paragraph -> inlineDrawsAll(text)
+    is MarkdownBlock.Heading -> inlineDrawsAll(text)
+    is MarkdownBlock.ListItem -> inlineDrawsAll(text)
+    is MarkdownBlock.Quote -> blocks.all { it.drawsAll() }
+    is MarkdownBlock.Table -> !cut && header.size <= WHOLE_TABLE_COLUMNS && (header + rows.flatten()).all { inlineDrawsAll(it) }
+    is MarkdownBlock.Code, MarkdownBlock.Rule -> true
+}
+
+/** Whether the marks [inlineRuns] drops from [text] are surely marks. */
+private fun inlineDrawsAll(text: String): Boolean = inlinePattern.findAll(text).all { match ->
+    val (_, bold, emphasis, link) = match.destructured
+    val set = bold + emphasis
+    when {
+        // Where it leads can't be seen on a phone.
+        link.isNotEmpty() -> false
+        set.isEmpty() -> true
+        // Around whole words, as a person sets them; a glob's star touches a dot, a slash or a space.
+        else -> set.first().opensWords() && set.last().closesWords() &&
+            text.getOrNull(match.range.first - 1).let { it == null || it.isWhitespace() || it in "([\"'" } &&
+            text.getOrNull(match.range.last + 1).let { it == null || it.isWhitespace() || it in ")]\"'.,;:!?" } &&
+            inlineDrawsAll(set)
+    }
+}
+
+private fun Char.opensWords() = isLetterOrDigit() || this in "`([\"'"
+private fun Char.closesWords() = isLetterOrDigit() || this in "`)]\"'.,;:!?"
 
 private fun StringBuilder.said(block: MarkdownBlock) {
     fun inline(text: String) = inlineRuns(text).forEach { append(it.text) }
@@ -101,7 +137,7 @@ private fun StringBuilder.said(block: MarkdownBlock) {
         is MarkdownBlock.Heading -> inline(block.text)
         is MarkdownBlock.Code -> append(block.language).append(block.text)
         is MarkdownBlock.ListItem -> {
-            (block.marker as? ListMarker.Number)?.let { append(it.number) }
+            (block.marker as? ListMarker.Number)?.let { append(it.number).append(it.delimiter) }
             inline(block.text)
         }
         is MarkdownBlock.Quote -> block.blocks.forEach { said(it) }
@@ -508,8 +544,9 @@ private fun table(lines: List<String>, depth: Int): MarkdownBlock.Table? {
         }
     }
     // A row with too few cells is filled out, and one with too many cut short, as GitHub does.
-    val rows = lines.drop(2).map { row -> cells(row).let { it.take(header.size) + List(maxOf(0, header.size - it.size)) { "" } } }
-    return MarkdownBlock.Table(header, alignments, rows, depth)
+    val written = lines.drop(2).map { cells(it) }
+    val rows = written.map { it.take(header.size) + List(maxOf(0, header.size - it.size)) { "" } }
+    return MarkdownBlock.Table(header, alignments, rows, depth, cut = written.any { it.size > header.size })
 }
 
 private val delimiterCell = Regex(""":?-+:?""")

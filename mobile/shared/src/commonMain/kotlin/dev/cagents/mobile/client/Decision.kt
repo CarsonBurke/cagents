@@ -88,6 +88,9 @@ internal val Choice.saysMore: Boolean
 /** The prefix of a plan's approving actions, as `approve:acceptEdits` (`PLAN_APPROVAL` in src/chat.rs). */
 private const val PLAN_APPROVAL = "approve:"
 
+/** Approving a plan by going back to a mode that never asks. */
+private const val NEVER_ASKS = "approve:bypassPermissions"
+
 /** What the person is deciding. The API sends a plan as an approval; its actions tell it apart. */
 enum class DecisionKind { Approval, Plan, Question, Consent }
 
@@ -220,7 +223,7 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      * words tell only for an older one.
      */
     val primary: Choice? = when {
-        asked != null -> request.actions.firstOrNull { it.id == asked.allows }
+        asked != null -> request.actions.firstOrNull { it.id == (asked.allows ?: asked.main) }
         kind == DecisionKind.Plan -> request.actions.firstOrNull { it.id.startsWith(PLAN_APPROVAL) }
         else -> request.actions.firstOrNull { it.stake == Stake.Once }
     }
@@ -232,7 +235,7 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      */
     val recommendsPrimary: Boolean =
         primary != null && unshown.isEmpty() &&
-            if (asked != null) primary.id == asked.main else kind != DecisionKind.Approval
+            if (asked != null) primary.id == asked.main else kind != DecisionKind.Approval && primary.id != NEVER_ASKS
 
     /** Whether the request has to be read to its end before allowing it is recommended. */
     val readFirst: Boolean get() = kind == DecisionKind.Approval || kind == DecisionKind.Plan

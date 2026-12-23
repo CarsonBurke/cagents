@@ -443,6 +443,7 @@ class DecisionTest {
         assertFalse(decision.recommendsPrimary)
         assertEquals(listOf("deny", "approve:bypassPermissions", "approve:acceptEdits"), decision.others.map { it.id })
         assertTrue(decision.proseIsMarkdown)
+        assertFalse(Decision(plan.copy(parts = null)).recommendsPrimary, "an older computer lists it first")
         assertTrue(Decision(plan.copy(parts = RequestParts(allows = "approve:acceptEdits", main = "approve:acceptEdits", refuses = "deny"))).recommendsPrimary)
     }
 }

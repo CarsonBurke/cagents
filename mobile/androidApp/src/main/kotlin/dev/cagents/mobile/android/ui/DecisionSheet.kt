@@ -517,8 +517,8 @@ private fun DecisionPanel(
     val sending = state.sendingFor(request.id)
     // A sheet that appears, or turns to another request, under a finger
     // already on its way down mustn't take that tap as an answer.
-    var armed by remember(request.id, enabled) { mutableStateOf(false) }
-    LaunchedEffect(request.id, enabled) {
+    var armed by remember(request, enabled) { mutableStateOf(false) }
+    LaunchedEffect(request, enabled) {
         if (!enabled) return@LaunchedEffect
         delay(ARM_DELAY)
         armed = true
@@ -549,13 +549,17 @@ private fun DecisionPanel(
     // Another request, or this one changed, is read from its start, and
     // nothing measured of the last one counts for it.
     val scroll = remember(request) { ScrollState(0) }
+    val headScroll = remember(request) { ScrollState(0) }
     val fit = room?.fit
     // Whether the sheet holds back any of the request, which the whole request shows.
-    val clipped = room != null && (scroll.maxValue > 0 || held > 0)
+    val clipped = room != null && (scroll.maxValue > 0 || held > 0 || (fit == Fit.Stacked && headScroll.maxValue in 1 until Int.MAX_VALUE))
     // Behind the whole request, this one's end isn't what the person sees.
     if (room != null && held == 0 && state.expandedFor != request.id) {
-        LaunchedEffect(request, scroll) {
-            snapshotFlow { atEnd(scroll.value, scroll.maxValue) }.first { it }
+        LaunchedEffect(request, scroll, fit) {
+            // A headline too long for its place scrolls apart from what it heads.
+            snapshotFlow {
+                atEnd(scroll.value, scroll.maxValue) && (fit != Fit.Stacked || atEnd(headScroll.value, headScroll.maxValue))
+            }.first { it }
             state.noteEnd(request)
         }
     }
@@ -634,7 +638,7 @@ private fun DecisionPanel(
             .then(if (fit == Fit.Stacked) Modifier.animateContentSize() else Modifier),
         // On a tall sheet the header stays put while the request scrolls
         // beneath it; on a short one it scrolls away with the request.
-        header = { if (fit == Fit.Stacked) Column(Modifier.verticalScroll(rememberScrollState())) { header(null) } },
+        header = { if (fit == Fit.Stacked) Column(Modifier.verticalScroll(headScroll)) { header(null) } },
         body = {
             if (fit == Fit.Stacked) {
                 inline(Modifier.heightIn(max = room.preferred).verticalScroll(scroll))
@@ -971,7 +975,7 @@ private fun PlanText(text: String) {
     if (blocks == null) {
         SelectionContainer { Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth()) }
     } else {
-        MarkdownBlocks(blocks, Modifier.fillMaxWidth(), MaterialTheme.typography.bodyLarge, wholeCode = true)
+        MarkdownBlocks(blocks, Modifier.fillMaxWidth(), MaterialTheme.typography.bodyLarge, whole = true)
     }
 }
 
