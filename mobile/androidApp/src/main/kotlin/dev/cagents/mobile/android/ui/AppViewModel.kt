@@ -9,6 +9,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.cagents.mobile.android.ComputerLink
 import dev.cagents.mobile.android.ConversationLinks
+import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.cleaned
@@ -173,6 +174,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             from?.closeNewWork(target.sheet)
         }
         return next
+    }
+
+    /** What another app shared, until the person says which chat it goes to. */
+    val shared: StateFlow<Shared?> = graph.sharedIn.offered
+
+    /** Shared before there is a computer, it waits for one. */
+    fun sharedTooEarly() {
+        _messages.trySend("Pair with a computer first. Then choose which chat this goes to.")
+    }
+
+    /** The person wants [shared] nowhere. */
+    fun dropShared(shared: Shared) = graph.sharedIn.settled(shared)
+
+    /** Adds [shared] to what is being written to [session] on [computer], and shows it there. */
+    fun addShared(shared: Shared, computer: String, session: String) {
+        graph.sharedIn.give(shared, computer, session)
+        graph.conversationLinks.request(computer, session)
+    }
+
+    /** A new chat on [computer] whose first message has the words of [shared]; null when it is no longer on the phone. */
+    internal fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
+        val vm = byId(computer) ?: return null
+        val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
+        val run = vm.newWork(target)
+        viewModelScope.launch {
+            if (run.take(shared.text)) graph.sharedIn.settled(shared) else _messages.send("The last new chat is still starting. Share this again once it has.")
+        }
+        return target
     }
 
     /** A conversation the app's own notification asked for, until it is shown. */

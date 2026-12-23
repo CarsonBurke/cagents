@@ -14,6 +14,7 @@ import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.data.SeenNotices
 import dev.cagents.mobile.android.ComputerLink
+import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.client.AgentAlerts
@@ -416,6 +417,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     }
 
     fun retryNow() = controller.retryNow()
+
+    /** Changes as other apps' words and files are put in a message; see [takeShared]. */
+    internal val sharedGiven: StateFlow<Any> = graph.sharedIn.given
+
+    /** What another app shared for the message to [session], once. */
+    internal fun takeShared(session: String): List<Shared> = graph.sharedIn.take(id, session)
 
     /** How many screens show each conversation: the same one can be open from Projects and from Attention. */
     private val openScreens = mutableMapOf<String, Int>()

@@ -11,6 +11,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.DraftKeeper
@@ -219,6 +220,23 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
             "$name couldn’t be kept on this phone, which may be full. Free some space and try again."
         } catch (_: Exception) {
             "$name couldn’t be read. Try choosing it again."
+        }
+    }
+
+    /**
+     * Adds what another app shared to the draft: its words after any there,
+     * and its files as [attachFiles] does. A message on its way goes first,
+     * as it was, so what is added isn't taken for part of it.
+     */
+    fun add(context: Context, shared: Shared, photoLimit: Int) {
+        viewModelScope.launch {
+            snapshotFlow { restored && !sending }.first { it }
+            if (shared.text.isNotEmpty()) {
+                val all = listOf(text.trimEnd(), shared.text).filter(String::isNotEmpty).joinToString("\n\n")
+                input = TextFieldValue(all, TextRange(all.length))
+            }
+            attachFiles(context, shared.files.map(Uri::parse), photoLimit)
+            keep()
         }
     }
 

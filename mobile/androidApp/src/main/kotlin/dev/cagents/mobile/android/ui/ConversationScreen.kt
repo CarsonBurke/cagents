@@ -58,6 +58,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -207,6 +208,12 @@ fun ConversationScreen(
         val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
         LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
         val photoLimit = photoLimit(view.capabilities)
+        // Put here by the person from another app's share sheet. Until the
+        // computer has said it takes only one photo, it isn't held to that.
+        val given by vm.sharedGiven.collectAsStateWithLifecycle()
+        val context = LocalContext.current
+        val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit
+        LaunchedEffect(watch, given) { vm.takeShared(session).forEach { watch.add(context, it, room) } }
         val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
         val chooseFiles = rememberFilePicker(watch, photoLimit, vm::tell)
         // The channel's bar asks for this tab's settings.

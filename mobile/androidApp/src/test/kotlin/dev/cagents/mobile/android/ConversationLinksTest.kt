@@ -89,19 +89,19 @@ class ConversationLinksTest {
     private fun filters(component: Element): Set<List<String>> = component.children("intent-filter").mapTo(HashSet()) { filter ->
         filter.children("action").map { "action " + it.attr("name") }.sorted() +
             filter.children("category").map { "category " + it.attr("name") }.sorted() +
-            filter.children("data").map { "data ${it.attr("scheme")}://${it.attr("host")}" }.sorted()
+            filter.children("data").map { "data ${it.attr("scheme")}://${it.attr("host")}${it.attr("mimeType")}" }.sorted()
     }
 
     /**
      * Another app can start only what is exported, which a component with an
-     * intent filter is unless it says otherwise. Only the launcher is, and
-     * only to launch the app or offer a pairing code: nothing another app
-     * can send it names a conversation.
+     * intent filter is unless it says otherwise. The launcher is, only to
+     * launch the app or offer a pairing code, and where other apps share, only
+     * to offer what they do: nothing another app can send names a conversation.
      */
     @Test
-    fun anotherAppCanOnlyLaunchTheAppOrOfferAPairingCode() {
+    fun anotherAppCanOnlyLaunchTheAppOrOfferAPairingCodeOrShare() {
         val exported = components.filter { it.attr("exported").ifEmpty { if (filters(it).isEmpty()) "false" else "true" } == "true" }
-        assertEquals(listOf(".MainActivity"), exported.map { it.attr("name") })
+        assertEquals(listOf(".MainActivity", ".${ShareActivity::class.simpleName}"), exported.map { it.attr("name") })
         assertEquals(
             setOf(
                 listOf("action android.intent.action.MAIN", "category android.intent.category.LAUNCHER"),
@@ -112,7 +112,18 @@ class ConversationLinksTest {
                     "data cagents-mobile://pair",
                 ),
             ),
-            filters(exported.single()),
+            filters(exported.first()),
+        )
+        assertEquals(
+            setOf(
+                listOf(
+                    "action android.intent.action.SEND",
+                    "action android.intent.action.SEND_MULTIPLE",
+                    "category android.intent.category.DEFAULT",
+                    "data ://*/*",
+                ),
+            ),
+            filters(exported.last()),
         )
     }
 

@@ -113,6 +113,11 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         app.conversationOpened(asked)
     }
 
+    // Shared before there is a computer to send it to, it waits for one.
+    val shared by app.shared.collectAsStateWithLifecycle()
+    LaunchedEffect(shared, setUp) { if (shared != null && !setUp) app.sharedTooEarly() }
+    var newChat by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
+
     // What is open beside a list belongs to the computer the list shows.
     LaunchedEffect(current?.id, computers) { navigator.keepTo(current?.id, computers.mapTo(HashSet()) { it.id }) }
 
@@ -388,6 +393,21 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         // One at a time, whichever computer needs it.
         if (navigator.showsHostKeyDialogs) HostKeyDialogs(computers, onPairAgain = pair)
         if (setUp && top !is PairingRoute) UnsentMessageDialog(computers, onOpen = ::openSession)
+        shared?.takeIf { setUp && top !is PairingRoute }?.let { given ->
+            key(given) { ShareSheet(app, given, onNewChat = { computer -> newChat = app.startWithShared(given, computer) }) }
+        }
+        newChat?.let { target ->
+            NewChatSheet(
+                app, target,
+                onChange = { newChat = it },
+                onStarted = { computer, place ->
+                    app.show(computer)
+                    navigator.show(Destination.Projects)
+                    navigator.openChannel(computer, place)
+                },
+                onDismiss = { newChat = null },
+            )
+        }
         if (choosing && several) {
             ComputerSwitcher(
                 app,
