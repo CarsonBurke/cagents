@@ -58,7 +58,7 @@ impl Cagents {
         self.candidates_ui.reset();
         self.sync_worktree_candidates();
         let layout = if self.work_ui.shows_candidates() {
-            self.update_work_ui(crate::work_ui::Action::Layout(
+            self.update_work_ui(crate::work_ui::Action::Visit(
                 crate::work_ui::Layout::Worktrees,
             ))
         } else {
@@ -149,7 +149,7 @@ impl Cagents {
         if !self.candidates_enabled() {
             return Task::none();
         }
-        let layout = self.update_work_ui(crate::work_ui::Action::Layout(
+        let layout = self.update_work_ui(crate::work_ui::Action::Visit(
             crate::work_ui::Layout::Candidates,
         ));
         let opened = self.open_utility_card(CardKind::Work);

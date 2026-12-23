@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
-    work::{Scope, holders::SentBack},
-    work_ui::{Action, BoardVersion, Effect, Watch},
+    work::{
+        Scope,
+        holders::{Holders, SentBack},
+    },
+    work_ui::{Action, BoardVersion, Effect, Layout, Watch},
 };
 use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
@@ -28,23 +31,45 @@ impl Cagents {
         if !self.work_board_watched() {
             return Subscription::none();
         }
-        let watch = Subscription::run_with(self.work_ui.watch_generation(), watch_board)
-            .map(Message::WorkUi);
+        let watch = Subscription::run_with(
+            BoardWatch {
+                generation: self.work_ui.watch_generation(),
+                reads_holders: self.work_ui.shows_next_step(),
+            },
+            watch_board,
+        )
+        .map(Message::WorkUi);
         Subscription::batch([
             watch,
             cosmic::iced::time::every(CLOCK).map(|_| Message::WorkUi(Action::Tick)),
         ])
     }
 
-    /// Opens the Work pane on its checkouts or its board.
-    pub(super) fn open_work(&mut self, worktrees: bool) -> Task<Message> {
-        self.work_ui.show(worktrees);
+    /// Opens the Work pane on the view the person last chose in it.
+    pub(super) fn open_work(&mut self) -> Task<Message> {
+        self.open_work_on(self.settings.work_view)
+    }
+
+    /// Opens the Work pane on `view`.
+    pub(super) fn open_work_on(&mut self, view: Layout) -> Task<Message> {
+        self.work_ui.show(view);
+        self.show_candidates_board();
         self.fold_worktrees_filter(true);
         let opened = self.open_utility_card(CardKind::Work);
-        if !worktrees {
-            return opened;
+        Task::batch([opened, self.work_view_shown()])
+    }
+
+    /// Reads what the view that came on screen shows beside the board, which
+    /// it then keeps fresh by itself.
+    fn work_view_shown(&mut self) -> Task<Message> {
+        if self.work_ui.shows_agents() {
+            self.agents_shown()
+        } else if self.work_ui.shows_worktrees() || self.work_ui.shows_candidates() {
+            // The checkouts link to the candidates.
+            self.candidates_shown()
+        } else {
+            Task::none()
         }
-        Task::batch([opened, self.candidates_shown()])
     }
 
     /// Folds the checkouts' empty filter where its field went away without
@@ -76,17 +101,10 @@ impl Cagents {
         let effect = self.work_ui.update(action);
         self.show_candidates_board();
         self.fold_worktrees_filter(false);
-        // The candidates are read as they or the checkouts, which link to
-        // them, come on screen; the poll keeps them fresh after.
-        let layout_changed = shown != self.work_ui.layout();
-        let follow_up = if layout_changed && self.work_ui.shows_agents() {
-            self.agents_shown()
-        } else if layout_changed
-            && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
-        {
-            self.candidates_shown()
-        } else {
+        let follow_up = if shown == self.work_ui.layout() {
             Task::none()
+        } else {
+            self.work_view_shown()
         };
         let Some(effect) = effect else {
             return follow_up;
@@ -181,6 +199,22 @@ impl Cagents {
                 number,
                 worktree,
             } => self.draft_agent_for(&project, number, worktree),
+            Effect::Merge { url, head } => {
+                let Some(pull_request) = crate::github::PullRequestKey::from_url(&url) else {
+                    return Task::none();
+                };
+                self.ask_merge(crate::github::merging::Asked {
+                    pull_request,
+                    shown: Some(head).filter(|head| !head.is_empty()),
+                })
+            }
+            Effect::Remember(view) => {
+                if self.settings.work_view == view {
+                    return Task::none();
+                }
+                self.settings.work_view = view;
+                self.save_settings_task(false)
+            }
             Effect::Copy(text) => {
                 chat_ui::invalidate_copy_intent();
                 self.status = Some(TransientNotice::success(
@@ -280,6 +314,15 @@ struct WatchStop {
     hangup: Option<crate::control::Hangup>,
 }
 
+/// Which board watch is wanted. Another one replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BoardWatch {
+    generation: u64,
+    /// Who holds each card is asked for only while a view says it, since the
+    /// daemon then follows what every session does.
+    reads_holders: bool,
+}
+
 /// The daemon's boards, from a thread that holds the subscription.
 ///
 /// Dropping the stream — when Work is hidden, the window loses focus, or a
@@ -287,8 +330,13 @@ struct WatchStop {
 /// hangs up the socket, and wakes the backoff wait under one mutex so the
 /// thread exits without lingering or missing a hangup, and the daemon forgets
 /// the watcher.
-fn watch_board(generation: &u64) -> impl cosmic::iced::futures::Stream<Item = Action> + use<> {
-    let generation = *generation;
+fn watch_board(
+    watch: &BoardWatch,
+) -> impl cosmic::iced::futures::Stream<Item = Action> + use<> {
+    let BoardWatch {
+        generation,
+        reads_holders,
+    } = *watch;
     let context = transport::Context::capture();
     cosmic::iced::stream::channel(4, async move |mut output| {
         let (sender, receiver) = async_channel::bounded(1);
@@ -300,7 +348,13 @@ fn watch_board(generation: &u64) -> impl cosmic::iced::futures::Stream<Item = Ac
                 let mut failures: u32 = 0;
                 while !is_stopped(&thread_stop) && !sender.is_closed() {
                     let mut delivered = false;
-                    let watched = watch(&context, &sender, &thread_stop, &mut delivered);
+                    let watched = watch(
+                        &context,
+                        reads_holders,
+                        &sender,
+                        &thread_stop,
+                        &mut delivered,
+                    );
                     // A connection this side gave up on must not stay open
                     // through the retry delay, where the daemon would keep
                     // queueing boards for it.
@@ -375,6 +429,7 @@ fn wait_interruptible(stop: &(Mutex<WatchStop>, Condvar), delay: Duration) -> bo
 
 fn watch(
     context: &transport::Context,
+    reads_holders: bool,
     sender: &async_channel::Sender<Watch>,
     stop: &(Mutex<WatchStop>, Condvar),
     delivered: &mut bool,
@@ -419,14 +474,46 @@ fn watch(
         })?;
         first = false;
         // The daemon sends the board again when this changes.
-        let sent_back = read_sent_back(&mut client).map_err(format_error)?;
-        if told.as_ref() != Some(&sent_back) {
-            send(Watch::SentBack(sent_back.clone()))?;
-            told = Some(sent_back);
+        let holders = if reads_holders {
+            read_holders(&mut client)
+        } else {
+            read_sent_back(&mut client).map(|sent_back| Holders {
+                sent_back,
+                ..Default::default()
+            })
+        }
+        .map_err(format_error)?;
+        if told.as_ref() != Some(&holders) {
+            send(if reads_holders {
+                Watch::Holders(holders.clone())
+            } else {
+                Watch::SentBack(holders.sent_back.clone())
+            })?;
+            told = Some(holders);
         }
         (revision, board) =
             work_client::next_work_board(&mut client, revision).map_err(format_error)?;
     }
+}
+
+/// Which session holds each of the board's cards, and what became of the
+/// problems of its pull requests. A daemon that can't say the first still says
+/// the second.
+fn read_holders(
+    client: &mut crate::control::ControlClient,
+) -> Result<Holders, crate::control::ControlError> {
+    match client.work_holders(Scope::All) {
+        Ok(Some(holders)) => return Ok(holders),
+        Ok(None) => {}
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "who holds the board's work can't be read");
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(Holders {
+        sent_back: read_sent_back(client)?,
+        ..Default::default()
+    })
 }
 
 /// What became of the problems of the board's pull requests. A daemon that

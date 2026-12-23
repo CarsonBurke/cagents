@@ -1826,6 +1826,14 @@ impl Application for Cagents {
         // offer them.
         app.work_ui.offer_candidates(app.candidates_enabled());
         app.worktrees_ui.offer_candidates(app.candidates_enabled());
+        app.work_ui.show(app.settings.work_view);
+        // A Work pane brought back may show one of these at once, and nothing
+        // else asks for their first read.
+        if app.work_ui.shows_agents() {
+            app.agents_ui.owe();
+        } else if app.work_ui.shows_candidates() {
+            app.candidates_ui.owe();
+        }
         app.sidebar_state
             .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
         app.account_ui.set_turned_off(&app.settings);

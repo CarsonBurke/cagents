@@ -2375,8 +2375,8 @@ impl Cagents {
             Message::ResumeConversation(resume_ui::Action::Open),
         ));
         entries.push((
-            "Open Work board".into(),
-            "Every worktree and branch in progress".into(),
+            "Open Work".into(),
+            "What needs you, what is ready to merge and what is under way".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
         entries.push((

@@ -747,7 +747,7 @@ impl Cagents {
                 self.read_startable_modes(),
             ]),
             SidebarAction::OpenAutomations => self.open_automations(),
-            SidebarAction::OpenWork => self.open_work(false),
+            SidebarAction::OpenWork => self.open_work(),
             SidebarAction::NextDecision => self.open_next_decision(),
             SidebarAction::NextFailed => self.open_next_failed(),
             // The handle clamps to its own rendered bounds, and the

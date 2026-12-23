@@ -179,7 +179,7 @@ impl Cagents {
 
     /// Opens the Work pane on the Agents view.
     pub(super) fn open_agents(&mut self) -> Task<Message> {
-        let layout = self.update_work_ui(crate::work_ui::Action::Layout(
+        let layout = self.update_work_ui(crate::work_ui::Action::Visit(
             crate::work_ui::Layout::Agents,
         ));
         let opened = self.open_utility_card(CardKind::Work);

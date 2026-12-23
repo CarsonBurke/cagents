@@ -19921,7 +19921,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     app.sidebar_model.projects[0].worktrees.push(feature);
     app.repository_load.generations.insert(project, 1);
     app.active_workspace = Some("/repo".into());
-    drop(app.open_work(true));
+    drop(app.open_worktrees());
     let (browser_card, _) = app.add_pull_requests_card("/repo".into());
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
 
