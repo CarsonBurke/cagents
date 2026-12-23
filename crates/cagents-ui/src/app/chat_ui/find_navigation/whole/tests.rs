@@ -414,7 +414,7 @@ fn earlier_messages_on_their_way_are_waited_for_and_said() {
 
 #[test]
 fn a_step_that_waits_for_earlier_messages_is_said_and_taken_once_they_are_read() {
-    let waiting = |forward| {
+    let waiting = |forward: bool| {
         let mut whole = typed(&[85, 97]);
         whole.go();
         let mut part = answer(100, 0, &[97, 85], true);
