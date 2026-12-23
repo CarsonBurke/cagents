@@ -1,5 +1,9 @@
 use super::*;
 
+/// What Resume says when the folder it needs is still gone.
+const FOLDER_STILL_MISSING: &str =
+    "That folder still isn't there. Restore it, then press Resume conversation again.";
+
 impl Cagents {
     pub(super) fn handle_chat_ready(&mut self, target: Target, ready: Ready) -> Task<Message> {
         let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
@@ -398,6 +402,11 @@ impl Cagents {
                         runtime.warm = None;
                         runtime.release_transcript_caches();
                     }
+                    // Resume was pressed, and the folder it needs is still
+                    // gone: the card reads as it did, so say it was tried.
+                    let folder_still_missing = attempt.intent == chat::Intent::Start
+                        && stopped::missing_folder(&previous).is_some()
+                        && stopped::missing_folder(&snapshot).is_some();
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
@@ -453,6 +462,9 @@ impl Cagents {
                     // until the next publication: a resumed card must
                     // not offer Resume again in between.
                     runtime.refresh();
+                    if folder_still_missing {
+                        runtime.note_attempt(FOLDER_STILL_MISSING);
+                    }
                     let reconnected_requests = runtime.snapshot.requests.clone();
                     let reconnected_hydrated = runtime.is_hydrated_live();
                     self.decision_inbox.clear_disconnected(cleared_previous);

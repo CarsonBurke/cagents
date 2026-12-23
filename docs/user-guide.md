@@ -1665,6 +1665,10 @@ agent has ended in a terminal pane continues in chat in that pane's place, as
 resume picker excludes SDK sessions, so use this picker for native Claude chats.
 Closing a pane does not delete its saved conversation.
 
+If the folder a Claude conversation ran in is gone, the conversation opens to
+read and names the folder. Put the folder back, then press **Resume
+conversation**.
+
 Saved Codex conversations reconnect to their retained owner when it exists.
 After a confirmed close, or a kernel boot change, the picker resumes the exact
 conversation from disk. Missing ownership evidence within the same boot keeps

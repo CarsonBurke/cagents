@@ -1347,6 +1347,8 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                // What the last press was told no longer answers this one.
+                runtime.drop_attempt_note();
                 // Normal authenticated Start already supports replacing this
                 // exact closed reader. Its account, owner, conversation and
                 // admission fences run before any provider starts. Keep the

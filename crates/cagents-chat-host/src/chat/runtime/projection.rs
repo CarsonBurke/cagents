@@ -813,7 +813,7 @@ pub(super) fn apply_projected_event(
                 state.schedule.paused = true;
             }
         }
-        Event::ReadOnlyHistory { reason } => state.read_only_reason = Some(reason),
+        Event::ReadOnlyHistory { reason } => state.read_only_reason = Some(reason.into()),
         Event::Ready(ready) => {
             if !ready {
                 state.prompt_suggestion = None;

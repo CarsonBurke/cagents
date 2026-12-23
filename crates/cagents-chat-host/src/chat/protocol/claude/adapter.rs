@@ -496,19 +496,16 @@ impl Adapter for Claude {
         if self.history_only {
             self.observe_title(&mut step);
             let reason = if self.forced_history {
-                "Saved conversation history is read-only; no provider was started.".to_owned()
+                "Saved conversation history is read-only; no provider was started.".into()
             } else {
-                format!(
-                    "The saved working directory {} is unavailable. Conversation history is read-only.",
-                    self.cwd.display()
-                )
+                chat::ReadOnlyReason::FolderMissing(self.cwd.clone())
             };
             step.events.push(Event::ReadOnlyHistory {
                 reason: reason.clone(),
             });
             step.events.push(Event::Status {
                 busy: false,
-                detail: reason,
+                detail: reason.into(),
             });
             step.events.push(Event::Exited { code: None });
         } else {

@@ -18963,6 +18963,95 @@ fn saved_history_snapshot(source: &chat::Session) -> Snapshot {
     }
 }
 
+/// Puts `card`, reading `source`'s saved history, in a folder that is gone,
+/// as a daemon that gives `reason` for it does.
+fn lose_folder(app: &mut Cagents, card: CardId, source: &chat::Session, reason: &str) -> Snapshot {
+    let snapshot = Snapshot {
+        read_only_reason: Some(reason.into()),
+        ..saved_history_snapshot(source)
+    };
+    let target = chat_runtime(app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
+        source.clone(),
+        snapshot.clone(),
+    )));
+    runtime.snapshot = Arc::new(snapshot.clone());
+    snapshot
+}
+
+/// The card says which folder is gone and what to do, whichever daemon said
+/// so, and nothing is sent there until it is back.
+#[test]
+fn a_missing_folder_is_named_with_the_way_to_continue() {
+    for reason in [
+        String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into())),
+        "The saved working directory /work/shed is unavailable. Conversation history is read-only."
+            .into(),
+    ] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = reading_saved_history(&mut app, card);
+        assert!(app.chat_takes_resume(card));
+        lose_folder(&mut app, card, &source, &reason);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.stopped(false, false).guidance,
+            "This conversation ran in /work/shed, which no longer exists. Restore that folder to continue it."
+        );
+        assert_eq!(
+            runtime.way_back("send", false).as_deref(),
+            Some(
+                "Restore the folder this conversation ran in, press Resume conversation above, then send."
+            )
+        );
+        assert!(!app.chat_takes_resume(card));
+    }
+}
+
+/// Resume pressed with the folder still gone changes nothing on the card, so
+/// it says it tried. With the folder back, the same press continues.
+#[test]
+fn resume_says_when_its_folder_is_still_missing() {
+    const STILL_MISSING: &str =
+        "That folder still isn't there. Restore it, then press Resume conversation again.";
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    let missing = lose_folder(
+        &mut app,
+        card,
+        &source,
+        &String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into())),
+    );
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Keep this unsent"));
+    let resume = |app: &mut Cagents| {
+        let target = chat_runtime(app, card).target;
+        drop(app.handle_chat_ui(Action::ResumeSaved(target)));
+        let attempt = app.chat_ui.attempt(card).expect("it asks again");
+        assert_eq!(attempt.intent, chat::Intent::Start);
+        attempt.target
+    };
+
+    let asked = resume(&mut app);
+    answer_start(
+        &mut app,
+        asked,
+        Ok(Arc::new(ClientHandle::fixture(source.clone(), missing))),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), Some(STILL_MISSING));
+    assert_eq!(runtime.composer.text(), "Keep this unsent");
+
+    let asked = resume(&mut app);
+    answer_start(&mut app, asked, Ok(ready_provider(&source)));
+    let runtime = chat_runtime(&app, card);
+    assert_ne!(runtime.composer_note(), Some(STILL_MISSING));
+    assert_eq!(runtime.composer.text(), "Keep this unsent");
+    assert!(runtime.snapshot.ready);
+}
+
 /// A provider ready for its first message on `source`'s conversation.
 fn ready_provider(source: &chat::Session) -> Arc<ClientHandle> {
     Arc::new(ClientHandle::fixture(

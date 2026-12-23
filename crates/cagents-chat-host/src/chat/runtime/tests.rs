@@ -1405,19 +1405,25 @@ fn steps_left_running_by_an_ended_provider_read_as_stopped() {
 fn read_only_history_reason_survives_exit_and_snapshot_serialization() {
     let mut state = Snapshot::default();
     let mut indices = BTreeMap::new();
-    let reason = "The saved working directory is unavailable. Conversation history is read-only.";
+    let missing = crate::chat::ReadOnlyReason::FolderMissing("/work/shed".into());
+    let reason = String::from(missing.clone());
     apply_event(
         &mut state,
         &mut indices,
         Event::ReadOnlyHistory {
-            reason: reason.into(),
+            reason: missing.clone(),
         },
     );
     apply_event(&mut state, &mut indices, Event::Exited { code: None });
-    assert_eq!(state.read_only_reason.as_deref(), Some(reason));
+    assert_eq!(state.read_only_reason, Some(reason));
     let mut wire = serde_json::to_value(&state).unwrap();
     let restored: Snapshot = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(restored.read_only_reason, state.read_only_reason);
+    assert_eq!(
+        restored
+            .read_only_reason
+            .map(crate::chat::ReadOnlyReason::from),
+        Some(missing)
+    );
     wire.as_object_mut().unwrap().remove("read_only_reason");
     let legacy: Snapshot = serde_json::from_value(wire).unwrap();
     assert!(legacy.read_only_reason.is_none());

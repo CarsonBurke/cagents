@@ -93,6 +93,15 @@ pub(super) enum Readiness {
     Cannot,
 }
 
+/// The folder a conversation needs back before it can continue, when that is
+/// what keeps it read-only.
+pub(super) fn missing_folder(snapshot: &Snapshot) -> Option<std::path::PathBuf> {
+    match chat::ReadOnlyReason::from(snapshot.read_only_reason.as_deref()?) {
+        chat::ReadOnlyReason::FolderMissing(folder) => Some(folder),
+        chat::ReadOnlyReason::Other(_) => None,
+    }
+}
+
 impl Runtime {
     /// Whether this card can take a message, and what must bring its
     /// provider back first. A stopped card answers as its pane does: with
@@ -112,6 +121,10 @@ impl Runtime {
             } else {
                 Readiness::Cannot
             };
+        }
+        // Its Resume works only once the person has put the folder back.
+        if !self.disconnected && missing_folder(&self.snapshot).is_some() {
+            return Readiness::Cannot;
         }
         let stopped = self.disconnected || self.provider_stopped();
         if self.start_blocked.is_some() || (stopped && self.auth_error().is_none()) {
@@ -203,10 +216,10 @@ impl Runtime {
         }
         if saved_history {
             return Stopped {
-                guidance: snapshot
-                    .read_only_reason
-                    .clone()
-                    .unwrap_or_else(|| "Saved conversation history is read-only.".into()),
+                guidance: snapshot.read_only_reason.as_deref().map_or_else(
+                    || "Saved conversation history is read-only.".into(),
+                    |reason| chat::ReadOnlyReason::from(reason).into(),
+                ),
                 primary: Some(("Resume conversation", Press::ResumeSaved, enabled)),
                 secondary: None,
                 primary_labels: &[],
@@ -216,7 +229,7 @@ impl Runtime {
             && self.connected()
         {
             return Stopped {
-                guidance: reason.clone(),
+                guidance: chat::ReadOnlyReason::from(reason.as_str()).to_string(),
                 primary: None,
                 secondary: None,
                 primary_labels: &[],
@@ -484,9 +497,14 @@ impl Runtime {
         if self.auth_error().is_some() {
             return Some(format!("Follow the sign-in steps above, then {then}."));
         }
-        let (label, _, enabled) = self
+        let (label, press, enabled) = self
             .stopped_with_offer(false, false, fresh_available)
             .primary?;
+        if press == Press::ResumeSaved && missing_folder(&self.snapshot).is_some() {
+            return Some(format!(
+                "Restore the folder this conversation ran in, press {label} above, then {then}."
+            ));
+        }
         Some(if enabled {
             format!("Press {label} above, then {then}.")
         } else {

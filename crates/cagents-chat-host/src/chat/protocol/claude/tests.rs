@@ -13880,7 +13880,10 @@ fn deleted_working_directory_keeps_exact_history_readable_without_a_provider() {
         handle.snapshot(None).filter(|snapshot| snapshot.exited)
     });
     assert!(!snapshot.ready);
-    assert!(snapshot.detail.contains("read-only"));
+    assert_eq!(
+        crate::chat::ReadOnlyReason::from(snapshot.detail.as_str()),
+        crate::chat::ReadOnlyReason::FolderMissing(launch.recipe.working_directory.clone())
+    );
     assert_eq!(
         snapshot.read_only_reason.as_deref(),
         Some(snapshot.detail.as_str())

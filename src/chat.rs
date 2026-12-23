@@ -27,6 +27,7 @@ pub mod plan;
 pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;
+mod read_only;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod readable;
 mod request_answer;
@@ -37,6 +38,7 @@ pub mod step_title;
 pub mod tool_title;
 pub mod turn_outcome;
 pub mod unfinished;
+pub use read_only::ReadOnlyReason;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
@@ -1213,7 +1215,8 @@ pub struct Snapshot {
     pub opening_title: Option<OpeningTitle>,
     pub error: Option<String>,
     /// Why this snapshot shows saved history without an executable provider.
-    /// Carried over IPC so every client explains the same read-only state.
+    /// Carried over IPC so every client explains the same read-only state;
+    /// [`ReadOnlyReason`] reads its kind back.
     #[serde(default)]
     pub read_only_reason: Option<String>,
     pub exited: bool,
@@ -4081,7 +4084,7 @@ pub enum Event {
     AccountUsage(crate::account::LiveReport),
     /// The actor can page saved history but cannot execute provider commands.
     ReadOnlyHistory {
-        reason: String,
+        reason: ReadOnlyReason,
     },
     /// Whether the provider now takes commands. A provider refuses them
     /// while it connects or loads a conversation, and says so only by
