@@ -41,6 +41,16 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
+    /// Whether a landed worktree may be cleared with others. `Ok(None)` from
+    /// a daemon that predates it.
+    pub fn plan_worktree_clearing(
+        &mut self,
+        request: crate::work::PlanClearing,
+        timeout: Duration,
+    ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.

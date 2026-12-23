@@ -56,6 +56,7 @@ pub enum Capability {
     Arrange,
     WorktreeDeletion,
     CandidateItems,
+    WorktreeClearing,
     ChatUnfinished,
 }
 
@@ -104,6 +105,7 @@ impl Capability {
         Self::Arrange,
         Self::WorktreeDeletion,
         Self::CandidateItems,
+        Self::WorktreeClearing,
         Self::ChatUnfinished,
     ];
 
@@ -152,6 +154,7 @@ impl Capability {
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
             Self::CandidateItems => "candidate.items.v1",
+            Self::WorktreeClearing => "worktree.clearing.v1",
             Self::ChatUnfinished => "chat.unfinished.v1",
         }
     }

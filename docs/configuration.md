@@ -521,8 +521,10 @@ The notice's ignored-file inventory skips the default disposable-directory names
 `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and `coverage`. A directory
 name matches at any depth, including its nested contents; a regular file with
 the same name is still reported. Other ignored content, including `.env`, is
-reported as user data. This list only shapes the notice; it never authorizes
-deletion.
+reported as user data. `cagents work rm --landed` also reads this list: it leaves
+a worktree that holds any other ignored content, and one with an ignored file in
+a listed directory that Git doesn't ignore as a whole. The list never deletes
+anything by itself.
 
 There is no settings control for this list. To change it for one clone, set its
 clone-local Git configuration, which its linked worktrees share:
