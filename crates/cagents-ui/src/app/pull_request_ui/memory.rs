@@ -921,6 +921,7 @@ mod tests {
         pr.read = Some(Read {
             at_unix_ms: 1,
             reader: 2,
+            checks_at_unix_ms: 1,
         });
         assert!(memory.remember(conversation, &listed));
         memory.flush();
