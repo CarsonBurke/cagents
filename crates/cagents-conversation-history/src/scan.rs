@@ -307,6 +307,7 @@ fn boundary(file: &mut std::fs::File, scan: &Scan) -> Option<u64> {
 
 /// A hash of the bytes just before `offset`, which confirms that a file read
 /// that far only grew since.
+#[cfg(feature = "host")]
 pub(crate) fn tail_hash(file: &mut std::fs::File, offset: u64) -> Option<u64> {
     hash_between(file, offset.saturating_sub(BOUNDARY_BYTES), offset)
 }
