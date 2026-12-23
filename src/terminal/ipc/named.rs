@@ -914,6 +914,110 @@ pub const PHONE_WATCHING_LEASE: std::time::Duration = std::time::Duration::from_
 /// The longest [`PhoneWatching::phone`] the daemon takes.
 pub const MAX_PHONE_FINGERPRINT_BYTES: usize = 256;
 
+/// One notice on its way from a device's daemon to the desktop it is shown on.
+/// The event is JSON, as the attention journal keeps it, so a kind of notice
+/// the receiving end predates is left out rather than failing the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedNotice {
+    pub id: uuid::Uuid,
+    pub event: String,
+}
+
+/// The longest [`CarriedNotice::event`] either end takes.
+const MAX_CARRIED_EVENT_BYTES: usize = 32 * 1024;
+
+/// How many notices one computer's desktop holds for a device at once.
+pub const MAX_CARRIED_NOTICES: usize = 32;
+
+impl CarriedNotice {
+    pub fn new(notice: &crate::notifications::Notice) -> Option<Self> {
+        let event = serde_json::to_string(&notice.event).ok()?;
+        (event.len() <= MAX_CARRIED_EVENT_BYTES).then_some(Self {
+            id: notice.id,
+            event,
+        })
+    }
+
+    /// The event, unless this end can't read it or it breaks the bounds every
+    /// notice keeps.
+    pub fn event(&self) -> Option<crate::notifications::Event> {
+        if self.event.len() > MAX_CARRIED_EVENT_BYTES {
+            return None;
+        }
+        serde_json::from_str::<crate::notifications::Event>(&self.event)
+            .ok()
+            .filter(|event| event.validate().is_ok())
+    }
+}
+
+/// Offers a device's daemon the desktop of the computer its window is on, and
+/// reads the notices that belong there now.
+///
+/// While an offer stands, the daemon leaves a notice off its own desktop and
+/// hands it here instead, unless someone used one of the device's own windows
+/// more recently. The offer lasts as long as the connection that made it, and
+/// a new connection of the same window takes it over. A notice the window
+/// names in [`Self::declined`], or doesn't name in [`Self::posted`] soon after
+/// it is handed over, goes to the device's own desktop after all, so a window
+/// that hangs or loses its network can't swallow one. Only the person may
+/// offer: an agent's connection is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentNotices {
+    /// The window, the same on each connection it makes.
+    pub window: uuid::Uuid,
+    /// How long ago the window last gained or lost the keyboard.
+    pub idle_ms: u64,
+    /// The [`crate::notifications::Preferences`] of the computer offering its
+    /// desktop, as JSON, or `None` to withdraw the offer.
+    pub preferences: Option<String>,
+    /// The device's notices on that desktop now. A withdrawal leaves these
+    /// where they are and gives the rest back.
+    pub posted: Vec<uuid::Uuid>,
+    /// Notices it was handed and won't show.
+    pub declined: Vec<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentNoticesReply {
+    /// Every notice that belongs on that desktop now. One it shows that is
+    /// missing here was read or replaced.
+    pub notices: Vec<CarriedNotice>,
+}
+
+impl Operation for PresentNotices {
+    const CAPABILITY: Capability = Capability::PresentNotices;
+    type Reply = PresentNoticesReply;
+}
+
+/// Asks this computer's own daemon to show a device's notices on this
+/// computer's desktop, in place of any it already shows for this connection.
+/// They are withdrawn when the connection closes, since only the window that
+/// asked can open what they are about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowDeviceNotices {
+    /// The name this computer gave the device, which each notice shows.
+    pub device: String,
+    /// The window slot a click opens.
+    pub window: String,
+    pub notices: Vec<CarriedNotice>,
+    /// Those of [`Self::notices`] an earlier daemon already posted, so that
+    /// one started in its place doesn't announce them again.
+    pub posted: Vec<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowDeviceNoticesReply {
+    /// Why this computer's desktop can't show them, or `None` once it does.
+    pub problem: Option<String>,
+    /// Those it leaves out: its settings turn them off, or it can't read them.
+    pub declined: Vec<uuid::Uuid>,
+}
+
+impl Operation for ShowDeviceNotices {
+    const CAPABILITY: Capability = Capability::ShowDeviceNotices;
+    type Reply = ShowDeviceNoticesReply;
+}
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -3233,6 +3337,113 @@ mod tests {
         };
         assert_eq!(decoded.capability(), Some(feature));
         assert_eq!(decoded.decode_payload::<PhoneWatching>().unwrap(), report);
+    }
+
+    /// Checks `request` and `reply` against the frames recorded for their
+    /// operation, and that the recorded request reads back as `request`.
+    fn assert_recorded<R: Operation + PartialEq + std::fmt::Debug>(
+        fixture: &str,
+        request: &R,
+        reply: &R::Reply,
+    ) {
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        assert_eq!(fixture["feature"], R::CAPABILITY.name());
+        let request_frame =
+            NamedEnvelope::new(300, 42, proof.clone(), R::CAPABILITY, request).unwrap();
+        let reply_frame = NamedEnvelope::new(300, 42, proof, R::CAPABILITY, reply).unwrap();
+        for (name, envelope) in [("request", &request_frame), ("response", &reply_frame)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request_frame.wire()).unwrap();
+        let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&frame[4..]).unwrap() else {
+            panic!("expected a named frame");
+        };
+        assert_eq!(&decoded.decode_payload::<R>().unwrap(), request);
+    }
+
+    #[test]
+    fn device_notice_frames_match_the_recording() {
+        let id: uuid::Uuid = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let carried = CarriedNotice {
+            id,
+            event: "{}".into(),
+        };
+        assert_recorded(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/notifications.presenter.v1.json"
+            ),
+            &PresentNotices {
+                window: id,
+                idle_ms: 300,
+                preferences: Some("{}".into()),
+                posted: vec![id],
+                declined: vec![id],
+            },
+            &PresentNoticesReply {
+                notices: vec![carried.clone()],
+            },
+        );
+        assert_recorded(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/notifications.device.v1.json"
+            ),
+            &ShowDeviceNotices {
+                device: "build-host".into(),
+                window: "device-0123456789abcdef".into(),
+                notices: vec![carried],
+                posted: vec![id],
+            },
+            &ShowDeviceNoticesReply {
+                problem: Some("no desktop".into()),
+                declined: vec![id],
+            },
+        );
+    }
+
+    #[test]
+    fn a_carried_notice_keeps_its_event_and_drops_one_this_end_cannot_read() {
+        let notice = crate::notifications::Notice {
+            id: uuid::Uuid::new_v4(),
+            event: crate::notifications::Event {
+                target: crate::notifications::Target::Session(TerminalId::new()),
+                source_session: None,
+                provider: Some(crate::agent::Provider::Codex),
+                directory: Some("/srv/project".into()),
+                destination: None,
+                evidence: crate::notifications::Evidence {
+                    key: "turn".into(),
+                    kind: crate::notifications::Kind::Succeeded,
+                },
+                content: None,
+            },
+            delivered: false,
+            acknowledged: false,
+            window: None,
+        };
+        let carried = CarriedNotice::new(&notice).unwrap();
+        assert_eq!(carried.event(), Some(notice.event));
+        for event in [
+            carried.event.replace("Succeeded", "FromTheFuture"),
+            carried.event.replace("turn", &"k".repeat(2000)),
+            "x".repeat(MAX_CARRIED_EVENT_BYTES + 1),
+        ] {
+            assert_eq!(
+                CarriedNotice {
+                    id: carried.id,
+                    event
+                }
+                .event(),
+                None
+            );
+        }
     }
 
     #[test]

@@ -1970,12 +1970,16 @@ impl Application for Cagents {
             )
             .map(|activation| match activation.update {
                 Some(request) => Message::UiUpdate(request),
-                None => match activation.session {
-                    Some(session) => Message::ActivateSession {
+                None => match (activation.session, activation.notice) {
+                    (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
                     },
-                    None => Message::ActivateUi {
+                    (None, Some(notice)) => Message::ActivateNotice {
+                        notice,
+                        token: activation.token,
+                    },
+                    (None, None) => Message::ActivateUi {
                         token: activation.token,
                     },
                 },

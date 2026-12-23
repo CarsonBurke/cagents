@@ -182,7 +182,7 @@ fn shared_preferences_stream_inner(
                         settings.sidebar_worktree_overrides.clone(),
                         settings.account_usage_display,
                         settings.context_usage_display,
-                        settings.composer_status_bar,
+                        (settings.composer_status_bar, settings.notifications),
                         settings::Confirmation::ALL.map(|kind| settings.asks(kind)),
                         settings.sidebar_worktrees_when_shown,
                         (settings.providers.clone(), settings.usage_history.clone()),
@@ -449,6 +449,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_preferences_observes_notification_only_changes() {
+        use cosmic::iced::futures::pin_mut;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let mut settings = AppSettings::default();
+        settings::save(&path, &settings).unwrap();
+        let (stream, arm_failures) = watched_stream(&path);
+        pin_mut!(stream);
+        observe(&mut stream, &arm_failures).await;
+
+        settings.notifications.success = !settings.notifications.success;
+        settings::save(&path, &settings).unwrap();
+        let observed = observe(&mut stream, &arm_failures).await;
+        assert_eq!(observed.notifications, settings.notifications);
+    }
+
+    #[tokio::test]
     async fn shared_preferences_observes_usage_history_only_changes() {
         use cosmic::iced::futures::pin_mut;
         let directory = tempfile::tempdir().unwrap();
@@ -708,6 +726,7 @@ impl Cagents {
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
+                device_notifications: self.notification_ui.device_explanation(),
                 dictation: self.dictation_settings(),
                 workspace_width: self.workspace.viewport_width(),
             },

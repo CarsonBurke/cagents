@@ -780,6 +780,7 @@ impl SettingsDraft {
     /// Preferences observed from a sibling window also update the form.
     pub fn adopt_shared_preferences(&mut self, settings: &AppSettings) {
         self.sidebar_worktrees = settings.sidebar_worktrees;
+        self.notifications = settings.notifications;
         self.account_usage_display = settings.account_usage_display;
         self.context_usage_display = settings.context_usage_display;
         self.composer_status_bar = settings.composer_status_bar;

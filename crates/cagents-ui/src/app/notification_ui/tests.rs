@@ -2792,3 +2792,90 @@ fn lifecycle_activation_churn_keeps_one_actual_read_until_its_matching_completio
     );
     assert!(!app.notification_ui.acknowledged_for_test(notice));
 }
+
+/// A window that works with a device asks this computer's desktop for the
+/// device's notices, and only ever changes this computer's settings.
+#[test]
+fn a_device_window_opens_its_devices_notices_and_keeps_its_settings_here() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_NOTICES";
+    const TEST: &str = "app::notification_ui::tests::a_device_window_opens_its_devices_notices_and_keeps_its_settings_here";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "build-host".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("build-host")).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.notification_ui.device_desktop = Some(device_desktop::DeviceDesktop::idle_for_test());
+
+    let quiet = Preferences {
+        success: false,
+        ..Default::default()
+    };
+    app.notification_ui.preferences(quiet);
+    assert_eq!(app.notification_ui.pending_preferences(), None);
+    let desktop = app.notification_ui.device_desktop.as_ref().unwrap();
+    assert_eq!(desktop.preferences_for_test(), quiet);
+
+    drop(app.update_notifications(Action::DeviceNoticesAppear(
+        device_desktop::Place::DeviceOutdated,
+    )));
+    let explained = app.notification_ui.device_explanation().unwrap();
+    assert!(
+        explained.contains("`cagents device update build-host`"),
+        "{explained}"
+    );
+
+    let session = TerminalId::new();
+    let notice = crate::notifications::Notice {
+        id: uuid::Uuid::new_v4(),
+        event: crate::notifications::Event::session(
+            session,
+            Provider::Codex,
+            "/srv/project".into(),
+            crate::notifications::Evidence {
+                key: "asks".into(),
+                kind: crate::notifications::Kind::Waiting,
+            },
+        ),
+        delivered: true,
+        acknowledged: false,
+        window: None,
+    };
+    let id = notice.id;
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![notice],
+        diagnostic: None,
+    })));
+    app.status = None;
+    drop(app.open_device_notice(id, None));
+    assert_eq!(app.notification_ui.session_activation, Some(session));
+    assert!(app.status.is_none());
+
+    app.notification_ui.session_activation = None;
+    drop(app.open_device_notice(uuid::Uuid::new_v4(), None));
+    assert_eq!(app.notification_ui.session_activation, None);
+    assert!(app.status.is_some(), "a click that opens nothing says so");
+}

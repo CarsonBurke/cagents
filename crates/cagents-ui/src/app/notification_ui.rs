@@ -1,4 +1,6 @@
 //! Windows mirror attention and report focus; only the daemon delivers alerts.
+mod device_desktop;
+
 use super::automation_ui::transport;
 use super::request_failure::{Activity, Failure};
 use super::*;
@@ -56,6 +58,8 @@ pub enum Action {
         result: Result<Box<TerminalSession>, ()>,
     },
     ReviewsReported(Result<(), String>),
+    /// Where the notices of this window's device appear, when that changes.
+    DeviceNoticesAppear(device_desktop::Place),
     Test,
     Tested(Result<TestOutcome, String>),
     Failed(String),
@@ -228,6 +232,8 @@ pub(super) struct State {
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
     /// Whether a test notification is waiting on the desktop's answer.
     pub testing: bool,
+    /// In a device window, how its notices reach this computer's desktop.
+    device_desktop: Option<device_desktop::DeviceDesktop>,
     lifecycle_activation: Option<LifecycleActivation>,
     lifecycle_read: Option<u64>,
     pending_run_read: Option<(CardId, ViewedRun)>,
@@ -274,6 +280,7 @@ impl Default for State {
             acknowledged: BTreeSet::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
+            device_desktop: None,
             lifecycle_activation: None,
             lifecycle_read: None,
             pending_run_read: None,
@@ -308,8 +315,23 @@ impl State {
         self.acknowledged.contains(&id)
     }
 
+    /// Tells the daemon whose desktop these settings are for: this computer's,
+    /// even in a window that works with a device.
     pub fn preferences(&self, preferences: Preferences) {
-        self.changed(|pending| pending.preferences = Some(preferences));
+        match &self.device_desktop {
+            Some(desktop) => desktop.preferences(preferences),
+            None => self.changed(|pending| pending.preferences = Some(preferences)),
+        }
+    }
+
+    /// Where a device's notices appear, for a window that works with one.
+    pub(super) fn device_explanation(&self) -> Option<String> {
+        let desktop = self.device_desktop.as_ref()?;
+        let device = crate::device::selected()?;
+        Some(device_desktop::explanation(
+            &device.name,
+            desktop.place.as_ref(),
+        ))
     }
 
     /// Preferences queued for the daemon and not yet sent.
@@ -389,6 +411,13 @@ fn presence_refusal_notice(error: &crate::control::ControlError) -> Option<Strin
 
 fn connect() -> Result<ControlClient, String> {
     let socket = crate::terminal_ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    ControlClient::connect(&socket).map_err(|error| error.to_string())
+}
+
+/// This computer's own daemon, whichever computer the window works with.
+fn connect_here() -> Result<ControlClient, String> {
+    let socket =
+        crate::terminal_ipc::local_daemon_socket_path().map_err(|error| error.to_string())?;
     ControlClient::connect(&socket).map_err(|error| error.to_string())
 }
 
@@ -664,6 +693,13 @@ impl Cagents {
                     thread::sleep(crate::daemon_health::retry_delay());
                 }
             });
+        if let Some(device) = crate::device::selected() {
+            self.notification_ui.device_desktop = Some(device_desktop::DeviceDesktop::start(
+                device.name.clone(),
+                sender.clone(),
+            ));
+            self.report_device_desktop_focus();
+        }
         let (wake, receiver) = crossbeam_channel::bounded(1);
         self.notification_ui.wake = Some(wake);
         let pending = self.notification_ui.pending.clone();
@@ -672,6 +708,37 @@ impl Cagents {
             .spawn(move || deliver_control(&receiver, &pending, &sender, connect));
         self.notification_ui
             .preferences(self.settings.notifications);
+    }
+
+    fn report_device_desktop_focus(&self) {
+        if let Some(desktop) = &self.notification_ui.device_desktop {
+            desktop.focused(self.refresh_ui.focused);
+        }
+    }
+
+    /// Opens what a clicked notice of this window's device is about. The
+    /// device's own list says what that is, so the click carries nothing
+    /// else.
+    pub(super) fn open_device_notice(
+        &mut self,
+        notice: uuid::Uuid,
+        token: Option<String>,
+    ) -> Task<Message> {
+        let target = self
+            .notification_ui
+            .snapshot
+            .notices
+            .iter()
+            .find(|current| current.id == notice)
+            .map(|notice| notice.event.target.clone());
+        let raise = self.activate_main_window(token);
+        let Some(target) = target else {
+            self.status = Some(TransientNotice::warning(
+                "That notification was already read or replaced.",
+            ));
+            return raise;
+        };
+        Task::batch([self.update_notifications(Action::Activated(target)), raise])
     }
 
     pub(super) fn acknowledge_card_notices(&mut self, card: CardId) {
@@ -995,6 +1062,7 @@ impl Cagents {
             return;
         }
         self.notification_ui.last_focus = Some(focus);
+        self.report_device_desktop_focus();
         self.notification_ui.last_workspace = Arc::downgrade(&self.durable);
         let mut sessions = self
             .durable
@@ -1228,7 +1296,17 @@ impl Cagents {
             }
             Action::CommandsChanged => self.update_commands(super::command_ui::Action::Changed),
             Action::CommandRequestsChanged => self.command_requests_changed(),
+            Action::DeviceNoticesAppear(place) => {
+                if let Some(desktop) = &mut self.notification_ui.device_desktop {
+                    desktop.place = Some(place);
+                }
+                Task::none()
+            }
             Action::Snapshot(snapshot) => {
+                // Also sent when only what belongs on this desktop changed.
+                if let Some(desktop) = &self.notification_ui.device_desktop {
+                    desktop.look();
+                }
                 self.notification_ui.snapshot_host = self.notification_ui.host.clone();
                 self.notification_ui.snapshot_backend = lifecycle_backend();
                 if snapshot.diagnostic != self.notification_ui.snapshot.diagnostic
@@ -1457,9 +1535,10 @@ impl Cagents {
                 }
                 // Its own connection, so the answer is not queued behind the
                 // presence and acknowledgement traffic of the control thread.
+                // The desktop tested is the one these settings are for.
                 cosmic::task::future(async {
                     let outcome = tokio::task::spawn_blocking(|| {
-                        connect()?
+                        connect_here()?
                             .send_test_notification()
                             .map_err(|error| error.to_string())
                     })

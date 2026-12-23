@@ -1298,6 +1298,7 @@ impl Cagents {
                         into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                         into.notify_merged_worktrees = settings.notify_merged_worktrees;
+                        into.notifications = settings.notifications;
                     };
                     if let Some(saved) = lane.as_mut() {
                         adopt(Arc::make_mut(&mut saved.settings));
@@ -1312,7 +1313,9 @@ impl Cagents {
                     // shortcuts here their defaults too.
                     self.adopt_changed_shortcuts(&previous, |_| false);
                     self.sync_sidebar_checkouts();
-                    if previous.notify_merged_worktrees != self.settings.notify_merged_worktrees {
+                    if previous.notify_merged_worktrees != self.settings.notify_merged_worktrees
+                        || previous.notifications != self.settings.notifications
+                    {
                         self.notification_ui
                             .preferences(self.settings.notifications);
                     }
@@ -2050,6 +2053,7 @@ impl Cagents {
                     activation,
                 ])
             }
+            Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {

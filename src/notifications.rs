@@ -783,6 +783,34 @@ mod tests {
     }
 
     #[test]
+    fn a_devices_notice_names_the_device_first_and_never_calls_it_this_computer() {
+        let mut event = Event::session(
+            TerminalId::new(),
+            Provider::Codex,
+            "/srv/project".into(),
+            Evidence {
+                key: "resume".into(),
+                kind: Kind::NotResumed,
+            },
+        );
+        let here = presentation::message(&event, true);
+        assert_eq!(here.title, "Codex · project");
+        assert_eq!(here.body, "Did not resume when this computer started");
+        let there = presentation::device_message(&event, true, "build-host");
+        assert_eq!(there.title, "build-host · Codex · project");
+        assert_eq!(there.body, "Did not resume when build-host started");
+        event.content = Some(Content {
+            conversation: "Fix the parser".into(),
+            preview: "Ran out of memory".into(),
+            request: None,
+        });
+        event.evidence.kind = Kind::Failed;
+        let there = presentation::device_message(&event, true, "build-host");
+        assert_eq!(there.title, "build-host · Fix the parser");
+        assert_eq!(there.body, "Run failed: Ran out of memory\nCodex · project");
+    }
+
+    #[test]
     fn inbox_attention_is_distinct_fixed_and_compatible_with_waiting_preferences() {
         let session = TerminalId::new();
         let event = Event {

@@ -51,6 +51,30 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Offers a device's daemon this computer's desktop for its notices; see
+    /// [`crate::terminal_ipc::named::PresentNotices`]. `Ok(None)` from a
+    /// daemon that predates it, which shows them on its own desktop.
+    pub fn present_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::PresentNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::PresentNoticesReply>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::IO_TIMEOUT)
+    }
+
+    /// Asks this computer's daemon to show a device's notices on this desktop;
+    /// see [`crate::terminal_ipc::named::ShowDeviceNotices`]. `Ok(None)` from
+    /// a daemon that predates it.
+    pub fn show_device_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::ShowDeviceNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::ShowDeviceNoticesReply>, ControlError> {
+        // The daemon waits as long as a test notification for its desktop.
+        self.request_named_until(
+            request,
+            Instant::now() + crate::notifications::TEST_TIMEOUT + super::IO_TIMEOUT,
+        )
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.

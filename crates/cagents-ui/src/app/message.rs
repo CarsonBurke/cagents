@@ -440,6 +440,10 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
+    ActivateNotice {
+        notice: uuid::Uuid,
+        token: Option<String>,
+    },
     OpenBrowserFromPage(Url),
     /// Shows the window the page in pane `opener` opened, at its address.
     #[cfg(target_os = "linux")]

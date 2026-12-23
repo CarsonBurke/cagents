@@ -1725,6 +1725,7 @@ fn committed_exit_stops_accepting_activations() {
             .send_blocking(instance::UiActivation {
                 token: None,
                 session: None,
+                notice: None,
                 update: None,
             })
             .is_err()
@@ -17622,6 +17623,22 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     }));
     assert_eq!(app.settings.account_usage_display, Used);
     assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
+}
+
+/// A window that works with a device passes these on for the device's notices,
+/// so one that kept its own would turn away what the others still want.
+#[test]
+fn notification_settings_changed_in_another_window_reach_this_one() {
+    let mut app = context_inspector_test_app(false);
+    let mut settings = AppSettings::clone(&app.settings);
+    settings.notifications.success = false;
+    let wanted = settings.notifications;
+    drop(app.update(Message::SharedPreferencesObserved {
+        generation: app.settings_persistence.ack_generation,
+        settings: Box::new(settings),
+    }));
+    assert_eq!(app.settings.notifications, wanted);
+    assert_eq!(app.notification_ui.pending_preferences(), Some(wanted));
 }
 
 #[test]

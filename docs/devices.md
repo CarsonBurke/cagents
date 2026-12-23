@@ -220,6 +220,11 @@ device with an older cagents doesn't have; the dialog says so. While a device's
 daemon restores its conversations, its window says it is restoring rather than
 that panes failed to reconnect.
 
+### The device's notifications
+
+They appear on the computer you are at, starting with the device's name; see
+[Notifications from another computer](notifications.md#notifications-from-another-computer).
+
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes
