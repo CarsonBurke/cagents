@@ -525,7 +525,7 @@ provider's resume picker by default (`claude --resume`, `codex resume` or
 `omp --resume` with its original options), or as a fresh conversation when its
 provider reports it had none yet: the checkpoint records the choice and its
 pane says **Relaunched after upgrade**. Turning off **Update even if an
-agent has to be reopened by hand** in Settings (`relaunch_agents_on_upgrade = false` in `settings.toml`) makes the
+agent has to be reopened by hand** in Settings → About (`relaunch_agents_on_upgrade = false` in `settings.toml`) makes the
 upgrade refuse instead and list every blocker. `daemon prepare-upgrade` reads
 that setting unless `--relaunch-agents` or `--no-relaunch-agents` chooses for
 one invocation; a settings file it cannot read is an error rather than the

@@ -187,8 +187,9 @@ fn desktop_theme_builder(dark: bool) -> Option<cosmic::cosmic_theme::ThemeBuilde
 /// The warning tone on a dark surface: COSMIC's own yellow.
 const ATTENTION_ON_DARK: (u8, u8, u8) = (0xF7, 0xE0, 0x62);
 /// The warning tone on a light surface: an amber, since a bright yellow
-/// vanishes into white.
-const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x8E, 0x5F, 0x00);
+/// vanishes into white. It is as dark as a mark on the current row of a
+/// project's group needs.
+const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x83, 0x57, 0x00);
 
 /// Every theme the shell applies: COSMIC's, as the shell adjusts it.
 pub fn shell_palette(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {

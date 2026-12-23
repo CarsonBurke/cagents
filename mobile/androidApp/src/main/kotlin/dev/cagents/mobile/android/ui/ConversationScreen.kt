@@ -143,7 +143,7 @@ fun ConversationScreen(
     }
 
     val state = conversation?.state ?: ConversationState()
-    val title = state.title ?: view.listedName?.text ?: "Conversation"
+    val title = state.title ?: view.listedName?.text ?: "Chat"
     // Whether the transcript keeps to the newest item as items arrive. Only
     // the person scrolling changes it, and sending a message turns it back on.
     var follow by rememberSaveable(session) { mutableStateOf(true) }
@@ -498,8 +498,8 @@ private fun BottomPanel(
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
     val blocked = state.readOnly ?: when {
-        conversation.ended != null -> "This conversation can't be followed right now."
-        state.exited -> "This conversation has ended."
+        conversation.ended != null -> "This chat can't be followed right now."
+        state.exited -> "This chat has ended."
         else -> null
     }
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying

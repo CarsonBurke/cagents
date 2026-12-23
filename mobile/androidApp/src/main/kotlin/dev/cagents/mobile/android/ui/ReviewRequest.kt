@@ -42,6 +42,6 @@ internal fun ReviewRequest(asked: AgentNotifications.Asked, onAnswer: (NotifiedA
                 ) { answer -> asked.answers.firstOrNull { it.answer == answer }?.let(onAnswer) }
             }
         },
-        confirmButton = { TextButton(onClick = onOpen) { Text("Open conversation") } },
+        confirmButton = { TextButton(onClick = onOpen) { Text("Open chat") } },
     )
 }

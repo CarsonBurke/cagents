@@ -138,14 +138,14 @@ internal fun DecisionOverList(vm: MainViewModel, session: String, snackbar: Snac
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            listOfNotNull(conversation.state.title ?: view.listedName?.text ?: "Conversation", among?.let { "on $it" }).joinToString(" · "),
+                            listOfNotNull(conversation.state.title ?: view.listedName?.text ?: "Chat", among?.let { "on $it" }).joinToString(" · "),
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = onOpen, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open conversation") }
+                        TextButton(onClick = onOpen, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open chat") }
                     }
                 },
                 trailing = { Box(Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))) },

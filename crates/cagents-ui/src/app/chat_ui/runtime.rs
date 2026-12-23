@@ -418,8 +418,9 @@ impl Runtime {
             cleanup.cancelled.extend(step.cancelled);
             cleanup.retry = cleanup.retry.take().or(step.retry);
         };
+        let (words, quotes) = self.composer.editing();
         let mut draft = draft_images::Draft {
-            text: draft_images::Buffer(&mut self.composer),
+            text: draft_images::Buffer(words),
             observe_edit: if track_inputs {
                 Some(&mut observe)
             } else {
@@ -430,6 +431,7 @@ impl Runtime {
                 .as_mut()
                 .map_or_else(Vec::new, dictation::Pane::places),
             attachments: &mut self.attachments,
+            quotes,
             changed: false,
         };
         let replay = if redo {
@@ -476,6 +478,7 @@ impl Runtime {
     pub(in crate::app) fn settle_restored_notice(&mut self) {
         if self.restored_waiting.is_some()
             && self.attachments.is_empty()
+            && self.composer.quotes().is_empty()
             && (0..self.composer.line_count()).all(|index| {
                 self.composer
                     .with_line(index, |line| line.text.trim().is_empty())
@@ -489,7 +492,7 @@ impl Runtime {
     /// Takes every `[Image N]` of `token` out of the text as one undo step,
     /// which detaches its image. Answers whether the text held one.
     pub(in crate::app) fn remove_image_token(&mut self, token: &str) -> bool {
-        let text = self.composer.text();
+        let text = self.composer.words();
         let found: Vec<usize> = text.match_indices(token).map(|(at, _)| at).collect();
         if found.is_empty() {
             return false;
@@ -533,6 +536,50 @@ impl Runtime {
         );
         self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.end_history_walk();
+        true
+    }
+
+    /// Whether the draft is a command that carries no message, so that sending
+    /// it would leave its quoted lines behind.
+    pub(super) fn command_leaves_quotes(&self, mode: PromptMode) -> bool {
+        if self.composer.quotes().is_empty() {
+            return false;
+        }
+        let words = self.composer.words();
+        match slash_invocation(&words, &self.snapshot) {
+            Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments) => true,
+            Some(SlashInvocation::Compact) => mode == PromptMode::Send,
+            Some(SlashInvocation::Command(_)) => false,
+            None => resume_invocation(&words).is_some(),
+        }
+    }
+
+    /// Adds or takes off quoted lines, as `change` does, as one undoable
+    /// step. Answers whether it did.
+    pub(super) fn change_quotes(
+        &mut self,
+        change: impl FnOnce(&mut quotes::Composer) -> bool,
+    ) -> bool {
+        let before = self.composer.quotes().into();
+        if !change(&mut self.composer) {
+            return false;
+        }
+        self.composer_undo.record_effect(
+            draft_images::Beside::Quotes {
+                before,
+                after: self.composer.quotes().into(),
+            },
+            self.composer.selection_span(),
+            std::time::Instant::now(),
+        );
+        // Like any edit, it makes the message shown the draft.
+        self.end_history_walk();
+        self.dismiss_suggestion();
+        self.mutate_attachment_draft(draft_input::Mutation::Attachments);
+        self.completion.restart(true);
+        self.revision = self.revision.wrapping_add(1);
+        self.settle_restored_notice();
+        self.aim_empty_draft();
         true
     }
 
@@ -707,12 +754,16 @@ impl Runtime {
             selection: None,
         });
         if keep_selection && !draft_empty {
+            let unsent = self.unsent_composer();
+            let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
-                self.unsent_composer(),
+                flat.as_ref().unwrap_or(unsent),
                 &mut composer,
                 0,
             );
         }
+        let mut composer = quotes::Composer::from(composer);
+        composer.gather();
         self.replace_draft(composer);
         // The draft a walk through sent messages set aside is in `combined`,
         // and its attachments rather than the recalled message's follow it.
@@ -901,11 +952,18 @@ impl Runtime {
                 },
                 selection: None,
             });
+            let unsent = self.unsent_composer();
+            let flat = unsent.flat();
             pending_admission::keep_selection_after_insert(
-                self.unsent_composer(),
+                flat.as_ref().unwrap_or(unsent),
                 &mut composer,
                 offset,
             );
+            let mut composer = quotes::Composer::from(composer);
+            if composer.gather() {
+                // What comes next goes after all of it.
+                end = composer.text().len();
+            }
             self.replace_edited_draft(composer);
             let previous_count = existing.len();
             self.replace_attachments(existing);
@@ -1703,13 +1761,10 @@ impl Runtime {
 
     /// Puts a whole new draft in the composer. Whatever the completion list
     /// was doing belonged to the old one.
-    pub(in crate::app) fn replace_draft(
-        &mut self,
-        composer: text_editor::Content<cosmic::Renderer>,
-    ) {
+    pub(in crate::app) fn replace_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.opening_attachment = None;
         self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
-        self.composer = composer;
+        self.composer = composer.into();
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
         self.detached_attachments.clear();
@@ -1865,7 +1920,8 @@ impl Runtime {
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
-            composer: text_editor::Content::new(),
+            composer: quotes::Composer::new(),
+            open_local_prompt: None,
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
@@ -2227,7 +2283,9 @@ impl Runtime {
         } else {
             format!("{}\n{written}", queued.prompt.text())
         };
-        self.replace_draft(text_editor::Content::with_text(&text));
+        let mut composer = quotes::Composer::from(text_editor::Content::with_text(&text));
+        composer.gather();
+        self.replace_draft(composer);
         let written = self.replace_attachments(std::mem::take(&mut queued.prompt.attachments));
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
@@ -2735,7 +2793,7 @@ impl Runtime {
                 .map(|line| line.text.len() + line.ending.as_str().len())
                 .sum::<usize>()
                 + caret.column;
-            let mut message = self.composer.text();
+            let mut message = self.composer.words();
             message.insert_str(offset.min(message.len()), &at_caret);
             completion::unloaded(
                 &message,

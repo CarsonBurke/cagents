@@ -19,6 +19,7 @@
 //! and return are text edits it replays. A tile whose image no reference in
 //! the text holds, or a file's, goes and returns as a step of its own.
 use super::attachment_draft::Bookmark;
+use super::quotes::Quote;
 use crate::chat::Attachment;
 use crate::editor_history::{EditBuffer, EditKind, TextChange};
 use cosmic::iced::advanced::text::editor::Direction;
@@ -680,21 +681,28 @@ pub fn kind(edit: &text_editor::Edit, selected: bool) -> EditKind {
     }
 }
 
-/// A tile the reader took off the draft that no text change brings back: an
-/// image whose reference the text does not hold, such as one brought back
-/// with an image-only message, or a file. Its removal is an undo step of its
-/// own.
+/// A change to what stands beside the draft's text, which no text change
+/// brings back. It is an undo step of its own.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Removed(Detached);
+pub enum Beside {
+    /// A tile the reader took off: an image whose reference the text does not
+    /// hold, such as one brought back with an image-only message, or a file.
+    Removed(Box<Detached>),
+    /// Quoted lines added or taken off.
+    Quotes {
+        before: Arc<[Quote]>,
+        after: Arc<[Quote]>,
+    },
+}
 
-/// The composer's undo history: its text, and the tiles taken off beside it.
-pub type History = crate::editor_history::History<Removed>;
+/// The composer's undo history: its text, and what changed beside it.
+pub type History = crate::editor_history::History<Beside>;
 
 /// Takes the `index`th attachment off the draft, as an undo step's effect.
-pub fn remove(attachments: &mut Vec<Attachment>, index: usize) -> Option<Removed> {
+pub fn remove(attachments: &mut Vec<Attachment>, index: usize) -> Option<Beside> {
     (index < attachments.len()).then(|| {
         let attachment = attachments.remove(index);
-        Removed(Detached::new(attachments, index, attachment))
+        Beside::Removed(Box::new(Detached::new(attachments, index, attachment)))
     })
 }
 
@@ -710,7 +718,7 @@ fn same(left: &Attachment, right: &Attachment) -> bool {
 
 /// The draft as the composer's undo history replays it: its text, the
 /// insertions still loading, which follow the text as they follow any edit,
-/// and its attachments, for the tiles a step took off.
+/// and its attachments and quotes, for the tiles a step added or took off.
 pub struct Draft<'a> {
     pub text: Buffer<'a>,
     pub observe_edit: Option<&'a mut dyn FnMut(&TextChange)>,
@@ -718,11 +726,12 @@ pub struct Draft<'a> {
     /// next.
     pub followers: Vec<&'a mut Bookmark>,
     pub attachments: &'a mut Vec<Attachment>,
+    pub quotes: &'a mut Vec<Quote>,
     /// Whether the attachments changed.
     pub changed: bool,
 }
 
-impl EditBuffer<Removed> for Draft<'_> {
+impl EditBuffer<Beside> for Draft<'_> {
     fn replace(
         &mut self,
         start: Position,
@@ -757,7 +766,14 @@ impl EditBuffer<Removed> for Draft<'_> {
         }
     }
 
-    fn effect(&mut self, Removed(entry): &Removed, undone: bool) {
+    fn effect(&mut self, beside: &Beside, undone: bool) {
+        let entry = match beside {
+            Beside::Removed(entry) => entry,
+            Beside::Quotes { before, after } => {
+                *self.quotes = if undone { before } else { after }.to_vec();
+                return;
+            }
+        };
         let held = self
             .attachments
             .iter()

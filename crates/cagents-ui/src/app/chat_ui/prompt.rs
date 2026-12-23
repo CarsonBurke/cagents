@@ -4,8 +4,22 @@ use super::*;
 pub(super) const QUEUE_PREVIEW_BYTES: usize = 480;
 /// Called once at explicit local submission, or for an already bounded
 /// provider queue source. Views receive this small immutable string.
+///
+/// Quoted lines are left to the row's hover; a message of them alone is
+/// named by them.
 pub(super) fn queue_preview(text: &str) -> String {
-    let text = text.trim();
+    let (quotes, words) = quotes::parts(text);
+    let names;
+    let text = if words.trim().is_empty() {
+        names = quotes
+            .iter()
+            .map(quotes::Quote::name)
+            .collect::<Vec<_>>()
+            .join("; ");
+        &names
+    } else {
+        words.trim()
+    };
     text[..text.floor_char_boundary(QUEUE_PREVIEW_BYTES)].to_owned()
 }
 pub struct QueuePreview {
@@ -170,7 +184,10 @@ pub(super) enum PreviewPolicy {
 pub(super) struct Prepared {
     pub(super) full: markdown::Text,
     preview: markdown::Text,
+    /// Its words have more to show than the preview has.
     pub(super) long: bool,
+    /// The lines it quotes, which the preview leaves to their chips.
+    pub(super) quotes: Vec<quotes::Quote>,
     #[cfg(test)]
     pub(super) created_on: std::thread::ThreadId,
 }
@@ -191,8 +208,17 @@ impl Prepared {
             }
         };
         check()?;
+        let mut quotes = Vec::new();
         let (preview, long) = match policy {
-            PreviewPolicy::User => preview(body),
+            PreviewPolicy::User => {
+                let words;
+                (quotes, words) = quotes::parts(body);
+                preview(if quotes.is_empty() {
+                    words
+                } else {
+                    words.trim()
+                })
+            }
             PreviewPolicy::Notice => {
                 let long = body.lines().take(view::NOTICE_LINES + 1).count() > view::NOTICE_LINES
                     || body.chars().nth(view::NOTICE_CHARS).is_some();
@@ -216,7 +242,7 @@ impl Prepared {
         full.plain();
         check()?;
         full.plain_prefixes();
-        let preview = if long {
+        let preview = if long || !quotes.is_empty() {
             markdown::Text::literal(preview)
         } else {
             full.clone()
@@ -228,12 +254,21 @@ impl Prepared {
             full,
             preview,
             long,
+            quotes,
             #[cfg(test)]
             created_on: std::thread::current().id(),
         }))
     }
+    /// Whether opening it shows more than is shown now.
+    pub(super) fn folds(&self) -> bool {
+        self.long || !self.quotes.is_empty()
+    }
+    /// Whether nothing is left to show beside the chips of its quotes.
+    pub(super) fn only_quotes(&self, expanded: bool) -> bool {
+        !expanded && !self.quotes.is_empty() && self.preview.is_empty()
+    }
     pub(super) fn shown(&self, expanded: bool) -> &markdown::Text {
-        if !self.long || expanded {
+        if !self.folds() || expanded {
             &self.full
         } else {
             &self.preview
@@ -242,7 +277,7 @@ impl Prepared {
     pub(super) fn retained_bytes(&self) -> usize {
         // Exposed literal raw/plain backing, not allocator or renderer totals.
         self.full.len().saturating_mul(2)
-            + if self.long {
+            + if self.folds() {
                 self.preview.len().saturating_mul(2)
             } else {
                 0
@@ -275,6 +310,34 @@ pub(super) fn preview(body: &str) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
+
+    /// A sent message leaves what it quotes to its chips until it is opened,
+    /// which shows the text the agent got.
+    #[test]
+    fn a_sent_message_folds_its_quotes_and_opens_whole() {
+        let never = AtomicBool::new(false);
+        let asked = format!("{QUOTE}Why one?");
+        let prompt = Prepared::new(&asked, &never).unwrap();
+        assert!(prompt.folds() && !prompt.long && !prompt.only_quotes(false));
+        assert_eq!(prompt.quotes.len(), 1);
+        assert_eq!(&*prompt.shown(false).plain(), "Why one?");
+        assert_eq!(&*prompt.shown(true).plain(), asked.as_str());
+
+        let alone = Prepared::new(QUOTE.trim_end(), &never).unwrap();
+        assert!(alone.only_quotes(false) && !alone.only_quotes(true));
+        let plain = Prepared::new("Just words", &never).unwrap();
+        assert!(!plain.folds() && !plain.only_quotes(false));
+        assert_eq!(&*plain.shown(false).plain(), "Just words");
+    }
+
+    #[test]
+    fn a_waiting_message_reads_by_its_words_and_else_by_what_it_quotes() {
+        assert_eq!(queue_preview(&format!("{QUOTE}Why one?\n")), "Why one?");
+        assert_eq!(queue_preview(QUOTE), "src/a.rs, line 3, staged");
+    }
+
     #[test]
     fn compact_queue_previews_keep_meaningful_text_after_whitespace_and_files_only_empty() {
         let body = format!("{}meaningful next task λ\r\n", " \t\r\n".repeat(4096));

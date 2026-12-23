@@ -3,9 +3,9 @@
 use super::*;
 
 impl Cagents {
-    /// Puts `quote`, the lines selected in the comparison `card` shows, after
+    /// Puts `quote`, the lines selected in the comparison `card` shows, with
     /// whatever is written in the chat [`Self::chat_beside`] it, or else in a
-    /// new chat, with the caret after it. Nothing is sent.
+    /// new chat, folded above the words. Nothing is sent.
     pub(in crate::app) fn ask_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
         let Some(directory) = self
             .card_state(card)
@@ -22,38 +22,28 @@ impl Cagents {
             }
             return self.draft_native_thread_at(directory, &quote);
         };
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&chat) else {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&chat) else {
             return Task::none();
+        };
+        let target = runtime.target;
+        let quoted = self.handle_chat_ui(Action::Quote(target, quote));
+        self.persist();
+        Task::batch([quoted, cosmic::task::message(Message::FocusCard(chat))])
+    }
+
+    /// [`Action::Quote`].
+    pub(super) fn quote_in_draft(&mut self, target: Target, quote: &str) {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return;
         };
         // A sent message shown again isn't what they were writing.
         runtime.restore_unsent_after_recall();
-        let target = runtime.target;
-        let written = runtime.composer.lines().count();
-        let blank = runtime.composer.lines().fold(0, |blank, line| {
-            if line.text.trim().is_empty() {
-                blank + 1
-            } else {
-                0
-            }
-        });
-        let gap = if blank == written {
-            ""
-        } else {
-            ["\n\n", "\n", ""][blank.min(2)]
-        };
-        let pasted = Arc::new(format!("{gap}{quote}"));
-        // As a paste, it can be undone and leaves the draft's images alone.
-        let edits = [
-            text_editor::Action::Move(text_editor::Motion::DocumentEnd),
-            text_editor::Action::Edit(text_editor::Edit::Paste(pasted)),
-        ]
-        .map(|edit| self.handle_chat_ui(Action::Composer(target, edit)));
-        self.persist();
-        Task::batch(
-            edits
-                .into_iter()
-                .chain([cosmic::task::message(Message::FocusCard(chat))]),
-        )
+        if !runtime.change_quotes(|composer| composer.quote(quote)) {
+            // A name with a line break in it doesn't fold, so it reads as
+            // the text it is.
+            let text = format!("{quote}{}", runtime.composer.text());
+            runtime.replace_edited_draft(text_editor::Content::with_text(&text));
+        }
     }
 
     /// The chat used last among the panes beside `card` that works in
@@ -94,12 +84,15 @@ impl Cagents {
             })
     }
 
-    /// Whether `card` is a chat whose message box can be sent from, now or
-    /// once it is done starting or reconnecting.
+    /// Whether `card` is a chat whose message box can be written in now, and
+    /// sent from now or once it is done reconnecting.
     fn takes_messages(&self, card: CardId) -> bool {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
         };
+        if self.chat_awaiting_admission(card) || self.chat_start_pending(card) {
+            return false;
+        }
         !matches!(
             self.chat_send_refusal(runtime.target),
             Some((
@@ -132,20 +125,19 @@ mod tests {
         chat_runtime(app, card).composer.text()
     }
 
-    /// The lines follow what is written in the chat of the same folder, and
+    /// The lines join what is written in the chat of the same folder, and
     /// wait there.
     #[test]
-    fn lines_go_after_the_draft_of_the_chat_beside_them() {
+    fn lines_go_with_the_draft_of_the_chat_beside_them() {
         let folder = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let chat = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("open"));
         write(&mut app, chat, "First this.");
         let diff = diff_of(&mut app, folder.path());
         drop(app.ask_about_lines(diff, QUOTE.into()));
-        assert_eq!(
-            draft(&app, chat).trim_end(),
-            format!("First this.\n\n{}", QUOTE.trim_end())
-        );
+        assert_eq!(draft(&app, chat).trim_end(), format!("{QUOTE}First this."));
+        let written = chat_runtime(&app, chat).composer.words();
+        assert_eq!(written.trim_end(), "First this.", "the lines are folded");
         assert!(
             chat_runtime(&app, chat).commands.is_idle(),
             "nothing is sent"
@@ -187,12 +179,77 @@ mod tests {
         assert_eq!(draft(&app, chat).trim_end(), "Sent before");
         let diff = diff_of(&mut app, folder.path());
         drop(app.ask_about_lines(diff, QUOTE.into()));
-        assert_eq!(
-            draft(&app, chat).trim_end(),
-            format!("Not sent yet.\n\n{}", QUOTE.trim_end())
-        );
+        let quoted = format!("{QUOTE}Not sent yet.");
+        assert_eq!(draft(&app, chat).trim_end(), quoted);
         drop(app.handle_chat_ui(Action::ComposerUndo(target, false)));
         assert_eq!(draft(&app, chat).trim_end(), "Not sent yet.");
+        drop(app.handle_chat_ui(Action::ComposerUndo(target, true)));
+        assert_eq!(draft(&app, chat).trim_end(), quoted);
+        // Taking the chip off is a step of its own too.
+        drop(app.handle_chat_ui(Action::RemoveQuote(target, 0, Removal::Key)));
+        assert_eq!(draft(&app, chat).trim_end(), "Not sent yet.");
+        drop(app.handle_chat_ui(Action::ComposerUndo(target, false)));
+        assert_eq!(draft(&app, chat).trim_end(), quoted);
+    }
+
+    /// Lines alone can be sent, stay when the window closes, and come back
+    /// folded from a message shown again.
+    #[test]
+    fn lines_alone_are_a_draft_that_is_saved_and_recalled() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let chat = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("open"));
+        let diff = diff_of(&mut app, folder.path());
+        drop(app.ask_about_lines(diff, QUOTE.into()));
+        drop(app.ask_about_lines(diff, QUOTE.replace("retry", "other")));
+        let runtime = chat_runtime_mut(&mut app, chat);
+        assert!(runtime.composer_has_draft() && !runtime.composer_is_untouched());
+        assert_eq!(runtime.composer.quotes().len(), 2);
+        let saved = runtime.unsent_text();
+        assert_eq!(saved, format!("{QUOTE}{}", QUOTE.replace("retry", "other")));
+        runtime.replace_draft(text_editor::Content::with_text(&saved));
+        assert_eq!(runtime.composer.quotes().len(), 2);
+        assert!(runtime.composer.words().is_empty());
+
+        runtime.replace_draft(text_editor::Content::new());
+        runtime.remember_with_attachments(format!("{QUOTE}Why?"), Vec::new());
+        runtime.recall(true);
+        assert_eq!(runtime.composer.quotes().len(), 1);
+        assert_eq!(runtime.composer.words(), "Why?");
+    }
+
+    /// A command that would leave the quoted lines behind says so instead,
+    /// and the draft stays.
+    #[test]
+    fn a_command_without_a_message_does_not_drop_the_lines() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let chat = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("open"));
+        for command in ["/resume", " /resume other"] {
+            let runtime = chat_runtime_mut(&mut app, chat);
+            runtime.replace_draft(text_editor::Content::with_text(command));
+            let target = runtime.target;
+            assert!(runtime.change_quotes(|composer| composer.quote(QUOTE)));
+            let written = runtime.composer.text();
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            assert_eq!(draft(&app, chat), written);
+            assert_eq!(chat_runtime(&app, chat).composer.quotes().len(), 1);
+            assert!(chat_runtime(&app, chat).commands.is_idle());
+        }
+    }
+
+    /// Lines quoted while an earlier message is refused stay folded.
+    #[test]
+    fn lines_stay_folded_when_a_message_comes_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let chat = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("open"));
+        let diff = diff_of(&mut app, folder.path());
+        drop(app.ask_about_lines(diff, QUOTE.into()));
+        let runtime = chat_runtime_mut(&mut app, chat);
+        runtime.take_back("Why?", Vec::new(), PromptMode::Queue);
+        assert_eq!(runtime.composer.quotes().len(), 1);
+        assert_eq!(runtime.composer.words().trim_end(), "Why?");
     }
 
     /// A worktree kept inside the repository has other files, and a chat
