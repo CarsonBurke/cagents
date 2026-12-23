@@ -18,7 +18,7 @@ fn in_channels(app: &mut Cagents, cards: &[CardId], beside: &[CardId]) -> [Chann
             id,
             project_id: project,
             title: title.into(),
-            ordinal: ordinal as i64,
+            ordinal: u32::try_from(ordinal).unwrap(),
             shared: true,
             cards: cards.to_vec(),
             focused: cards.first().copied(),
