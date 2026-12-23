@@ -325,7 +325,9 @@ class Pair:
         self.pictures = sum(len(row.sides) for row in rows)
         if not self.pictures:
             return
-        self.problems += self.identities([path for row in rows for path in row.sides.values()])
+        # Where a side stopped is for finding out why, not for publishing.
+        shown = [path for row in rows if row.name != STOPPED for path in row.sides.values()]
+        self.problems += self.identities(shown) if shown else []
         self.sheets = sheets(self.directory / f"{self.name}.webp", self.heading(revisions), rows)
 
     def heading(self, revisions: dict[str, str]) -> str:
@@ -341,8 +343,9 @@ class Pair:
             return []
         if done.returncode != 1:
             return [f"the pictures were not checked for identities: {done.stderr.strip()}"]
-        found = re.findall(r"([^/\s]+\.webp) shows (.*)", done.stderr)
-        return [f"{image} may show {finding}; look before publishing it" for image, finding in found]
+        # One line for each picture, though a name may be this machine's and HOST's.
+        found = dict(re.findall(r"([^/\s]+\.webp) shows (.*)", done.stderr))
+        return [f"{image} may show {finding}; look before publishing it" for image, finding in found.items()]
 
     def report(self) -> str:
         lines = [f"{self.title}: {'NOT COMPLETE' if self.problems else 'complete'}, {self.pictures} pictures"]

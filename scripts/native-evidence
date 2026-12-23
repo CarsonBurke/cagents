@@ -1634,6 +1634,16 @@ wait_for_native_lock() {
     fi
 }
 
+# Whether the user may open what a small session needs: a few for its buses and
+# portals, one for its app and two for each agent. They count per user, so
+# another session can leave none.
+inotify_room() {
+    /usr/bin/python3 -I -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None)
+sys.exit(any(libc.inotify_init1(os.O_CLOEXEC) < 0 for _ in range(16)))'
+}
+
 # Holds the native lock for the life of the session. No child inherits its
 # descriptor, so nothing that outlives or wedges the session can keep the lock.
 # Over its limit a session goes all at once, so nothing inside it can say why.
@@ -1672,6 +1682,10 @@ run_session() {
         return 1
     fi
     trap 'finish_session "$?"' EXIT
+    if ! inotify_room; then
+        printf '%s\n' "this host's user has too few inotify instances left (fs.inotify.max_user_instances), so the session's accessibility bus would not start and no label could be found; another session's many agents, or a test's, may hold them" >"$state/failed"
+        return 1
+    fi
     # A document portal can leave a FUSE mount in the runtime directory.
     if [ -d "$runtime" ]; then
         {
