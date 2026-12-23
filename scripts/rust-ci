@@ -50,10 +50,11 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  that crashed without naming a test
   skipped_tests  [{test, says}]: each test that passed without checking what it is
                  for, by what it printed, as when a tool it needs is missing.
-                 A lane may still pass, but these tests need the build host
+                 The lane still passes, but a run of main fails on one
   hidden_scripts what `hide-scripts` took away and a failed lane's log names
 
-Only the lanes in LANES run here. The rest still need the build host.
+Only the lanes in LANES run here, and on main nowhere else. The rest need the
+build host.
 """
 import argparse
 import json
@@ -471,7 +472,7 @@ def summary(found):
               for entry in found["failed_tests"]]
     named = {entry["target"] for entry in found["failed_tests"]}
     lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
-    lines += [f"- skipped `{entry['test']}`, which still needs the build host: {entry['says']}"
+    lines += [f"- skipped `{entry['test']}`, which nothing else runs, so main's run fails: {entry['says']}"
               for entry in found["skipped_tests"]]
     lines += [f"- the log names `{script}`, which this checkout lacks because the lane was not known to use it; if a "
               "test needs it, see scripts/script_reads.py" for script in found["hidden_scripts"]]
@@ -539,7 +540,8 @@ def main(arguments=None):
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
                 page.write(summary(found))
-        return 0
+        # Nothing else tests main in these lanes, so a check lost here is lost.
+        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") == "push")
     except Refused as error:
         print(f"rust-ci: {error}", file=sys.stderr)
         return 2

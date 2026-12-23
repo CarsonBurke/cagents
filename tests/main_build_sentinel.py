@@ -120,12 +120,8 @@ if sys.argv[1] == 'test':
 assert sys.argv[-2:] == ['--message-format', 'json'], sys.argv
 arguments = sys.argv[sys.argv.index('--no-default-features') + 1:-2]
 targets = json.loads(os.environ['SENTINEL_LANE_TARGETS'])
-# A lane may append its opt-ins, so the longest lane selection that begins
-# the arguments names it.
-lane = max((name for name, value in json.loads(os.environ['SENTINEL_LANES']).items()
-            if arguments[:len(targets.get(name, ['--all-targets'])) + len(value)]
-            == [*targets.get(name, ['--all-targets']), *value]),
-           key=lambda name: len(targets.get(name, ['--all-targets'])) + len(json.loads(os.environ['SENTINEL_LANES'])[name]))
+lane = next(name for name, value in json.loads(os.environ['SENTINEL_LANES']).items()
+            if arguments == [*targets.get(name, ['--all-targets']), *value])
 sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps([sha, lane, sys.argv[1:], os.environ.get('CAGENTS_BUILD_REMOTE')]) + '\\n')
@@ -226,6 +222,16 @@ with open({str(self.prunes)!r}, 'a') as out:
         self.addCleanup(prebuilt.stop)
         # What GitHub says of its own runs, which most ticks here hear nothing of.
         self.github_runs = {}
+        # GitHub has a run on each commit. The host tests every lane itself,
+        # but where a test gives some of them to GitHub.
+        self.rust_runs = None
+        self.on_github = [self.first]
+        rust = patch.object(sentinel.github_runs, "rust", side_effect=self.rust)
+        rust.start()
+        self.addCleanup(rust.stop)
+        on_github = patch.object(sentinel, "GITHUB_LANES", ())
+        on_github.start()
+        self.addCleanup(on_github.stop)
         reading = patch.object(sentinel.github_runs, "read", side_effect=lambda *_: self.github_runs)
         self.reading = reading.start()
         self.addCleanup(reading.stop)
@@ -236,6 +242,13 @@ with open({str(self.prunes)!r}, 'a') as out:
 
     def command(self, *args):
         return subprocess.check_output(args, text=True, stderr=subprocess.PIPE).strip()
+
+    def rust(self, *_):
+        if self.rust_runs is not None:
+            return self.rust_runs
+        if self.origin.exists():
+            self.on_github = self.command("git", "-C", str(self.origin), "rev-list", "main").splitlines()
+        return {sha: {"number": 1, "result": "running"} for sha in self.on_github}
 
     def commit(self, message, broken=None, warning=None):
         if broken:
@@ -463,6 +476,10 @@ if Path('warning-' + lane).exists():
         return body.split(f"\n{lane} diagnostics (tail", 1)[1].split("```text\n", 1)[1].split("\n```\n", 1)[0]
 
     def test_an_issue_body_with_every_lane_failing_stays_under_githubs_limit(self):
+        # Little enough that every lane's longest excerpt doesn't fit.
+        limit = patch.object(sentinel, "ISSUE_BODY_LIMIT", 36_000)
+        limit.start()
+        self.addCleanup(limit.stop)
         long = {lane: f"error: {lane} ```fenced```\n" * 2000 for lane in sentinel.CHECKS}
         shipped_pass = {lane: 0 if lane in sentinel.MACOS_TEST_LANES.values() else 101 for lane in sentinel.CHECKS}
         for statuses in (dict.fromkeys(sentinel.CHECKS, 101), shipped_pass):
@@ -524,35 +541,6 @@ if Path('warning-' + lane).exists():
             self.assertEqual(entry[2][-2:], ['--message-format', 'json'])
             self.assertEqual(entry[3], 'fw16')
 
-    def test_lanes_add_opt_in_test_code_once_a_commit_has_it(self):
-        self.tick()
-        (self.origin / "crates/cagents-host/Cargo.toml").write_text('[package]\nname = "cagents-host"\n\n[features]\nqualification = []\n')
-        (self.origin / "crates/cagents-ui/Cargo.toml").write_text(
-            '[package]\nname = "cagents-ui"\n\n[features]\nmeasurements = []\n')
-        later = self.commit("opt-in test code")
-        self.now += 120
-        self.tick()
-        added = {"host": ["--features", "cagents-host/qualification"],
-                 "app": ["--features", "cagents-ui/measurements"]}
-        self.assertLessEqual(set(added), {entry[1] for entry in self.recorded() if entry[0] == later})
-        for sha in (self.first, later):
-            for entry in self.recorded():
-                if entry[0] != sha or entry[1] not in sentinel.LANES:
-                    continue
-                with self.subTest(sha=sha, lane=entry[1]):
-                    expected = [*sentinel.LANE_TARGETS.get(entry[1], ["--all-targets"]), *sentinel.LANES[entry[1]],
-                                *(added.get(entry[1], []) if sha == later else [])]
-                    self.assertEqual(entry[2][3:-2], expected)
-
-    def test_commit_before_the_application_package_skips_only_its_lanes(self):
-        self.tick()
-        self.command("git", "-C", str(self.origin), "rm", "-q", "crates/cagents-ui/Cargo.toml")
-        earlier = self.commit("before the application package")
-        self.now += 120
-        self.tick()
-        self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "dictate", "cef", "editor", "transcript"])
-
     def test_commit_before_the_dictation_helper_skips_only_its_lane(self):
         self.tick()
         self.command("git", "-C", str(self.origin), "rm", "-q", "crates/cagents-dictate/Cargo.toml")
@@ -560,11 +548,11 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "app", "cef", "editor", "transcript"])
+                         ["daemon", "ui", "cef", "transcript"])
 
     def test_failure_is_reported_and_closed_issue_reopened_then_recovery_reported(self):
         self.tick()
-        broken = self.commit("incompatible merge", broken="host")
+        broken = self.commit("incompatible merge", broken="daemon")
         self.now += 120
         self.tick()
         state = json.loads((self.state / "state.json").read_text())
@@ -574,14 +562,14 @@ if Path('warning-' + lane).exists():
         body = (self.state / "issue.md").read_text()
         self.assertIn(self.first, body)
         self.assertIn(broken, body)
-        self.assertIn("host: exit 101", body)
+        self.assertIn("daemon: exit 101", body)
         self.assertIn("deliberately incompatible merge", body)
         self.commit("another broken merge")
         self.now += 120
         self.tick()
         self.assertEqual(sum(entry[:2] == ["issue", "create"] for entry in self.recorded()), 1)
         self.assertTrue(any(entry[:3] == ["issue", "reopen", "42"] for entry in self.recorded()))
-        (self.origin / "broken-host").unlink()
+        (self.origin / "broken-daemon").unlink()
         fixed = self.commit("fix")
         self.now += 120
         self.tick()
@@ -599,7 +587,7 @@ if Path('warning-' + lane).exists():
     def test_build_recovery_closes_the_issue_once_across_a_failed_call(self):
         self.state.mkdir()
         state = {"failing": True, "issue": 42, "github_repository": "o/r",
-                 "pending": {"sha": self.first, "lanes": {"cli": 0, "host": 0}}}
+                 "pending": {"sha": self.first, "lanes": {"daemon": 0, "ui": 0}}}
         calls = []
 
         def github(path, state, *args):
@@ -646,22 +634,22 @@ if Path('warning-' + lane).exists():
 
     def test_lanes_that_broke_at_different_commits_are_each_bisected_to_their_own(self):
         self.tick()
-        commits = [self.commit("merge one"), self.commit("host break", broken="host"),
+        commits = [self.commit("merge one"), self.commit("daemon break", broken="daemon"),
                    self.commit("merge three"), self.commit("merge four"),
-                   self.commit("cli warning", warning="cli"), self.commit("merge six")]
+                   self.commit("ui warning", warning="ui"), self.commit("merge six")]
         self.now += 120
         self.tick()
         checks = [(entry[0], entry[1]) for entry in self.recorded() if len(entry) == 4]
-        self.assertEqual({lane for _, lane in checks[2 * len(sentinel.LANES):]}, {"cli", "host"})
+        self.assertEqual({lane for _, lane in checks[2 * len(sentinel.LANES):]}, {"daemon", "ui"})
         [comment] = [entry for entry in self.recorded() if entry[:3] == ["issue", "comment", "42"]]
-        self.assertIn(f"- `{commits[1]}` (host break): host", comment[4])
-        self.assertIn(f"- `{commits[4]}` (cli warning): cli", comment[4])
+        self.assertIn(f"- `{commits[1]}` (daemon break): daemon", comment[4])
+        self.assertIn(f"- `{commits[4]}` (ui warning): ui", comment[4])
 
     def test_evidence_returns_to_the_checked_tip_after_bisection(self):
         self.with_evidence_tool()
         self.tick()
         self.commit("merge one")
-        warned = self.commit("lane-only helper", warning="host")
+        warned = self.commit("lane-only helper", warning="daemon")
         self.commit("merge three")
         tip = self.commit("merge four")
         self.now += 120
@@ -670,13 +658,13 @@ if Path('warning-' + lane).exists():
         self.assertTrue((self.state / "builds" / tip).is_dir())
         self.assertFalse((self.state / "builds" / warned).exists())
         calls = self.recorded()
-        bisection = next(index for index, call in enumerate(calls) if call[:2] == [warned, "host"])
+        bisection = next(index for index, call in enumerate(calls) if call[:2] == [warned, "daemon"])
         evidence = next(index for index, call in enumerate(calls) if call[:2] == [tip, "evidence"])
         self.assertLess(bisection, evidence)
 
     def test_a_tip_failing_since_an_earlier_failure_is_not_bisected(self):
         self.tick()
-        self.commit("incompatible merge", broken="host")
+        self.commit("incompatible merge", broken="daemon")
         self.now += 120
         self.tick()
         before = len(self.recorded())
@@ -689,25 +677,25 @@ if Path('warning-' + lane).exists():
         self.assertFalse(any(entry[:2] == ["issue", "comment"] for entry in self.recorded()))
 
     def test_a_yielded_check_resumes_the_same_tip_without_checking_completed_lanes(self):
-        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="host"):
+        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="ui"):
             self.tick()
             self.now += 120
             self.tick()
         path = self.state / "state.json"
         state = json.loads(path.read_text())
         self.assertNotIn("checked", state)
-        self.assertEqual(state["background_checks"]["lanes"], {"cli": 0})
+        self.assertEqual(state["background_checks"]["lanes"], {"daemon": 0})
         self.assertFalse((self.state / "issue.md").exists())
 
         self.commit("another merge")
-        self.now += 120
-        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="host"):
+        self.now = state["background_checks"]["since"] + sentinel.CHECK_YIELD_LIMIT
+        with patch.dict(os.environ, SENTINEL_YIELD_CHECK="ui"):
             self.tick()
         state = json.loads(path.read_text())
         self.assertEqual(state["last_good"], self.first)
         self.assertNotIn("background_checks", state)
         checks = [entry[:2] for entry in self.recorded() if len(entry) == 4]
-        self.assertEqual(checks, [[self.first, "cli"], [self.first, "host"], [self.first, "host"],
+        self.assertEqual(checks, [[self.first, "daemon"], [self.first, "ui"], [self.first, "ui"],
                                   *[[self.first, lane] for lane in list(sentinel.LANES)[1:]]])
         self.now += 120
         self.tick()
@@ -764,14 +752,14 @@ if Path('warning-' + lane).exists():
 
     def test_bisection_defers_then_queues_under_sustained_contention(self):
         self.tick()
-        first = self.commit("bad host merge", broken="host")
+        first = self.commit("bad daemon merge", broken="daemon")
         tip = self.commit("still broken")
         path = self.state / "state.json"
         original = sentinel.check_commit
 
         def contended(repo, directory, sha, lanes, *args, **options):
-            if lanes == ["host"] and options.get("yielding", True):
-                return {"host": 124}, {"host": 0}
+            if lanes == ["daemon"] and options.get("yielding", True):
+                return {"daemon": 124}, {"daemon": 0}
             return original(repo, directory, sha, lanes, *args, **options)
 
         with patch.object(sentinel, "check_commit", contended):
@@ -789,7 +777,7 @@ if Path('warning-' + lane).exists():
 
     def test_an_interrupted_bisection_resumes_without_checking_again_what_it_checked(self):
         self.tick()
-        commits = [self.commit("merge one", broken="cli"), *(self.commit(f"merge {n}") for n in range(2, 9))]
+        commits = [self.commit("merge one", broken="daemon"), *(self.commit(f"merge {n}") for n in range(2, 9))]
         checked = []
         real = sentinel.check_commit
 
@@ -814,7 +802,7 @@ if Path('warning-' + lane).exists():
         self.assertNotIn(commits[3], checked[3:])
         self.assertEqual(json.loads((self.state / "state.json").read_text())["last_fetch"], fetched)
         comments = [entry for entry in self.recorded() if entry[:3] == ["issue", "comment", "42"]]
-        self.assertIn(f"- `{commits[0]}` (merge one): cli", comments[0][4])
+        self.assertIn(f"- `{commits[0]}` (merge one): daemon", comments[0][4])
 
     def test_a_queue_of_every_commit_an_earlier_sentinel_saved_checks_only_its_newest(self):
         self.tick()
@@ -843,7 +831,7 @@ if Path('warning-' + lane).exists():
         self.assertIn("Checking cagents", log)
         self.assertIn('{"note": "not from Cargo"}\n', log)
         self.assertNotIn("compiler-artifact", log)
-        warned = self.commit("lane-only helper", warning="app")
+        warned = self.commit("lane-only helper", warning="transcript")
         self.now += 120
         self.tick()
         state = json.loads((self.state / "state.json").read_text())
@@ -852,12 +840,12 @@ if Path('warning-' + lane).exists():
         self.assertEqual(state["compiled"], warned)
         self.assertEqual(state["issue"], 42)
         body = (self.state / "issue.md").read_text()
-        self.assertIn("- app: exit 0, 2 warnings\n", body)
-        self.assertIn("- cli: exit 0\n", body)
+        self.assertIn("- transcript: exit 0, 2 warnings\n", body)
+        self.assertIn("- daemon: exit 0\n", body)
         self.assertIn("function `lane_only` is never used", body)
         self.assertNotIn("vendored", body)
-        self.assertNotIn("cli diagnostics", body)
-        (self.origin / "warning-app").unlink()
+        self.assertNotIn("daemon diagnostics", body)
+        (self.origin / "warning-transcript").unlink()
         fixed = self.commit("gate the helper")
         self.now += 120
         self.tick()
@@ -868,14 +856,14 @@ if Path('warning-' + lane).exists():
     def test_an_unreadable_manifest_leaves_the_lanes_to_cargo(self):
         self.tick()
         (self.origin / "Cargo.toml").write_text("[workspace\n")
-        broken = self.commit("malformed manifest", broken="cli", warning="host")
+        broken = self.commit("malformed manifest", broken="ui", warning="daemon")
         self.now += 120
         self.tick()
         state = json.loads((self.state / "state.json").read_text())
         self.assertEqual(state["checked"], broken)
         body = (self.state / "issue.md").read_text()
-        self.assertIn("- cli: exit 101\n", body)
-        self.assertIn("- host: exit 0\n", body)
+        self.assertIn("- ui: exit 101\n", body)
+        self.assertIn("- daemon: exit 0\n", body)
         self.assertIn("deliberately incompatible merge", body)
 
     def test_rate_limit_waits_for_reset_and_retries_report_without_rebuilding(self):
@@ -894,7 +882,7 @@ if Path('warning-' + lane).exists():
         self.assertNotIn("pending", json.loads((self.state / "state.json").read_text()))
 
     def test_notification_error_waits_before_retrying(self):
-        self.commit("broken", broken="cli")
+        self.commit("broken", broken="ui")
         with patch.object(sentinel, "report", side_effect=RuntimeError("network unavailable")):
             with self.assertRaisesRegex(RuntimeError, "network"):
                 self.tick()
@@ -934,7 +922,7 @@ if Path('warning-' + lane).exists():
         self.now = 2 * sentinel.LOG_RETENTION_SECONDS
         state = {"github_repository": "fixture/repository", "checked": self.first,
                  "pending": {"sha": pending}, "tests_pending": tests_pending,
-                 "bisect": {"commits": [bisecting]}, "retry_after": self.now + 1}
+                 "bisect": {"commits": [bisecting], "lanes": {"ui": 0}}, "retry_after": self.now + 1}
         (self.state / "state.json").write_text(json.dumps(state))
         fresh = self.now - sentinel.LOG_RETENTION_SECONDS
         expired = fresh - 1
@@ -1020,7 +1008,7 @@ if Path('warning-' + lane).exists():
         self.assertEqual(calls, [("issue", "edit", "7"), ("issue", "comment", "7"),
                                  ("issue", "close", "7"), ("issue", "close", "7")])
         self.assertEqual((self.state / "test-issue.md").read_text(),
-                         f"Main's tests pass at `{self.first}` on fw16 in every lane.\n")
+                         f"Main's tests pass at `{self.first}` in every lane.\n")
         self.assertFalse(state["tests_failing"])
         self.assertNotIn("test_recovery", state)
 
@@ -1301,7 +1289,7 @@ if Path('warning-' + lane).exists():
 
     def test_a_commit_that_does_not_compile_is_not_tested(self):
         self.tick()
-        broken = self.commit("incompatible merge", broken="host")
+        broken = self.commit("incompatible merge", broken="daemon")
         self.now += sentinel.TEST_PASS_COOLDOWN
         self.tick()
         self.assertNotIn(broken, [sha for sha, _ in self.recorded_tests()])
@@ -1334,7 +1322,7 @@ if Path('warning-' + lane).exists():
     def test_a_failed_test_report_leaves_evidence_and_bisection_complete(self):
         self.with_evidence_tool()
         self.tick()
-        warned = self.commit("break a check", warning="host")
+        warned = self.commit("break a check", warning="daemon")
         (self.origin / "failing-cli").touch()
         tip = self.commit("break a test too")
         self.now += sentinel.TEST_PASS_COOLDOWN
@@ -1342,7 +1330,7 @@ if Path('warning-' + lane).exists():
             with self.assertRaisesRegex(RuntimeError, "rate limit"):
                 self.tick()
         self.assertTrue((self.state / "builds" / tip).is_dir())
-        self.assertTrue(any(entry[:2] == [warned, "host"] for entry in self.recorded()))
+        self.assertTrue(any(entry[:2] == [warned, "daemon"] for entry in self.recorded()))
         state = json.loads((self.state / "state.json").read_text())
         self.assertNotIn("bisect", state)
         self.assertEqual(state["tests_pending"], tip)
@@ -1492,7 +1480,7 @@ if Path('warning-' + lane).exists():
         self.assertNotIn("background_tests", after)
         self.assertEqual(self.recorded_tests(), recorded)
         self.assertEqual((self.state / "test-issue.md").read_text(),
-                         f"Main's tests pass at `{fixed}` on fw16 in every lane.\n")
+                         f"Main's tests pass at `{fixed}` in every lane.\n")
         self.assertIn(["issue", "close", str(after["test_issue"]), "--repo", "fixture/repository"],
                       self.recorded())
 
@@ -1853,7 +1841,7 @@ if Path('warning-' + lane).exists():
         self.tick()
 
         self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
-        self.assertIn([merged, "cli"], [entry[:2] for entry in self.recorded()])
+        self.assertIn([merged, "daemon"], [entry[:2] for entry in self.recorded()])
         self.assertIn([merged, "cli"], self.recorded_tests())
         self.assertFalse(artifact.exists())
         self.assertTrue((target / "warm-cache").exists())
@@ -1920,7 +1908,7 @@ if Path('warning-' + lane).exists():
         self.tick()
         self.assertEqual(json.loads((self.state / "state.json").read_text())["checked"], merged)
         notifications = [entry for entry in self.recorded() if entry[0] == "issue"]
-        self.assertEqual([entry[1] for entry in notifications], ["list", "create", "comment", "close"])
+        self.assertEqual([entry[1] for entry in notifications], ["list", "create", "edit", "comment", "close"])
         self.assertIn("recovered", notifications[2][4])
         self.assertEqual(notifications[3][2], "42")
 
@@ -1943,7 +1931,7 @@ if Path('warning-' + lane).exists():
         with patch.object(sentinel, "github", side_effect=github):
             status(RuntimeError("first"))
             status()
-            self.assertEqual(calls, ["list", "create", "comment", "close"])
+            self.assertEqual(calls, ["list", "create", "edit", "comment", "close"])
             # The same error returning before the close succeeded is reported again.
             calls.clear()
             status(RuntimeError("first"))
@@ -1953,7 +1941,7 @@ if Path('warning-' + lane).exists():
             failing.clear()
             status()
             status()
-        self.assertEqual(calls, ["comment", "close", "close"])
+        self.assertEqual(calls, ["edit", "comment", "close", "close"])
         self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
                          {"github_repository": "fixture/repository", "issue": 42})
 
@@ -1993,7 +1981,7 @@ cat {answer}
         self.assertEqual(issues("the cache is refused"), [])
         self.assertEqual([entry[1] for entry in issues("another reason")], ["edit", "reopen"])
         self.assertEqual(issues(healthy=None), [])
-        self.assertEqual([entry[1] for entry in issues()], ["comment", "close"])
+        self.assertEqual([entry[1] for entry in issues()], ["edit", "comment", "close"])
         self.assertEqual(issues(), [])
         # A prebuilder that can't answer is a problem of its own.
         broken = issues(text="Traceback")
@@ -2025,8 +2013,8 @@ cat {answer}
         self.assertEqual(issues({rust: failed}), [])
         self.assertEqual([entry[1] for entry in issues({rust: failed | {"detail": "Run 10"}})], ["edit", "reopen"])
         closed = issues({rust: passed})
-        self.assertEqual([entry[1] for entry in closed], ["comment", "close"])
-        self.assertIn("GitHub's Rust run 8 passed.", closed[0])
+        self.assertEqual([entry[1] for entry in closed], ["edit", "comment", "close"])
+        self.assertIn("GitHub's Rust run 8 passed.", closed[1])
         self.assertEqual(issues({rust: passed}), [])
 
     def test_a_long_tick_reads_github_again_after_each_lane(self):
@@ -2457,7 +2445,7 @@ for name in BINS:
     def test_main_is_not_fetched_again_before_a_break_is_bisected(self):
         self.with_evidence_tool()
         self.tick()
-        self.commit("break a check", warning="host")
+        self.commit("break a check", warning="daemon")
         tip = self.commit("still broken")
         merged, merging = self.merging_during_checks("lands during the check")
         with merging, patch.object(sentinel, "bisect"), patch.object(sentinel, "test_main"):
@@ -2487,14 +2475,138 @@ for name in BINS:
             self.tick()
         self.assertEqual(self.saved()["background_tests"], {"since": self.now})
 
+    def github_tests(self, *lanes):
+        """Leaves LANES' tests to GitHub's own runs of main."""
+        moved = patch.object(sentinel, "GITHUB_LANES", lanes)
+        moved.start()
+        self.addCleanup(moved.stop)
+
+    def test_the_automatic_pass_takes_the_newest_commit_github_passed(self):
+        self.github_tests("cli", "ui")
+        self.rust_runs = {self.first: {"number": 1, "result": "running"}}
+        self.tick()
+        # Nothing to test beside until GitHub has judged a commit.
+        self.assertEqual(self.recorded_tests(), [])
+        second, third = self.commit("merge one"), self.commit("merge two")
+        self.rust_runs = {self.first: {"number": 1, "result": "success"}, second: {"number": 2, "result": "failure"},
+                          third: {"number": 3, "result": "running"}}
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(self.saved()["checked"], third)
+        here = [lane for lane in sentinel.TEST_LANES if lane not in ("cli", "ui")]
+        self.assertEqual(self.recorded_tests(), [[self.first, lane] for lane in here])
+        verdict = sentinel.read_verdict(self.state, self.first)
+        self.assertTrue(verdict["passed"])
+        # A release still finds a result for every lane.
+        self.assertEqual(set(verdict["lanes"]), set(sentinel.TEST_LANES))
+        self.assertEqual(verdict["lanes"]["cli"], {"status": 0, "seconds": 0, "github": True})
+        self.assertNotIn("github", verdict["lanes"]["host"])
+
+    def test_a_requested_commit_github_did_not_pass_runs_every_lane_here(self):
+        self.github_tests("cli", "ui")
+        for result in (None, "running", "failure"):
+            with self.subTest(result=result):
+                sha = self.commit(f"requested after {result}")
+                self.rust_runs = {self.first: {"number": 1, "result": "success"}}
+                if result:
+                    self.rust_runs[sha] = {"number": 2, "result": result}
+                verdict = sentinel.require_tests(self.repo, self.state, sha)
+                self.assertTrue(verdict["passed"])
+                self.assertEqual({lane for tested, lane in self.recorded_tests() if tested == sha}, set(sentinel.TEST_LANES))
+                self.assertFalse(any(entry.get("github") for entry in verdict["lanes"].values()))
+
+    def test_a_lane_that_fails_here_fails_the_commit_github_passed(self):
+        self.github_tests("cli", "ui")
+        (self.origin / "failing-host").touch()
+        sha = self.commit("breaks a host test")
+        self.rust_runs = {sha: {"number": 1, "result": "success"}}
+        self.tick()
+        self.assertFalse(sentinel.read_verdict(self.state, sha)["passed"])
+        body = (self.state / "test-issue.md").read_text()
+        self.assertIn("- cli: exit 0 in 0 s on GitHub\n", body)
+        self.assertRegex(body, r"- host: exit 101 in \d+ s\n")
+
+    def test_main_is_checked_at_the_commits_github_tests_or_after_an_hour(self):
+        self.tick()
+        tested, waiting = self.commit("GitHub tests this"), self.commit("and not yet this")
+        self.now = int(self.command("git", "-C", str(self.origin), "show", "-s", "--format=%ct", tested))
+        self.rust_runs = {}
+        self.tick()
+        self.assertEqual(self.saved()["checked"], self.first)
+        self.rust_runs = {tested: {"number": 2, "result": "running"}}
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(self.saved()["checked"], tested)
+        self.now += sentinel.GITHUB_RUN_PATIENCE - 2 * sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(self.saved()["checked"], tested)
+        self.now += 2 * sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(self.saved()["checked"], waiting)
+
+    def test_a_check_that_got_no_slot_moves_to_the_newest_commit_and_keeps_its_age(self):
+        first_lane = next(iter(sentinel.LANES))
+        self.tick()
+        path = self.state / "state.json"
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        with patch.dict(os.environ, SENTINEL_YIELD_CHECK=first_lane):
+            tips = []
+            for number in range(3):
+                tips.append(self.commit(f"merge {number}"))
+                self.tick()
+                progress = json.loads(path.read_text())["background_checks"]
+                self.assertEqual((progress["sha"], progress["lanes"]), (tips[-1], {}))
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+            since = progress["since"]
+            self.assertEqual(since, self.now - 3 * sentinel.MAIN_FETCH_INTERVAL)
+            self.now = since + sentinel.CHECK_YIELD_LIMIT
+            tip = self.commit("the last one")
+            # It has waited long enough, and takes its place in the queue.
+            self.tick()
+        state = json.loads(path.read_text())
+        self.assertEqual((state["checked"], state["last_good"]), (tip, tip))
+        self.assertNotIn("background_checks", state)
+        # Those in between were never compiled.
+        self.assertEqual({entry[0] for entry in self.recorded() if len(entry) == 4 and entry[1] != first_lane},
+                         {self.first, tip})
+
+    def test_state_an_earlier_sentinel_left_goes_on_without_the_moved_lanes(self):
+        self.tick()
+        tip = self.commit("merge one")
+        path = self.state / "state.json"
+        state = json.loads(path.read_text())
+        state.pop("compiled_commits")
+        path.write_text(json.dumps(state | {
+            "queue": [tip], "background_checks": {"sha": tip, "lanes": {"cli": 0, "host": 101, "daemon": 0},
+                                  "warnings": {"cli": 0, "host": 0, "daemon": 0}, "deferrals": 2},
+            "bisect": {"after": self.first, "commits": [tip], "lanes": {"app": {"good": -1, "bad": 0}}}}))
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "main")
+        for _ in range(2):
+            self.now += sentinel.MAIN_FETCH_INTERVAL
+            self.tick()
+        state = json.loads(path.read_text())
+        self.assertEqual((state["last_good"], state["compiled_commits"]), (tip, [self.first, tip]))
+        self.assertNotIn("bisect", state)
+        self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
+
+    def test_executables_that_do_not_build_are_not_bundled(self):
+        good = self.with_evidence_tool()
+        self.tick()
+        (self.origin / "broken-evidence").touch()
+        broken = self.commit("passes the lanes checked here, not the build")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        state = self.saved()
+        self.assertEqual((state["checked"], state["compiled"], state["compiled_commits"]), (broken, good, [good]))
+
     def test_a_failing_commit_is_not_built_and_a_failed_build_is_not_retried(self):
         good = self.with_evidence_tool()
         self.tick()
-        self.commit("incompatible merge", broken="host")
+        self.commit("incompatible merge", broken="daemon")
         self.now += 120
         self.tick()
         self.assertEqual(self.evidence_builds(), [good])
-        (self.origin / "broken-host").unlink()
+        (self.origin / "broken-daemon").unlink()
         (self.origin / "broken-evidence").touch()
         unbuildable = self.commit("passes its checks, not its evidence build")
         for _ in range(2):
@@ -2526,7 +2638,7 @@ for name in BINS:
     def test_a_commit_that_compiles_with_warnings_is_still_built(self):
         self.with_evidence_tool()
         self.tick()
-        warned = self.commit("lane-only helper", warning="host")
+        warned = self.commit("lane-only helper", warning="daemon")
         self.now += 120
         self.tick()
         self.assertEqual(self.evidence_builds()[-1], warned)
@@ -3025,42 +3137,37 @@ class LaneSelectionTests(unittest.TestCase):
     def test_cli_split_keeps_root_tests_and_excludes_the_cli_from_other_lanes(self):
         before = {"cagents", "cagents-host", "cagents-ui"}
         after = before | {"cagents-cli"}
-        self.assertEqual(sentinel.present(sentinel.LANES["cli"], before), ["-p", "cagents"])
         self.assertEqual(sentinel.test_command("cli", before)[-2:], ["-p", "cagents"])
-        self.assertEqual(sentinel.present(sentinel.LANES["cli"], after), ["-p", "cagents", "-p", "cagents-cli"])
         self.assertEqual(sentinel.test_command("cli", after)[-4:], ["-p", "cagents", "-p", "cagents-cli"])
-        for lane in ("host", "daemon", "ui"):
+        for lane in ("daemon", "ui"):
             self.assertNotIn("cagents-cli", sentinel.present(sentinel.LANES[lane], after))
+        self.assertNotIn("cagents-cli", sentinel.test_command("host", after))
 
     def test_terminal_clients_compile_with_the_cli_and_ui(self):
         packages = {"cagents", "cagents-cli", "cagents-ui", "cagents-terminal-client", "cagents-ui-terminal"}
         self.assertIn("cagents-terminal-client", sentinel.test_command("cli", packages))
         self.assertNotIn("cagents-ui-terminal", sentinel.test_command("cli", packages))
         for name in ("cagents-terminal-client", "cagents-ui-terminal"):
-            self.assertNotIn(name, sentinel.present(sentinel.LANES["host"], packages))
+            self.assertNotIn(name, sentinel.test_command("host", packages))
             self.assertIn(name, sentinel.test_command("ui", packages))
 
-    def test_work_client_checks_with_the_cli_and_application_lanes(self):
+    def test_work_client_tests_with_the_cli_and_ui_lanes(self):
         client = "cagents-work-client"
         packages = {"cagents", "cagents-cli", "cagents-ui", client}
-        for lane in ("cli", "app"):
-            self.assertIn(client, sentinel.present(sentinel.LANES[lane], packages))
-        for lane in ("host", "daemon", "ui"):
+        for lane in ("cli", "ui"):
+            self.assertIn(client, sentinel.test_command(lane, packages))
+        self.assertNotIn(client, sentinel.test_command("host", packages))
+        for lane in ("daemon", "ui"):
             self.assertNotIn(client, sentinel.present(sentinel.LANES[lane], packages))
 
     def test_a_commit_from_before_a_package_was_split_out_checks_without_it(self):
-        lane = sentinel.LANES["app"]
-        self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui"}),
-                         ["-p", "cagents-ui"])
-        self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit"}),
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit"])
-        before_splits = {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"}
-        self.assertEqual(sentinel.present(lane, before_splits),
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript"])
-        self.assertNotIn("cagents-ui-settings",
-                         sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts"}),
-                         lane)
+        lane = sentinel.LANES["daemon"]
+        packages = {lane[index + 1] for index, argument in enumerate(lane) if argument == "-p"}
+        self.assertIn("cagents-chat-host", packages)
+        without = sentinel.present(lane, packages - {"cagents-chat-host"})
+        self.assertNotIn("cagents-chat-host", without)
+        self.assertEqual(len(without), len(lane) - 2)
+        self.assertEqual(sentinel.present(lane, packages), lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
 
@@ -3078,14 +3185,13 @@ class LaneSelectionTests(unittest.TestCase):
     def test_accounts_checks_and_tests_in_the_ui_lane(self):
         accounts = "cagents-ui-accounts"
         packages = {"cagents", "cagents-ui", accounts}
-        self.assertIn(accounts, sentinel.present(sentinel.LANES["app"], packages))
         for lane in ("cli", "host"):
             self.assertNotIn(accounts, sentinel.test_command(lane, packages))
         self.assertIn(accounts, sentinel.test_command("ui", packages))
 
     def test_a_commit_from_before_the_daemon_was_split_out_builds_it_from_the_library(self):
         # The host feature alone, as that commit's own lane selected it.
-        self.assertEqual(sentinel.present(sentinel.LANES["host"], {"cagents", "cagents-ui"}),
+        self.assertEqual(sentinel.present(sentinel.LANES["daemon"], {"cagents", "cagents-ui"}),
                          ["-p", "cagents", "--features", "cagents/host"])
         command = sentinel.test_command("host", {"cagents", "cagents-ui"})
         self.assertEqual(command[command.index("--no-fail-fast") + 1:],
@@ -3094,21 +3200,19 @@ class LaneSelectionTests(unittest.TestCase):
 
     def test_a_commit_from_before_the_chat_host_was_split_out_checks_the_daemon_without_it(self):
         before = {"cagents", "cagents-host"}
-        for lane in ("host", "daemon"):
-            self.assertEqual(sentinel.present(sentinel.LANES[lane], before),
-                             ["-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"])
-            self.assertIn("cagents-chat-host",
-                          sentinel.present(sentinel.LANES[lane], before | {"cagents-chat-host"}))
+        self.assertEqual(sentinel.present(sentinel.LANES["daemon"], before),
+                         ["-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"])
+        self.assertIn("cagents-chat-host",
+                      sentinel.present(sentinel.LANES["daemon"], before | {"cagents-chat-host"}))
         command = sentinel.test_command("host", before)
         self.assertNotIn("cagents-chat-host", command)
         self.assertIn("cagents-chat-host", sentinel.test_command("host", before | {"cagents-chat-host"}))
 
     def test_a_commit_from_before_the_terminal_host_was_split_out_checks_the_daemon_without_it(self):
         before = {"cagents", "cagents-chat-host", "cagents-host"}
-        for lane in ("host", "daemon"):
-            self.assertNotIn("cagents-terminal-host", sentinel.present(sentinel.LANES[lane], before))
-            self.assertIn("cagents-terminal-host",
-                          sentinel.present(sentinel.LANES[lane], before | {"cagents-terminal-host"}))
+        self.assertNotIn("cagents-terminal-host", sentinel.present(sentinel.LANES["daemon"], before))
+        self.assertIn("cagents-terminal-host",
+                      sentinel.present(sentinel.LANES["daemon"], before | {"cagents-terminal-host"}))
         self.assertNotIn("cagents-terminal-host", sentinel.test_command("host", before))
         self.assertIn("cagents-terminal-host", sentinel.test_command("host", before | {"cagents-terminal-host"}))
 

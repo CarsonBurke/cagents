@@ -16,6 +16,7 @@ import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.SavedConversations
 import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.TerminalScreen
 import dev.cagents.mobile.protocol.Welcome
@@ -608,6 +609,20 @@ class RemoteController(
         val page = answer(request).page ?: throw unexpected("what changed in it")
         if (page.next != null && page.next == request.cursor) throw unexpected("what changed in it")
         return page
+    }
+
+    /** What [request] found; see docs/mobile-api.md#saved-conversations. */
+    suspend fun searchHistory(request: Call.SearchHistory): SavedConversations =
+        answer(request).saved ?: throw unexpected("what it found")
+
+    /** Reopens the conversation [session] has, and says which session runs it now. */
+    suspend fun reopenConversation(session: String): String =
+        answer(Call.ReopenConversation(session)).session ?: throw unexpected("which session it reopened", ErrorCode.OutcomeUnknown)
+
+    /** Starts the agent that goes on with [request]'s conversation, and says which it is. */
+    suspend fun resumeConversation(request: Call.ResumeConversation): StartedAgent {
+        val ok = answer(request)
+        return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)
     }
 
     private fun unexpected(what: String, code: ErrorCode = ErrorCode.Internal) =

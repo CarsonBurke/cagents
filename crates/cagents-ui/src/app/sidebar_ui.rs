@@ -994,6 +994,48 @@ impl Cagents {
                     |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
                 )
             }
+            SidebarAction::Fetch { key, remote } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Fetch, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Fetch {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                };
+                let action = MutationOperation::Fetch;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::Pull {
+                key,
+                branch,
+                remote,
+                how,
+            } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Pull, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Pull {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                    branch,
+                    how,
+                };
+                let action = MutationOperation::Pull;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::TogglePullChoice { key } => {
+                let scope = self.inspector_panel_scope();
+                widget::text_input::focus(match self.source_control_model(&key) {
+                    Some(source) if self.sidebar_state.asks_how_to_pull(&key) => {
+                        sidebar::pull_choice_focus_id(scope, source)
+                    }
+                    _ => sidebar::pull_focus_id(scope, &key),
+                })
+            }
             SidebarAction::AmendChanged { key, .. } => self.load_amended_message(&key),
             SidebarAction::CancelMutation { key } => {
                 self.cancel_mutation(&key);
