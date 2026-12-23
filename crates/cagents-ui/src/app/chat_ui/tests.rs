@@ -7158,6 +7158,129 @@ fn start_stale_codex_routing(
     )
 }
 
+/// From Send on, the daemon asks the conversation nothing ahead of a message
+/// that waits for an account, or that found none.
+#[test]
+fn a_message_that_waits_for_an_account_is_reported_as_held() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = live_automatic_codex_chat(&mut app, "Keep this message");
+    assert!(!chat_runtime(&app, card).holds_messages());
+    let (target, _) = start_stale_codex_routing(&mut app, card, &backup);
+    assert!(chat_runtime(&app, card).holds_messages());
+    drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+    assert!(!chat_runtime(&app, card).holds_messages());
+
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let receipt = Arc::clone(&app.chat_ui.routing_sends[&target].receipt);
+    app.chat_ui.routing_sends.get_mut(&target).unwrap().deadline = Instant::now();
+    drop(app.update(Message::ChatUi(Action::RoutingUsageTimedOut(
+        target, receipt,
+    ))));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.send_waits);
+    assert!(runtime.holds_messages(), "it found no account");
+    runtime.replace_draft(text_editor::Content::new());
+    assert!(!runtime.holds_messages());
+}
+
+fn codex_limit() -> crate::agent_execution::directory::UsageLimit {
+    crate::agent_execution::directory::UsageLimit {
+        summary: "Codex usage limit reached".into(),
+        reset: None,
+        resets_at: i64::try_from(crate::chat::now_ms().unwrap() / 1000 + 3600).ok(),
+    }
+}
+
+/// A draft whose Send was refused before the account ran out isn't a message
+/// that came after it, so it doesn't keep the conversation from going on.
+#[test]
+fn a_draft_refused_before_the_limit_is_not_reported_as_held_at_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    let _ = app.decline_send(target, SendRefusal::FileChooserOpen, "Choose first.");
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+    assert!(!chat_runtime(&app, card).holds_messages());
+    let _ = app.decline_send(target, SendRefusal::AccountUnavailable, "None has usage.");
+    assert!(chat_runtime(&app, card).holds_messages());
+}
+
+/// So is one refused while the provider was still starting, which it can take
+/// by the time a later turn runs out.
+#[test]
+fn a_draft_refused_while_the_provider_started_is_not_reported_as_held_at_a_later_limit() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| snapshot.ready = false);
+    let _ = app.decline_send(target, SendRefusal::AccountUnavailable, "Starting.");
+    assert!(chat_runtime(&app, card).holds_messages());
+    publish(&mut app, target, &handle, |snapshot| snapshot.ready = true);
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+    assert!(!chat_runtime(&app, card).holds_messages());
+}
+
+/// A message whose switch the daemon refused stays in the composer, so the
+/// conversation isn't asked to go on ahead of it. That ends with the message
+/// or with the limit.
+#[test]
+fn a_message_whose_switch_was_refused_is_held_until_it_or_the_limit_is_gone() {
+    for limit_lifts in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let attempt = chat_runtime_attempt(&app, card);
+        fail_start(
+            &mut app,
+            attempt,
+            crate::terminal_ipc::DAEMON_BUSY,
+            chat::Recovery::Busy,
+        );
+        assert!(chat_runtime(&app, card).holds_messages());
+        if limit_lifts {
+            // The fixture's connection reports none.
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Limit))));
+        } else {
+            for action in [
+                text_editor::Action::SelectAll,
+                text_editor::Action::Edit(text_editor::Edit::Backspace),
+            ] {
+                drop(app.update(Message::ChatUi(Action::Composer(target, action))));
+            }
+            write(&mut app, card, "Another thought");
+        }
+        assert!(!chat_runtime(&app, card).holds_messages());
+    }
+}
+
+/// The conversation can move by itself while the check runs. The message then
+/// stays, and the composer says to send it again.
+#[test]
+fn a_message_whose_conversation_moved_during_the_usage_check_says_so() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = live_automatic_codex_chat(&mut app, "Keep this message");
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    chat_runtime_mut(&mut app, card).target.generation += 1;
+    finish_codex_backup_probe(&mut app, &backup);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.send_waits);
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text.contains("The conversation changed while checking usage"))
+    );
+}
+
 fn finish_codex_backup_probe(app: &mut Cagents, backup: &AccountId) {
     let request = app
         .account_ui
@@ -8799,6 +8922,27 @@ fn a_busy_refusal_gives_way_to_an_exit_reported_after_it() {
     assert_eq!(runtime.composer.text().trim(), "Keep this message");
     assert!(!app.chat_ui.removed_accounts.contains(&card));
     assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+}
+
+/// The daemon moves a limited conversation by itself, and between its two
+/// processes there is nothing here to send to. It still learns that the
+/// person wrote, so it asks nothing of the conversation ahead of them.
+#[test]
+fn a_message_refused_between_two_processes_is_reported_as_held() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    republish(&handle, |snapshot| snapshot.exited = true);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    assert!(!chat_runtime(&app, card).holds_messages());
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.holds_messages());
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::new());
+    assert!(!chat_runtime(&app, card).holds_messages());
 }
 
 /// A conversation whose provider exited during the wait keeps its exit as

@@ -1973,6 +1973,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Ok(courier) => Some(courier),
             Err(error) => {
                 tracing::warn!(%error, "messages between sessions are unavailable");
+                agent_execution::continuation::without_courier(&host);
                 None
             }
         }
@@ -2146,9 +2147,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
                     .ok();
                 courier = agent_execution::mailbox::Courier::start_with_update_fence(&host)
-                    .inspect_err(
-                        |error| tracing::warn!(%error, "messages between sessions are unavailable"),
-                    )
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "messages between sessions are unavailable");
+                        agent_execution::continuation::without_courier(&host);
+                    })
                     .ok();
             }
         }

@@ -1216,6 +1216,7 @@ impl Cagents {
         reason.record(target.card, target.generation);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.note_attempt(note);
+            runtime.keep_refused_send();
         } else {
             let pane = self.pane_name(target.card);
             self.status = Some(TransientNotice::warning(

@@ -1,0 +1,495 @@
+//! What becomes of a run a usage limit stopped.
+use super::super::tests::{
+    agent_in_a_turn, assert_carries_on, fixture, follow_up, message_run, message_state,
+};
+use super::*;
+use crate::agent_execution::{Accepted, Destination, Submit};
+
+const LIMIT: &str = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
+
+fn limited() -> ResultSummary {
+    ResultSummary {
+        text: "partial".into(),
+        diagnostic: Some(LIMIT.into()),
+        ..Default::default()
+    }
+}
+
+/// An agent whose provider reports, at `now_ms`, that a usage limit stopped
+/// its turn, with another prompt queued behind.
+fn stopped_at_limit(registry: &mut Registry, spawn: &Submit, now_ms: u64) -> (Accepted, RunId) {
+    let (head, _source) = agent_in_a_turn(registry, spawn);
+    let queued = registry
+        .submit_agent(&Origin::User, &follow_up(head.agent.id, "behind"), 3)
+        .unwrap();
+    report(registry, head.run.id, State::Failed, limited(), now_ms);
+    (head, queued.run.id)
+}
+
+fn report(registry: &mut Registry, run: RunId, state: State, result: ResultSummary, now_ms: u64) {
+    let revision = registry.agent_run(run).unwrap().revision;
+    registry
+        .report_agent_run(run, revision, Update::Finished { state, result }, now_ms)
+        .unwrap();
+}
+
+fn claim(registry: &mut Registry, run: RunId, now_ms: u64) -> bool {
+    let run = registry.agent_run(run).unwrap();
+    let accepted = Accepted {
+        agent: registry.agent(run.agent).unwrap(),
+        run,
+        created: true,
+    };
+    registry.claim_agent_dispatch(&accepted, now_ms).unwrap()
+}
+
+fn start(registry: &mut Registry, run: RunId, now_ms: u64) {
+    let revision = registry.agent_run(run).unwrap().revision;
+    registry
+        .report_agent_run(
+            run,
+            revision,
+            Update::Started {
+                provider_key: "next turn".into(),
+            },
+            now_ms,
+        )
+        .unwrap();
+}
+
+fn chat(registry: &Registry, run: RunId) -> TerminalId {
+    let agent = registry.agent_run(run).unwrap().agent;
+    registry.agent(agent).unwrap().session.unwrap().id()
+}
+
+/// Nothing sends a held run, its own prompt least of all, or anything behind
+/// it, until it is given the prompt that carries it on. Then it goes on as
+/// the same run, once.
+#[test]
+fn a_held_run_is_sent_only_what_carries_it_on() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let run = head.run.id;
+    let held = registry.agent_run(run).unwrap();
+    assert_carries_on(&registry, &held, queued);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    assert!(registry.agent_waits_at_limit(held.agent).unwrap());
+    assert!(registry.queued_agent_runs().unwrap().is_empty());
+    assert!(!claim(&mut registry, run, 6));
+    assert!(!registry.agent_has_unsettled_work(held.agent).unwrap());
+    let waiting = registry.held_agent_runs().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!((waiting[0].run, waiting[0].stopped_ms), (run, 5));
+    assert!(waiting[0].may_go_on);
+    // The next daemon finds it as it is.
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    assert_eq!(registry.agent_run(run).unwrap(), held);
+
+    assert!(
+        !registry
+            .carry_on_held_run(run, TerminalId::new(), "Go on")
+            .unwrap(),
+        "only the agent's own conversation goes on"
+    );
+    let chat = chat(&registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(!registry.carry_on_held_run(run, chat, "Again").unwrap());
+    assert!(!registry.give_up_held_run(run, 7).unwrap());
+    assert_eq!(
+        registry.held_run_prompt(run).unwrap().as_deref(),
+        Some("Go on")
+    );
+    assert_eq!(registry.held_run_goes_on_in(run).unwrap(), Some(chat));
+    let next: Vec<_> = registry
+        .queued_agent_runs()
+        .unwrap()
+        .into_iter()
+        .map(|accepted| accepted.run.id)
+        .collect();
+    assert_eq!(next, [run]);
+    assert!(claim(&mut registry, run, 7));
+    assert!(!claim(&mut registry, run, 7));
+    start(&mut registry, run, 8);
+    report(&mut registry, run, State::Succeeded, Default::default(), 9);
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Succeeded);
+    assert_eq!(ended.started_ms, Some(2));
+    assert!(stopped(&registry.db, run).unwrap().is_none());
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// An agent whose Codex refuses to begin its turn at the limit.
+fn refused_at_limit(registry: &mut Registry, spawn: &mut Submit) -> (Accepted, HostedSession) {
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let (head, source) = agent_in_a_turn(registry, spawn);
+    report(registry, head.run.id, State::Failed, refused(), 5);
+    (head, source)
+}
+
+fn refused() -> ResultSummary {
+    ResultSummary {
+        diagnostic: Some(format!(
+            "{CODEX_REFUSED_PREFIX}You've hit your usage limit. Try again at Nov 8th, 2026 11:11 AM."
+        )),
+        ..Default::default()
+    }
+}
+
+/// The conversation doesn't have the prompt of a turn that never began, so
+/// asking it to carry on would lose the work. The run goes as one not sent
+/// yet, once its conversation has room.
+#[test]
+fn a_run_refused_before_it_began_is_sent_its_own_prompt() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let (head, _source) = refused_at_limit(&mut registry, &mut spawn);
+    let run = head.run.id;
+    assert!(registry.agent_run_is_held(run).unwrap());
+    let held = registry.agent_run(run).unwrap();
+    assert_eq!((&held.provider_key, held.started_ms), (&None, None));
+    assert!(!registry.agent_run_resumes_after_update(run).unwrap());
+    assert!(!claim(&mut registry, run, 6));
+
+    let chat = chat(&registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(!registry.agent_run_resumes_after_update(run).unwrap());
+    assert!(claim(&mut registry, run, 7));
+    start(&mut registry, run, 8);
+    report(&mut registry, run, State::Succeeded, Default::default(), 9);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Succeeded);
+}
+
+/// What is still said of the refused turn, such as that its provider was lost,
+/// is not about the turn the run waits for.
+#[test]
+fn a_late_word_of_the_refused_turn_leaves_the_run_waiting() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let (head, source) = refused_at_limit(&mut registry, &mut spawn);
+    let run = head.run.id;
+    report(&mut registry, run, State::Interrupted, refused(), 6);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    let HostedSession::Chat(source) = source else {
+        unreachable!()
+    };
+    let lost = Update::Finished {
+        state: State::Interrupted,
+        result: Default::default(),
+    };
+    assert!(
+        !registry
+            .record_native_agent_run(&source, run, &lost, 7)
+            .unwrap()
+    );
+    assert!(registry.agent_run_is_held(run).unwrap());
+}
+
+/// Codex can refuse the prompt that carries a run on, too. That run did
+/// begin, and its own prompt would do its work a second time.
+#[test]
+fn a_run_that_began_is_never_sent_its_own_prompt_again() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let run = head.run.id;
+    let chat = chat(&registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(claim(&mut registry, run, 6));
+    report(&mut registry, run, State::Failed, refused(), 7);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+}
+
+/// A message goes back to those still to be delivered, as its provider never
+/// had it.
+#[test]
+fn a_message_refused_before_it_was_read_still_arrives() {
+    use crate::agent_execution::mailbox::State as Mail;
+    let (mut registry, _directory, mut spawn) = fixture();
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let (message, queued) = message_run(&mut registry, &head.agent, &source, 3);
+    report(
+        &mut registry,
+        head.run.id,
+        State::Succeeded,
+        Default::default(),
+        4,
+    );
+    let run = queued.run.id;
+    assert!(claim(&mut registry, run, 5));
+    start(&mut registry, run, 6);
+    report(&mut registry, run, State::Failed, refused(), 7);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    assert_eq!(message_state(&registry, &message), Mail::Delivered);
+    assert!(registry.give_up_held_run(run, 8).unwrap());
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!((ended.state, ended.result), (State::Failed, refused()));
+    assert_eq!(message_state(&registry, &message), Mail::Pending);
+}
+
+/// A run that can't go on ends as though nothing had held it.
+#[test]
+fn a_run_given_up_fails_with_the_limit_that_stopped_it() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    assert!(registry.give_up_held_run(head.run.id, 6).unwrap());
+    let ended = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(ended.result, limited());
+    assert!(!registry.agent_has_unverified_run(ended.agent).unwrap());
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+    assert!(!registry.give_up_held_run(head.run.id, 7).unwrap());
+}
+
+/// The owner's interrupt ends the wait, before anything was sent and after.
+#[test]
+fn an_interrupt_ends_a_run_a_limit_stopped() {
+    for sent in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+        let run = head.run.id;
+        if sent {
+            let chat = chat(&registry, run);
+            assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            assert!(claim(&mut registry, run, 6));
+        }
+        let forgone = registry
+            .forgo_update_continuations(head.agent.id, 7)
+            .unwrap();
+        assert_eq!((forgone.ended, forgone.stopping), (!sent, sent));
+        if sent {
+            // The dispatcher that claimed it finds out and sends nothing.
+            assert!(registry.agent_run_continuation_forgone(run).unwrap());
+            let revision = registry.agent_run(run).unwrap().revision;
+            registry
+                .update_agent_run(
+                    run,
+                    revision,
+                    Update::Finished {
+                        state: State::Cancelled,
+                        result: ResultSummary {
+                            diagnostic: Some("its owner interrupted it".into()),
+                            ..Default::default()
+                        },
+                    },
+                    8,
+                )
+                .unwrap();
+        }
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, State::Cancelled);
+        assert_eq!(ended.result, limited());
+        assert!(!registry.held_run_may_go_on(run).unwrap());
+        assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+    }
+}
+
+/// Its provider had its prompt and may have changed files, so however it is
+/// stopped it never reads as one that was not sent, which would invite its
+/// owner to send the work again.
+#[test]
+fn a_run_a_limit_stopped_never_ends_as_unsent() {
+    for sent in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, _queued) = stopped_at_limit(&mut registry, &spawn, 5);
+        let run = head.run.id;
+        if sent {
+            let chat = chat(&registry, run);
+            assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            assert!(claim(&mut registry, run, 6));
+        }
+        let revision = registry.agent_run(run).unwrap().revision;
+        registry
+            .update_agent_run(
+                run,
+                revision,
+                Update::Finished {
+                    state: State::Cancelled,
+                    result: ResultSummary {
+                        diagnostic: Some(
+                            "Cancelled before the provider received the prompt".into(),
+                        ),
+                        ..Default::default()
+                    },
+                },
+                7,
+            )
+            .unwrap();
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, State::Cancelled);
+        assert_eq!(ended.result, limited());
+        assert!(ended.provider_key.is_some());
+    }
+}
+
+/// Closing the agent keeps what its stopped run had done and why it stopped.
+#[test]
+fn closing_an_agent_ends_its_run_as_the_limit_stopped_it() {
+    for sent in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+        let run = head.run.id;
+        if sent {
+            let chat = chat(&registry, run);
+            assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            assert!(claim(&mut registry, run, 6));
+        }
+        let source = registry.agent(head.agent.id).unwrap().session.unwrap();
+        assert!(registry.retire_agent_process(&source, 7).unwrap());
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, State::Cancelled);
+        assert_eq!(ended.result, limited());
+        let behind = registry.agent_run(queued).unwrap();
+        assert_eq!(behind.state, State::Cancelled);
+        assert_eq!(behind.result, ResultSummary::default());
+    }
+}
+
+/// An account someone chose for the agent is kept, and so is a person's hold
+/// on what it does next: neither run waits.
+#[test]
+fn only_a_run_the_daemon_may_move_is_held() {
+    for case in ["account", "interactive", "other failure", "cancelled"] {
+        let (mut registry, _directory, mut spawn) = fixture();
+        if case == "account" {
+            let Destination::New(spec) = &mut spawn.destination else {
+                unreachable!()
+            };
+            spec.account = Some("claude/system".parse().unwrap());
+        }
+        let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+        if case == "interactive" {
+            registry
+                .claim_agent_interaction(head.agent.id, None)
+                .unwrap();
+        }
+        let mut result = limited();
+        if case == "other failure" {
+            result.diagnostic = Some("API Error: Connection error.".into());
+        }
+        let state = if case == "cancelled" {
+            State::Cancelled
+        } else {
+            State::Failed
+        };
+        report(&mut registry, head.run.id, state, result.clone(), 5);
+        let ended = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(ended.state, state, "{case}");
+        assert_eq!(ended.result, result, "{case}");
+        assert!(registry.held_agent_runs().unwrap().is_empty(), "{case}");
+    }
+}
+
+/// A run stopped again and again within minutes is not carried on for ever.
+/// One stopped now and then through a night is.
+#[test]
+fn stops_close_together_are_carried_on_only_so_often() {
+    for (apart, carried) in [(60_000, MOST_STOPS), (RECURS_WITHIN_MS, MOST_STOPS + 3)] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+        let run = head.run.id;
+        let chat = chat(&registry, run);
+        let mut held = 0;
+        for stop in 0..MOST_STOPS + 3 {
+            let now = 5 + u64::from(stop) * apart;
+            report(&mut registry, run, State::Failed, limited(), now);
+            if !registry.agent_run_is_held(run).unwrap() {
+                break;
+            }
+            held += 1;
+            assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+            assert!(claim(&mut registry, run, now + 1));
+            start(&mut registry, run, now + 2);
+        }
+        assert_eq!(held, carried);
+    }
+}
+
+/// What was sent to carry a run on may have reached its provider, so the next
+/// daemon doesn't send it again.
+#[test]
+fn a_daemon_lost_after_sending_a_run_on_does_not_send_it_twice() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let run = head.run.id;
+    let chat = chat(&registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(claim(&mut registry, run, 6));
+    registry.interrupt_unproven_agent_runs(7).unwrap();
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Interrupted);
+    assert!(registry.agent_has_unverified_run(head.agent.id).unwrap());
+}
+
+#[test]
+fn a_run_that_could_not_be_sent_on_says_why() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let run = head.run.id;
+    let chat = chat(&registry, run);
+    assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
+    assert!(claim(&mut registry, run, 6));
+    let revision = registry.agent_run(run).unwrap().revision;
+    registry
+        .update_agent_run(
+            run,
+            revision,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some("its conversation is no longer open".into()),
+                    ..Default::default()
+                },
+            },
+            7,
+        )
+        .unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(ended.result.text, "partial");
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some(
+            "Stopped at a usage limit, and cagents could not carry it on: its conversation is no longer open"
+        )
+    );
+}
+
+/// An older daemon can't tell a held run from one an update stopped, so
+/// downgrading ends it as the limit did.
+#[test]
+fn downgrading_fails_a_held_run_with_its_limit() {
+    let (mut registry, directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let held = registry.agent_run(head.run.id).unwrap();
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    assert_eq!(
+        crate::host::model::schema::downgrade(&path, 65).unwrap(),
+        Some(crate::host::model::SCHEMA_VERSION)
+    );
+    let db = Connection::open(&path).unwrap();
+    let left: u32 = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM sqlite_schema WHERE name LIKE 'agent_run_limit%')
+                 + (SELECT count(*) FROM agent_run_update_resumptions)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+    drop(db);
+    let registry = Registry::at(&path).unwrap();
+    let ended = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(ended.revision, held.revision + 1);
+    assert_eq!(ended.result, limited());
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}

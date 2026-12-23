@@ -469,6 +469,7 @@ impl Cagents {
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let limited = runtime.usage_limit.is_some();
                 let reported_limit = limited && previous != runtime.usage_limit;
+                runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if reported_limit {
                     self.refresh_alternates_for_limit(target)
@@ -714,6 +715,7 @@ impl Cagents {
                 runtime.release_followups(runtime.snapshot.turn_generation);
             }
             runtime.error = None;
+            runtime.note_written();
             let _ = runtime.present();
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);

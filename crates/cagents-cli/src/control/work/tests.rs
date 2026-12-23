@@ -111,6 +111,11 @@ pub(super) fn card(branch: &str, column: Column) -> Item {
     item
 }
 
+static NOBODY: Holders = Holders {
+    cards: Vec::new(),
+    reading: false,
+};
+
 fn listing(limit: usize, placed: bool) -> Listing<'static> {
     Listing {
         column: None,
@@ -120,6 +125,8 @@ fn listing(limit: usize, placed: bool) -> Listing<'static> {
         all: false,
         placed,
         current: None,
+        holders: &NOBODY,
+        holders_unavailable: None,
     }
 }
 
@@ -131,7 +138,7 @@ fn card_json_states_each_fact_once() {
         committed_at_unix_ms: Some(NOW),
     });
     assert_eq!(
-        card_json(&card, Some("origin/main"), Detail::Sparse),
+        card_json(&card, None, Some("origin/main"), Detail::Sparse, NOW),
         json!({
             "card": "fix/main-12-login",
             "project": "repo",
@@ -155,7 +162,7 @@ fn card_json_states_each_fact_once() {
         })
     );
     // Selected, it states each field, even the ones that repeat.
-    let complete = card_json(&card, Some("origin/main"), Detail::Complete);
+    let complete = card_json(&card, None, Some("origin/main"), Detail::Complete, NOW);
     assert_eq!(complete["branch"], "fix/main-12-login");
     assert_eq!(complete["base"], "origin/main");
     assert_eq!(complete["primary"], false);
@@ -168,7 +175,7 @@ fn card_json_states_each_fact_once() {
         unpushed: Some(true),
         unpulled: Some(true),
     });
-    let moved = card_json(&moved, Some("origin/main"), Detail::Sparse);
+    let moved = card_json(&moved, None, Some("origin/main"), Detail::Sparse, NOW);
     assert_eq!(moved["pull_request"]["unpushed"], true);
     assert_eq!(moved["pull_request"]["unpulled"], true);
     assert_eq!(complete["error"], Value::Null);
@@ -177,7 +184,7 @@ fn card_json_states_each_fact_once() {
     card.key = ItemKey::Worktree("/repo/.worktrees/login".into());
     card.pull_request.as_mut().unwrap().contains_local_head = false;
     card.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
-    let value = card_json(&card, Some("origin/trunk"), Detail::Sparse);
+    let value = card_json(&card, None, Some("origin/trunk"), Detail::Sparse, NOW);
     assert_eq!(value["card"], "/repo/.worktrees/login");
     assert_eq!(value["branch"], "fix/main-12-login");
     assert_eq!(value["base"], "origin/main");
@@ -188,7 +195,7 @@ fn card_json_states_each_fact_once() {
 #[test]
 fn rows_name_every_fact_a_card_carries() {
     assert_eq!(
-        row(&item(), Some(Path::new("/repo")), NOW),
+        row(&item(), None, Some(Path::new("/repo")), NOW),
         [
             "fix/main-12-login (pinned)".to_owned(),
             "repo".into(),
@@ -197,18 +204,19 @@ fn rows_name_every_fact_a_card_carries() {
             "4 (1 conflicted)".into(),
             "#42 open, checks fail, approved".into(),
             "MAIN-12".into(),
+            "-".into(),
             "1 working".into(),
             ".worktrees/login".into(),
         ]
     );
     // Across projects, a worktree keeps its whole path.
-    assert_eq!(row(&item(), None, NOW)[8], "/repo/.worktrees/login");
+    assert_eq!(row(&item(), None, None, NOW)[9], "/repo/.worktrees/login");
     // A detached worktree is named by that path, in its own cell.
     let mut detached = item();
     detached.key = ItemKey::Worktree("/repo/.worktrees/login".into());
     detached.pinned = false;
-    let cells = row(&detached, Some(Path::new("/repo")), NOW);
-    assert_eq!([&cells[0], &cells[8]], ["(detached)", ".worktrees/login"]);
+    let cells = row(&detached, None, Some(Path::new("/repo")), NOW);
+    assert_eq!([&cells[0], &cells[9]], ["(detached)", ".worktrees/login"]);
 }
 
 #[test]
@@ -268,11 +276,11 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
     card.sessions = vec![shell(), session(claude, Unknown)];
     let [shell, agent] = [0, 1].map(|index| card.sessions[index].id);
     assert_eq!(
-        card_json(&card, None, Detail::Sparse)["sessions"],
+        card_json(&card, None, None, Detail::Sparse, NOW)["sessions"],
         json!([{"id": shell}, {"id": agent, "state": "unknown"}])
     );
     assert_eq!(
-        card_json(&card, None, Detail::Complete)["sessions"],
+        card_json(&card, None, None, Detail::Complete, NOW)["sessions"],
         json!([{"id": shell, "state": null}, {"id": agent, "state": "unknown"}])
     );
 }
@@ -297,7 +305,8 @@ fn boards_group_by_column_and_report_what_could_not_be_read() {
         human.ends_with(
             "repo: GitHub is unavailable: gh is not installed\n\
                  Linear tickets could not be looked up: Add a Linear key\n\
-                 (project repo at /repo)"
+                 (project repo at /repo)\n\
+                 hint: `cagents work show CARD` shows one and who worked on it"
         ),
         "{human}"
     );
@@ -340,8 +349,11 @@ fn one_projects_board_names_it_once_and_drops_columns_no_card_has() {
         "{human}"
     );
     assert!(
-        human
-            .ends_with("\n(project repo at /repo)\nhint: `cagents work --all` lists every project"),
+        human.ends_with(
+            "\n(project repo at /repo)\n\
+                 hint: `cagents work show CARD` shows one and who worked on it; \
+                 `cagents work --all` lists every project"
+        ),
         "{human}"
     );
 
@@ -366,7 +378,12 @@ fn one_projects_board_names_it_once_and_drops_columns_no_card_has() {
     // With no one root to be relative to, a worktree is shown in full.
     assert!(human.contains(" /repo/.worktrees/login\n"), "{human}");
     assert!(!human.contains("(project"), "{human}");
-    assert!(!human.contains("hint:"), "{human}");
+    assert!(
+        human.ends_with(
+            "\nhint: `cagents work show CARD --project PROJECT` shows one and who worked on it"
+        ),
+        "{human}"
+    );
 
     // A listing of every project names the card's project to remove it.
     both.items[1].column = Column::Landed;
@@ -376,7 +393,8 @@ fn one_projects_board_names_it_once_and_drops_columns_no_card_has() {
     };
     assert!(
         board_human(&both, &all, NOW).ends_with(
-            "hint: `cagents work rm CARD --project PROJECT --dry-run` \
+            "shows one and who worked on it; \
+                 `cagents work rm CARD --project PROJECT --dry-run` \
                  shows what removing a landed worktree loses"
         ),
         "{human}"
@@ -398,6 +416,7 @@ fn a_listing_shows_the_newest_cards_of_each_column_and_how_to_see_the_rest() {
     assert!(
         human.ends_with(
             "hint: `cagents work --column in-progress --limit 0` lists the rest; \
+                 `cagents work show CARD` shows one and who worked on it; \
                  `cagents work --all` lists every project; \
                  `cagents work rm CARD --dry-run` shows what removing a landed worktree loses"
         ),
@@ -514,8 +533,7 @@ fn work_listing_formats_agree_on_interleaved_cards_and_omissions() {
         current: Some(current_path),
         ..listing(1, false)
     };
-    let cards = listing.select(&board.items);
-    let json = board_json(&board, &Scope::All, &cards, &["card".into()]);
+    let json = board_json(&board, &Scope::All, &listing, &["card".into()], NOW);
     assert_eq!(
         json,
         json!({
@@ -549,6 +567,88 @@ fn work_listing_formats_agree_on_interleaved_cards_and_omissions() {
     );
 }
 
+/// Whoever pushed a card's pull request is named beside the sessions in its
+/// worktree, which need not include them.
+#[test]
+fn a_listing_names_the_session_that_holds_each_card() {
+    use cagents::work::holders::Held;
+    let ids = [
+        "1a2b3c4d-5000-4000-8000-000000000001",
+        "1a2b3c4d-6000-4000-8000-000000000002",
+    ];
+    let board = board(
+        vec![project("repo")],
+        ["login", "search", "docs"]
+            .map(|branch| card(branch, Column::Active))
+            .to_vec(),
+    );
+    let holders = Holders {
+        cards: board
+            .items
+            .iter()
+            .zip(ids)
+            .map(|(item, id)| Held {
+                project: item.project.clone(),
+                key: item.key.clone(),
+                holder: holders::tests::holder(id),
+            })
+            .collect(),
+        reading: true,
+    };
+    let held = Listing {
+        holders: &holders,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    let human = board_human(&board, &held, NOW);
+    let holder = human.lines().nth(1).unwrap().find("HOLDER").unwrap();
+    let cells: Vec<&str> = human
+        .lines()
+        .skip(2)
+        .take(3)
+        .map(|line| &line[holder..])
+        .collect();
+    // As many characters as tell every holder listed apart.
+    assert!(
+        cells[0].starts_with("1a2b3c4d-5 idle, warm  1 working"),
+        "{human}"
+    );
+    assert!(cells[1].starts_with("1a2b3c4d-6 idle, warm  "), "{human}");
+    assert!(cells[2].starts_with("-  "), "{human}");
+    assert!(
+        human.contains("still reading what earlier sessions did"),
+        "{human}"
+    );
+    let json = board_json(&board, &Scope::All, &held, &[], NOW);
+    assert_eq!(json["reading_holders"], true);
+    assert_eq!(json["cards"][0]["holder"]["id"], ids[0]);
+    assert_eq!(json["cards"][2].get("holder"), None);
+    let selected = board_json(&board, &Scope::All, &held, &["holder".into()], NOW);
+    assert_eq!(selected["cards"][2], json!({ "holder": null }));
+    // No holder may only mean that nobody has read of one yet.
+    assert_eq!(selected["reading_holders"], true);
+    let without = board_json(&board, &Scope::All, &held, &["card".into()], NOW);
+    assert_eq!(without.get("reading_holders"), None);
+
+    let unavailable = Listing {
+        holders_unavailable: Some("the daemon\ntook too long"),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    let human = board_human(&board, &unavailable, NOW);
+    assert!(!human.contains("HOLDER"), "{human}");
+    assert!(
+        human.contains("Who holds each card could not be looked up: the daemon took too long"),
+        "{human}"
+    );
+    assert_eq!(
+        board_json(&board, &Scope::All, &unavailable, &[], NOW)["holders_unavailable"],
+        "the daemon\ntook too long"
+    );
+    assert_eq!(
+        board_json(&board, &Scope::All, &unavailable, &["holder".into()], NOW)["holders_unavailable"],
+        "the daemon\ntook too long"
+    );
+}
+
 /// The listing's own options carry into its hints: the device, the
 /// project and the column.
 #[test]
@@ -570,7 +670,9 @@ fn hints_extend_the_command_that_listed_the_board() {
         .retain(|item| item.column == Column::InProgress);
     assert!(board_human(&filtered, &named, NOW).ends_with(
         "hint: `cagents --device fw16 work --project 'my repo' --column in-progress --limit 0` \
-                 lists the rest"
+                 lists the rest; \
+                 `cagents --device fw16 work show CARD --project 'my repo'` \
+                 shows one and who worked on it"
     ));
     let named = Listing {
         column: None,
@@ -669,6 +771,31 @@ fn work_alone_lists_and_takes_the_list_options() {
     assert!(parse(&["work", "--all", "--project", "x"]).is_err());
 }
 
+#[test]
+fn work_show_takes_one_pull_request_or_card() {
+    let parse = |arguments: &[&str]| {
+        Cli::try_parse_from(["cagents", "work"].iter().chain(arguments)).and_then(Cli::validated)
+    };
+    let Ok(Cli {
+        command:
+            TopCommand::Work {
+                command: Some(WorkCommand::Show { subject, project }),
+                ..
+            },
+        ..
+    }) = parse(&["show", "#7", "--project", "app"])
+    else {
+        panic!("a pull request should be shown");
+    };
+    assert_eq!(subject, "#7");
+    assert_eq!(project, Some("app".into()));
+    // An unquoted `#7` never arrives, as a shell reads it as a comment, so
+    // the refusal says what does.
+    let error = parse(&["show"]).unwrap_err().to_string();
+    assert!(error.contains("<NUMBER|URL|BRANCH|PATH>"), "{error}");
+    assert!(parse(&["--all", "show", "7"]).is_err());
+}
+
 /// A detached card is named by the path a listing shows, which a
 /// quoted `~` must not break.
 #[test]
@@ -759,13 +886,13 @@ fn non_utf8_card_json_preserves_the_action_identifier_and_escaped_label() {
     let mut invalid = card(r"legacy-\xFF", Column::InProgress);
     invalid.key = ItemKey::Branch(":6c65676163792dff".into());
     let literal = card("legacy-\u{fffd}", Column::InProgress);
-    let raw = card_json(&invalid, None, Detail::Sparse);
-    let text = card_json(&literal, None, Detail::Sparse);
+    let raw = card_json(&invalid, None, None, Detail::Sparse, NOW);
+    let text = card_json(&literal, None, None, Detail::Sparse, NOW);
     assert_eq!(raw["card"], "branch::6c65676163792dff");
     assert_eq!(raw["branch"], r"legacy-\xFF");
     assert_ne!(raw["card"], text["card"]);
     assert_ne!(raw["branch"], text["branch"]);
-    assert_eq!(row(&invalid, None, 0)[0], r"legacy-\xFF");
+    assert_eq!(row(&invalid, None, None, 0)[0], r"legacy-\xFF");
 }
 
 /// #7377: a project with many snapshots lists a page of them, newest
