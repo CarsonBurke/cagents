@@ -16,6 +16,26 @@ fn remembered_model<'a>(
         })
 }
 
+impl Runtime {
+    /// Whether this draft starts on the account it shows even while that one
+    /// is out. The skills and commands it can name were read from that
+    /// account, and another may not have them.
+    fn starts_where_shown(&self) -> bool {
+        let text = self.composer.text();
+        crate::chat::compose::names_skill(&text, &self.snapshot.skills)
+            || slash_invocation(&text, &self.snapshot).is_some()
+            || resume_invocation(&text).is_some()
+    }
+
+    /// Why Send starts this draft on another account than the reader's
+    /// default, where it does.
+    pub(super) fn rerouted(&self, accounts: &ChatAccounts<'_>) -> Option<&'static str> {
+        accounts
+            .rerouted
+            .filter(|_| self.is_draft() && !self.starts_where_shown())
+    }
+}
+
 impl Cagents {
     /// Whether the focused chat has a menu or picker open; see
     /// [`Runtime::has_open_menu`]. Only the focused pane counts: a menu is
@@ -434,7 +454,7 @@ impl Cagents {
             .catalog_for(provider, Some(&chosen_on))
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
-        let automatic = self.automatic_accounts_for_directory(provider, &directory);
+        let movable = self.project_leaves_account(provider, &directory);
         let remembered_mode = self
             .settings
             .chat_permission_mode(provider)
@@ -453,7 +473,7 @@ impl Cagents {
                 runtime.session.id,
                 runtime.session.launch.recipe.working_directory.clone(),
                 &account,
-                automatic,
+                movable,
             ) {
                 // A draft moved to another provider starts as a new one of
                 // that provider would.
@@ -1051,7 +1071,7 @@ impl Cagents {
             || runtime.choosing_attachments()
             || runtime.attachment_inserts.count() > 0
             || runtime.composer.text().trim().is_empty() && runtime.attachments.is_empty()
-            || !runtime.automatic_account_enabled()
+            || self.chat_holds_account(runtime)
             || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
             || resume_invocation(&runtime.composer.text()).is_some()
             || runtime.is_draft()
@@ -1082,6 +1102,10 @@ impl Cagents {
             &runtime.session.launch.recipe,
         )?;
         let current = self.known_account(&id)?;
+        // With nowhere to go the message is the provider's to answer.
+        if !self.another_account(&current) {
+            return None;
+        }
         (runtime.reported_account_limit() || self.routing_account_blocked(&current))
             .then_some((current, runtime))
     }
@@ -1090,7 +1114,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        if !runtime.automatic_account_enabled() || !runtime.reported_account_limit() {
+        if !runtime.reported_account_limit() || self.chat_holds_account(runtime) {
             return Task::none();
         }
         let launch = &runtime.session.launch;
@@ -1363,12 +1387,13 @@ impl Cagents {
     }
 
     /// Starts a draft's conversation on the account the daemon chooses for
-    /// it by capacity, given every conversation it hosts and the launches
-    /// reserved on each account. The daemon reserves that account for the
-    /// conversation until it is hosted, so drafts sent together spread out
-    /// instead of all starting on the account that looked emptiest. Drafts
-    /// pinned to an account, on another device or with only one account to
-    /// choose from start as they are.
+    /// it: the reader's default unless it is out, or else by capacity, given
+    /// every conversation it hosts and the launches reserved on each
+    /// account. The daemon reserves that account for the conversation until
+    /// it is hosted, so drafts sent together spread out instead of all
+    /// starting on the account that looked emptiest. Drafts pinned to an
+    /// account, on another device or with only one account to choose from
+    /// start as they are.
     pub(super) fn route_chat_draft(&mut self, target: Target) -> Task<Message> {
         if self.chat_ui.capacity_routes.contains_key(&target) {
             return Task::none();
@@ -1476,31 +1501,33 @@ impl Cagents {
         }
         let launch = &runtime.session.launch;
         let provider = launch.provider;
-        let text = runtime.composer.text();
-        // The skills a draft names were read from the account it shows, and
-        // another account may not have them.
-        if crate::chat::compose::names_skill(&text, &runtime.snapshot.skills)
-            || !runtime.automatic_account_enabled()
-            || !self.routes_new_chats(provider)
+        if runtime.starts_where_shown()
+            || !self.routes_new_chat(provider, &launch.recipe)
             || draft_start_backend().is_some()
             || self.card_device(target.card) != crate::device::DeviceKey::Primary
             || self
                 .card_endpoint(target.card)
                 .is_ok_and(|endpoint| endpoint.is_remote())
-            || slash_invocation(&text, &runtime.snapshot).is_some()
-            || resume_invocation(&text).is_some()
         {
             return false;
         }
-        self.automatic_accounts_for_directory(provider, &launch.recipe.working_directory)
+        !self.chat_holds_account(runtime)
+    }
+
+    /// Whether `runtime`'s conversation stays on its account while that
+    /// account is out.
+    fn chat_holds_account(&self, runtime: &Runtime) -> bool {
+        let launch = &runtime.session.launch;
+        self.account_held_by(launch.provider, &launch.recipe)
+            .is_some()
     }
 
     /// Whether `target`'s draft may still start on `account` after off-thread
     /// permission checks settle. Daemon-routed drafts trust the daemon's
     /// routing choice (which may have refreshed a stale alternate the window
-    /// hasn't re-read yet) while automatic routing remains enabled and
-    /// `account` is still the same listed alternate (including home path) for
-    /// the same provider.
+    /// hasn't re-read yet) while nothing holds them to the account they show
+    /// and `account` is still the same listed alternate (including home path)
+    /// for the same provider.
     pub(super) fn can_start_routed_draft_on(&self, target: Target, account: &Account) -> bool {
         if self.draft_routes_through_daemon(target) {
             let Some(runtime) = self.chat_runtime(target) else {
@@ -1647,7 +1674,7 @@ impl Cagents {
                         return self.decline_send(
                             target,
                             SendRefusal::AccountUnavailable,
-                            "Automatic account routing changed while choosing its account. Review it and send again.",
+                            "The account settings changed while choosing its account. Review them and send again.",
                         );
                     }
                     let Some(account) =
@@ -1749,7 +1776,7 @@ impl Cagents {
             TerminalId::new(),
             directory,
             &account,
-            false,
+            true,
         ) {
             Ok(session) => session,
             Err(error) => {
@@ -1823,6 +1850,16 @@ impl Cagents {
                 format!("Couldn’t move this conversation to that account. {error}"),
             );
             return Task::none();
+        }
+        use account::routing::Hold;
+        if submit.is_none() {
+            // The person chose this account for it.
+            Hold::Pinned.record(&mut replacement.launch.recipe);
+        } else if Hold::recorded(&replacement.launch.recipe).is_none() {
+            // A conversation from before cagents kept how firmly it holds to
+            // its account was free to move because it was on the default. It
+            // is no longer, so from here on it says so itself.
+            Hold::Preferred.record(&mut replacement.launch.recipe);
         }
         if !chat::is_account_recovery(&source, &replacement) {
             self.say_in_chat(

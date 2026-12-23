@@ -168,6 +168,12 @@ impl DiscardCheckout {
         &self.root
     }
 
+    /// The checkout's own Git directory: `.git`, or a linked worktree's
+    /// folder in the main repository.
+    pub fn admin(&self) -> &fs_safety::Root {
+        &self.admin
+    }
+
     /// Protects the retained checkout until the caller has finished the
     /// discard. The named and retained checkout must still agree.
     pub fn protect(&self) -> Result<Option<crate::worktree_cleanup::Protection>, ValidationError> {

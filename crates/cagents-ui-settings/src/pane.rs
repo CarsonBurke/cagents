@@ -334,16 +334,10 @@ fn default_account_choice<'a>(
         Provider::Codex => "ChatGPT (Codex)",
         _ => provider.label(),
     };
-    let (detail, automatic) = if provider == Provider::Antigravity {
-        (
-            "Automatic can choose another signed-in account when the default cannot start a new conversation. Existing conversations stay with their account. Project choices take precedence.",
-            "Automatic — choose an account for new conversations",
-        )
+    let detail = if provider == Provider::Antigravity {
+        "Automatic picks the account for each new conversation by what every account has left. An account chosen here comes first, and others stand in only while it is out. Existing conversations stay with their account."
     } else {
-        (
-            "Automatic uses a signed-in plan and switches when its allowance runs out. Choosing an account pins new conversations and terminals; project choices take precedence.",
-            "Automatic — use another signed-in plan when exhausted",
-        )
+        "Automatic picks the account for each new conversation by what every account has left; terminals start on the command line's own sign-in until that runs out. An account chosen here comes first for both, and others stand in only while it is out. Projects with their own account stay on it."
     };
     let selected = Some(
         choices
@@ -351,7 +345,7 @@ fn default_account_choice<'a>(
             .position(|choice| choice.selected)
             .map_or(0, |index| index + 1),
     );
-    let labels = std::iter::once(automatic.to_owned())
+    let labels = std::iter::once("Automatic — by what each account has left".to_owned())
         .chain(choices.iter().map(|choice| choice.label.clone()))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)

@@ -1559,6 +1559,7 @@ pub(super) struct ProjectIdentityDetails<'a> {
     /// the words the indicator's tooltip does, as a channel or pane row's
     /// name says its own.
     attention: AttentionSummary,
+    unfinished: Option<&'a Unfinished>,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -1578,7 +1579,12 @@ pub(super) fn project_identity_row(
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
     let grid = RowGrid::project(compact);
-    let label = (!compact).then(|| project_name_label(project, query));
+    let label = (!compact).then(|| {
+        with_unfinished(
+            project_name_label(project, query),
+            Unfinished::shown(details.unfinished, details.attention),
+        )
+    });
     let mut name = if compact {
         chrome.compact_open_name.to_string()
     } else {
@@ -1592,6 +1598,10 @@ pub(super) fn project_identity_row(
     if !attention.is_empty() {
         name.push_str(", ");
         name.push_str(&attention);
+    }
+    if let Some(left) = details.unfinished {
+        name.push_str(", ");
+        name.push_str(&left.described);
     }
     if let Some(scheduled) = details.scheduled {
         name.push_str(", ");
@@ -1607,11 +1617,15 @@ pub(super) fn project_identity_row(
         .on_press_maybe(
             project_heading_action(project).and_then(|action| gated(action, modal_open)),
         );
-    let tip: Cow<'static, str> = if compact {
-        Cow::Owned(chrome.compact_open_name.to_string())
+    let mut tip = if compact {
+        chrome.compact_open_name.to_string()
     } else {
-        Cow::Owned(project.folder().display().to_string())
+        project.folder().display().to_string()
     };
+    if let Some(left) = details.unfinished {
+        tip.push('\n');
+        tip.push_str(&left.described);
+    }
     grid.mount(crate::interaction::tooltip(control, tip))
 }
 
@@ -2121,9 +2135,9 @@ pub(super) fn worktree_group_row(
         nav.grouped_attention(project)
     };
     // Folded, the row speaks for the linked worktrees' rows, loop marks too.
-    let scheduled = (!expanded)
-        .then(|| nav.row_schedule(ScheduledRow::Worktrees(project.id)))
-        .flatten();
+    let folded = (!expanded).then_some(ChatRow::Worktrees(project.id));
+    let unfinished = folded.and_then(|row| nav.row_unfinished(row));
+    let scheduled = folded.and_then(|row| nav.row_schedule(row));
     let mut name = format!(
         "{} Worktrees ({count}){}",
         if expanded { "Collapse" } else { "Expand" },
@@ -2133,6 +2147,10 @@ pub(super) fn worktree_group_row(
             String::new()
         }
     );
+    if let Some(left) = unfinished {
+        name.push_str(", ");
+        name.push_str(&left.described);
+    }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
         name.push_str(&scheduled_line(scheduled));
@@ -2165,7 +2183,9 @@ pub(super) fn worktree_group_row(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let status = attention_status(attention, StatusTooltip::Row)
+        let words = Unfinished::shown(unfinished, attention);
+        let label = with_unfinished(label.into(), words);
+        let status = attention_status(beside_unfinished(attention, words), StatusTooltip::Row)
             .or_else(|| scheduled.map(|_| scheduled_status()))
             .map(|status| {
                 widget::container(status.element)
@@ -2174,7 +2194,7 @@ pub(super) fn worktree_group_row(
             });
         grid.content(
             worktree_icon().icon().size(CHILD_ROW_ICON_SIZE),
-            Some(label.into()),
+            Some(label),
             status,
         )
         .push(
@@ -2368,16 +2388,20 @@ pub(super) fn project_view<'a>(
     } else {
         AttentionSummary::default()
     };
-    // A folded header speaks for every row under it, loop marks too, and a
-    // Folder's for its root, which has no row of its own.
-    let scheduled = if !expanded {
-        nav.row_schedule(ScheduledRow::Project(project_id))
+    // A folded header speaks for every row under it, loop marks and what
+    // stopped chats left too, and a Folder's for its root, which has no row
+    // of its own.
+    let speaks_for = if !expanded {
+        Some(ChatRow::Project(project_id))
     } else if entity.kind == ProjectKind::Folder && !attention_list {
-        nav.row_schedule(ScheduledRow::Worktree(project_id, folder_root(entity)))
+        Some(ChatRow::Worktree(project_id, folder_root(entity)))
     } else {
         None
-    }
-    .filter(|_| header_attention.state().is_none());
+    };
+    let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
+    let scheduled = speaks_for
+        .and_then(|row| nav.row_schedule(row))
+        .filter(|_| header_attention.state().is_none());
     // A folded project says what it holds in words, so the count can't be
     // read as a count of the status mark beside it.
     let contents = (!expanded).then(|| {
@@ -2400,6 +2424,7 @@ pub(super) fn project_view<'a>(
                 .map(|contents| contents.described.as_str()),
             scheduled,
             attention: header_attention,
+            unfinished,
         },
     );
 
@@ -2457,10 +2482,14 @@ pub(super) fn project_view<'a>(
     // The adjacent identity's tooltip shows the project path.
     // Folded, the header speaks for every row under it, so its unread count
     // stands for their work; open, the rows show their own.
+    let news = beside_unfinished(
+        header_attention,
+        Unfinished::shown(unfinished, header_attention),
+    );
     let indicator = if expanded {
-        attention_indicator(header_attention)
+        attention_indicator(news)
     } else {
-        folded_project_indicator(header_attention)
+        folded_project_indicator(news)
     };
     if let Some(indicator) = indicator.or_else(|| {
         scheduled.map(|scheduled| {
@@ -2489,6 +2518,7 @@ pub(super) fn project_view<'a>(
         project.menus,
         nav.rows.group_size(SelectionRow::Project(project_id)),
         nav.checkout_choices(entity.id),
+        root_left_unfinished(entity, nav),
     );
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(project_id), nav, !modal_open);
@@ -2581,7 +2611,20 @@ pub(super) fn project_view<'a>(
 
 /// The key a Folder's root goes by, which has no worktree row.
 pub(super) fn folder_root(project: &SidebarProject) -> WorktreeId {
-    WorktreeId::from_uuid(project.id.as_uuid())
+    folder_root_of(project.id)
+}
+
+pub(super) fn folder_root_of(project: ProjectId) -> WorktreeId {
+    WorktreeId::from_uuid(project.as_uuid())
+}
+
+/// Whether a chat in a Folder's root, which only its header can settle, left
+/// something unfinished.
+fn root_left_unfinished(project: &SidebarProject, nav: &NavigationListState) -> bool {
+    project.kind == ProjectKind::Folder
+        && nav
+            .row_unfinished(ChatRow::Worktree(project.id, folder_root(project)))
+            .is_some()
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
@@ -2623,6 +2666,7 @@ pub(super) fn compact_project_identity(
     modal_open: bool,
     nav: &NavigationListState,
     badge: Option<AttentionSummary>,
+    unfinished: Option<&Unfinished>,
     scheduled: Option<&str>,
 ) -> Element<'static, SidebarAction> {
     let (initials, color) = project_identity(&project.name);
@@ -2670,8 +2714,11 @@ pub(super) fn compact_project_identity(
         tip.push('\n');
         tip.push_str(&news);
     }
-    if let Some(scheduled) = scheduled {
-        let line = scheduled_line(scheduled);
+    for line in unfinished
+        .map(|left| left.described.to_string())
+        .into_iter()
+        .chain(scheduled.map(scheduled_line))
+    {
         description.push('\n');
         description.push_str(&line);
         tip.push('\n');
@@ -2818,6 +2865,15 @@ fn compact_project<'a>(
     } else {
         None
     };
+    // A chip with nothing under it speaks for every row it folds, and a
+    // Folder's in All for its root.
+    let speaks_for = if members.is_empty() {
+        Some(ChatRow::Project(entity.id))
+    } else if entity.kind == ProjectKind::Folder && nav.filter == SidebarFilter::All {
+        Some(ChatRow::Worktree(entity.id, folder_root(entity)))
+    } else {
+        None
+    };
     let header = context_controls_with_display(
         compact_project_identity(
             entity,
@@ -2825,15 +2881,8 @@ fn compact_project<'a>(
             modal_open,
             nav,
             badge,
-            // A chip with nothing under it speaks for every row it folds,
-            // and a Folder's in All for its root.
-            if members.is_empty() {
-                nav.row_schedule(ScheduledRow::Project(entity.id))
-            } else if entity.kind == ProjectKind::Folder && nav.filter == SidebarFilter::All {
-                nav.row_schedule(ScheduledRow::Worktree(entity.id, folder_root(entity)))
-            } else {
-                None
-            },
+            speaks_for.and_then(|row| nav.row_unfinished(row)),
+            speaks_for.and_then(|row| nav.row_schedule(row)),
         ),
         entity.id,
         None,
@@ -2844,6 +2893,7 @@ fn compact_project<'a>(
         project.menus,
         nav.rows.group_size(SelectionRow::Project(entity.id)),
         nav.checkout_choices(entity.id),
+        root_left_unfinished(entity, nav),
     );
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(entity.id), nav, !modal_open);
@@ -2953,10 +3003,11 @@ impl Listing {
     }
 }
 
-/// A row outside the channels that says its idle chats will run again by
-/// themselves; see [`SidebarState::scheduled_rows`].
+/// A row outside the channels that speaks for chats: that its idle ones will
+/// run again by themselves, and what its stopped ones left unfinished. See
+/// [`SidebarState::chat_rows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ScheduledRow {
+pub enum ChatRow {
     /// A worktree's row, or a checkout's.
     Worktree(ProjectId, WorktreeId),
     /// The folded Worktrees row, which speaks for the linked worktrees' rows.
@@ -2974,8 +3025,10 @@ pub(super) struct WorktreeRowState {
     pub(super) unread: bool,
     pub(super) activity: Option<crate::agent::ActivityState>,
     pub(super) has_panes: bool,
-    /// What its idle chats will run by themselves; see [`ScheduledRow`].
+    /// What its idle chats will run by themselves; see [`ChatRow`].
     pub(super) scheduled: Option<Arc<str>>,
+    /// What its stopped chats left unfinished.
+    pub(super) unfinished: Option<Unfinished>,
 }
 
 impl WorktreeRowState {
@@ -3541,6 +3594,10 @@ pub(super) fn channel_view(
             ink.text_class(),
             false,
         );
+        let words =
+            Unfinished::shown(channel.unfinished.as_ref(), channel.attention).filter(|_| !deleting);
+        let label = with_unfinished(label, words);
+        let attention = beside_unfinished(attention, words);
         let (indicator, width) = match deletion {
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
             // The mark and its badge show who is there, and the tooltip
@@ -3610,7 +3667,14 @@ pub(super) fn channel_view(
     );
     crate::reorder::channel_target(
         grid.mount(with_failed_deletion_answers(
-            channel_context_controls(action, channel.id, inert, selection_count, new_slot),
+            channel_context_controls(
+                action,
+                channel.id,
+                inert,
+                selection_count,
+                channel.unfinished.is_some(),
+                new_slot,
+            ),
             deletion,
             compact,
             &channel.title,
@@ -3683,6 +3747,40 @@ pub(super) fn titled_label(
     .into()
 }
 
+/// `label` with `words`, what the row's stopped chats left unfinished, at the
+/// end of its room. The words keep theirs and the title fades sooner: most
+/// titles are longer than the row, so words that waited for room to spare
+/// would seldom show.
+fn with_unfinished(
+    label: Element<'static, SidebarAction>,
+    words: Option<&str>,
+) -> Element<'static, SidebarAction> {
+    let Some(words) = words else { return label };
+    widget::row::with_children(vec![
+        label,
+        // The row's name says them.
+        crate::ui_controls::decorative(
+            design::caption(words.to_owned()).wrapping(cosmic::iced::widget::text::Wrapping::None),
+        ),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+/// The news a row draws beside `words`, which say how the run ended where
+/// its news only says that is unknown.
+fn beside_unfinished(attention: AttentionSummary, words: Option<&str>) -> AttentionSummary {
+    match words {
+        Some(_) => AttentionSummary {
+            unconfirmed: 0,
+            ..attention
+        },
+        None => attention,
+    }
+}
+
 /// One pane the Attention list names on its own row: its kind, its title and
 /// the checkout it runs in, and its news in the indicator slot. Opening it
 /// goes to that checkout, focuses the pane and reads it.
@@ -3700,17 +3798,22 @@ pub(super) fn card_view(
     let checkout = card.checkout(project);
     let glyph = child_glyph(card.icon(), GlyphTone::Ink(ink), compact);
     let shown = nav.shown_attention(card.attention);
-    let scheduled = nav.row_schedule(ScheduledRow::Card(card.id));
+    let scheduled = nav.row_schedule(ChatRow::Card(card.id));
+    let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
     let content = if compact {
         grid.rail(
             glyph,
             rail::Badges::attention(shown).scheduled(scheduled.is_some()),
         )
     } else {
+        let words = Unfinished::shown(unfinished, card.attention);
         grid.content(
             glyph,
-            Some(titled_label(&card.title, checkout, &nav.query, ink)),
-            attention_status(shown, StatusTooltip::Row)
+            Some(with_unfinished(
+                titled_label(&card.title, checkout, &nav.query, ink),
+                words,
+            )),
+            attention_status(beside_unfinished(shown, words), StatusTooltip::Row)
                 .or_else(|| scheduled.map(|_| scheduled_status()))
                 .map(|status| status.element),
         )
@@ -3725,8 +3828,9 @@ pub(super) fn card_view(
     let schedule = scheduled.map_or_else(String::new, |scheduled| {
         format!(", {}", scheduled_line(scheduled))
     });
+    let left = unfinished.map_or_else(String::new, |left| format!(", {}", left.described));
     let name = format!(
-        "Open pane {}{place}{news}{schedule}{}",
+        "Open pane {}{place}{news}{left}{schedule}{}",
         card.title,
         listing.accessible_suffix()
     );
@@ -3738,6 +3842,10 @@ pub(super) fn card_view(
     if !news.is_empty() {
         tip.push('\n');
         tip.push_str(&news);
+    }
+    if let Some(left) = unfinished {
+        tip.push('\n');
+        tip.push_str(&left.described);
     }
     if let Some(scheduled) = scheduled {
         tip.push('\n');
@@ -3758,6 +3866,7 @@ pub(super) fn card_view(
             crate::interaction::tooltip(control, tip),
             card.id,
             modal_open,
+            unfinished.is_some(),
             new_slot,
         )),
         SelectionRow::Card(card.id),
@@ -4002,12 +4111,14 @@ fn in_progress_row(
             channel.id,
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
+            channel.unfinished.is_some(),
             nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
             card.id,
             modal_open,
+            nav.row_unfinished.contains_key(&ChatRow::Card(card.id)),
             nav.opens_in_new_slot(SelectionRow::Card(card.id)),
         ),
     };
@@ -4121,6 +4232,7 @@ fn channel_context_controls(
     channel_id: ChannelId,
     modal_open: bool,
     selection_count: Option<usize>,
+    unfinished: bool,
     new_slot: bool,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
@@ -4160,6 +4272,16 @@ fn channel_context_controls(
         }
         if selection_count == Some(1) {
             entries.insert(2, Item::Divider);
+            if unfinished {
+                entries.insert(
+                    2,
+                    Item::Button(
+                        MARK_DONE_LABEL.into(),
+                        Some(Icon::CompletedIssue.handle()),
+                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkDone),
+                    ),
+                );
+            }
             if new_slot {
                 entries.insert(0, Item::Divider);
                 entries.insert(
@@ -4186,6 +4308,9 @@ pub(super) struct ChannelContextCommand(
     pub(super) ChannelMenuCommand,
 );
 
+/// What a row's menu calls settling what its stopped chats left unfinished.
+pub(super) const MARK_DONE_LABEL: &str = "Mark as done";
+
 /// What a row's menu calls opening it in a new slot of the workspace.
 const NEW_SLOT_LABEL: &str = "Open in new slot";
 
@@ -4205,37 +4330,52 @@ pub(super) fn with_new_slot_hint(tooltip: Cow<'_, str>, new_slot: bool) -> Cow<'
     }
 }
 
-/// A pane row's menu, which holds only Open in new slot, marked with the
-/// workspace's own icon, while the workspace shows; otherwise the row has
-/// none, as before.
+/// A pane row's menu: Open in new slot, marked with the workspace's own icon,
+/// while the workspace shows, and Mark as done while its chat left something
+/// unfinished. With neither, the row has none.
 fn card_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     card: CardId,
     modal_open: bool,
+    unfinished: bool,
     new_slot: bool,
 ) -> Element<'static, SidebarAction> {
-    if modal_open || !new_slot {
+    if modal_open || !(new_slot || unfinished) {
         return content.into();
     }
-    let menu = widget::menu::items(
-        &std::collections::HashMap::new(),
-        vec![widget::menu::Item::Button(
+    let mut entries = Vec::new();
+    if new_slot {
+        entries.push(widget::menu::Item::Button(
             NEW_SLOT_LABEL,
             Some(Icon::Grid.handle()),
-            CardContextCommand(card),
-        )],
-    );
+            CardContextCommand::OpenInNewSlot(card),
+        ));
+    }
+    if unfinished {
+        entries.push(widget::menu::Item::Button(
+            MARK_DONE_LABEL,
+            Some(Icon::CompletedIssue.handle()),
+            CardContextCommand::MarkDone(card),
+        ));
+    }
+    let menu = widget::menu::items(&std::collections::HashMap::new(), entries);
     crate::interaction::context_menu(content, menu)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CardContextCommand(pub(super) CardId);
+pub(super) enum CardContextCommand {
+    OpenInNewSlot(CardId),
+    MarkDone(CardId),
+}
 
 impl widget::menu::Action for CardContextCommand {
     type Message = SidebarAction;
 
     fn message(&self) -> SidebarAction {
-        SidebarAction::OpenInNewSlot(SelectionRow::Card(self.0))
+        match *self {
+            Self::OpenInNewSlot(card) => SidebarAction::OpenInNewSlot(SelectionRow::Card(card)),
+            Self::MarkDone(card) => SidebarAction::MarkDone(SelectionRow::Card(card)),
+        }
     }
 }
 
@@ -4245,6 +4385,7 @@ pub(super) enum ChannelMenuCommand {
     Delete,
     Rename,
     MarkRead,
+    MarkDone,
 }
 
 impl widget::menu::Action for ChannelContextCommand {
@@ -4254,6 +4395,9 @@ impl widget::menu::Action for ChannelContextCommand {
         match self.2 {
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
+            ChannelMenuCommand::MarkDone => {
+                return SidebarAction::MarkDone(SelectionRow::Channel(self.0));
+            }
             ChannelMenuCommand::OpenInNewSlot => {
                 return SidebarAction::OpenInNewSlot(SelectionRow::Channel(self.0));
             }
@@ -4273,6 +4417,7 @@ pub(super) fn worktree_accessible_name(
         attention,
         has_panes,
         scheduled,
+        unfinished,
         ..
     }: &WorktreeRowState,
 ) -> Cow<'static, str> {
@@ -4288,6 +4433,10 @@ pub(super) fn worktree_accessible_name(
     if !news.is_empty() {
         name.push_str(", ");
         name.push_str(&news);
+    }
+    if let Some(left) = unfinished {
+        name.push_str(", ");
+        name.push_str(&left.described);
     }
     if let Some(scheduled) = scheduled {
         name.push_str(", ");
@@ -4342,6 +4491,7 @@ pub(super) fn worktree_view(
 ) -> Element<'static, SidebarAction> {
     let project_id = project.id;
     let WorktreeRowState {
+        attention,
         unread: agent_update,
         activity,
         ..
@@ -4367,7 +4517,7 @@ pub(super) fn worktree_view(
         // durable facts about the worktree, kept in its tooltip and accessible
         // name and in the expanded row; drawn here they made every worktree
         // look like it wanted attention.
-        let mut attention = row_state.attention;
+        let mut attention = attention;
         attention.union(AttentionSummary::card(activity, agent_update, None));
         let glyph = if deleting {
             worktree_glyph_muted(rail::CHILD_GLYPH)
@@ -4386,9 +4536,15 @@ pub(super) fn worktree_view(
             deletion_ink(ink, deletion).text_class(),
             false,
         );
+        let words =
+            Unfinished::shown(row_state.unfinished.as_ref(), attention).filter(|_| !deleting);
+        let label = with_unfinished(label, words);
         let (indicator, width) = match deletion {
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
-            _ => RowStatus::split(worktree_status(&row_state)),
+            _ => RowStatus::split(worktree_status(&WorktreeRowState {
+                attention: beside_unfinished(attention, words),
+                ..row_state.clone()
+            })),
         };
         status_width = width;
         let glyph = if deleting {
@@ -4493,10 +4649,20 @@ pub(super) fn worktree_view(
             inert,
         ));
     let action: Element<'static, SidebarAction> = action.into();
-    let tooltip = match scheduled.filter(|_| !deleting) {
-        Some(scheduled) => Cow::Owned(format!("{}\n{}", chrome.tooltip, scheduled_line(scheduled))),
-        None => Cow::Borrowed(chrome.tooltip.as_ref()),
-    };
+    let mut tooltip = Cow::Borrowed(chrome.tooltip.as_ref());
+    if !deleting {
+        for line in row_state
+            .unfinished
+            .as_ref()
+            .map(|left| left.described.to_string())
+            .into_iter()
+            .chain(scheduled.map(scheduled_line))
+        {
+            let tooltip = tooltip.to_mut();
+            tooltip.push('\n');
+            tooltip.push_str(&line);
+        }
+    }
     let action = crate::interaction::tooltip(action, rail_tooltip(&tooltip, deletion, compact));
     let action = if quick_delete {
         row_quick_delete(
@@ -4529,6 +4695,7 @@ pub(super) fn worktree_view(
             github_ready,
             ProjectMenus { primary, ..menus },
             selection_count,
+            row_state.unfinished.is_some(),
         ),
         deletion,
         compact,

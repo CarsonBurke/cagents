@@ -216,6 +216,29 @@ fn a_side_question_is_refused_before_it_reaches_a_provider() {
     assert!(!command.queries_file_changes());
 }
 
+/// A message whose outcome only the provider's reply tells is not taken for
+/// refused where that reply never comes.
+#[test]
+fn a_message_answered_by_its_own_reply_is_unknown_without_one() {
+    use super::PromptMode;
+    use crate::agent::Provider;
+    let awaits = |provider, mode| {
+        Command::Prompt {
+            text: "And the docs".into(),
+            attachments: Vec::new(),
+            mode,
+        }
+        .awaits_prompt_receipt(provider)
+    };
+    for mode in [PromptMode::Send, PromptMode::Steer, PromptMode::Queue] {
+        let send = mode == PromptMode::Send;
+        assert_eq!(awaits(Provider::Omp, mode), send, "{mode:?}");
+        assert_eq!(awaits(Provider::Codex, mode), !send, "{mode:?}");
+        assert!(!awaits(Provider::Claude, mode), "{mode:?}");
+    }
+    assert!(!Command::Interrupt.awaits_prompt_receipt(Provider::Codex));
+}
+
 #[test]
 fn transcript_part_ids_round_trip_and_reject_partial_claims() {
     let part = super::TranscriptPart {
@@ -666,6 +689,17 @@ fn moving_between_an_unset_and_a_linked_home_is_an_account_recovery() {
     let on_linked = moved(&source, &linked);
     assert!(is_account_recovery(&source, &on_linked));
     assert!(is_account_recovery(&on_linked, &moved(&on_linked, &system)));
+    // A conversation from before cagents kept how firmly it holds to its
+    // account may keep that from now on. One that was free to move may be
+    // kept where someone moved it, and never the other way around.
+    let mut kept = on_linked.clone();
+    crate::account::routing::Hold::Preferred.record(&mut kept.launch.recipe);
+    assert!(is_account_recovery(&source, &kept));
+    let mut changed = moved(&kept, &system);
+    assert!(is_account_recovery(&kept, &changed));
+    crate::account::routing::Hold::Pinned.record(&mut changed.launch.recipe);
+    assert!(is_account_recovery(&kept, &changed));
+    assert!(!is_account_recovery(&changed, &kept));
     // Staying on the same home changes no account.
     assert!(!is_account_recovery(&source, &moved(&source, &system)));
 }
