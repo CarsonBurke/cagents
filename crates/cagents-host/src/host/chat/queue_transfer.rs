@@ -729,10 +729,14 @@ impl Archive {
             {
                 return Ok(());
             }
+            // An execution's own receipt gives way below to one naming the
+            // chat as it is described now.
             if state.entries.iter().any(|entry| {
-                entry.receipt.execution == execution
-                    || entry.receipt.names(&original)
-                    || entry.receipt.names(&current)
+                if entry.receipt.execution == execution {
+                    entry.receipt.queue_identity != queue_identity
+                } else {
+                    entry.receipt.names(&original) || entry.receipt.names(&current)
+                }
             }) {
                 return Err(retryable_unavailable(
                     "Earlier queued input is still available for this exact conversation",
@@ -782,11 +786,23 @@ impl Archive {
         let path = storage
             .directory
             .join(format!("{}.receipt", receipt.execution));
-        // An execution may already name a receipt from a newer daemon. Also,
-        // capacity cleanup must never run on behalf of an unpublished receipt.
-        let file = staged
-            .persist_noclobber(&path)
-            .map_err(|failure| failure.error)?;
+        // Entries leave and join only under the writer lock held here.
+        let replaced = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .position(|entry| entry.receipt.execution == receipt.execution);
+        // An execution may already name a receipt from a newer daemon, which
+        // was not loaded here. Also, capacity cleanup must never run on behalf
+        // of an unpublished receipt.
+        let file = if replaced.is_some() {
+            staged.persist(&path)
+        } else {
+            staged.persist_noclobber(&path)
+        }
+        .map_err(|failure| failure.error)?;
         let entry = ArchivedTransfer {
             receipt,
             path,
@@ -795,6 +811,10 @@ impl Archive {
         };
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = replaced {
+                let earlier = state.entries.remove(index);
+                state.bytes -= earlier.disk_bytes();
+            }
             state.bytes += entry.disk_bytes();
             state.entries.push(entry);
         }

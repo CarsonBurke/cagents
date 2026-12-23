@@ -557,6 +557,12 @@ pub enum Update {
     /// in resident metadata, from which the host emits its own edge.
     #[serde(skip)]
     FailureChanged,
+    /// The provider ended holding messages it never took, which the handle's
+    /// `exited_recovery_queue` now gives. Sent before the exit shows
+    /// anywhere, for the daemon to save them first. A retained helper saves
+    /// its own.
+    #[serde(skip)]
+    QueueEnded,
     /// The provider has begun a real turn, even if the public activity state
     /// was already Working or the frame also recorded its completion.
     #[serde(skip)]

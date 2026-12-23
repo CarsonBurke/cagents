@@ -2104,7 +2104,8 @@ impl Actor {
         &mut self,
         recovery: &Mutex<Option<Arc<[super::super::QueuedMessage]>>>,
     ) {
-        let queue = self.adapter.recovery_queue().map(Arc::from);
+        let queue: Option<Arc<[_]>> = self.adapter.recovery_queue().map(Arc::from);
+        let ended = queue.as_ref().is_some_and(|queue| !queue.is_empty());
         let ids: Vec<_> = self
             .pending
             .iter_mut()
@@ -2122,6 +2123,9 @@ impl Actor {
         };
         *recovery.lock().unwrap_or_else(|p| p.into_inner()) = queue;
         drop(store);
+        if ended {
+            (self.notify)(Update::QueueEnded);
+        }
         if let Err(error) = removal {
             tracing::warn!(%error, "undelivered queued rows could not be removed");
             let warning =
