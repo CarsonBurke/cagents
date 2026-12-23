@@ -1935,7 +1935,8 @@ mod tests {
                                 occurred_at_unix_ms: 1,
                             },
                         },
-                    })
+                    },
+                )
                 .unwrap();
             agent
         };

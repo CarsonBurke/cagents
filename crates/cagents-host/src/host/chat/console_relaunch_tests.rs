@@ -1088,10 +1088,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     registry
         .lock()
         .unwrap()
-        .bind_agent_console(
-            accepted.agent.id,
-            &agent_source,
-            descriptor.session.clone())
+        .bind_agent_console(accepted.agent.id, &agent_source, descriptor.session.clone())
         .unwrap();
     let scope = Scope::Channel(accepted.agent.channel().unwrap());
     let pane = Pane {

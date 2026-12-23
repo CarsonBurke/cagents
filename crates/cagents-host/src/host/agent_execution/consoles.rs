@@ -290,9 +290,9 @@ fn open_admitted(host: &SharedHost, chat: TerminalId, run: Option<RunId>) -> Res
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .agent_for_session(chat)?;
-        Ok::<_, String>(agent.filter(|agent| {
-            !agent.closed && agent.spec.surface == Surface::Terminal
-        }))
+        Ok::<_, String>(
+            agent.filter(|agent| !agent.closed && agent.spec.surface == Surface::Terminal),
+        )
     };
     let Some(agent) = read()? else {
         return Ok(());
