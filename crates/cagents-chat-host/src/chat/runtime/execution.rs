@@ -2,12 +2,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    os::unix::process::ExitStatusExt,
     process::ExitStatus,
 };
 
 use crate::{
-    agent_execution::{MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ResultSummary, State, Update},
+    agent_execution::{
+        MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ProviderExit, ResultSummary, State, Update,
+    },
     chat::{Event, ItemContent, Phase, Role, Usage},
     model::RunId,
     notifications::Kind,
@@ -57,10 +58,12 @@ impl Tracker {
 
     /// A known abnormal exit fails unsettled runs. An explicit close takes
     /// precedence, and a clean or unconfirmed exit leaves them interrupted.
+    /// `last_error` is the last line the provider wrote to stderr.
     pub fn ended(
         &mut self,
         cancelled: bool,
         exit: Option<ExitStatus>,
+        last_error: Option<&str>,
         usage: Usage,
         without_usage: Option<RunId>,
     ) -> Vec<(RunId, Update)> {
@@ -68,29 +71,23 @@ impl Tracker {
         if runs.is_empty() {
             return Vec::new();
         }
-        let code = exit.and_then(|status| status.code());
-        let signal = exit.and_then(|status| status.signal());
-        let (state, diagnostic) = match (cancelled, code, signal) {
-            (true, _, _) => (
+        let (state, diagnostic) = if cancelled {
+            (
                 State::Cancelled,
                 "The agent was closed before its provider reported a final result".into(),
-            ),
-            (_, Some(code), _) if code != 0 => (
-                State::Failed,
-                format!(
-                    "The provider exited with status {code} before reporting this prompt's final result"
-                ),
-            ),
-            (_, _, Some(signal)) => (
-                State::Failed,
-                format!(
-                    "The provider was terminated by signal {signal} before reporting this prompt's final result"
-                ),
-            ),
-            _ => (
+            )
+        } else if let Some(exit) = exit.and_then(ProviderExit::of) {
+            let mut diagnostic = exit.diagnostic();
+            if let Some(line) = last_error {
+                diagnostic.push_str(". Its last error output: ");
+                diagnostic.push_str(line);
+            }
+            (State::Failed, diagnostic)
+        } else {
+            (
                 State::Interrupted,
                 "The provider exited before reporting this prompt's final result".into(),
-            ),
+            )
         };
         let mut updates = Vec::new();
         for run in runs {
@@ -322,6 +319,7 @@ fn bounded(text: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
 
     fn text(id: &str, delta: &str) -> Event {
         Event::TextDelta {
@@ -377,7 +375,13 @@ mod tests {
         ] {
             tracker.observe(run, &event);
         }
-        let updates = tracker.ended(false, Some(ExitStatus::from_raw(0)), Usage::default(), None);
+        let updates = tracker.ended(
+            false,
+            Some(ExitStatus::from_raw(0)),
+            None,
+            Usage::default(),
+            None,
+        );
         let [(_, Update::Finished { result, .. })] = updates.as_slice() else {
             panic!("expected one finished run")
         };
@@ -394,6 +398,7 @@ mod tests {
         let updates = tracker.ended(
             false,
             Some(ExitStatus::from_raw(3 << 8)),
+            Some("out of memory"),
             Usage::default(),
             None,
         );
@@ -404,7 +409,9 @@ mod tests {
         assert_eq!(*state, State::Failed);
         assert_eq!(
             result.diagnostic.as_deref(),
-            Some("The provider exited with status 3 before reporting this prompt's final result")
+            Some(
+                "The provider exited with status 3 before reporting this prompt's final result. Its last error output: out of memory"
+            )
         );
         assert_eq!(result.text, "Partial answer");
     }
@@ -424,7 +431,7 @@ mod tests {
             if settled {
                 tracker.settle(run, usage.clone()).unwrap();
             }
-            let updates = tracker.ended(false, None, usage, None);
+            let updates = tracker.ended(false, None, None, usage, None);
             let [(_, Update::Finished { state, result })] = updates.as_slice() else {
                 panic!("expected an interrupted run, got {updates:?}");
             };
@@ -448,7 +455,7 @@ mod tests {
             let run = RunId::new();
             tracker.start(run, "provider-request".into()).unwrap();
 
-            let updates = tracker.ended(false, exit, Usage::default(), None);
+            let updates = tracker.ended(false, exit, Some("a warning"), Usage::default(), None);
             let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
                 panic!("expected one finished run")
             };
@@ -470,6 +477,7 @@ mod tests {
         let updates = tracker.ended(
             true,
             Some(ExitStatus::from_raw(libc::SIGTERM)),
+            Some("terminated"),
             Usage::default(),
             None,
         );
