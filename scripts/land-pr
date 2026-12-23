@@ -1058,7 +1058,8 @@ def check_merged_tree(root, number, target):
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the protocol contract: {problem}")
     problems = docs_problems(root, tree)
     if problems:
-        raise Stop(REFUSED, f"#{number} merged with the current {BASE} would stop the website deploying: "
+        raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
+                   "which stops the website deploying: "
                    f"{'; '.join(problems)}")
     return None
 

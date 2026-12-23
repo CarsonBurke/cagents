@@ -229,7 +229,8 @@ class Reading(unittest.TestCase):
         self.runs = []
         self.run_at(3, "success")
         self.assertEqual(self.read()[0][WEBSITE], failed)
-        self.run_at(4, "success", path=WEBSITE)
+        # A release has it run on main without a push.
+        self.run_at(4, "success", path=WEBSITE, event="workflow_dispatch")
         self.assertIsNone(self.read()[0][WEBSITE]["detail"])
 
     def test_a_run_going_again_neither_clears_nor_repeats_its_failure(self):
@@ -362,9 +363,13 @@ not ok 3 - a page
       docs/guide.md: #gone names no heading of docs/guide.md
   code: 'ERR_TEST_FAILURE'
   ...
+    not ok 1 - asks
+      ---
+      error: "can't ask"
+      ...
 not ok 4 - a title
   ---
-  error: 'no title'
+  error: '1 subtest failed'
   ...
 # fail 3
 ##[error]Process completed with exit code 1.""")), [
@@ -372,8 +377,12 @@ not ok 4 - a title
             "    docs/guide.md: #gone names no heading of docs/guide.md",
             "not ok 1 - test/docs.test.js",
             "not ok 3 - a page",
-            "not ok 4 - a title",
-            "  no title"])
+            "    not ok 1 - asks",
+            "  can't ask",
+            "not ok 4 - a title"])
+        # Without a failed test, what a passing one printed is not what failed.
+        self.assertEqual(github_runs.failure_lines(stamped("##[group]Run it\n# Error: expected\nok 1 - fine\nBuild failed\n##[error]No")),
+                         ["# Error: expected", "ok 1 - fine", "Build failed", "No"])
 
     def test_any_other_step_ends_with_what_it_printed_last(self):
         lines = "\n".join(f"line {index}" for index in range(100))

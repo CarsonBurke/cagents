@@ -631,7 +631,7 @@ class LandTests(unittest.TestCase):
         self.commit("docs: a guide")
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
-        self.assertIn("would stop the website deploying: docs/guide.md: #more names no heading of docs/guide.md", self.output)
+        self.assertIn("which stops the website deploying: docs/guide.md: #more names no heading of docs/guide.md", self.output)
         self.assertIsNone(self.merged())
         # Once main has that link, another change to the guide lands.
         self.git(self.repo, "push", "-q", "origin", "feature:main")

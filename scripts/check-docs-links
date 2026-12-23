@@ -4,11 +4,13 @@
 The website is built from docs/*.md, and one link to a heading that doesn't
 exist, or one section of the user guide that no page shows, stops it deploying.
 website/lib/docs.js decides that with npm packages; this reads only the Markdown
-the guides use, so scripts/land-pr can ask it before each landing. For a heading
-or link the two read differently, the website is right: fix this script.
+the guides use, so scripts/land-pr can ask it before each landing. It also reads
+the sections no page shows, whose links are as broken on GitHub. For a heading or
+link the two read differently, the website is right: fix this script.
 """
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -21,6 +23,9 @@ TASKS = "website/lib/docs-tasks.js"
 SPLIT = "user-guide.md"
 # What a change must touch to change the answer.
 PATHS = ("docs", PAGES, TASKS)
+# Variables that would point `git -C ROOT` at another repository.
+GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
 
 FENCE = re.compile(r"[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
@@ -47,13 +52,13 @@ def without_blocks(text):
 
 
 def heading_text(source):
-    """A heading's text without its links, images, tags and emphasis."""
+    """A heading's text without its links, images and emphasis. A
+    tag stays, as the website shows it as text."""
     parts, end = [], 0
 
     def plain(text):
         text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
         text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-        text = re.sub(r"</?[A-Za-z][^>]*>", "", text)
         text = re.sub(r"(?<![\w\\])(_{1,2})(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", text)
         return re.sub(r"(?<!\\)\*", "", text)
 
@@ -71,7 +76,7 @@ def slug(text):
 
 
 def headings(text):
-    """Each heading of a guide: its level, text and id."""
+    """Each heading of a guide: its level, or 0 inside a list or quote, text and id."""
     found, seen = [], {}
     for line in without_blocks(text).splitlines():
         if heading := HEADING.match(line):
@@ -81,7 +86,7 @@ def headings(text):
                 seen[first] += 1
                 name = f"{first}-{seen[first]}"
             seen[name] = 0
-            found.append((len(heading[1]), words, name))
+            found.append((len(heading[1]) if line.startswith("#") else 0, words, name))
     return found
 
 
@@ -123,8 +128,10 @@ def problems(read):
 
 def problems_in_tree(git_root, tree):
     """The same for a commit or TREE of the repository at GIT_ROOT."""
+    env = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+
     def git(*arguments):
-        return subprocess.run(["git", "-C", str(git_root), *arguments], check=True, capture_output=True, text=True).stdout
+        return subprocess.run(["git", "-C", str(git_root), *arguments], check=True, capture_output=True, text=True, env=env).stdout
 
     present = set(git("ls-tree", "-r", "--name-only", tree, "--", *PATHS).splitlines())
     return problems(lambda path: git("cat-file", "blob", f"{tree}:{path}") if path in present else None)

@@ -1196,21 +1196,21 @@ set starts a new count. Other outside-code stops preserve the count.
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
 tell nobody when they fail. For each of the Rust, Script contracts, Script
 contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
-newest finished run failed, it
-keeps an issue titled **Main GitHub sentinel: WORKFLOW failed**, with a link to
-the run, the jobs and steps that failed, their failed tests or errors, and the
-commits since the last run that passed. A later run that passes closes it; a
-cancelled or replaced run changes nothing, and neither does a push that a
-workflow doesn't run for, such as one that leaves the website alone. It reads at the start of a tick and
-after each lane, at most once in five minutes, with one conditional request that
-covers every workflow and one more for a failed run's jobs and each failed job's
-log. When GitHub limits requests, it waits as long as the answer says. What it
-last read is in `github-runs.json` in the state directory. See
-`scripts/github_runs.py`. The Rust workflow's issue lists each lane whose code
-failed, and `scripts/land-pr` [holds landings into those](#landing-a-pull-request).
-A lane stopped by something else, such as a full disk or a step that ran out of
-time, is named only in what the run said. It holds no landing unless its code had
-failed before: a lane that failed holds them until it passes.
+newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
+WORKFLOW failed**, with a link to the run, the jobs and steps that failed, their
+failed tests or errors, and the commits since the last run that passed. A later
+run that passes closes it; a cancelled or replaced run changes nothing, and
+neither does a push that a workflow doesn't run for, such as one that leaves the
+website alone. It reads at the start of a tick and after each lane, at most once
+in five minutes, with one conditional request that covers every workflow and one
+more for a failed run's jobs and each failed job's log. When GitHub limits
+requests, it waits as long as the answer says. What it last read is in
+`github-runs.json` in the state directory. See `scripts/github_runs.py`. The
+Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
+[holds landings into those](#landing-a-pull-request). A lane stopped by
+something else, such as a full disk or a step that ran out of time, is named
+only in what the run said. It holds no landing unless its code had failed
+before: a lane that failed holds them until it passes.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.

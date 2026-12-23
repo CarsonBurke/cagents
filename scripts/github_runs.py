@@ -37,6 +37,9 @@ WORKFLOWS = {
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 RUST = ".github/workflows/rust.yml"
+# Whose runs on main count when started by hand or by a release as well as by a
+# push: each builds and deploys main as it then is.
+DISPATCHED = {".github/workflows/pages.yml"}
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test"}
 # How many of its runs are remembered.
@@ -138,8 +141,8 @@ def verdict_lines(verdict):
 FAILED_SUITE = re.compile(r"(.+): FAIL \(exit \d+\)$")
 FAILED_TEST = re.compile(r"(FAIL|ERROR): \S")
 # As `node --test` says it, with the error a line or a block below.
-NODE_TEST = re.compile(r"not ok \d+ - \S")
-NODE_ERROR = re.compile(r"  error: (?:'(.*)'|\|-)$")
+NODE_TEST = re.compile(r" *not ok \d+ - \S")
+NODE_ERROR = re.compile(r"( *)  error: (?:(['\"])(.*)\2|\|-)$")
 # What a file printed while it could not be loaded.
 NODE_LOAD_ERROR = re.compile(r"# (\w*Error: .*)")
 # As the compilers, Gradle and the source checks say it.
@@ -149,6 +152,8 @@ STEP, STEP_FAILED = "##[group]Run ", "##[error]"
 
 def node_lines(lines):
     """The failed tests in what `node --test` printed, each error once."""
+    if not any(NODE_TEST.match(line) for line in lines):
+        return []
     found, said_before = [], set()
     for index, line in enumerate(lines):
         if load := NODE_LOAD_ERROR.match(line):
@@ -162,12 +167,12 @@ def node_lines(lines):
             found.append(line)
             continue
         elif error := NODE_ERROR.match(line):
-            message = [error[1]] if error[1] is not None else []
-            for more in lines[index + 1:] if error[1] is None else []:
-                if not more.startswith("    "):
+            message, margin = [error[3]] if error[2] else [], f"{error[1]}    "
+            for more in lines[index + 1:] if not error[2] else []:
+                if not more.startswith(margin):
                     break
-                message.append(more[4:])
-            if message == ["test failed"]:
+                message.append(more.removeprefix(margin))
+            if message == ["test failed"] or re.fullmatch(r"\d+ subtests? failed", message[0] if message else ""):
                 continue
         else:
             continue
@@ -285,7 +290,8 @@ def judge(checkout, repository, name, run, passed, red):
 
 def on_main(repository, runs, path):
     """The RUNS of main's own workflow at PATH: a branch can hold any version of one."""
-    return [run for run in runs if run["path"] == path and run["event"] == "push" and run["head_branch"] == "main"
+    events = ("push", "workflow_dispatch") if path in DISPATCHED else ("push",)
+    return [run for run in runs if run["path"] == path and run["event"] in events and run["head_branch"] == "main"
             and (run.get("head_repository") or {}).get("full_name") == repository]
 
 
@@ -361,7 +367,7 @@ def read(checkout, directory, repository, not_before=0):
     keep()
     try:
         etag = state.get("etag")
-        status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&event=push&per_page=100",
+        status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&per_page=100",
                                     *(["-H", f"If-None-Match: {etag}"] if etag else []))
         if status == 200:
             runs = json.loads(body)["workflow_runs"]
