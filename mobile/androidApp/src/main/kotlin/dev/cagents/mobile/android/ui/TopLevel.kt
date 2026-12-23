@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -75,6 +76,8 @@ fun DestinationScaffold(
     onChooseComputer: (() -> Unit)? = null,
     /** Starts a new chat, from a button over the content; null where none can start. */
     onNewChat: (() -> Unit)? = null,
+    /** Whether that button has room for its words. */
+    newChatInFull: () -> Boolean = { true },
     /** What the bar offers beside its title. */
     actions: @Composable RowScope.(link: Link) -> Unit = {},
     content: @Composable (link: Link, padding: PaddingValues) -> Unit,
@@ -83,7 +86,7 @@ fun DestinationScaffold(
     val computer by vm.name.collectAsStateWithLifecycle()
     CompositionLocalProvider(LocalLive provides remote.live) {
         DestinationFrame(
-            title, "On $computer", snackbar, onChooseComputer, onNewChat,
+            title, "On $computer", snackbar, onChooseComputer, onNewChat, newChatInFull,
             actions = { actions(remote) },
             banner = {
                 ConnectionBanner(
@@ -124,6 +127,7 @@ internal fun DestinationFrame(
     snackbar: SnackbarHostState,
     onChooseComputer: (() -> Unit)?,
     onNewChat: (() -> Unit)?,
+    newChatInFull: () -> Boolean = { true },
     actions: @Composable RowScope.() -> Unit = {},
     banner: @Composable () -> Unit = {},
     content: @Composable (padding: PaddingValues) -> Unit,
@@ -139,6 +143,7 @@ internal fun DestinationFrame(
                     // The button leaves its text out of what it is called, so the icon says it.
                     icon = { Icon(Icons.Outlined.Add, "New chat") },
                     onClick = onNewChat,
+                    expanded = newChatInFull(),
                     modifier = Modifier.clearOfSides(),
                 )
             }
@@ -193,6 +198,19 @@ internal fun OnComputer(place: String, onChoose: (() -> Unit)?) {
 
 /** Room at the end of a list for the button over it, so its last row can scroll clear. */
 internal val NewChatRoom = 88.dp
+
+/**
+ * Whether none of what the list shows is in the room it keeps at its end for
+ * the button over it, as when it is short or scrolled to its end.
+ */
+internal val LazyListState.endIsClear: Boolean
+    get() = with(layoutInfo) {
+        val last = visibleItemsInfo.lastOrNull() ?: return true
+        last.index == totalItemsCount - 1 && last.offset + last.size <= viewportEndOffset - afterContentPadding
+    }
+
+/** Whether the list is where it starts. */
+internal val LazyListState.atTop: Boolean get() = firstVisibleItemIndex == 0 && firstVisibleItemScrollOffset == 0
 
 /** Whether a new chat can start: the computer lets the phone start work, and has a project open. */
 internal val Link.canStartChat: Boolean get() = startWork && !projects.isNullOrEmpty()
