@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Where in `writes` the prompt whose input the adapter holds is.
+fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize, String> {
+    writes
+        .iter()
+        .position(|frame| frame["method"] == "session/prompt" && frame["id"] == request)
+        .ok_or_else(|| "Missing the write of an ACP prompt held for recovery".into())
+}
+
 impl Actor {
     pub(super) fn poll_timeout_at(timeout: i32, deadline: Option<Instant>, now: Instant) -> i32 {
         let Some(at) = deadline else { return timeout };
@@ -1946,6 +1954,9 @@ impl Actor {
         Ok(())
     }
     pub(super) fn step(&mut self, step: Step) -> Result<(), String> {
+        if matches!(step.held_prompt, Some(HeldPrompt::Turn(_))) {
+            return self.project_queued_turn(step);
+        }
         self.apply_step(step, None)
     }
     pub(super) fn settle_compaction(
@@ -1991,9 +2002,12 @@ impl Actor {
             return Ok(());
         }
         let step = self.adapter.prepare_queued_turn()?;
+        self.pending_scheduled_turn = false;
         self.project_queued_turn(step)
     }
 
+    /// Starts a turn with messages from the ACP queue. Their transcript rows
+    /// belong to the prompt's write until its last byte is written.
     pub(super) fn project_queued_turn(&mut self, step: Step) -> Result<(), String> {
         let Step {
             writes,
@@ -2009,23 +2023,12 @@ impl Actor {
             prompt_acknowledgement: None,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
+            held_prompt: Some(HeldPrompt::Turn(request)),
         } = step
         else {
             return Err("Unexpected provider effects in an ACP queued turn".into());
         };
-        let mut prompts = writes
-            .iter()
-            .enumerate()
-            .filter(|(_, frame)| frame["method"] == "session/prompt");
-        let Some((prompt, frame)) = prompts.next() else {
-            return Err("Missing prompt write for the ACP queued turn".into());
-        };
-        let request = frame["id"]
-            .as_u64()
-            .ok_or("Missing prompt request ID for the ACP queued turn")?;
-        if prompts.next().is_some() {
-            return Err("Multiple prompt writes for the ACP queued turn".into());
-        }
+        let prompt = held_prompt_write(&writes, request)?;
         let pending_len = self.pending.len();
         let queued = self.queued;
         let write_started = self.write_started;
@@ -2085,7 +2088,6 @@ impl Actor {
             let mut name_changed = false;
             for event in events {
                 if matches!(event, Event::TurnStarted) {
-                    self.pending_scheduled_turn = false;
                     self.attention.start();
                 }
                 name_changed |= self.project_resident_event(&mut state, event, true);
@@ -2280,7 +2282,22 @@ impl Actor {
                 .unwrap_or_else(|p| p.into_inner())
                 .notification_preview = Arc::new(preview);
         }
+        // A steer's rows join the transcript only once the agent reads it, so
+        // an incomplete frame has none to retract.
+        let steer = match step.held_prompt {
+            Some(HeldPrompt::Steer(request)) => Some((
+                self.pending.len() + held_prompt_write(&step.writes, request)?,
+                request,
+            )),
+            _ => None,
+        };
         self.stage_writes(step.writes)?;
+        if let Some((position, request)) = steer {
+            self.pending[position].queued_turn = Some(QueuedPromptWrite {
+                request,
+                item_ids: Vec::new(),
+            });
+        }
         use super::super::protocol::ExecutionCapture;
         let provisional = matches!(step.execution_capture, Some(ExecutionCapture::Provisional));
         match step.execution_capture {

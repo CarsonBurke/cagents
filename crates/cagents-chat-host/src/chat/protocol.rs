@@ -680,6 +680,22 @@ pub struct Step {
     /// into the same run. Each begins an exchange of its own rather than
     /// steering the work before it.
     pub follow_ups: Vec<String>,
+    /// The `session/prompt` in `writes` whose input the adapter keeps
+    /// recoverable until [`Adapter::queued_turn_written`].
+    pub held_prompt: Option<HeldPrompt>,
+}
+
+/// A prompt by its request ID, whose input the adapter holds until the actor
+/// has written its full frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldPrompt {
+    /// Begins a turn with what was queued. The step's events start with the
+    /// new queue listing, followed by the transcript items and turn-start
+    /// state, and the items leave the transcript if the frame never goes.
+    Turn(u64),
+    /// Goes into the running turn. The transcript shows its messages only
+    /// once the agent reads them.
+    Steer(u64),
 }
 
 #[derive(Debug)]
@@ -1097,8 +1113,9 @@ pub trait Adapter: Send {
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         Err("Provider has no queued turn to prepare".into())
     }
-    /// The transport accepted the full successor prompt frame. This makes
-    /// the input ineligible for replay, independent of provider consumption.
+    /// The transport accepted the full frame of a [`HeldPrompt`]. A turn's
+    /// input is ineligible for replay from here, independent of provider
+    /// consumption. A steer can now be read by the agent.
     fn queued_turn_written(&mut self, _request: u64) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {

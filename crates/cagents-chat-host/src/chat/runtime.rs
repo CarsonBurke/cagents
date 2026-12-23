@@ -5,8 +5,8 @@ use super::native_holder::NativeExit;
 use super::{
     AgentAddress, Command, Event, Item, ItemContent, Phase, Snapshot, Subagent, ToolStatus,
     protocol::{
-        Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, SetupError, Step,
-        TransportSpec,
+        Adapter, EmbeddedFrame, HeldPrompt, HeldStop, ProcessSpec, PromptAcknowledgement,
+        SetupError, Step, TransportSpec,
     },
 };
 use crate::account::LiveReport;
