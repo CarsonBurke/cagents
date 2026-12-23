@@ -2192,7 +2192,8 @@ agy keeps (`brain/ID/.system_generated/logs/transcript.jsonl`), which
 delegates, each message also opens subagent conversations' databases
 (`FAKE_AGY_SUBAGENTS` of them, 3 unless set) that stay open without a
 presence lock. It refuses a `--conversation`, `--resume` or `-r` value that
-is not a UUID. Every other launch,
+is not a UUID. `/release` lets go of the lock while `agy` keeps running, as an
+agent on its way out briefly does. Every other launch,
 `agy acp` among them, goes on to `bin/agy-acp`. There is also a
 `bin/muse` that runs `muse-upstream` behind root options as a reader's own
 wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
