@@ -10,11 +10,12 @@ use super::{
 };
 use crate::agent_execution::directory::UsageLimit;
 
-/// How long what GitHub said of a pull request stands. While someone looks at
-/// the work, the daemon confirms their own pull requests far more often, so an
-/// older read of one failed or was never repeated. It asks after someone
-/// else's more rarely, and those are unread in between.
-pub const FRESH_FOR_MS: u64 = 5 * 60 * 1000;
+/// How long what GitHub said of a pull request's checks stands. While someone
+/// looks at the work, the daemon reads the checks of their own pull requests
+/// again every five minutes, at its next poll, so an older read of them failed
+/// or was never repeated. It asks after someone else's more rarely, and those
+/// are unread in between.
+pub const FRESH_FOR_MS: u64 = 6 * 60 * 1000;
 
 /// What comes next for a piece of work, in the order it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +159,7 @@ fn unsettled(item: &Item, pull_request: &PullRequest, now_unix_ms: u64) -> Optio
     let unread = Some(NextStep::UnderWay(Going::Unread));
     let read = pull_request
         .read
-        .is_some_and(|read| within(read.at_unix_ms, FRESH_FOR_MS));
+        .is_some_and(|read| within(read.checks_at_unix_ms, FRESH_FOR_MS));
     let (Some(checks), true) = (pull_request.checks, read) else {
         return unread;
     };
@@ -422,6 +423,12 @@ mod tests {
         assert_eq!(alone(&with(|it| it.read = None)), unread);
         assert_eq!(alone(&with(|it| it.mergeable = None)), unread);
         let read_ago = |ago| alone(&with(|it| it.read = Some(Read::new("someone", NOW - ago))));
+        // GitHub confirms a list without a word on whether its checks ran again.
+        let confirmed = Read {
+            at_unix_ms: NOW,
+            ..Read::new("someone", NOW - FRESH_FOR_MS - 1)
+        };
+        assert_eq!(alone(&with(|it| it.read = Some(confirmed))), unread);
         assert_eq!(read_ago(FRESH_FOR_MS), READY);
         // What stood against it still does, for all that is known.
         let old = with(|it| {
