@@ -444,6 +444,33 @@ fn a_stop_leaves_nothing_though_the_provider_ends_with_it() {
     assert_eq!(fixture.left(), []);
 }
 
+/// The person confirmed the update, which stops every chat at work.
+#[test]
+fn an_updates_stop_leaves_nothing_though_the_provider_ends_with_it() {
+    use crate::{
+        agent_execution::{Operation, mailbox::Seal},
+        host::{
+            agent_execution::{mailbox::Courier, process},
+            model::Registry,
+        },
+    };
+
+    let fixture = Fixture::at_work();
+    let runtime = fixture.directory.path().join("run");
+    std::fs::create_dir(&runtime).unwrap();
+    let registry = Registry::at(&fixture.directory.path().join("registry.sqlite3")).unwrap();
+    let services = fixture.host.services();
+    services.set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+    services.set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
+    let _courier = Courier::start_in(&fixture.host, Some(runtime.clone())).unwrap();
+    let _update = crate::instance::UpdateDrain::acquire_in(&runtime).unwrap();
+    let suspend = Operation::SuspendForUpdate { chat: fixture.id };
+    process(&fixture.host, Default::default(), suspend).unwrap();
+    wait_until(|| fixture.handle.is_completed());
+    fixture.handle.close().unwrap();
+    assert_eq!(fixture.left(), []);
+}
+
 #[test]
 fn closing_a_chat_at_work_leaves_nothing() {
     let fixture = Fixture::at_work();

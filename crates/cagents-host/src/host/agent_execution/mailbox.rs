@@ -1614,7 +1614,10 @@ impl Courier {
         Self::start_in(host, Some(runtime))
     }
 
-    fn start_in(host: &SharedHost, update_runtime: Option<PathBuf>) -> Result<Self, String> {
+    pub(in crate::host) fn start_in(
+        host: &SharedHost,
+        update_runtime: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let registry = registry(host)?;
         let seal = host
             .services()
