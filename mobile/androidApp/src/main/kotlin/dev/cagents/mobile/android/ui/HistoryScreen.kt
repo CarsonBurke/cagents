@@ -155,11 +155,11 @@ internal fun HistoryScreen(
                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
                     title = {
-                        ScreenTitle("Resume conversation", "On $computer", onChooseComputer)
+                        ScreenTitle("Resume chat", "On $computer", onChooseComputer)
                     },
                     actions = {
                         // Projects has nothing to search until one is open.
-                        if (projects.isNotEmpty()) IconButton(onClick = onSearch) { Icon(Icons.Outlined.Search, "Search conversations") }
+                        if (projects.isNotEmpty()) IconButton(onClick = onSearch) { Icon(Icons.Outlined.Search, "Search chats") }
                     },
                 )
                 ConnectionBanner(
@@ -201,7 +201,7 @@ internal fun HistoryScreen(
             !link.live && results.answersAnother(wanted) -> EmptyState(
                 Icons.Outlined.History,
                 "Not connected",
-                "These conversations are listed once $computer is connected again.",
+                "These chats are listed once $computer is connected again.",
                 Modifier.padding(padding),
             )
             results.conversations.isNotEmpty() -> Conversations(
@@ -215,7 +215,7 @@ internal fun HistoryScreen(
             )
             results.failure != null -> EmptyState(
                 Icons.Outlined.History,
-                "No conversations could be listed",
+                "No chats could be listed",
                 vm.explainHistory(results.failure!!),
                 Modifier.padding(padding),
                 action = { TextButton(onClick = { search.ask(wanted, again = true) }) { Text("Try again") } },
@@ -223,12 +223,12 @@ internal fun HistoryScreen(
             // Until the computer has read everything, nothing found yet isn't nothing to find.
             results.answers == null || results.searching || results.reading ->
                 if (results.reading) {
-                    EmptyState(Icons.Outlined.History, "Looking for conversations…", "$computer hasn't read them all yet.", Modifier.padding(padding))
+                    EmptyState(Icons.Outlined.History, "Looking for chats…", "$computer hasn't read them all yet.", Modifier.padding(padding))
                 }
             else -> EmptyState(
                 Icons.Outlined.History,
-                if (within == null) "No conversations yet" else "No conversations in ${projects.first { it.id == within }.name.ifBlank { "this project" }} yet",
-                "Conversations with your agents appear here once they have started.",
+                if (within == null) "No chats yet" else "No chats in ${projects.first { it.id == within }.name.ifBlank { "this project" }} yet",
+                "Chats with your agents appear here once they have started.",
                 Modifier.padding(padding),
             )
         }
@@ -304,7 +304,7 @@ private const val AHEAD = 8
 
 /** What a conversation is called: by its title, or for one with none by its provider. */
 private fun titleOf(conversation: SavedConversation): String =
-    conversation.title.ifBlank { "Untitled ${conversation.providerLabel} conversation" }
+    conversation.title.ifBlank { "Untitled ${conversation.providerLabel} chat" }
 
 /**
  * A conversation: its title, where it ran and when, and what was said where

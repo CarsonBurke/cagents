@@ -227,6 +227,25 @@ mod tests {
                 over(design::base(theme), design::current_row_fill(theme, 0.0))
             }),
         ];
+        // A project's rows share a tray in the sidebar.
+        let nested: [Role; 2] = [
+            ("a selected row in a group", |theme| {
+                over(
+                    design::rail_tray(theme),
+                    design::ink_tint(theme, design::SELECTED_TINT),
+                )
+            }),
+            ("the current row in a group", |theme| {
+                over(
+                    design::rail_tray(theme),
+                    design::current_row_fill(theme, 0.0),
+                )
+            }),
+        ];
+        let disabled: [Role; 2] = [
+            ("a disabled control", design::disabled_color),
+            ("a disabled icon", design::disabled_icon_color),
+        ];
         let washes: [Role; 5] = [
             ("an added line", design::diff_added_color),
             ("a removed line", design::diff_removed_color),
@@ -309,12 +328,28 @@ mod tests {
                         ("a checkbox's edge", |theme| {
                             design::tile_edge(theme).expect("a light checkbox has an edge")
                         }),
-                        ("a disabled control", design::disabled_color),
-                        ("a disabled icon", design::disabled_icon_color),
                     ],
                     &grounds[..1],
                     SHAPE,
                 );
+                measure(&disabled, &grounds, SHAPE);
+                if matches!(layer, Layer::Primary) {
+                    measure(&words[..2], &nested, TEXT);
+                    measure(&shapes, &nested, SHAPE);
+                }
+            }
+            // A control set in a group on either, or on a card in one.
+            theme.layer = Layer::Secondary;
+            for (role, color) in &disabled {
+                for (ground, surface) in &grounds[..2] {
+                    let surface = surface(&theme);
+                    let ratio = design::contrast(over(surface, color(&theme)), surface);
+                    if ratio < SHAPE {
+                        failures.push(format!(
+                            "{name}: {role} on {ground} of a group: {ratio:.2} < {SHAPE}"
+                        ));
+                    }
+                }
             }
         }
         assert!(measured > 0);

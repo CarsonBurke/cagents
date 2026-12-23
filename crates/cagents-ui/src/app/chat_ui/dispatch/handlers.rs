@@ -625,6 +625,10 @@ impl Cagents {
         if runtime.update_restore_released() && runtime.composer_has_draft() {
             runtime.release_start_block();
         }
+        if runtime.command_leaves_quotes(mode) {
+            runtime.note_attempt("Take the quoted lines off to use this command.");
+            return Task::none();
+        }
         if runtime.attachment_inserts.count() != 0 {
             match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {
                 Some(SlashInvocation::PermissionsArguments) => {

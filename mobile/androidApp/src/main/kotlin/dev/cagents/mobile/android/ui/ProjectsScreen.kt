@@ -141,7 +141,7 @@ fun ProjectsScreen(
         "Projects", vm, snackbar, onSettings, onChooseComputer,
         onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn(), computer = vm.id) }).takeIf { frame.canStartChat && finding.words.isEmpty() },
         actions = { link ->
-            if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Resume conversation") }
+            if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Resume chat") }
         },
     ) { link, padding ->
         // Before the list's early returns: a start under way stays in view if the projects go.
@@ -215,7 +215,7 @@ fun ProjectsScreen(
                     item(key = "update", contentType = "notice") {
                         Notice(
                             "Channels and worktrees show here once cagents on $computer is updated. " +
-                                "Until then sessions are listed by project.",
+                                "Until then chats and terminals are listed by project.",
                         )
                     }
                 }
@@ -269,7 +269,7 @@ fun ProjectsScreen(
                     if (found.isEmpty) item(key = "none-open", contentType = "note") { FindNote("Nothing open matches “$words”.") }
                     stickyHeader(key = "saved", contentType = PROJECT) {
                         Column {
-                            ProjectHeader("Saved conversations", open = null, RowMark.None, list, "saved", onToggle = null)
+                            ProjectHeader("Saved chats", open = null, RowMark.None, list, "saved", onToggle = null)
                             // In a place of its own, so the rows don't move as each search starts and ends.
                             Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).heightIn(min = 4.dp)) {
                                 if (results.searching || results.reading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -302,7 +302,7 @@ private fun NothingFound(words: String, state: AgentState?, computer: String, wi
         if (state == null) "Nothing matches “$words”" else "No agents under “${agentStateLabel(state)}”$matching",
         when {
             words.isEmpty() -> "They show here as soon as there are any."
-            withSaved -> "Searched the projects open on $computer and their saved conversations."
+            withSaved -> "Searched the projects open on $computer and their saved chats."
             else -> "Searched the projects open on $computer."
         },
         action = { TextButton(onClick = onClear) { Text("Show everything") } },
@@ -395,7 +395,7 @@ private fun members(sessions: List<Session>): String {
 private fun LazyListScope.sessionRows(rows: Rows, entry: SessionEntry) {
     val place = ChannelPlace.sessionKey(entry.session.id)
     sessionRow(rows, place, entry.session)
-    entry.agents.forEach { sessionRow(rows, place, it, within = "agent started by the session above") }
+    entry.agents.forEach { sessionRow(rows, place, it, within = "agent started by the chat above") }
 }
 
 /** A session's row, which opens [place] on it; a level deeper when it is [within] the row above, as that says for TalkBack. */
@@ -483,7 +483,7 @@ private fun ProjectHeader(
                     .semantics(mergeDescendants = true) {
                         contentDescription = listOfNotNull(
                             title,
-                            live?.let { if (it == 1) "1 session running" else "$it sessions running" },
+                            live?.let { if (it == 1) "1 chat or terminal running" else "$it chats and terminals running" },
                             shown?.let(::rowStateLabel),
                         ).joinToString(", ")
                         heading()

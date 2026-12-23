@@ -110,7 +110,7 @@ class UsageWordsTest {
         val wait = LimitWait(LimitWaitState.Ended, until = at("2026-11-30T11:05:00Z"), account = "Work")
         val notice = limitNotice(wait, "Claude Code", allowed = true, clock)
         // Nothing has looked at the other accounts since it was stopped, so nothing is said of them.
-        assertEquals("This conversation ran out of usage. Usage resets today at 11:05. This conversation won’t continue by itself.", notice.text)
+        assertEquals("This chat ran out of usage. Usage resets today at 11:05. This chat won’t continue by itself.", notice.text)
         assertEquals(listOf(LimitWaitChange.Again, LimitWaitChange.Start), notice.offers.map { it.change })
         val warning = startWarning(wait, "Fix the totals", "Claude Code")
         assertFalse("Work" in warning, warning)
@@ -137,7 +137,7 @@ class UsageWordsTest {
         )
         // A phone that isn't told the accounts can't say every one is out, nor change anything.
         val told = limitNotice(wait.copy(account = null), "Codex", allowed = false, berlin)
-        assertEquals("This conversation ran out of usage. Continues by itself tomorrow at 00:30, when it resets.", told.text)
+        assertEquals("This chat ran out of usage. Continues by itself tomorrow at 00:30, when it resets.", told.text)
         assertTrue(told.offers.isEmpty())
         // The reset came while the notice showed.
         assertEquals(

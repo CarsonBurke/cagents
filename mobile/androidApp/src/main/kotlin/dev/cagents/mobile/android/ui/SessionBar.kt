@@ -81,7 +81,7 @@ internal data class SessionHeading(
             val provider = view.provider
             val stopped = failed && state.activity == Activity.Idle && !state.exited
             return SessionHeading(
-                title = state.title ?: view.listedName?.text ?: "Conversation",
+                title = state.title ?: view.listedName?.text ?: "Chat",
                 provider = provider,
                 providerName = view.providerLabel ?: provider,
                 activity = state.activity,
@@ -189,7 +189,7 @@ internal fun SessionBar(
         actions = {
             if (plan.isNotEmpty()) PlanButton(plan)
             onChanges?.let { IconButton(onClick = it) { Icon(DesktopMark.Diff, "Changes", Modifier.size(22.dp)) } }
-            onSettings?.let { IconButton(onClick = it) { Icon(Icons.Outlined.Tune, "Conversation settings") } }
+            onSettings?.let { IconButton(onClick = it) { Icon(Icons.Outlined.Tune, "Chat settings") } }
         },
         title = {
             CompositionLocalProvider(LocalLive provides live) {

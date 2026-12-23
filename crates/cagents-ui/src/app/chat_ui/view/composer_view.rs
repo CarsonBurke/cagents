@@ -1,5 +1,60 @@
 use super::*;
 
+/// The most lines of an opened quote seen at once; the rest scroll.
+const QUOTE_LINES_SHOWN: f32 = 10.0;
+
+/// The lines of an opened quote, as its comparison colours them.
+fn quoted_lines<'a>(card: CardId, index: usize, quote: &quotes::Quote) -> Element<'a, Message> {
+    let line_height = design::TEXT_BODY * 1.4;
+    let theme = cosmic::theme::active();
+    let spans: Vec<iced::widget::text::Span<'a, ()>> = quote
+        .code()
+        .split_inclusive('\n')
+        .map(|line| {
+            let span = iced::widget::text::Span::new(line.to_owned());
+            let tone = match line.as_bytes().first().filter(|_| quote.signs()) {
+                Some(b'+') => design::added_text(&theme).color,
+                Some(b'-') => design::removed_text(&theme).color,
+                _ => None,
+            };
+            span.color_maybe(tone)
+        })
+        .collect();
+    let code = iced::widget::rich_text(spans)
+        .font(iced::Font::MONOSPACE)
+        .size(design::TEXT_BODY)
+        .line_height(iced::Pixels(line_height))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill);
+    let mut lines: Vec<Element<'a, Message>> = vec![code.into()];
+    if let Some(note) = quote.note() {
+        lines.push(
+            design::caption(note.to_owned())
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        );
+    }
+    widget::container(
+        widget::scrollable(
+            widget::column::with_children(lines)
+                .spacing(step::GAP_S)
+                .padding(design::with_vertical_rail(iced::Padding::from([
+                    step::GAP_S,
+                    step::GAP_M,
+                ]))),
+        )
+        .id(card_control_id(card, &format!("chat-quote-lines-{index}"))),
+    )
+    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
+    .width(Length::Fill)
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_S; 4],
+        true,
+    ))
+    .into()
+}
+
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(super) fn paging(&self) -> Option<Page> {
@@ -196,6 +251,7 @@ impl Runtime {
     /// Whether the composer holds something to send: words or attachments.
     pub(in crate::app::chat_ui) fn composer_has_draft(&self) -> bool {
         !self.attachments.is_empty()
+            || !self.composer.quotes().is_empty()
             || self
                 .composer
                 .lines()
@@ -359,26 +415,89 @@ impl Runtime {
         transitioning: bool,
     ) -> Option<Element<'_, Message>> {
         let tiles: Vec<_> = self
-            .attachments
+            .composer
+            .quotes()
             .iter()
             .enumerate()
-            .filter(|(_, attachment)| self.inline_occurrences(attachment).is_none())
-            .map(|(index, attachment)| {
-                self.attachment_tile(target, index, attachment, transitioning)
-            })
+            .map(|(index, quote)| self.quote_tile(target, index, quote, transitioning))
+            .chain(
+                self.attachments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, attachment)| self.inline_occurrences(attachment).is_none())
+                    .map(|(index, attachment)| {
+                        self.attachment_tile(target, index, attachment, transitioning)
+                    }),
+            )
             .collect();
         if tiles.is_empty() {
             return None;
         }
-        let tiles = tiles.into_iter();
+        let tiles = widget::row::with_children(tiles)
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(step::GAP_S)
+            .into();
+        let lines = self
+            .composer
+            .open_quote()
+            .map(|(index, quote)| quoted_lines(target.card, index, quote));
         Some(
-            widget::row::with_children(tiles.collect::<Vec<_>>())
+            widget::column::with_children(std::iter::once(tiles).chain(lines).collect::<Vec<_>>())
                 .spacing(step::GAP_S)
-                .align_y(Alignment::Center)
                 .padding([step::GAP_XS, step::GAP_M])
-                .wrap()
-                .vertical_spacing(step::GAP_S)
                 .into(),
+        )
+    }
+
+    /// Quoted lines as the draft holds them: the attachments' tile, which
+    /// shows the lines when it is opened.
+    fn quote_tile<'a>(
+        &'a self,
+        target: Target,
+        index: usize,
+        quote: &'a quotes::Quote,
+        transitioning: bool,
+    ) -> Element<'a, Message> {
+        let fixed = self.composer_read_only(transitioning);
+        let history = |redo| {
+            (!fixed)
+                .then(|| self.composer_history(target, redo))
+                .flatten()
+        };
+        let removal =
+            |removal| (!fixed).then(|| action(Action::RemoveQuote(target, index, removal)));
+        let open = self
+            .composer
+            .open_quote()
+            .is_some_and(|(shown, _)| shown == index);
+        let trailing = if fixed {
+            step::GAP_S
+        } else {
+            ATTACHMENT_CLOSE + 6.0
+        };
+        let tile = attachment_tile::tile(
+            quote_tile_id(target.card, index),
+            quote_chip_face(quote, open, trailing).class(design::surface(
+                Some(design::sunken),
+                [design::RADIUS_S; 4],
+                true,
+            )),
+            widget::container(attachment_close(removal(Removal::Pointer)))
+                .center_y(Length::Fixed(ATTACHMENT_CHIP - 6.0)),
+            quote.name(),
+            removal(Removal::Key),
+        )
+        .on_open(Some(action(Action::ToggleQuote(target, index))))
+        .on_history(history(false), history(true));
+        crate::interaction::tooltip_above(
+            tile,
+            if open {
+                "Hide these lines"
+            } else {
+                "Show these lines"
+            },
         )
     }
 
