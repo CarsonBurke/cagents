@@ -3718,6 +3718,9 @@ struct Followup {
     /// For a prompt an earlier window saved, whether this window has looked
     /// for it in the conversation.
     restored: Option<update_held::Restored>,
+    /// Whether that window knew that none had sent it: see
+    /// [`crate::model::UpdateHeldPrompt::unsent`].
+    unsent: bool,
     /// Whether an earlier window saved it for an update, which stopped the
     /// turn before it by itself.
     held_for_update: bool,
@@ -3739,6 +3742,7 @@ impl Followup {
             attachments,
             anchor,
             restored: None,
+            unsent: false,
             held_for_update: false,
             resumes_work: false,
         }
@@ -4288,6 +4292,9 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// Whether what is held here has started this conversation's parked
+    /// provider again, which it asks for once.
+    woken_for_followups: bool,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding

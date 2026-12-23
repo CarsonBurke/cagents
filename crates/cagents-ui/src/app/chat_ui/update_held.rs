@@ -10,15 +10,16 @@
 //! where the conversation stood when it was held: the reader's last message
 //! in it then. A reopened window looks after that message, and in the
 //! provider's own queue, for the prompts as they are sent, together and in
-//! order; finding them there, it lets them go. It sends them by itself only
-//! where the conversation shows that it lacks them. Where it cannot tell, or
-//! the same words are there and may be these, they wait for the reader.
+//! order; finding them there, it lets them go. Where the same words are there
+//! and may be these, they wait for the reader. Where nothing tells, they go
+//! only if the window that saved them knew them unsent: one that sends them
+//! saves that they are gone first.
 //!
 //! They were written before anything written in the reopened window, so
 //! they are queued ahead of it, unless some of that is already on its way.
 use super::*;
 use crate::model::{HeldFor, HeldPromptAnchor, UpdateHeldPrompt};
-use crate::update::held_prompt_history::{self, holds_lines};
+use crate::update::held_prompt_history::{self, Look, holds_lines};
 
 /// How long restored prompts wait for the conversation's latest messages to
 /// show before they are left to the reader: a conversation whose history
@@ -34,7 +35,8 @@ pub(super) enum Restored {
     Unchecked,
     /// This window's to send: the conversation does not have it.
     Checked,
-    /// The conversation may have it, so only the reader sends it.
+    /// The conversation may have it, so it stays until the reader sends or
+    /// removes it.
     Doubtful,
 }
 
@@ -46,6 +48,8 @@ enum Arrival {
     /// They may be there: the same words are, or something is that could be
     /// these files, and nothing tells it apart.
     Unclear,
+    /// Neither they nor the like are in view, and more is out of view.
+    Untold,
     /// Its latest messages are yet to show.
     NotShown,
 }
@@ -112,10 +116,11 @@ impl Runtime {
     /// the update that `holds` its turns, the next turn, or the reader.
     ///
     /// Each is saved with where the conversation stands now, which is
-    /// after anything that could read the same before it was held, unless
-    /// that cannot be told now, or an earlier window may have sent it: one
-    /// this window has yet to look for, or could not tell of, keeps the
-    /// anchor it came with.
+    /// after anything that could read the same before it was held, or with no
+    /// place where that cannot be told now: where it stood earlier may have a
+    /// message reading the same since. One an earlier window may have sent,
+    /// as this one has yet to look for it or could not tell, keeps what it
+    /// came with.
     ///
     /// Those the daemon was given are saved as a message not confirmed, which
     /// never sends on its own.
@@ -130,28 +135,29 @@ impl Runtime {
             {
                 continue;
             }
-            let anchor = if matches!(
-                followup.restored,
-                Some(Restored::Unchecked | Restored::Doubtful)
-            ) {
-                followup.anchor.clone()
-            } else {
+            let (anchor, unsent) = match followup.restored {
+                Some(Restored::Unchecked) => (followup.anchor.clone(), followup.unsent),
+                Some(Restored::Doubtful) => (followup.anchor.clone(), false),
                 // Still held here, and so not yet sent from here.
-                now.get_or_insert_with(|| self.held_prompt_anchor())
-                    .clone()
-                    .or_else(|| followup.anchor.clone())
+                Some(Restored::Checked) | None => (
+                    now.get_or_insert_with(|| self.held_prompt_anchor()).clone(),
+                    true,
+                ),
             };
             held.push(UpdateHeldPrompt {
                 text: followup.text.clone(),
                 attachments: followup.attachments.clone(),
                 anchor,
-                held_for: if self.followups_stopped {
+                held_for: if followup.restored == Some(Restored::Doubtful) {
+                    HeldFor::Check
+                } else if self.followups_stopped {
                     HeldFor::Reader
                 } else if holds || followup.held_for_update {
                     HeldFor::Update
                 } else {
                     HeldFor::Turn
                 },
+                unsent,
             });
         }
         held
@@ -188,7 +194,8 @@ impl Runtime {
     /// take their place after the update's message to resume stopped work
     /// and any saved before them, ahead of the rest.
     ///
-    /// The queue goes as one prompt, so one left to the reader keeps it all.
+    /// The queue goes as one prompt, so one a stop left to the reader keeps it
+    /// all. One the conversation may have stays by itself.
     pub(super) fn hold_update_prompts(&mut self, held: Vec<UpdateHeldPrompt>) {
         self.followups_stopped |= held.iter().any(|prompt| prompt.held_for == HeldFor::Reader);
         let at = self
@@ -197,13 +204,37 @@ impl Runtime {
             .into_iter()
             .map(|prompt| {
                 let mut followup = Followup::new(0, prompt.text, prompt.attachments, prompt.anchor);
-                followup.restored = Some(Restored::Unchecked);
+                followup.restored = Some(if prompt.held_for == HeldFor::Check {
+                    Restored::Doubtful
+                } else {
+                    Restored::Unchecked
+                });
+                followup.unsent = prompt.unsent;
                 followup.held_for_update = prompt.held_for == HeldFor::Update;
                 followup
             })
             .collect();
         self.insert_written_earlier(at, restored);
+        self.note_doubtful();
         let _ = self.present();
+    }
+
+    /// Says at the composer that the conversation may have some of what is
+    /// held.
+    fn note_doubtful(&mut self) {
+        let doubtful = self.followups.len() - self.going_followups().count();
+        if doubtful == 0 {
+            return;
+        }
+        let ids = self.followups.iter().map(|followup| followup.id).collect();
+        self.note_standing(
+            composer_note::Standing::Held(ids),
+            if doubtful == 1 {
+                "Your waiting message may already be in this chat. Check before you send it."
+            } else {
+                "Your waiting messages may already be in this chat. Check before you send them."
+            },
+        );
     }
 
     /// Queues the update's message to resume stopped work, which it wrote
@@ -305,28 +336,32 @@ impl Runtime {
             }));
             let session = self.session.clone();
             return Settled::Waiting(cosmic::task::future(async move {
-                let delivered = tokio::task::spawn_blocking(move || {
+                let look = tokio::task::spawn_blocking(move || {
                     if remote {
                         cagents_conversation_history::remote::delivered(
                             session,
                             batch.anchors.clone(),
                             batch.text.clone(),
                         )
+                        // It says only whether it found them.
+                        .map(|delivered| {
+                            if delivered {
+                                Look::Delivered
+                            } else {
+                                Look::Unknown
+                            }
+                        })
                         .inspect_err(|error| {
                             tracing::warn!(%error, "the device couldn't say whether held messages were sent");
                         })
-                        .unwrap_or(false)
+                        .unwrap_or(Look::Unknown)
                     } else {
-                        held_prompt_history::delivered(
-                            &session,
-                            &batch.anchors,
-                            &batch.text,
-                        )
+                        held_prompt_history::look(&session, &batch.anchors, &batch.text)
                     }
                 })
                 .await
-                .unwrap_or(false);
-                Message::ChatUi(Action::RestoredPromptHistory(target, id, delivered))
+                .unwrap_or(Look::Unknown);
+                Message::ChatUi(Action::RestoredPromptHistory(target, id, look))
             }));
         }
         if arrival == Arrival::NotShown {
@@ -389,15 +424,11 @@ impl Runtime {
         })
     }
 
-    /// Saved history can prove delivery, or show the same words where these
-    /// may have gone. An inconclusive read leaves the prompts held until the
+    /// Saved history can prove delivery, or that they are not there, or show
+    /// the same words where these may have gone. An inconclusive read leaves the prompts held until the
     /// latest provider messages can settle them.
     /// Returns whether the prompts were let go.
-    pub(super) fn accept_restored_history(
-        &mut self,
-        id: uuid::Uuid,
-        delivered: bool,
-    ) -> Option<bool> {
+    pub(super) fn accept_restored_history(&mut self, id: uuid::Uuid, look: Look) -> Option<bool> {
         let Some(RestoredWait::History(wait)) = self.restored_wait.as_ref() else {
             return None;
         };
@@ -418,13 +449,18 @@ impl Runtime {
         if !matches {
             return Some(false);
         }
-        let arrival = match (delivered, placed) {
-            (true, true) => Arrival::Arrived,
-            (true, false) => Arrival::Unclear,
-            (false, _) => self.restored_arrival(&latest),
+        let arrival = match (look, placed) {
+            (Look::Delivered, true) => Arrival::Arrived,
+            (Look::Delivered, false) => Arrival::Unclear,
+            (Look::Unknown, _) => self.restored_arrival(&latest),
+            // What the provider holds, or says since, isn't in there yet.
+            (Look::Missing, _) => match self.restored_arrival(&latest) {
+                shown @ (Arrival::Arrived | Arrival::Unclear) => shown,
+                Arrival::Missing | Arrival::Untold | Arrival::NotShown => Arrival::Missing,
+            },
         };
         match arrival {
-            Arrival::Arrived | Arrival::Missing | Arrival::Unclear => {
+            Arrival::Arrived | Arrival::Missing | Arrival::Unclear | Arrival::Untold => {
                 self.finish_restored_prompts(arrival);
                 Some(arrival == Arrival::Arrived)
             }
@@ -446,30 +482,25 @@ impl Runtime {
             let _ = self.present();
             return Settled::Dropped;
         }
-        let settled = if arrival == Arrival::Missing {
-            Restored::Checked
-        } else {
-            Restored::Doubtful
+        let missing = match arrival {
+            Arrival::Missing => true,
+            Arrival::Untold | Arrival::NotShown => self
+                .followups
+                .iter()
+                .filter(|followup| followup.restored == Some(Restored::Unchecked))
+                .all(|followup| followup.unsent),
+            Arrival::Arrived | Arrival::Unclear => false,
         };
-        let mut doubtful = 0;
         for followup in &mut self.followups {
             if followup.restored == Some(Restored::Unchecked) {
-                followup.restored = Some(settled);
-                doubtful += usize::from(settled == Restored::Doubtful);
+                followup.restored = Some(if missing {
+                    Restored::Checked
+                } else {
+                    Restored::Doubtful
+                });
             }
         }
-        if doubtful > 0 {
-            self.followups_stopped = true;
-            let ids = self.followups.iter().map(|followup| followup.id).collect();
-            self.note_standing(
-                composer_note::Standing::Held(ids),
-                if doubtful == 1 {
-                    "Your waiting message may already be in this chat. Check before you send it."
-                } else {
-                    "Your waiting messages may already be in this chat. Check before you send them."
-                },
-            );
-        }
+        self.note_doubtful();
         Settled::Unchanged
     }
 
@@ -483,13 +514,21 @@ impl Runtime {
             .collect();
         let (text, attachments) = combine_followups(restored.iter().copied());
         let text = text.trim_matches('\n');
+        // Held in this conversation, at a place that was known.
+        let placed = restored.iter().all(|followup| {
+            followup
+                .anchor
+                .as_ref()
+                .is_some_and(|anchor| anchor.matches_conversation(&self.session))
+        });
         if snapshot
             .queued_messages
             .iter()
             .any(|queued| !text.is_empty() && holds_lines(&queued.text, text, queued.editable))
         {
-            // Its files don't show there to tell it by.
-            return if attachments.is_empty() {
+            // The queue was empty when those with a place were held. Files
+            // don't show there to tell them by.
+            return if placed && attachments.is_empty() {
                 Arrival::Arrived
             } else {
                 Arrival::Unclear
@@ -501,38 +540,44 @@ impl Runtime {
         let items = &snapshot.items;
         // Past the last message each was held behind, or none where one was
         // held in a place not known, out of view, or not recognizable.
-        let after = restored.iter().try_fold(0_usize, |after, followup| {
-            let anchor = followup
-                .anchor
-                .as_ref()
-                .filter(|anchor| anchor.matches_conversation(&self.session))?;
-            let Some(last) = &anchor.last_user else {
-                return Some(after);
-            };
-            items
-                .iter()
-                .rposition(|item| user_message(item).is_some_and(|(id, _)| id == last.as_str()))
-                .map(|index| after.max(index + 1))
-        });
-        let mut said = (after.unwrap_or_default()..items.len())
-            .filter_map(|index| user_message(&items[index]).map(|(_, message)| (index, message)));
-        if after.is_some() && !attachments.is_empty() {
-            // How a conversation shows a message's files is its provider's
-            // own, so any message since may be this one.
-            return if said.next().is_some() {
-                Arrival::Unclear
-            } else {
-                Arrival::Missing
-            };
-        }
+        let after = placed
+            .then(|| {
+                restored.iter().try_fold(0_usize, |after, followup| {
+                    let Some(last) = &followup.anchor.as_ref()?.last_user else {
+                        return Some(after);
+                    };
+                    items
+                        .iter()
+                        .rposition(|item| {
+                            user_message(item).is_some_and(|(id, _)| id == last.as_str())
+                        })
+                        .map(|index| after.max(index + 1))
+                })
+            })
+            .flatten();
+        let said: Vec<_> = (after.unwrap_or_default()..items.len())
+            .filter_map(|index| user_message(&items[index]).map(|(_, message)| (index, message)))
+            .collect();
         let shown = !text.is_empty()
-            && said.any(|(index, message)| {
+            && said.iter().any(|&(index, message)| {
                 holds_lines(message, text, complete_user_block(snapshot, index, message))
             });
-        match (shown, after) {
-            (true, Some(_)) => Arrival::Arrived,
-            (true, None) => Arrival::Unclear,
-            (false, _) => Arrival::Missing,
+        if shown {
+            return if after.is_some() && attachments.is_empty() {
+                Arrival::Arrived
+            } else {
+                Arrival::Unclear
+            };
+        }
+        // A message in view only in part may go on with these words, and how
+        // a conversation shows a message's files is its provider's own.
+        let hidden = said.iter().any(|&(index, message)| {
+            !attachments.is_empty() || !complete_user_block(snapshot, index, message)
+        });
+        if hidden || after.is_none() && snapshot.has_earlier {
+            Arrival::Untold
+        } else {
+            Arrival::Missing
         }
     }
 }

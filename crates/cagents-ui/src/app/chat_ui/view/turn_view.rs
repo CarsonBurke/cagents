@@ -1766,12 +1766,18 @@ impl Runtime {
                 key: queue_row_key("followup", &followup.id.to_le_bytes()),
                 timing: if sending {
                     QueueTiming::Leaving
-                } else if self.followups_wait_for_reader() {
+                } else if followup.restored == Some(update_held::Restored::Doubtful) {
+                    QueueTiming::Check
+                } else if self.followups_stopped && !self.snapshot.busy {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if self.provider_stopped() && !self.silently_parked() {
+                    QueueTiming::OnceRunning
                 } else if self.followups_wait_for_usage(&self.snapshot) {
                     QueueTiming::WithUsage
+                } else if self.provider_stopped() {
+                    QueueTiming::OnceRunning
                 } else {
                     QueueTiming::NextTurn
                 },
@@ -1942,9 +1948,15 @@ impl Runtime {
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
-                Some(QueueTiming::AfterUpdate | QueueTiming::WithUsage | QueueTiming::Held) => {
-                    send_now != Some(chat::SendNow::Declined)
-                }
+                // The heading tells of the turn's own while one runs.
+                Some(QueueTiming::Check) if self.snapshot.busy => false,
+                Some(
+                    QueueTiming::AfterUpdate
+                    | QueueTiming::WithUsage
+                    | QueueTiming::OnceRunning
+                    | QueueTiming::Held
+                    | QueueTiming::Check,
+                ) => send_now != Some(chat::SendNow::Declined),
                 _ => {
                     (self.snapshot.stopping() && self.send_now_count() > 0)
                         || send_now.is_some_and(chat::SendNow::in_flight)

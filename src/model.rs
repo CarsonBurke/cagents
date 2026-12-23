@@ -807,6 +807,12 @@ pub struct UpdateHeldPrompt {
     pub anchor: Option<HeldPromptAnchor>,
     #[serde(default, skip_serializing_if = "HeldFor::is_update")]
     pub held_for: HeldFor,
+    /// Whether the window that saved it knew that none had sent it. One
+    /// that sends a saved prompt first saves it as gone, so this holds for
+    /// as long as it is saved. Without it, a prompt nothing tells of is
+    /// left to the reader.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
 }
 
 /// What a saved prompt waits for, which decides whether it goes by itself
@@ -822,6 +828,9 @@ pub enum HeldFor {
     Turn,
     /// The reader, who sends it or takes it back.
     Reader,
+    /// The reader, as the conversation may already have it: it stays until
+    /// they send or remove it, whatever else they send.
+    Check,
 }
 
 impl HeldFor {
@@ -2985,11 +2994,17 @@ mod tests {
             attachments: Vec::new(),
             anchor: HeldPromptAnchor::new(&session, Some("u-1".into())),
             held_for: HeldFor::Update,
+            unsent: false,
         };
         let saved = serde_json::to_value(&held).unwrap();
         assert!(saved.get("held_for").is_none(), "read as it was before");
+        assert!(saved.get("unsent").is_none() && !earlier.unsent);
         assert_eq!(earlier.held_for, HeldFor::Update);
-        for (held_for, name) in [(HeldFor::Turn, "turn"), (HeldFor::Reader, "reader")] {
+        for (held_for, name) in [
+            (HeldFor::Turn, "turn"),
+            (HeldFor::Reader, "reader"),
+            (HeldFor::Check, "check"),
+        ] {
             let waiting = UpdateHeldPrompt {
                 held_for,
                 ..held.clone()

@@ -39951,7 +39951,254 @@ fn a_restored_message_the_conversation_may_have_waits_for_the_reader() {
             Some("Your waiting message may already be in this chat. Check before you send it.")
         );
         let held = reopen_queue(&mut app, card);
-        assert_eq!(waiting_for(&held), [("ship it", HeldFor::Reader)]);
+        assert_eq!(waiting_for(&held), [("ship it", HeldFor::Check)]);
+    }
+}
+
+/// A chat whose agent was put to rest while no window had it open starts it
+/// again for what waited there, once. What a stop left stays until the reader
+/// sends it, which starts the agent too.
+#[test]
+fn a_restored_queue_wakes_its_resting_agent() {
+    for left_by_a_stop in [false, true] {
+        let (mut app, card, target) = parked_claude_chat();
+        app.chat_ui.held_for_update.insert(
+            card,
+            vec![crate::model::UpdateHeldPrompt {
+                text: "carry on".into(),
+                // One with a file isn't looked for in the saved conversation.
+                attachments: vec![Attachment::file("/project/a.txt")],
+                held_for: if left_by_a_stop {
+                    HeldFor::Reader
+                } else {
+                    HeldFor::Turn
+                },
+                unsent: true,
+                ..Default::default()
+            }],
+        );
+        drop(app.dispatch_queued(target));
+        if left_by_a_stop {
+            assert!(app.chat_ui.attempt(card).is_none(), "it stays at rest");
+            assert!(chat_runtime(&app, card).can_send_now());
+            drop(app.handle_chat_ui(Action::SendQueuedNow(target)));
+        }
+        finish_parked_resume(&mut app, card, true);
+        let resumed = chat_runtime(&app, card).target;
+        if chat_runtime(&app, card).commands.in_flight().is_none() {
+            drop(app.dispatch_queued(resumed));
+        }
+        assert_eq!(
+            chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .and_then(|pending| pending.sent.as_deref()),
+            Some("carry on"),
+            "left by a stop: {left_by_a_stop}"
+        );
+    }
+}
+
+/// Where the agent ended otherwise, its queue says that it waits for it to
+/// run again, which the pane offers.
+#[test]
+fn a_restored_queue_says_it_waits_for_an_ended_agent() {
+    let (mut app, card, target) = parked_claude_chat();
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let mut ended = (*handle.snapshot()).clone();
+    ended.generation += 1;
+    ended.provider_parked = false;
+    handle.publish_snapshot_for_test(ended);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "carry on".into(),
+            held_for: HeldFor::Turn,
+            unsent: true,
+            ..Default::default()
+        }],
+    );
+    drop(app.dispatch_queued(target));
+    assert!(app.chat_ui.attempt(card).is_none(), "the reader resumes it");
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.followups.len(), 1);
+    assert_eq!(
+        runtime.queue_title(1),
+        "Queued · 1 · waiting for the agent to run again"
+    );
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text == "Resume chat")
+    );
+}
+
+/// A message the conversation may already have stays whatever else is sent,
+/// until the reader sends that one.
+#[test]
+fn a_new_message_leaves_one_that_may_have_been_sent() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("doubt"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue = false;
+    });
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "ship it".into(),
+            held_for: HeldFor::Check,
+            ..Default::default()
+        }],
+    );
+    drop(app.dispatch_queued(target));
+    write(&mut app, card, "and the notes");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+    assert_eq!(chat_runtime(&app, card).followups.len(), 2);
+
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    drop(app.dispatch_queued(target));
+    let sent = |app: &Cagents| {
+        chat_runtime(app, card)
+            .commands
+            .in_flight()
+            .and_then(|pending| pending.sent.clone())
+    };
+    assert_eq!(sent(&app).as_deref(), Some("and the notes"));
+    settle(&mut app, card, Ok(()));
+    show_said(
+        &mut app,
+        card,
+        &[("u-1", "Start"), ("u-2", "and the notes")],
+        |snapshot| snapshot.turn_generation += 1,
+    );
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert_eq!(runtime.followups.len(), 1);
+    assert!(runtime.followups_wait_for_reader());
+
+    drop(app.handle_chat_ui(Action::SendQueuedNow(target)));
+    assert_eq!(sent(&app).as_deref(), Some("ship it"));
+}
+
+/// What the reader takes out of the queue is out of what the next window
+/// would send, at once.
+#[test]
+fn what_leaves_the_queue_leaves_storage() {
+    for remove in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("removed"));
+        let target = chat_runtime(&app, card).target;
+        show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+            snapshot.busy = true;
+        });
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.followups.push(followup(1, "first", &[]));
+        runtime.followups.push(followup(2, "second", &[]));
+        app.persist();
+        assert_eq!(app.durable.chat_update_held[&card].len(), 2);
+        let entry = QueueEntry::Local(1);
+        drop(app.handle_chat_ui(if remove {
+            Action::RemoveQueued(target, entry)
+        } else {
+            Action::TakeBackQueued(target, entry)
+        }));
+        assert_eq!(
+            waiting_for(&app.durable.chat_update_held[&card]),
+            [("second", HeldFor::Turn)],
+            "removed: {remove}"
+        );
+        drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+        assert!(!app.durable.chat_update_held.contains_key(&card));
+    }
+}
+
+/// Where the conversation stands can't be told while a message is on its
+/// way, so none is saved: from an earlier place, that message reading the
+/// same would pass for this one.
+#[test]
+fn a_message_held_at_an_unknown_place_is_saved_without_one() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("steered"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let runtime = chat_runtime_mut(&mut app, card);
+    let anchor = runtime.held_prompt_anchor();
+    assert!(anchor.is_some());
+    runtime
+        .followups
+        .push(Followup::new(1, "again".into(), Vec::new(), anchor));
+    show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+        snapshot.has_later = true;
+    });
+    let held = chat_runtime(&app, card).update_held_prompts(false);
+    assert_eq!(held[0].anchor, None);
+    assert!(held[0].unsent);
+
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.followups.clear();
+    show_said(
+        &mut app,
+        card,
+        &[("u-1", "Start"), ("u-2", "again")],
+        |_| {},
+    );
+    app.chat_ui.held_for_update.insert(card, held);
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert_eq!(runtime.followups.len(), 1, "kept, for the reader");
+    assert!(runtime.followups_wait_for_reader());
+}
+
+/// The same words in the provider's own queue are proof only for a message
+/// held at a known place.
+#[test]
+fn a_queued_message_reading_the_same_is_no_proof_without_a_place() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("queued"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+        snapshot.queued_messages = vec![chat::QueuedMessage::new("q-1".into(), "again".into())];
+    });
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "again".into(),
+            held_for: HeldFor::Turn,
+            unsent: true,
+            ..Default::default()
+        }],
+    );
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none());
+    assert_eq!(runtime.followups.len(), 1);
+    assert!(runtime.followups_wait_for_reader());
+}
+
+/// Where part of the conversation is out of view, only what the window that
+/// saved it knew unsent goes by itself.
+#[test]
+fn what_nothing_tells_of_goes_only_if_it_was_never_sent() {
+    for unsent in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("long"));
+        let target = chat_runtime(&app, card).target;
+        show_said(&mut app, card, &[("u-9", "Lately")], |snapshot| {
+            snapshot.has_earlier = true;
+        });
+        let mut held = held_after(&app, card, "u-1", &["next"]);
+        held[0].held_for = HeldFor::Turn;
+        held[0].unsent = unsent;
+        app.chat_ui.held_for_update.insert(card, held);
+        drop(app.dispatch_queued(target));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.in_flight().is_some(), unsent);
+        assert_eq!(runtime.followups_wait_for_reader(), !unsent);
     }
 }
 
@@ -40171,7 +40418,10 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
     app.chat_ui.held_for_update.insert(card, held);
     let dispatch = app.dispatch_queued(target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
-    drop(app.update(held_history_answer(dispatch, true)));
+    drop(app.update(held_history_answer(
+        dispatch,
+        crate::update::held_prompt_history::Look::Delivered,
+    )));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.followups.is_empty());
     assert!(runtime.commands.in_flight().is_none());
@@ -40182,7 +40432,10 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
     );
 }
 
-fn held_history_answer(dispatch: Task<Message>, expected: bool) -> Message {
+fn held_history_answer(
+    dispatch: Task<Message>,
+    expected: crate::update::held_prompt_history::Look,
+) -> Message {
     use iced::futures::StreamExt;
 
     tokio::runtime::Builder::new_current_thread()
@@ -40193,9 +40446,9 @@ fn held_history_answer(dispatch: Task<Message>, expected: bool) -> Message {
             let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
             match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
                 Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, delivered)),
-                )))) if delivered == expected => message,
-                _ => panic!("expected saved history answer {expected}"),
+                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, look)),
+                )))) if look == expected => message,
+                _ => panic!("expected saved history answer {expected:?}"),
             }
         })
 }
@@ -40227,7 +40480,10 @@ fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() 
         });
         app.chat_ui.held_for_update.insert(card, held.clone());
         let dispatch = app.dispatch_queued(target);
-        drop(app.update(held_history_answer(dispatch, false)));
+        drop(app.update(held_history_answer(
+            dispatch,
+            crate::update::held_prompt_history::Look::Unknown,
+        )));
 
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.in_flight().is_none());
