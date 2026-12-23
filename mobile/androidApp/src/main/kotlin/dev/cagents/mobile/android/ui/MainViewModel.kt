@@ -19,6 +19,7 @@ import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentAlerts
+import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AnswerTurns
 import dev.cagents.mobile.client.AttentionEntry
@@ -36,11 +37,14 @@ import dev.cagents.mobile.client.answerFailure
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.pairAgainToStartWork
+import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.Notice
+import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SavedConversation
@@ -91,8 +95,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val push: PushRegistrar = graph.push
     val settings: StateFlow<ConnectionSettings> = graph.settings.settings
 
-    /** [tree] and the problems the person cleared in Attention, which its marks leave out. */
-    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>)
+    /** [tree], the problems the person cleared in Attention, which its marks leave out, and what each agent is doing. */
+    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>, val states: AgentStates)
+
+    /** What [Agents] is made from. */
+    private data class Listed(val sessions: List<Session>?, val projects: List<Project>?, val notices: List<Notice>, val computerChanges: Int)
 
     private val agentsPrefs = PreferencesSetStore(app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE))
     private val attentionPrefs = graph.attentionPrefs
@@ -106,10 +113,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
     internal val agents: StateFlow<Agents?> = remote
-        .map { Triple(it.sessions, it.projects, it.computerChanges) }
+        .map { Listed(it.sessions, it.projects, it.notices, it.computerChanges) }
         .distinctUntilChanged()
-        .map { (sessions, projects, changes) -> sessions?.let { AgentsTree.of(it, projects) to changes } }
-        .combine(dismissedProblems.values) { listed, dismissed -> listed?.let { (tree, changes) -> Agents(tree, changes, dismissed) } }
+        .map { listed -> listed.sessions?.let { AgentsTree.of(it, listed.projects) to listed } }
+        .combine(dismissedProblems.values) { arranged, dismissed ->
+            arranged?.let { (tree, listed) ->
+                Agents(tree, listed.computerChanges, dismissed, AgentStates.of(tree, listed.notices, dismissed))
+            }
+        }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
@@ -672,15 +683,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** [channel] has shown its started agent's tab. */
     internal fun startShown(channel: String) = _starting.update { it - channel }
 
-    private var historySearch: Pair<Int, HistorySearch>? = null
+    /**
+     * The searches of the conversations one computer keeps. Its newest and
+     * what matches a search can show side by side, so each is read on its own.
+     */
+    private class HistorySearches(val computerChanges: Int, val newest: HistorySearch, val found: HistorySearch)
 
-    /** The search of the conversations the computer that shows keeps; another computer's starts afresh. */
-    internal val history: HistorySearch
-        get() {
-            val changes = remote.value.computerChanges
-            return historySearch?.takeIf { it.first == changes }?.second
-                ?: HistorySearch(viewModelScope, controller::searchHistory).also { historySearch = changes to it }
-        }
+    private var historySearches: HistorySearches? = null
+
+    /** Those of the computer that shows; another computer's start afresh. */
+    private fun historySearches(): HistorySearches {
+        val changes = remote.value.computerChanges
+        return historySearches?.takeIf { it.computerChanges == changes } ?: HistorySearches(
+            changes,
+            newest = HistorySearch(viewModelScope, controller::searchHistory),
+            found = HistorySearch(viewModelScope, controller::searchHistory),
+        ).also { historySearches = it }
+    }
+
+    /** The computer's saved conversations, the newest first. */
+    internal val history: HistorySearch get() = historySearches().newest
+
+    /** Those that match what the person looks for in Projects. */
+    internal val foundHistory: HistorySearch get() = historySearches().found
+
+    /** The session to open for [conversation]; null when its sheet must show instead, as nothing listed has it open or a message can't go along. */
+    internal suspend fun openFor(conversation: SavedConversation): String? {
+        val open = conversation.session?.takeIf { agents.value?.tree?.placeOf(it) != null } ?: return null
+        return open.takeUnless { resumeMessages.staysBehind(conversation.id, open) }
+    }
 
     internal fun explainHistory(e: Exception): String = when (e) {
         is ConnectionLost -> "Not connected to ${computer().ifBlank { "the computer" }}."
@@ -736,6 +767,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 // Refused or unsure, it may be open by now: the list then says so.
                 history.again()
+                foundHistory.again()
                 GoingOn(conversation, error = goOnFailure(e))
             }
         }

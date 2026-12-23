@@ -38,7 +38,7 @@ fn hit(directory: &Path, place: usize) -> Hit {
         place: Some(place),
         title: "Fix invoice rounding".into(),
         branch: Some("fix/rounding".into()),
-        model: Some("opus".into()),
+        model: Some("claude-opus-5-6".into()),
         updated_at_unix_ms: 1_700_000_000_000,
         messages: 12,
         last_prompt: Some("Does it round half up?".into()),
@@ -200,6 +200,7 @@ fn a_search_covers_the_open_projects_and_names_where_each_conversation_ran() {
     let [here, gone] = saved.conversations.try_into().unwrap();
     assert_eq!(here.id, LISTED);
     assert_eq!(here.project_id, computer.project_id());
+    assert_eq!(here.model.as_deref(), Some("Opus 5.6"));
     assert_eq!(
         (here.worktree, here.session, here.unavailable),
         (None, None, None)

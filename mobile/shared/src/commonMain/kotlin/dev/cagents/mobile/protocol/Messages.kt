@@ -176,6 +176,8 @@ data class Session(
     val directory: String? = null,
     val activity: Activity = Activity.Unknown,
     @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
+    /** What goes on while it does nothing itself, for the person: a command it left running, or that it runs again. */
+    val background: String? = null,
     /** What its pending request asks, in a line, while it waits on one. */
     val request: RequestSummary? = null,
     val exited: Boolean = false,
@@ -1193,6 +1195,8 @@ data class SavedConversation(
     @SerialName("updated_at") val updatedAt: Long = 0,
     /** Messages the person wrote and replies the provider gave. */
     val messages: Int = 0,
+    /** The model it last ran on, as people call it, such as `Opus 5.6`. */
+    val model: String? = null,
     @SerialName("last_prompt") val lastPrompt: String? = null,
     @SerialName("last_reply") val lastReply: String? = null,
     /** What was said around a word searched for that the title and place don't show. */
