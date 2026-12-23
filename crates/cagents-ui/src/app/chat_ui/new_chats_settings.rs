@@ -280,16 +280,19 @@ impl Cagents {
         Task::batch([self.save_new_chat_choices(explicit), changed])
     }
 
-    /// Forgets the modes last used that skip approval checks, as fixed choices
-    /// are about to start from what was used last: those also reach the phone
-    /// and the command line, so such a mode has to be chosen for them.
+    /// Forgets the modes last used that edit or run commands unasked, as fixed
+    /// choices are about to start from what was used last: those also reach the
+    /// phone and the command line, so such a mode has to be chosen for them.
     fn leave_unchecked_modes_unset(&mut self) -> Vec<ChatPreference> {
         let unchecked = Provider::ALL
             .into_iter()
             .filter(|provider| {
                 self.settings
                     .chat_permission_mode(*provider)
-                    .is_some_and(permission_mode::skips_approvals)
+                    .and_then(|mode| {
+                        crate::agent_execution::permission::acts_unasked(*provider, mode)
+                    })
+                    == Some(true)
             })
             .collect::<Vec<_>>();
         unchecked

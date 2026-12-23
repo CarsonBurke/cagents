@@ -249,8 +249,8 @@ chat can still change its own.
   next one starts with.
 - **The choices below**: changing them in a chat changes that chat only. Its
   model and permission menus offer **Make default** where they differ. Switching
-  to this keeps what you used last as the first choices, permissions included,
-  so check them there.
+  to this keeps what you used last as the first choices, except permissions that
+  let the agent edit or run commands without asking, which you choose anew.
 
 What you used last fills only a chat you can see before you send it. Choices you
 set also apply where nothing is shown first:

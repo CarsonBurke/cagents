@@ -632,6 +632,10 @@ fn a_handed_over_chat_brings_only_permissions_chosen_for_it() {
         let carried = |app: &Cagents| app.portable_chat(chat_runtime(app, card)).permission_mode;
         assert_eq!(carried(&app), None, "{provider:?}");
 
+        // Another chat changing what new ones start with chooses nothing here.
+        app.settings.set_chat_permission_mode(provider, strict);
+        assert_eq!(carried(&app), None, "{provider:?}");
+
         let target = chat_runtime(&app, card).target;
         drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
         drop(app.handle_chat_ui(Action::PermissionMode(target, strict.into())));

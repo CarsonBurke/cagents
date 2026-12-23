@@ -1255,7 +1255,7 @@ fn a_change_in_a_chat_leaves_set_defaults_alone() {
 /// approval checks: they reach the phone and the command line, so it has to be
 /// chosen for them.
 #[test]
-fn fixing_the_choices_keeps_no_mode_that_skips_approvals() {
+fn fixing_the_choices_keeps_no_mode_that_acts_unasked() {
     use cagents_ui_settings::NewChatsAction;
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.settings
@@ -1269,6 +1269,16 @@ fn fixing_the_choices_keeps_no_mode_that_skips_approvals() {
         app.settings.chat_permission_mode(Provider::Codex),
         Some("readOnly")
     );
+
+    for (provider, mode) in [
+        (Provider::Claude, "acceptEdits"),
+        (Provider::Codex, "workspaceWrite"),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.set_chat_permission_mode(provider, mode);
+        drop(app.change_new_chats(fix.clone()));
+        assert_eq!(app.settings.chat_permission_mode(provider), None, "{mode}");
+    }
 
     // Chosen as a default, it stays one.
     drop(app.change_new_chats(NewChatsAction::PermissionMode(

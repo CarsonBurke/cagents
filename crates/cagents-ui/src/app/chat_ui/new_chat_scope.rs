@@ -806,11 +806,16 @@ impl Cagents {
         let launch = &runtime.session.launch;
         // What new chats start with here is no choice made for this one: the
         // other device's window starts it with what new chats have there.
-        let mode_chosen = runtime.draft_mode_chosen
-            || !new_defaults::starts_as_a_new_one_would(
-                &runtime.session,
-                &self.new_chat_defaults(),
-            );
+        // One that differs only since those changed may never have been chosen
+        // either, so it goes along unless it acts without asking.
+        let differs =
+            !new_defaults::starts_as_a_new_one_would(&runtime.session, &self.new_chat_defaults());
+        let brings = |mode: &str| {
+            runtime.draft_mode_chosen
+                || differs
+                    && crate::agent_execution::permission::acts_unasked(launch.provider, mode)
+                        == Some(false)
+        };
         NewChat {
             project: self
                 .project_for_directory(&launch.recipe.working_directory)
@@ -819,8 +824,8 @@ impl Cagents {
             provider: launch.provider,
             model: draft_choice::get(&runtime.session),
             permission_mode: match recipe_permission_mode(&launch.recipe, launch.provider) {
-                PermissionPreview::Known(mode) if mode_chosen => mode,
-                PermissionPreview::Known(_) | PermissionPreview::ReadConfig => None,
+                PermissionPreview::Known(mode) => mode.filter(|mode| brings(mode)),
+                PermissionPreview::ReadConfig => None,
             },
             text: runtime.composer.text(),
         }
