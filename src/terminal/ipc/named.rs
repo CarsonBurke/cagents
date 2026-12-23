@@ -653,7 +653,7 @@ impl Operation for CandidateList {
 }
 
 /// How many agents may run at once and which hold the places now, once
-/// `change` is made. Only the person may send it.
+/// `change` is made, which only the person may ask for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPlaces {
     pub change: Option<crate::agent_execution::concurrency::Change>,

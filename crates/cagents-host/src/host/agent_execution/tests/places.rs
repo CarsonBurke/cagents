@@ -88,3 +88,51 @@ fn a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent() {
     assert_eq!(after.holders, []);
     assert!(store.lock().unwrap().agent(agent).unwrap().closed);
 }
+
+/// An interruption that still stands says nothing of what the agent was asked
+/// for since: here its turn is over, and a subagent of its goes on.
+#[test]
+fn an_interrupted_agent_whose_subagent_works_is_not_closed() {
+    if isolated("host::agent_execution::tests::places::an_interrupted_agent_whose_subagent_works_is_not_closed")
+        .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    std::fs::write(path.parent().unwrap().join("courier-release"), "").unwrap();
+    request.prompt = "COURIER_BACKGROUND".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let session = chat_of(&host, agent);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    eventually(
+        || !handle.background_stops().turn,
+        "the turn never came to rest",
+    );
+    let run = {
+        let store = registry(&host).unwrap();
+        let mut store = store.lock().unwrap();
+        let lost = store
+            .submit_agent(
+                &crate::agent_execution::Origin::User,
+                &Submit {
+                    destination: Destination::Existing(agent),
+                    prompt: "A prompt whose delivery cannot be proved".into(),
+                    idempotency_key: "lost-turn".into(),
+                    ..request
+                },
+                now(),
+            )
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&lost, now()).unwrap());
+        store.interrupt_unproven_agent_runs(now()).unwrap();
+        lost.run.id
+    };
+    let held = super::super::places::answer(&host, None).unwrap();
+    assert_eq!(held.holders[0].holder.state, State::Running);
+    let error = super::super::places::answer(&host, Some(Change::CloseInterrupted { agent, run }))
+        .unwrap_err();
+    assert!(error.contains("working again"), "{error}");
+    assert_eq!(handle.background_stops().subagents, ["courier-child"]);
+}

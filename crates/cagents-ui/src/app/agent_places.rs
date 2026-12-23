@@ -102,7 +102,13 @@ impl State {
     fn finish(&mut self, result: Result<Places, String>) -> Option<Change> {
         let change = self.changes.pop_front()?;
         match (result, change) {
-            (Ok(places), _) => self.places = Some(places),
+            (Ok(places), change) => {
+                self.places = Some(places);
+                // Of an earlier choice, which this one replaced.
+                if matches!(change, Change::Limits { .. }) {
+                    self.refused = None;
+                }
+            }
             (Err(error), Change::Limits { .. }) => self.refused = Some(error),
             (Err(error), Change::CloseInterrupted { agent, .. }) => {
                 self.unclosed = Some((agent, error));
@@ -283,6 +289,14 @@ mod tests {
             state.read.due(Instant::now()),
             "what holds now is read again"
         );
+
+        // An earlier choice that failed is not told of a later one made.
+        state.begin(total(48));
+        state.begin(total(24));
+        state.finish(Err("The agent limits could not be saved".into()));
+        assert!(state.shown().refused.is_some());
+        state.finish(Ok(places(24)));
+        assert_eq!(state.shown().refused, None);
     }
 
     #[test]

@@ -2437,18 +2437,27 @@ pub(super) fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> 
     if recorded == State::Interrupted {
         return recorded;
     }
-    chat_activity(host, agent).unwrap_or(recorded)
+    open_chat(host, agent)
+        .and_then(|chat| chat.parent_activity())
+        .unwrap_or(recorded)
 }
 
-/// What the agent's own chat is doing now, whatever its run is recorded as.
-fn chat_activity(host: &SharedHost, agent: &Agent) -> Option<State> {
+/// The attached chat of an agent that is still open.
+fn open_chat(host: &SharedHost, agent: &Agent) -> Option<chat::runtime::Handle> {
     let Some(HostedSession::Chat(session)) = &agent.session else {
         return None;
     };
     if agent.closed {
         return None;
     }
-    live_chat(host, session)?.parent_activity()
+    live_chat(host, session)
+}
+
+/// What closing the agent now would end, whatever its run is recorded as: its
+/// turn, a question to the person, or a subagent's work.
+fn held_work(chat: &chat::runtime::Handle) -> Option<State> {
+    chat.parent_activity()
+        .or_else(|| chat.update_activity().0.then_some(State::Running))
 }
 
 pub(super) fn now() -> u64 {
@@ -3309,8 +3318,8 @@ pub(super) fn close_owned(
 }
 
 /// [`close_owned`] for a person, who sees only that the run was interrupted:
-/// refuses while the agent's chat works all the same, as after a prompt typed
-/// there, which leaves the interruption standing.
+/// refuses while the agent works all the same, as after a prompt typed in its
+/// chat, which leaves the interruption standing, and while it may.
 pub(super) fn close_idle_interrupted(
     host: &SharedHost,
     origin: &Origin,
@@ -3324,8 +3333,28 @@ pub(super) fn close_idle_interrupted(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent(id)?;
-    if chat_activity(host, &agent).is_some() {
-        return Err("This agent is working again, so it was not closed. Open it to stop it".into());
+    if let Some(chat) = open_chat(host, &agent) {
+        // What a chat in a helper of its own does is known here only as it
+        // last told, and a prompt it has just taken may not be in that.
+        if let Err(error) = chat.refresh_retained_state()
+            && chat.provider_running()
+        {
+            tracing::warn!(agent = %id, %error, "an agent to be closed could not be asked whether it works");
+            return Err("cagents couldn’t tell whether this agent is working, so it was not closed. Try again, or open it".into());
+        }
+        if held_work(&chat).is_some() {
+            return Err(
+                "This agent is working again, so it was not closed. Open it to stop it".into(),
+            );
+        }
+    } else if let Some(session) = agent.session.as_ref().filter(|_| !agent.closed)
+        && host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .awaiting_console(session.id())
+            .is_some()
+    {
+        return Err("cagents lost its connection to this agent, which may still be working, so it was not closed. Open it to reconnect".into());
     }
     close_gated(host, origin, id, Some(interrupted))
 }

@@ -2,9 +2,8 @@
 //! see and set.
 
 use super::*;
-use crate::agent_execution::{
-    concurrency::{Caller, Change, FILE_NAME, Holder, Place, Places, UpdateError},
-    directory::Scope,
+use crate::agent_execution::concurrency::{
+    Caller, Change, FILE_NAME, Holder, Place, Places, UpdateError,
 };
 
 /// What holds places now, once `change` is made.
@@ -40,73 +39,71 @@ fn set(host: &SharedHost, per_caller: Option<usize>, total: Option<usize>) -> Re
 }
 
 fn read(host: &SharedHost) -> Result<Places, String> {
-    // Every chat, those whose provider exited too: an interrupted agent holds
-    // its place without one. Read before the registry is locked for the rest.
-    let listing = directory::list(
-        host,
-        &Authority::default(),
-        directory::Wanted::Scope(Scope::All),
-        true,
-        false,
-    )?;
-    let title = |matches: &dyn Fn(&crate::agent_execution::directory::Entry) -> bool| {
-        listing
-            .members()
-            .map(|member| &member.session)
-            .find(|entry| matches(entry))
-            .and_then(|entry| entry.title.clone())
-            .filter(|title| !title.is_empty())
-    };
+    let live: Vec<_> = directory::hosted_sessions(host, false);
     let (limits, problem, held) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let (limits, problem) = registry.concurrency_setting().read();
+        // The name a listing gives it. One nothing hosts now, as an
+        // interrupted agent may be, has only those saved around it.
+        let title = |session: TerminalId| -> Result<Option<String>, String> {
+            let saved = registry.saved_names(session)?;
+            Ok(live
+                .iter()
+                .find(|entry| entry.id == session)
+                .map_or_else(|| saved.name(None), |entry| entry.name(&saved)))
+        };
+        let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
         let held = registry
             .place_holders()?
             .into_iter()
             .map(|holder| {
                 let agent = registry.agent(holder.agent)?;
-                let automation = match agent.origin {
-                    Origin::Automation { id } => registry.automation(id).ok(),
-                    _ => None,
+                let name = match (&agent.name, &agent.session) {
+                    (Some(name), _) => Some(name.clone()),
+                    (None, Some(session)) => title(session.id())?,
+                    (None, None) => None,
                 };
-                Ok((
-                    holder,
-                    agent,
-                    automation.map(|automation| automation.definition.name),
-                ))
+                let caller = match agent.origin {
+                    Origin::User | Origin::Browser => Caller::Person,
+                    Origin::Child { parent } => Caller::Session {
+                        lineage: parent,
+                        // The lineage goes by its first session's ID.
+                        title: title(
+                            lineages
+                                .iter()
+                                .find(|(_, lineage)| **lineage == parent)
+                                .map_or(parent.0, |(session, _)| *session),
+                        )?,
+                    },
+                    Origin::Automation { id } => Caller::Automation {
+                        id,
+                        name: registry
+                            .automation(id)
+                            .ok()
+                            .map(|automation| automation.definition.name),
+                    },
+                };
+                Ok((holder, agent, name, caller))
             })
             .collect::<Result<Vec<_>, String>>()?;
         (limits, problem, held)
     };
     let holders = held
         .into_iter()
-        .map(|(holder, agent, automation)| {
-            let session = agent.session.as_ref().map(HostedSession::id);
-            Place {
-                holder: Holder {
-                    // An interrupted one may work all the same, on a prompt
-                    // typed in its chat. It is not to be closed then.
-                    state: chat_activity(host, &agent).unwrap_or(holder.state),
-                    ..holder
-                },
-                provider: agent.spec.provider,
-                session,
-                title: agent
-                    .name
-                    .or_else(|| session.and_then(|session| title(&|entry| entry.id == session))),
-                caller: match agent.origin {
-                    Origin::User | Origin::Browser => Caller::Person,
-                    Origin::Child { parent } => Caller::Session {
-                        lineage: parent,
-                        title: title(&|entry| entry.lineage == parent),
-                    },
-                    Origin::Automation { id } => Caller::Automation {
-                        id,
-                        name: automation,
-                    },
-                },
-            }
+        .map(|(holder, agent, title, caller)| Place {
+            holder: Holder {
+                // An interrupted one may work all the same, on a prompt typed
+                // in its chat. It is not to be closed then.
+                state: open_chat(host, &agent)
+                    .and_then(|chat| held_work(&chat))
+                    .unwrap_or(holder.state),
+                ..holder
+            },
+            provider: agent.spec.provider,
+            session: agent.session.as_ref().map(HostedSession::id),
+            title,
+            caller,
         })
         .collect();
     Ok(Places {

@@ -189,7 +189,19 @@ impl ControlClient {
         &mut self,
         change: Option<crate::agent_execution::concurrency::Change>,
     ) -> Result<Option<crate::agent_execution::concurrency::Places>, ControlError> {
-        let reply = self.request_named(crate::terminal_ipc::named::AgentPlaces { change })?;
+        use crate::agent_execution::concurrency::Change;
+        // Closing an agent waits for its processes to end, as an agent's own
+        // close does.
+        let budget = match change {
+            Some(Change::CloseInterrupted { .. }) => {
+                super::CHAT_CLOSE_TIMEOUT + Duration::from_secs(35)
+            }
+            Some(Change::Limits { .. }) | None => super::IO_TIMEOUT,
+        };
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::AgentPlaces { change },
+            Instant::now() + budget,
+        )?;
         Ok(reply.map(|reply| reply.0))
     }
 

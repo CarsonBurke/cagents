@@ -351,6 +351,14 @@ fn load_in(root: &crate::fs_safety::Root) -> io::Result<Limits> {
             format!("{FILE_NAME} exceeds {MAX_FILE_BYTES} bytes"),
         ));
     }
+    // What an editor leaves for a moment before it writes, which must not
+    // raise a lowered limit.
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it is empty; delete it to use the defaults",
+        ));
+    }
     let text =
         std::str::from_utf8(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let configuration: Configuration =
@@ -561,11 +569,6 @@ impl Setting {
             cached.stamp = Some(stamp);
             let limits = match stamp {
                 Stamp::Absent => Ok(Limits::default()),
-                // What an editor leaves for a moment before it writes.
-                Stamp::Present { length: 0, .. } => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "it is empty; delete it to use the defaults",
-                )),
                 Stamp::Unreadable(_) | Stamp::Present { .. } => load_from(directory),
             };
             cached.problem = match limits {
@@ -742,7 +745,12 @@ mod tests {
                 total: 40
             }
         );
-        for text in ["total = 0", "per_caller = '8'", "total = 40\nunknown = 1"] {
+        for text in [
+            "",
+            "total = 0",
+            "per_caller = '8'",
+            "total = 40\nunknown = 1",
+        ] {
             std::fs::write(directory.join(FILE_NAME), text).unwrap();
             assert!(load_from(&directory).is_err(), "{text}");
             assert!(matches!(

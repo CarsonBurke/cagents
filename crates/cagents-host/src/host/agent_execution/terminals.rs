@@ -109,6 +109,8 @@ pub(in crate::host) enum Guardrail {
     /// The name the person gave a pane or channel, which shows over any an
     /// agent gives it.
     Names,
+    /// How many agents may run at once, and which gives up its place.
+    AgentPlaces,
 }
 
 impl Guardrail {
@@ -165,6 +167,10 @@ impl Guardrail {
             Self::Names => (
                 "Only the person gives or changes their own name for a pane or channel",
                 "Name it with `cagents pane rename` or `cagents channel rename`, which give the agent's name; it shows unless the person names it.",
+            ),
+            Self::AgentPlaces => (
+                "Only the person changes from cagents how many agents may run at once, or closes another session's agent to free its place",
+                "Close agents of your own that have finished with `cagents agent close`, or ask the person to raise the limit in Settings.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")

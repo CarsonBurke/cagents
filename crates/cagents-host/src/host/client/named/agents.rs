@@ -183,19 +183,33 @@ pub(super) fn places(
     let AgentPlaces { change } = payload::<AgentPlaces>(frame)?;
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // The titles of every chat, read as the window's notifications of them
-    // are, and changes only the person makes, admitted as their
-    // acknowledging one is.
-    admit_shared_request(
-        host,
-        client_id,
-        &match change {
-            None => ClientRequest::ReadNotifications,
-            Some(_) => ClientRequest::AcknowledgeNotification {
-                id: uuid::Uuid::nil(),
-            },
-        },
-    )?;
+    match change {
+        // The names of chats, read as the window's notifications of them are.
+        None => admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?,
+        Some(change) => {
+            use crate::{
+                agent_execution::concurrency::Change,
+                host::agent_execution::terminals::{Guardrail, admit_person_only},
+            };
+            ensure_open(host, None)?;
+            admit_person_only(host, client_id, Guardrail::AgentPlaces)?;
+            // Closing one reaches its conversation, which recovery, an account
+            // or a worktree being removed may hold.
+            if let Change::CloseInterrupted { agent, run } = change {
+                admit_shared_request(
+                    host,
+                    client_id,
+                    &ClientRequest::Agent {
+                        authority: crate::agent_execution::Authority::default(),
+                        operation: crate::agent_execution::Operation::CloseInterrupted {
+                            agent,
+                            interrupted: run,
+                        },
+                    },
+                )?;
+            }
+        }
+    }
     let places = crate::host::agent_execution::places::answer(host, change)
         .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
     reply::<AgentPlaces>(frame, proof, AgentPlacesReply(places), Vec::new())
