@@ -279,7 +279,7 @@ enum Changes {
     /// Listed, but its changes are still to be read.
     Unread(ActiveWorktreeKey),
     /// Read: their summary, where it has one.
-    Read(Option<sidebar::ChangesDigest>),
+    Read(Option<Box<sidebar::ChangesDigest>>),
 }
 
 /// Where `key` opens for review: a pull request `reviewable` in a project,
@@ -300,7 +300,7 @@ fn review_route(
         WorkKey::Worktree(path) => match changes(path) {
             Changes::Unlisted => None,
             Changes::Unread(key) => Some(Review::Unread(key)),
-            Changes::Read(digest) => digest.and_then(open_first_change),
+            Changes::Read(digest) => digest.and_then(|digest| open_first_change(*digest)),
         },
     }
 }
@@ -832,7 +832,7 @@ impl Cagents {
             .source_control_model(&worktree)
             .filter(|source| source.source_snapshot().is_some())
         {
-            Some(source) => Changes::Read(self.changes_digest_for(card, source)),
+            Some(source) => Changes::Read(self.changes_digest_for(card, source).map(Box::new)),
             None => Changes::Unread(worktree),
         }
     }
@@ -849,7 +849,7 @@ impl Cagents {
             return Task::none();
         };
         let route = match self.read_changes(card, worktree) {
-            Changes::Read(digest) => digest.and_then(open_first_change),
+            Changes::Read(digest) => digest.and_then(|digest| open_first_change(*digest)),
             // A read that failed leaves nothing to open.
             Changes::Unread(_) | Changes::Unlisted => None,
         };
@@ -1686,7 +1686,10 @@ mod tests {
             |_, _| panic!("a worktree is no pull request"),
             |path| {
                 assert_eq!(path, checkout);
-                Changes::Read(Some(digest(Some((ChangeArea::Unstaged, first.clone())))))
+                Changes::Read(Some(Box::new(digest(Some((
+                    ChangeArea::Unstaged,
+                    first.clone(),
+                ))))))
             },
         );
         assert!(matches!(
@@ -1698,7 +1701,7 @@ mod tests {
             review_route(
                 &worktree,
                 |_, _| None,
-                |_| Changes::Read(Some(digest(None)))
+                |_| Changes::Read(Some(Box::new(digest(None))))
             )
             .is_none(),
             "a clean worktree has nothing to review"

@@ -8292,7 +8292,9 @@ fn an_agent_waits_out_its_worktrees_deletion_for_its_row_attach() {
     let _ = app.update(Message::ProjectUi(project_ui::Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Err("the worktree has changes".into()),
+        result: Err(worktree_deletion::Failure::retry(
+            "the worktree has changes",
+        )),
     }));
     // The card is started, by the row attach or by the sweep hydrating it
     // outright, and no hibernated agent is left waiting on the deletion.
@@ -13193,6 +13195,48 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
     }
 }
 
+/// Both write the worktree's files, and an undo changes the rows a click
+/// would be waiting for.
+#[test]
+fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    app.sidebar_state.offer_discard_undo(
+        &key,
+        crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        },
+    );
+    let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
+    let running = |app: &Cagents| {
+        let mutation = &app.source_control_mutations[&key.canonical_path];
+        (mutation.kind, mutation.queue.behind)
+    };
+    let undo = SidebarAction::UndoDiscard { key: key.clone() };
+    for kind in [MutationKind::Fetch, MutationKind::Pull] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        press(&mut app, undo.clone());
+        assert_eq!(running(&app), (kind, None));
+        source_control_mutated(&mut app, &key, id, None, false);
+    }
+    press(&mut app, undo);
+    for action in [
+        SidebarAction::Fetch {
+            key: key.clone(),
+            remote: "origin".into(),
+        },
+        SidebarAction::Stage {
+            key: key.clone(),
+            selection: vec![PathSelection::new(RepoPath::parse("b.rs").unwrap())],
+        },
+    ] {
+        press(&mut app, action);
+        assert_eq!(running(&app), (MutationKind::RestoreDiscarded, None));
+    }
+}
+
 #[test]
 fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     let mut app = context_inspector_test_app(false);
@@ -14900,6 +14944,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),
         source_control_mutations: HashMap::new(),
+        lost_discards: HashMap::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),
@@ -18390,6 +18435,8 @@ fn deleting_a_worktree_mounts_its_confirmation_and_confirming_starts_the_deletio
         "with nothing blocking it, the confirming button is offered: {labels:?}"
     );
 
+    app.project_ui
+        .answer_deletion_check(worktree_id, worktree_deletion::Answer::clean());
     let _ = app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete));
     assert!(
         app.project_ui
@@ -18422,9 +18469,13 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
     );
     let _ = app.open_candidates(None);
     let candidate = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(candidate, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        candidate,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
 
     let _ = app.delete_dismissed_worktrees(
         vec![candidate],
@@ -18480,9 +18531,13 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
         worktree_gone: false,
         session_ended: false,
     };
-    app.candidates_selection_ui
-        .confirmed
-        .insert(id, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        id,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     app.settings.set_candidates_enabled(false);
     let _ = app.sync_candidates_enabled();
     assert!(!app.candidates_ui.reading());
@@ -18576,9 +18631,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // One confirmed under another identity is kept, and the notice says so
     // after the dismissal's own summary.
-    app.candidates_selection_ui
-        .confirmed
-        .insert(named, (project, WorktreeId::new(), "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        named,
+        (
+            (project, WorktreeId::new(), "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(
@@ -18595,9 +18654,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Two candidates confirmed with the same checkout delete it once.
     for id in [named, unnamed] {
-        app.candidates_selection_ui
-            .confirmed
-            .insert(id, (project, worktree, "/repo/feature".into()));
+        app.candidates_selection_ui.confirmed.insert(
+            id,
+            (
+                (project, worktree, "/repo/feature".into()),
+                worktree_deletion::Answer::clean().consent(false).unwrap(),
+            ),
+        );
     }
     let _ = app.delete_dismissed_worktrees(
         vec![named, unnamed],
@@ -18613,9 +18676,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Another batch's completion leaves this one's confirmation alone.
     let pending = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(pending, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        pending,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));
@@ -18828,6 +18895,49 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             .map(|problem| problem.headline.as_str()),
         Some("Discarded 3 of 4 files.")
     );
+
+    // A finished discard offers its undo, and the undo's outcome retires it.
+    let op = app
+        .begin_mutation(&key, MutationKind::Discard, None)
+        .unwrap();
+    drop(app.update(Message::SourceControlDiscarded {
+        key: key.clone(),
+        operation: op,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&key).is_some());
+    for (outcome, offered) in [
+        (Err("the device is unreachable".to_owned()), true),
+        (
+            Ok(Box::new(crate::repository::Discarded::nothing_saved(
+                MutationOutcome::Applied { paths: Vec::new() },
+            ))),
+            false,
+        ),
+    ] {
+        let failed = outcome.is_err();
+        drop(app.update(Message::Sidebar(SidebarAction::UndoDiscard {
+            key: key.clone(),
+        })));
+        let op = app.source_control_mutations[&key.canonical_path].id;
+        drop(app.update(Message::SourceControlDiscardUndone {
+            key: key.clone(),
+            operation: op,
+            recovery: "discard-1".into(),
+            outcome,
+        }));
+        assert_eq!(app.sidebar_state.discard_undo(&key).is_some(), offered);
+        if failed {
+            assert_eq!(
+                latest_notice(&app).message,
+                format!("Couldn't restore the discarded files in {shown}.")
+            );
+        }
+    }
 }
 
 #[test]

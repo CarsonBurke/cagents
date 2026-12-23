@@ -801,6 +801,7 @@ impl Cagents {
             // `apply` already cleared the pending discard, and the
             // dialog it was driving is gone with it.
             | SidebarAction::CancelDiscard
+            | SidebarAction::DismissDiscardUndo { .. }
             | SidebarAction::CancelGitConfirmation => Task::none(),
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. } => {
@@ -930,7 +931,7 @@ impl Cagents {
                     (mutation_report(action, outcome), applied)
                 })
             }
-            // The only arm that destroys work, and the only one the
+            // The only arm that takes work away, and the only one the
             // dialog can raise: `RequestDiscard` builds the request
             // with `confirmed: false`, the dialog rebuilds it with
             // `confirmed: true`, and the service refuses an
@@ -939,21 +940,18 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Discard, None) else {
                     return ControlFlow::Break(Task::none());
                 };
-                self.mutation_task(
-                    key,
-                    operation,
-                    MutationOperation::Discard,
-                    RepositoryRequest::Discard(request),
-                    |reply| {
-                        (
-                            mutation_report(
-                                MutationOperation::Discard,
-                                reply.and_then(RepositoryReply::into_mutation),
-                            ),
-                            false,
-                        )
-                    },
-                )
+                self.discard_task(key, operation, request)
+            }
+            SidebarAction::UndoDiscard { key } => {
+                let Some(undo) = self.sidebar_state.discard_undo(&key).cloned() else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let Some(operation) =
+                    self.begin_mutation(&key, MutationKind::RestoreDiscarded, None)
+                else {
+                    return ControlFlow::Break(Task::none());
+                };
+                self.undo_discard_task(key, operation, undo.recovery)
             }
             SidebarAction::Commit { key, message, amend } => {
                 let commit_revision = self.sidebar_state.submitted_commit_revision(&key, &message, amend);

@@ -298,7 +298,9 @@ The Source control and Files views:
   to **Untracked**. At the end it moves to the one before, and once no file is
   left to a heading. `Enter` opens the file's comparison and moves the focus
   into it; `Escape` there returns to the file's row, or, after stepping to
-  another file or staging this one, to the row of the file now up.
+  another file or staging this one, to the row of the file now up. After a
+  discard, **Undo** in the panel puts the files back, except any changed since.
+  It stays until you use it, dismiss it or close the window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for

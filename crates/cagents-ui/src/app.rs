@@ -196,6 +196,7 @@ mod worktrees_pane;
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
 mod workspace_switcher;
+mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
 mod worktree_ui;
@@ -547,6 +548,8 @@ pub struct Cagents {
     history_ui: history_ui::State,
     refresh_ui: refresh_ui::State,
     source_control_mutations: HashMap<PathBuf, SourceControlMutation>,
+    /// Discards whose answers were lost, until the worktree can be read again.
+    lost_discards: HashMap<ActiveWorktreeKey, Vec<source_control_binding::LostDiscard>>,
     inspector_sources: source_control_ui::InspectorSources,
     inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
@@ -1617,6 +1620,7 @@ impl Application for Cagents {
             history_ui: history_ui::State::default(),
             refresh_ui: refresh_ui::State::default(),
             source_control_mutations: HashMap::new(),
+            lost_discards: HashMap::new(),
             inspector_sources: source_control_ui::InspectorSources::default(),
             inspector_action_card: None,
             operation_recovery: Default::default(),
