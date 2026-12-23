@@ -8429,8 +8429,7 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
     app.choose_accounts_for_test(|registry| registry.set_project_default(project, &system));
     assert_eq!(state(&app), (false, Some(HeldBy::Project)));
     assert_eq!(new_draft(&app), None);
-    // It keeps cagents from moving one on another account too, whose account
-    // is then not the project's.
+    // One on another account can go to the project's, and to no other.
     let other = app
         .automation_account_choices()
         .into_iter()
@@ -8438,7 +8437,25 @@ fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
         .and_then(|choice| app.known_account(&choice.id))
         .expect("the other account");
     app.choose_accounts_for_test(|registry| registry.set_project_default(project, &other));
-    assert_eq!(state(&app), (false, Some(HeldBy::ProjectElsewhere)));
+    let elsewhere = Some(HeldBy::ProjectElsewhere);
+    assert_eq!(state(&app), (true, elsewhere));
+    let third = app.account_ui.add_managed_fixture(Provider::Codex, 106);
+    report_codex_quota(&mut app, &third, true);
+    assert_eq!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .map(|(account, ..)| account.id()),
+        Some(other.id())
+    );
+    report_codex_quota(&mut app, &other.id(), false);
+    assert_eq!(state(&app), (false, elsewhere));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(
+        runtime.composer_note(),
+        Some(account::routing::NO_PROJECT_ALTERNATE)
+    );
+    assert_eq!(runtime.composer.text().trim(), "Carry on");
+    report_codex_quota(&mut app, &other.id(), true);
     record(&mut app, Some(Hold::Pinned));
     assert_eq!(state(&app), picked);
     record(&mut app, Some(Hold::Preferred));
@@ -29007,7 +29024,7 @@ fn automatic_switching_passes_over_an_account_without_the_model() {
     }
     let current = Account::system(provider);
     let chosen = |app: &Cagents, model| {
-        app.available_routing_account(&current, model)
+        app.available_routing_account(&current, None, model)
             .map(|account| account.id())
     };
     let [roomy, tight] = &alternates;
@@ -39941,13 +39958,33 @@ fn held_prompts_the_conversation_lacks_are_sent_once() {
     );
 }
 
+/// The answer to the command `sending` sends.
+fn command_finished(sending: Task<Message>) -> Message {
+    use iced::futures::StreamExt as _;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut actions = iced::runtime::task::into_stream(sending).unwrap();
+            while let Some(action) = actions.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::CommandFinished(..)),
+                )) = action
+                {
+                    return message;
+                }
+            }
+            panic!("the send is answered")
+        })
+}
+
 /// Storage has the held prompts to send on their own until it has them down as
 /// on their way, so they go only after that: a window that stopped in between
 /// would send them again. Where it can't be saved, they come back instead.
 #[test]
 fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
-    use iced::futures::StreamExt as _;
-
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("window.sqlite3");
     let boot = crate::model::BootId::new("held-prompts");
@@ -39966,22 +40003,7 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
 
     let sending = app.dispatch_queued(target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
-    let finished = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut actions = iced::runtime::task::into_stream(sending).unwrap();
-            while let Some(action) = actions.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::CommandFinished(..)),
-                )) = action
-                {
-                    return message;
-                }
-            }
-            panic!("the send is answered")
-        });
+    let finished = command_finished(sending);
     assert!(
         matches!(
             &finished,
@@ -39998,6 +40020,49 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
     assert_eq!(runtime.composer.text().trim(), "first\nsecond");
     assert!(!app.durable.chat_update_held.contains_key(&card));
     assert_eq!(app.durable.chat_drafts[&card].trim(), "first\nsecond");
+
+    // The person was told, so what they send now doesn't wait for storage
+    // that may stay broken.
+    assert!(app.chat_ui.held_until_saved.is_empty());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    assert!(
+        app.chat_ui.held_until_saved.is_empty(),
+        "a second Send waits for no save"
+    );
+}
+
+/// A message sent while an earlier one's save is still waited for waits for
+/// its own, and is told of as what it is.
+#[test]
+fn a_message_that_waits_for_the_held_prompts_save_is_refused_once_as_itself() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("held-message");
+    let (writer, _) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.session = Some(writer);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    app.session.as_mut().unwrap().shutdown();
+    let mut earlier = target;
+    earlier.generation = earlier.generation.wrapping_add(1);
+    app.chat_ui.held_until_saved.insert(card, (earlier, 1));
+
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("hello"));
+    let sending = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    let finished = command_finished(sending);
+    assert!(
+        matches!(
+            &finished,
+            Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
+                if error == MESSAGE_NOT_SAVED
+        ),
+        "{finished:?}"
+    );
+    drop(app.update(finished));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "hello");
+    assert!(app.chat_ui.held_until_saved.is_empty());
 }
 
 /// Held prompts the provider already holds in its own queue were sent.

@@ -13,7 +13,8 @@ use crate::{
         observations::CatalogObservation,
         probe,
         registry::{Registry, Store},
-        routing::{self, AdmissionBlock, Hold, Proposal},
+        reported_limits::ReportedLimits,
+        routing::{self, AdmissionBlock, Hold, Proposal, Reach},
     },
     agent::Provider,
     agent_execution::Spec,
@@ -38,6 +39,9 @@ const CHAT_RESERVATION_TTL_MS: u64 = 2 * 60_000;
 /// that launches made together don't all choose the account that looked
 /// emptiest. Choosing an account and reserving it happen under this lock.
 pub(in crate::host) type SharedReservations = Arc<Mutex<Reservations>>;
+
+/// What hosted conversations reported of their accounts' limits.
+pub(in crate::host) type SharedReportedLimits = Arc<Mutex<ReportedLimits>>;
 
 #[derive(Debug, Default)]
 pub(in crate::host) struct Reservations {
@@ -277,7 +281,7 @@ pub(in crate::host) fn route_chat(
         )
     };
     let reservations = Arc::clone(host.account_reservations());
-    let mut accounts = AccountSelection::installation().map_err(invalid)?;
+    let mut accounts = AccountSelection::current(host).map_err(invalid)?;
     let mut routing = Routing::lock(&reservations);
     if is_abandoned() {
         return Err(abandoned());
@@ -290,7 +294,7 @@ pub(in crate::host) fn route_chat(
     if let Some(refresh) = accounts.prepare_chat_routing_refresh(host, request, &selected.account) {
         drop(routing);
         refresh_usage(refresh)?;
-        accounts = AccountSelection::installation().map_err(invalid)?;
+        accounts = AccountSelection::current(host).map_err(invalid)?;
         routing = Routing::lock(&reservations);
         if is_abandoned() {
             return Err(abandoned());
@@ -458,10 +462,20 @@ pub(in crate::host) struct AccountSelection {
     homes: Option<Homes>,
     cache: Option<Cache>,
     now: u64,
-    readings: OnceCell<BTreeMap<String, RoutingEntry>>,
+    readings: OnceCell<Readings>,
+    /// What the host's conversations reported since those were taken.
+    reported: Option<SharedReportedLimits>,
     evidence: OnceCell<Arc<Evidence>>,
     load: Load,
     proposal: Proposal,
+}
+
+#[derive(Default)]
+struct Readings {
+    /// By account home.
+    entries: BTreeMap<String, RoutingEntry>,
+    /// The homes among them whose latest is what a conversation reported.
+    reported: BTreeSet<String>,
 }
 
 pub(in crate::host) fn selected_account(spec: &Spec) -> Result<Account, String> {
@@ -483,8 +497,8 @@ pub(in crate::host) fn lasting_account(spec: &Spec) -> Result<Account, String> {
     accounts.select(spec)
 }
 
-/// How firmly the conversation `chat` runs as holds to its account.
-pub(in crate::host) fn hold(host: &SharedHost, chat: &chat::Session) -> Result<Hold, String> {
+/// Where the conversation `chat` runs as can go on once its account is out.
+pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
     let accounts = AccountSelection::installation()?;
     let (repository, asked) = match super::registry(host) {
         Ok(registry) => {
@@ -505,11 +519,15 @@ pub(in crate::host) fn hold(host: &SharedHost, chat: &chat::Session) -> Result<H
         // the projects it shows.
         Err(_) => Default::default(),
     };
-    Ok(accounts.registry.hold(
+    Ok(accounts.registry.reach(
         repository.as_deref(),
         chat.launch.provider,
-        accounts.running(host, chat).as_ref(),
+        accounts
+            .running(host, chat)
+            .or_else(|| accounts.bound(&chat.launch))
+            .as_ref(),
         Hold::recorded(&chat.launch.recipe).or(asked),
+        accounts.homes.as_ref(),
     ))
 }
 
@@ -519,6 +537,17 @@ pub(in crate::host) fn running_account(host: &SharedHost, chat: &chat::Session) 
 }
 
 impl AccountSelection {
+    /// The accounts as work can use them now: as last read, but for the limits
+    /// that conversations on `host` have run into since.
+    pub(in crate::host) fn current(host: &SharedHost) -> Result<Self, String> {
+        Ok(Self {
+            reported: Some(Arc::clone(host.reported_limits())),
+            ..Self::installation()?
+        })
+    }
+
+    /// The accounts as last read. Where work goes is [`Self::current`]'s to
+    /// say.
     pub(in crate::host) fn installation() -> Result<Self, String> {
         Self::load(
             Store::installation().ok_or("Account registry is unavailable")?,
@@ -544,6 +573,7 @@ impl AccountSelection {
             cache,
             now,
             readings: OnceCell::new(),
+            reported: None,
             evidence: OnceCell::new(),
             load: Load::default(),
             // Launches the daemon routes run agents and commands, which
@@ -594,12 +624,40 @@ impl AccountSelection {
     }
 
     fn readings(&self) -> &BTreeMap<String, RoutingEntry> {
+        &self.known().entries
+    }
+
+    fn known(&self) -> &Readings {
         self.readings.get_or_init(|| {
-            self.cache
+            let mut entries = self
+                .cache
                 .as_ref()
                 .map(|cache| cache.load_for_routing(self.now))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let reported = self
+                .reported
+                .as_ref()
+                .map(|reported| {
+                    reported.lock().unwrap_or_else(|p| p.into_inner()).apply(
+                        &self.registry.all_accounts(self.homes.as_ref()),
+                        &mut entries,
+                        self.now,
+                    )
+                })
+                .unwrap_or_default();
+            Readings { entries, reported }
         })
+    }
+
+    /// Whether the account at `key` was read recently enough to go by, and no
+    /// conversation reported otherwise since.
+    fn freshly_read(&self, key: &str) -> bool {
+        let known = self.known();
+        !known.reported.contains(key)
+            && known
+                .entries
+                .get(key)
+                .is_some_and(|reading| routing::fresh(reading.snapshot(), self.now))
     }
 
     /// The models `account` last listed, or its provider's latest where it
@@ -783,11 +841,17 @@ impl AccountSelection {
         }) && !self.refuses(account, model, reasoning_effort)
     }
 
-    /// `provider`'s accounts but `current`.
-    pub(in crate::host) fn others(&self, provider: Provider, current: &AccountId) -> Vec<Account> {
+    /// `provider`'s accounts but `current`: those a conversation with `reach`
+    /// can go to, and those it can't.
+    pub(in crate::host) fn others(
+        &self,
+        provider: Provider,
+        current: &AccountId,
+        reach: &Reach,
+    ) -> (Vec<Account>, Vec<Account>) {
         self.of(provider)
             .filter(|account| account.id() != *current)
-            .collect()
+            .partition(|account| reach.allows(account))
     }
 
     /// When `account`, which is out, takes this work again, in Unix
@@ -965,7 +1029,9 @@ impl AccountSelection {
         if !refuses && !self.refused(selected, model, reasoning_effort) {
             return None;
         }
-        let known = selected.cache_key().filter(|_| refuses);
+        let known = selected
+            .cache_key()
+            .filter(|key| refuses && !self.known().reported.contains(key));
         self.refresh_of(host, selected.provider, known.into_iter().collect())
     }
 
@@ -1010,7 +1076,6 @@ impl AccountSelection {
         known: BTreeSet<String>,
     ) -> Option<RoutingRefresh> {
         let cache = self.cache.as_ref()?;
-        let readings = self.readings();
         let mut homes = known;
         let candidates: Vec<_> = self
             .registry
@@ -1018,12 +1083,9 @@ impl AccountSelection {
             .into_iter()
             .filter(|account| {
                 account.provider == provider
-                    && account.cache_key().is_some_and(|key| {
-                        readings
-                            .get(&key)
-                            .is_none_or(|reading| !routing::fresh(reading.snapshot(), self.now))
-                            && homes.insert(key)
-                    })
+                    && account
+                        .cache_key()
+                        .is_some_and(|key| !self.freshly_read(&key) && homes.insert(key))
                     && super::super::account_lifecycle::ensure_paths(host, account.resolved_home())
                         .is_ok()
             })
@@ -1389,6 +1451,84 @@ pub(super) mod tests {
         accounts.reported(default, UsageStatus::Ok, 0.5, 1.0, accounts.now);
         assert_eq!(started("gpt-5.3-codex-spark"), other.id());
         assert_eq!(started("gpt-5.5"), default.id());
+    }
+
+    /// A conversation that runs into a limit says so before its account is
+    /// read again: other work starts elsewhere from then on, and the account
+    /// is read again however recent its reading. That next reading decides.
+    #[test]
+    fn work_leaves_an_account_as_soon_as_a_conversation_runs_out_there() {
+        if isolated("work_leaves_an_account_as_soon_as_a_conversation_runs_out_there").is_none() {
+            return;
+        }
+        let (host, request, _) = fixture();
+        let spec = Accounts::spec(request);
+        let accounts = Accounts::new();
+        let Accounts {
+            default,
+            other,
+            now,
+        } = &accounts;
+        let provider = Accounts::PROVIDER;
+        let read = now - 60_000;
+        let ran_out = |account: &Account, limit: &str, model: &str| {
+            host.reported_limits().lock().unwrap().report(
+                provider,
+                &account.id(),
+                &format!("Codex {limit} limit reached"),
+                read + 1_000,
+                None,
+                || Some(model.into()),
+            );
+        };
+        let started = |model: &str| {
+            let spec = Spec {
+                model: Some(model.into()),
+                ..spec.clone()
+            };
+            let selection = AccountSelection::current(&host).unwrap();
+            let selected = selection.select(&spec).unwrap();
+            let reads = selection
+                .prepare_routing_refresh(&host, &spec, default)
+                .map(|refresh| {
+                    refresh
+                        .candidates
+                        .iter()
+                        .map(Account::id)
+                        .collect::<Vec<_>>()
+                });
+            (
+                selected.id(),
+                reads.is_some_and(|reads| reads.contains(&default.id())),
+            )
+        };
+        accounts.reported(other, UsageStatus::Ok, 0.0, 0.0, read);
+        accounts.reported(default, UsageStatus::Ok, 0.9, 0.9, read);
+        assert_eq!(started("gpt-5.5"), (default.id(), false));
+
+        // Codex names no model, and this one has an allowance of its own.
+        ran_out(default, "usage", "gpt-5.3-codex-spark");
+        assert_eq!(started("gpt-5.3-codex-spark"), (other.id(), true));
+        assert_eq!(started("gpt-5.5"), (default.id(), false));
+
+        ran_out(default, "weekly", "gpt-5.5");
+        assert_eq!(started("gpt-5.5"), (other.id(), true));
+        // The weekly window it was told of says when it is back.
+        let selection = AccountSelection::current(&host).unwrap();
+        assert_eq!(
+            selection.back(default, Some("gpt-5.5"), None),
+            Some((read / 1_000 + 24 * 3_600) * 1_000)
+        );
+
+        accounts.reported(default, UsageStatus::Ok, 0.1, 0.1, *now);
+        assert_eq!(started("gpt-5.5"), (default.id(), false));
+        assert_eq!(started("gpt-5.3-codex-spark"), (default.id(), false));
+
+        // An account nothing was read of yet can run out as well.
+        let system = Account::system(provider);
+        ran_out(&system, "usage", "gpt-5.5");
+        let selection = AccountSelection::current(&host).unwrap();
+        assert!(selection.refuses(&system, Some("gpt-5.5"), None));
     }
 
     /// Work stays on the reader's default although it doesn't list the model

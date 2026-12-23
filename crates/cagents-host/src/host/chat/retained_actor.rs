@@ -6,6 +6,7 @@ use crate::chat::runtime::{
     OutboxEntry, RetainedWaiting, RetirementInspection, VerifiedRetirement,
 };
 use crate::daemon::owned_children::DetachedWork;
+use crate::host::agent_execution::continuation::{self, Turn};
 use crate::host::model::{ActorCensus, NativeActorEvent};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -821,6 +822,7 @@ fn commit_semantic_entry(
         sequence,
         update,
         confirmed_session: followed,
+        turn,
     } = entry;
     let semantic = match update {
         Update::Execution { run, update } => NativeActorEvent::Execution { run, update },
@@ -861,6 +863,20 @@ fn commit_semantic_entry(
             &semantic,
             chat::now_ms().unwrap_or(0),
         )?;
+        if changed && let NativeActorEvent::Execution { run, update } = &semantic {
+            continuation::reported(
+                host,
+                &registry,
+                *run,
+                update,
+                target.source.id,
+                Turn::new(
+                    target.identity.instance,
+                    // The provider can have begun another since.
+                    turn.unwrap_or_else(|| target.handle.turn_generation()),
+                ),
+            );
+        }
         let automation = registry
             .agent_for_session(target.source.id)?
             .is_some_and(|agent| {
@@ -3537,6 +3553,24 @@ fn close_with_target_inner(
     authority.require_current(host, &target)?;
     // Keep the closed record retryable until durable process retirement succeeds.
     ending.end(host, &source)?;
+    if ending == Ending::Closed
+        && !registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_actor_retirement(identity.instance)?
+            .is_some_and(|retirement| retirement.is_pending())
+    {
+        // An agent held since the last daemon is still bound to the descriptor
+        // that one issued, which the lineage above covers. An actor that was
+        // never installed keeps the descriptor its intent names.
+        for retained in &sources {
+            if let crate::agent_execution::HostedSession::Chat(current) = retained
+                && !crate::agent_execution::same_chat_process(current, &source)
+            {
+                ending.end(host, current)?;
+            }
+        }
+    }
     remove_closed_resident(
         host,
         &proof,

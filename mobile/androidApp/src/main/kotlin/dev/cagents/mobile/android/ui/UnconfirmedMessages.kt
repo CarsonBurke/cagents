@@ -5,14 +5,20 @@ import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.Handed
 import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SentMessage
+import dev.cagents.mobile.android.data.photoDigest
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.MessageOutcome
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
@@ -29,45 +35,121 @@ internal data class Unconfirmed(
     val askable: Boolean get() = message.handed?.service != null
 }
 
+/** What an earlier try at a message about to be sent means for it; see [UnconfirmedMessages.before]. */
+internal sealed interface Before {
+    /** Nothing: it goes. */
+    data object Clear : Before
+
+    /** The computer has it from then. It is no longer a draft, and mustn't go again. */
+    data object Arrived : Before
+
+    /** Nobody can say yet whether the one under [key] arrived: only the person can decide to send it again. */
+    data class Doubt(val key: String) : Before
+}
+
 /**
  * Keeps each message the person sends until the computer has it or certainly
  * hasn't, across the app ending, and finds out about the rest by asking the
  * computer. It never sends one again: the person does, from the draft that is
- * still in the chat. Call it from the main thread. [say] tells the person
- * something wherever they are in the app.
+ * still in the chat. Each belongs to the computer it was written to; [left]
+ * holds those of the one that shows. Call it from the main thread. [say]
+ * tells the person something wherever they are in the app.
  */
 internal class UnconfirmedMessages(
     private val sends: SendsUnderWay,
     private val drafts: Drafts,
     private val newKey: () -> String = { UUID.randomUUID().toString() },
     private val now: () -> Long = System::currentTimeMillis,
+    private val digesting: CoroutineDispatcher = Dispatchers.Default,
     private val say: (String) -> Unit,
 ) {
     /** Those on their way now, by key. */
     private val going = mutableMapOf<String, SentMessage>()
 
+    /** The others, of every computer that has shown, oldest first, at most one for each chat. */
+    private var all = emptyList<Unconfirmed>()
+        set(value) {
+            field = value
+            _left.value = value.filter { it.message.computer == computer }
+        }
+
+    /** The computer that shows. */
+    private var computer: String? = null
+
+    /** The computers whose messages from before the app last ended are in [all]. */
+    private val loaded = mutableSetOf<String>()
+
+    /** The keys of those the computer said it has. */
+    private val arrived = mutableSetOf<String>()
+
     private val _left = MutableStateFlow<List<Unconfirmed>>(emptyList())
 
-    /** The others, oldest first, at most one for each chat. */
+    /** The others, of the computer that shows. */
     val left: StateFlow<List<Unconfirmed>> = _left.asStateFlow()
 
-    /** Takes up what was left for [computer], the one the app is set up for now. */
+    /** [computer] is the one that shows from now on, with what was left for it. */
     fun load(computer: String) {
-        _left.value = sends.load(computer).filter { it.key !in going }.map { Unconfirmed(it, untold = !it.told) }
+        this.computer = computer
+        val before = if (loaded.add(computer)) sends.load(computer) else emptyList()
+        val known = going.keys + all.map { it.message.key }
+        all = before.filter { it.key !in known }.map { Unconfirmed(it, untold = !it.told) } + all
     }
 
     /**
-     * [draft] is about to go to [session], called [chat]. Returns its key,
-     * once it is kept: whatever was left for the chat gives way to it.
+     * What is known of [draft] having gone to [session] before, which decides
+     * whether it may go now. Asks the computer, through [ask] as [resolve]
+     * does, where it can say, for a while; the person who chose to send the
+     * one under [again] a second time isn't held up. Throws [ConnectionLost]
+     * when the connection ends first.
+     */
+    suspend fun before(
+        computer: String,
+        session: String,
+        draft: Draft,
+        again: String?,
+        ask: suspend (String, String) -> MessageOutcome,
+    ): Before {
+        val earlier = all.firstOrNull { it.message.computer == computer && it.message.session == session } ?: return Before.Clear
+        val key = earlier.message.key
+        // Something else, or the same knowingly.
+        if (!earlier.maybeSent || key == again || !isOf(earlier.message, draft)) return Before.Clear
+        withTimeoutOrNull(ANSWER_WAIT) {
+            while (true) {
+                val service = find(key)?.handed?.service ?: break
+                val outcome = askOnce(key, service, ask)
+                settle(key, outcome, sending = true)
+                if (outcome != MessageOutcome.Pending) break
+                delay(ASK_AGAIN)
+            }
+        }
+        // Whoever heard the answer: [resolve] asks too.
+        return when {
+            key in arrived -> Before.Arrived
+            find(key)?.handed != null -> Before.Doubt(key)
+            else -> Before.Clear
+        }
+    }
+
+    /**
+     * [draft] is about to go to [session], called [chat], once [before] let
+     * it. Returns its key, once it is kept: whatever was left for the chat
+     * gives way to it.
      */
     suspend fun begin(computer: String, session: String, chat: String, draft: Draft): String {
-        drop { it.message.session == session }
-        val message = SentMessage(newKey(), computer, session, chat, draft.text, draft.images.size, draft.files, now())
-        going[message.key] = message
+        // At once, so an answer about the last one that is still to come can't take this one's draft.
+        val last = all.filter { it.message.computer == computer && it.message.session == session }
+        all = all - last.toSet()
+        val key = newKey()
+        going[key] = SentMessage(key, computer, session, chat, draft.text, files = draft.files, at = now())
+        val photos = withContext(digesting) { draft.images.map(::photoDigest) }
+        // Its chat may have moved meanwhile.
+        val message = going.getValue(key).copy(photos = photos)
+        going[key] = message
         // The draft it would be sent again from.
         drafts.written()
         sends.keep(message)
-        return message.key
+        sends.forget(last.map { it.message.key })
+        return key
     }
 
     /** The message under [key] itself goes next, to [service], and from then on may have been sent. */
@@ -77,39 +159,60 @@ internal class UnconfirmedMessages(
         sends.keep(message)
     }
 
-    /** Sending ended: [unknown] when nobody said whether the message arrived. */
-    fun ended(key: String, unknown: Boolean) {
-        val message = going.remove(key) ?: return
-        if (unknown) _left.value += Unconfirmed(message, untold = false) else sends.forget(listOf(key))
+    /**
+     * Whether the message under [key] may have arrived although sending it
+     * failed with [e]. A computer from before messages had keys also answers
+     * [ErrorCode.Unavailable] for one it had passed on already.
+     */
+    fun mayHaveArrived(key: String, e: Exception): Boolean = mayHaveBeenDone(e) ||
+        (e is RequestFailed && e.code == ErrorCode.Unavailable && going[key]?.handed?.let { it.service == null } == true)
+
+    /** The computer has the message under [key], or certainly hasn't. */
+    fun ended(key: String) {
+        if (going.remove(key) != null) sends.forget(listOf(key))
+    }
+
+    /** Nobody said whether the message under [key] arrived, which the person was [told] just now. */
+    fun lost(key: String, told: Boolean) {
+        val message = going.remove(key)?.copy(told = told) ?: return
+        sends.update(message)
+        all = all + Unconfirmed(message, untold = !told)
     }
 
     /** The person stopped the message to [session] before it went. */
     fun stopped(session: String) =
-        going.values.filter { it.session == session && it.handed == null }.forEach { ended(it.key, unknown = false) }
+        going.values.filter { it.session == session && it.handed == null }.forEach { ended(it.key) }
 
-    /** The chat of [from] goes on as [to]. */
+    /** The chat of [from], on the computer that shows, goes on as [to]. */
     fun moved(from: String, to: String) {
-        going.values.filter { it.session == from }.forEach { message ->
+        fun SentMessage.moves() = session == from && computer == this@UnconfirmedMessages.computer
+        going.values.filter { it.moves() }.forEach { message ->
             going[message.key] = message.copy(session = to).also(sends::update)
         }
-        _left.value.filter { it.message.session == from }.forEach { change(it.message.key) { copy(session = to) } }
+        all.filter { it.message.moves() }.forEach { change(it.message.key) { copy(session = to) } }
     }
 
     /** The person knows, and keeps the draft. */
     fun told(key: String) {
         change(key) { copy(told = true) }
-        _left.value = _left.value.map { if (it.message.key == key) it.copy(untold = false) else it }
+        all = all.map { if (it.message.key == key) it.copy(untold = false) else it }
     }
 
     /** The person needs no more reminding of it; the draft stays. */
-    fun dismiss(key: String) = drop { it.message.key == key }
+    fun dismiss(key: String) {
+        all = all.filterNot { it.message.key == key }
+        sends.forget(listOf(key))
+    }
 
     /** Forgets it with its draft, unless that has changed since. */
     suspend fun discard(key: String) {
-        val message = find(key) ?: return
+        takeOff(find(key) ?: return)
         dismiss(key)
-        takeOff(message)
     }
+
+    /** Whether [message] is still what its chat's draft holds. */
+    suspend fun inChat(message: SentMessage): Boolean =
+        drafts.load(message.computer, message.session)?.let { isOf(message, it) } == true
 
     /**
      * Finds out what became of those the computer can say of, through [ask],
@@ -123,64 +226,82 @@ internal class UnconfirmedMessages(
             var again = false
             for ((asked) in asking) {
                 val outcome = try {
-                    ask(asked.key, asked.handed?.service ?: continue)
+                    askOnce(asked.key, asked.handed?.service ?: continue, ask)
                 } catch (_: ConnectionLost) {
                     return
-                } catch (e: RequestFailed) {
-                    // Busy or restarting; anything else won't get better.
-                    if (e.code == ErrorCode.Unavailable) MessageOutcome.Pending else MessageOutcome.Unknown
                 }
-                // Sent again or dismissed meanwhile; its chat may have moved too.
-                val message = find(asked.key) ?: continue
-                when (outcome) {
-                    MessageOutcome.Sent -> {
-                        takeOff(message)
-                        say("Your message to “${message.chat}” was sent.")
-                        dismiss(message.key)
-                    }
-                    MessageOutcome.NotSent -> {
-                        say("Your message to “${message.chat}” wasn’t sent. It is still in the chat.")
-                        change(message.key) { copy(handed = null) }
-                    }
-                    MessageOutcome.Pending -> again = true
-                    MessageOutcome.Unknown -> change(message.key) { copy(handed = Handed()) }
-                }
+                settle(asked.key, outcome)
+                if (outcome == MessageOutcome.Pending) again = true
             }
             if (again) delay(ASK_AGAIN)
         }
     }
 
-    /** Takes [message] off the chat's draft, here and on any screen of it, if it is still what the draft holds. */
-    private suspend fun takeOff(message: SentMessage) {
-        val draft = drafts.load(message.computer, message.session) ?: return
-        if (message.isOf(draft)) drafts.delivered(message.computer, message.session, draft)
+    private suspend fun askOnce(key: String, service: String, ask: suspend (String, String) -> MessageOutcome): MessageOutcome = try {
+        ask(key, service)
+    } catch (e: RequestFailed) {
+        // Busy or restarting; anything else won't get better.
+        if (e.code == ErrorCode.Unavailable) MessageOutcome.Pending else MessageOutcome.Unknown
     }
 
-    private fun find(key: String): SentMessage? = _left.value.firstOrNull { it.message.key == key }?.message
+    /** The computer said what became of the message under [key], which is about to go again when [sending]. */
+    private suspend fun settle(key: String, outcome: MessageOutcome, sending: Boolean = false) {
+        // Sent again, dismissed or settled meanwhile; its chat may have moved too.
+        val left = all.firstOrNull { it.message.key == key && it.askable } ?: return
+        val chat = left.message.chat
+        when (outcome) {
+            MessageOutcome.Sent -> {
+                if (!arrived.add(key)) return
+                takeOff(left.message)
+                dismiss(key)
+                say("Your message to “$chat” was sent.")
+            }
+            MessageOutcome.NotSent -> {
+                change(key) { copy(handed = null) }
+                // One the person hasn't been told of yet says so itself.
+                if (!sending && !left.untold) say("Your message to “$chat” wasn’t sent. It is still in the chat.")
+            }
+            MessageOutcome.Pending -> {}
+            MessageOutcome.Unknown -> change(key) { copy(handed = Handed()) }
+        }
+    }
+
+    /**
+     * Takes [message] off the chat's draft, here and on any screen of it, if
+     * it is still what the draft holds. The draft is gone from the phone when
+     * this returns, so whatever says it was sent can go after it.
+     */
+    private suspend fun takeOff(message: SentMessage) {
+        val draft = drafts.load(message.computer, message.session) ?: return
+        if (!isOf(message, draft)) return
+        drafts.delivered(message.computer, message.session, draft)
+        drafts.written()
+    }
+
+    private suspend fun isOf(message: SentMessage, draft: Draft) = withContext(digesting) { message.isOf(draft) }
+
+    private fun find(key: String): SentMessage? = all.firstOrNull { it.message.key == key }?.message
 
     private fun change(key: String, to: SentMessage.() -> SentMessage) {
-        _left.value = _left.value.map { left ->
+        all = all.map { left ->
             if (left.message.key == key) left.copy(message = left.message.to().also(sends::update)) else left
         }
     }
 
-    private fun drop(which: (Unconfirmed) -> Boolean) {
-        val (gone, kept) = _left.value.partition(which)
-        _left.value = kept
-        sends.forget(gone.map { it.message.key })
-    }
+    companion object {
+        private val ASK_AGAIN = 3.seconds
 
-    private companion object {
-        val ASK_AGAIN = 3.seconds
+        /** How long the person waits for the computer to say whether a message arrived. */
+        val ANSWER_WAIT = 8.seconds
     }
 }
 
 /** What went with [message] beside its words, such as "build.log and 2 photos"; null when nothing did. */
 internal fun attachmentsOf(message: SentMessage): String? {
-    val photos = when (message.photos) {
+    val photos = when (message.photos.size) {
         0 -> null
         1 -> "1 photo"
-        else -> "${message.photos} photos"
+        else -> "${message.photos.size} photos"
     }
     val all = message.files.map { it.name } + listOfNotNull(photos)
     return when (all.size) {

@@ -22,10 +22,12 @@ import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_FILE_BYTES
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Follows one conversation from when its screen opens until it leaves the
@@ -54,7 +56,10 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     private val draft: Draft get() = Draft(text, images, files = files)
 
     /** Whether [message] is what the person has here to send, unchanged since. */
-    fun holds(message: SentMessage): Boolean = message.isOf(draft)
+    suspend fun holds(message: SentMessage): Boolean {
+        val draft = this.draft
+        return withContext(Dispatchers.Default) { message.isOf(draft) }
+    }
 
     /** Whether the draft kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
@@ -63,8 +68,9 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     /** How it goes on once it ran out of usage. */
     val limitWaits = vm.limitWaits(session)
 
-    /** For the computer it was opened on, even if the phone is set up for another meanwhile. */
-    private val keeper = DraftKeeper(vm.drafts, vm.settings.value.computer, session, viewModelScope)
+    /** The computer it was opened on, whose draft this stays even if the phone shows another meanwhile. */
+    private val computer = vm.settings.value.computer
+    private val keeper = DraftKeeper(vm.drafts, computer, session, viewModelScope)
 
     private val delivered: (Draft) -> Unit = { takeOff(it) }
 
@@ -233,16 +239,38 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         attachError = null
     }
 
+    /** A message that may have been sent before, by its key, which the person asked to send in [mode]. */
+    class Doubt(val key: String, val mode: SendMode)
+
+    /** What the person has yet to decide on sending again. */
+    var doubt by mutableStateOf<Doubt?>(null)
+        private set
+
+    fun dontSendAgain() {
+        doubt = null
+    }
+
+    /** Sends what [doubt] is about, which the person chose knowing that it may arrive twice. */
+    fun sendAgain(done: (Boolean) -> Unit) {
+        val doubt = doubt ?: return
+        this.doubt = null
+        send(doubt.mode, again = doubt.key, done)
+    }
+
     /**
-     * Sends the draft in [mode]; [done] says whether the computer took it.
+     * Sends the draft in [mode]; [done] says whether the computer has it.
      * The computer decides, as the desktop does, whether it runs a command.
+     * One that may have been sent before becomes a [doubt] instead, unless
+     * the person chose to send it [again], by its key.
      */
-    fun send(mode: SendMode, done: (Boolean) -> Unit) {
+    fun send(mode: SendMode, again: String? = null, done: (Boolean) -> Unit) {
         val draft = this.draft
         if (!vm.outgoing.begin(session, draft)) return done(false)
         // It was about what goes with this message, which the person sends without it.
         attachError = null
-        val sent = { delivered: Boolean ->
+        val ended = { how: Sending ->
+            val delivered = how == Sending.Delivered
+            if (how is Sending.Doubted) doubt = Doubt(how.key, mode)
             // Also once this screen has gone: the draft kept as it went is forgotten.
             if (delivered) keeper.delivered(draft)
             vm.outgoing.ended(session, delivered)
@@ -251,7 +279,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         // Written before it goes, to send again from should the app end meanwhile.
         keep()
         val progress = { filesSent: Float? -> vm.outgoing.progress(session, filesSent) }
-        vm.outgoing.stoppedBy(session, vm.send(session, draft, mode, progress, sent))
+        vm.outgoing.stoppedBy(session, vm.send(computer, session, draft, mode, again, progress, ended))
     }
 
     /** Stops sending while the files are still on their way, before the message goes; the draft stays. */
