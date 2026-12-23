@@ -1787,7 +1787,7 @@ impl Cagents {
         let label = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::RunSavedCommand,
             &self.settings.keyboard_shortcuts,
-            "Saved commands",
+            "Commands",
         );
         crate::ui_controls::icon_button(Icon::Command, label)
             .id(widget::Id::new("commands.control"))
@@ -1814,8 +1814,7 @@ impl Cagents {
             workspace_widget::GlobalShortcut::OpenCandidates,
             &self.settings.keyboard_shortcuts,
             "Candidates",
-        )
-        .note("Work agents have put up for your review");
+        );
         Some(
             crate::ui_controls::icon_button(Icon::DraftPullRequest, label)
                 .id(widget::Id::new("candidates.control"))

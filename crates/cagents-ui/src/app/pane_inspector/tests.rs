@@ -1844,7 +1844,7 @@ const MAIN: &str = "/repo/main";
 
 /// An app whose focused terminal works in [`FIX`], a worktree Projects
 /// lists.
-pub(in crate::app) fn worktree_app() -> (Cagents, CardId) {
+fn worktree_app() -> (Cagents, CardId) {
     let mut app = super::super::tests::context_inspector_test_app(true);
     app.sidebar_model = crate::sidebar::test_support::panel_model();
     let terminal = app.workspace.focused().unwrap();

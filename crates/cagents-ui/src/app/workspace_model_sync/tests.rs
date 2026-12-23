@@ -7499,7 +7499,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
                 (node.node().role() == iced_accessibility::accesskit::Role::Button
                     && !node.node().is_hidden()
                     && !node.node().is_disabled()
-                    && (label.starts_with("Project ") || label.starts_with("Open channel ")))
+                    && (label.starts_with("Open project ") || label.starts_with("Open channel ")))
                 .then(|| {
                     (
                         label.to_owned(),
@@ -7645,15 +7645,15 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         cosmic::iced::runtime::user_interface::Cache::default(),
     );
     assert!(
-        before_rows
-            .iter()
-            .any(|(label, _)| label == "Project parent, 1 agent working, 1 unread conversation"),
+        before_rows.iter().any(
+            |(label, _)| label == "Open project parent, 1 agent working, 1 unread conversation"
+        ),
         "{before_rows:?}"
     );
     assert!(
         !before_rows
             .iter()
-            .any(|(label, _)| label == "Project nested")
+            .any(|(label, _)| label == "Open project nested")
     );
     reopen(&mut app, &nested, 4);
     let nested_key = app
@@ -7678,7 +7678,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         1
     );
     let (_, after_rows) = sidebar_frame(&app, &mut renderer, retained_cache);
-    for expected in ["Project parent", "Project nested"] {
+    for expected in ["Open project parent", "Open project nested"] {
         let matches = after_rows
             .iter()
             .filter(|(label, _)| label == expected)

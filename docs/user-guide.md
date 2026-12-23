@@ -228,13 +228,8 @@ determine which models and permission modes are available.
 
 ### Command palette
 
-- Use the command palette to search actions, pages of Settings, saved commands,
-  panes, channels and workspaces. What matches best comes first, and of results
-  that match alike, a command comes before a page of Settings, an open pane and
-  a channel or workspace, in that order: `commit` goes to the commit message,
-  not to a channel with the word in its title. Common other words for a command
-  find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. Start the search with `>` for actions only, `/` for saved
+- Use the command palette to search actions, saved commands, panes, channels
+  and workspaces. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
@@ -1331,7 +1326,7 @@ open.
 
 A saved command is instructions you start an agent on again and again, such as
 "review this pull request" or "triage this issue". Press **Ctrl+P**, or the
-**Saved commands** button beside **Worktrees** at the top right, to open the palette
+**Commands** button beside **Worktrees** at the top right, to open the palette
 on them. Choose one and press **Enter**: it runs in the current project, on the
 pull request of the current worktree when it needs one. A command that needs
 something the palette cannot tell from where you are, such as an issue number

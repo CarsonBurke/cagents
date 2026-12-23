@@ -12,7 +12,7 @@ use cagents_ui_kit::{
     design, ui_controls::sentence, workspace, workspace_widget::GlobalShortcut as Command,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SettingsCategory {
     Notifications,
     General,
@@ -68,7 +68,7 @@ impl SettingsCategory {
     }
 
     /// The categories with a page, in the order the pane lists them.
-    pub fn listed() -> impl Iterator<Item = Self> {
+    pub(crate) fn listed() -> impl Iterator<Item = Self> {
         Self::ALL.into_iter().filter(|category| category.shown())
     }
 }

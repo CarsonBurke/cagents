@@ -81,40 +81,6 @@ impl Cagents {
         }
     }
 
-    /// Whether `command` would open its picker in `card`'s composer now.
-    pub(in crate::app) fn chat_control_opens(
-        &self,
-        card: CardId,
-        command: crate::workspace_widget::GlobalShortcut,
-    ) -> bool {
-        use crate::workspace_widget::GlobalShortcut;
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
-            return false;
-        };
-        if runtime.awaiting_admission() || self.chat_settings_unavailable(card).is_some() {
-            return false;
-        }
-        let capabilities = &runtime.snapshot.capabilities;
-        match command {
-            GlobalShortcut::ChatAccount => {
-                let launch = &runtime.session.launch;
-                runtime.choosing()
-                    && self
-                        .chat_accounts(launch.provider, &launch.recipe)
-                        .is_some_and(|accounts| accounts.choosable)
-            }
-            GlobalShortcut::ChatModel => {
-                runtime.is_draft()
-                    || (capabilities.model_selection && !runtime.snapshot.models.is_empty())
-            }
-            GlobalShortcut::ChatPermissions => {
-                !capabilities.permission_modes.is_empty()
-                    && !runtime.permission_change_waits_for_turn()
-            }
-            _ => false,
-        }
-    }
-
     /// Keyboard and palette commands use the same pickers as the composer.
     /// Respect the control's availability before capturing a selection gesture.
     pub(in crate::app) fn open_chat_control(
@@ -142,15 +108,29 @@ impl Cagents {
             return Task::none();
         }
         let provider = runtime.session.launch.provider.label();
-        let opens = self.chat_control_opens(card, command);
         let action = match command {
-            GlobalShortcut::ChatAccount if opens => {
+            GlobalShortcut::ChatAccount
+                if runtime.choosing()
+                    && self
+                        .chat_accounts(
+                            runtime.session.launch.provider,
+                            &runtime.session.launch.recipe,
+                        )
+                        .is_some_and(|accounts| accounts.choosable) =>
+            {
                 Action::AccountPicker(target, !runtime.account_picker)
             }
-            GlobalShortcut::ChatModel if opens => {
+            GlobalShortcut::ChatModel
+                if runtime.is_draft()
+                    || (runtime.snapshot.capabilities.model_selection
+                        && !runtime.snapshot.models.is_empty()) =>
+            {
                 Action::ModelPicker(target, runtime.model_picker.is_none())
             }
-            GlobalShortcut::ChatPermissions if opens => {
+            GlobalShortcut::ChatPermissions
+                if !runtime.snapshot.capabilities.permission_modes.is_empty()
+                    && !runtime.permission_change_waits_for_turn() =>
+            {
                 Action::PermissionPicker(target, !runtime.permission_picker)
             }
             GlobalShortcut::ChatAccount => {

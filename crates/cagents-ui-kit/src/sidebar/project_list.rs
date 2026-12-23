@@ -765,11 +765,6 @@ pub fn files_filter_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> 
     scope.entity("panel.files.query", key.worktree_id)
 }
 
-/// The commit box's first field, which a command that goes to it focuses.
-pub fn commit_message_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
-    scope.entity("panel.commit.message", key.worktree_id)
-}
-
 /// The publish form's remote branch field, which takes focus as the form
 /// opens.
 pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
@@ -794,15 +789,9 @@ pub(super) fn utilities<'a>(
     let inset = |extent: f32, padding: f32| (extent - padding).max(0.0);
     let toggle = crate::ui_controls::icon_button(
         Icon::Sidebar,
-        crate::workspace_widget::shortcut_tooltip_named(
+        crate::workspace_widget::shortcut_tooltip(
             crate::workspace_widget::GlobalShortcut::ToggleProjects,
             shortcuts,
-            // The rail is what is left of it.
-            if compact {
-                "Show Projects sidebar"
-            } else {
-                "Hide Projects sidebar"
-            },
         ),
     )
     .on_press_maybe(gated(SidebarAction::ToggleProjects, modal_open))
@@ -867,10 +856,9 @@ fn utility_controls<'a>(
     let label = shortcuts.map_or_else(
         || crate::interaction::TipBody::from("Settings"),
         |shortcuts| {
-            crate::workspace_widget::shortcut_tooltip_named(
+            crate::workspace_widget::shortcut_tooltip(
                 crate::workspace_widget::GlobalShortcut::OpenSettings,
                 shortcuts,
-                "Settings",
             )
             .into()
         },
@@ -886,14 +874,10 @@ fn utility_controls<'a>(
             .id(stable_id("automations")),
         automation_attention,
     );
-    let work = crate::ui_controls::icon_button(
-        Icon::Board,
-        crate::interaction::RichTip::new("Work board")
-            .note("Every worktree and branch in progress"),
-    )
-    .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
-    .id(stable_id("work"))
-    .into();
+    let work = crate::ui_controls::icon_button(Icon::Board, "Work board")
+        .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
+        .id(stable_id("work"))
+        .into();
     [settings, automations, work]
 }
 
@@ -1590,7 +1574,11 @@ pub(super) fn project_identity_row(
             Unfinished::shown(details.unfinished, details.attention),
         )
     });
-    let mut name = chrome.heading_name.to_string();
+    let mut name = if compact {
+        chrome.compact_open_name.to_string()
+    } else {
+        chrome.open_name.to_string()
+    };
     if let Some(contents) = details.contents {
         name.push_str(", ");
         name.push_str(contents);
@@ -1619,7 +1607,7 @@ pub(super) fn project_identity_row(
             project_heading_action(project).and_then(|action| gated(action, modal_open)),
         );
     let mut tip = if compact {
-        chrome.heading_name.to_string()
+        chrome.compact_open_name.to_string()
     } else {
         project.folder().display().to_string()
     };

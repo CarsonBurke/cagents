@@ -24,15 +24,13 @@ pub(super) fn highlighted_ranges(label: &str, query: &str, offset: usize) -> Vec
     });
     let folded = lower.char_indices().zip(source_ranges);
     let mut matches = Vec::new();
-    let found = found_ranges(&lower, &needle);
-    if !found.is_empty() {
-        let mut found = found.into_iter().peekable();
+    if let Some(contiguous) = crate::search_match::contiguous_range(&lower, &needle) {
         for ((index, _), range) in folded {
-            while found.next_if(|word| index >= word.end).is_some() {}
-            match found.peek() {
-                Some(word) if index >= word.start => append_range(&mut matches, range),
-                Some(_) => {}
-                None => break,
+            if index >= contiguous.end {
+                break;
+            }
+            if index >= contiguous.start {
+                append_range(&mut matches, range);
             }
         }
     } else {
@@ -53,21 +51,6 @@ pub(super) fn highlighted_ranges(label: &str, query: &str, offset: usize) -> Vec
         }
     }
     matches
-}
-
-/// Where the query is written in the label: whole, or failing that each of
-/// its words that is, in the label's order. A word that isn't there found the
-/// result by another name for it. Empty where only its letters are.
-fn found_ranges(lower: &str, needle: &str) -> Vec<Range<usize>> {
-    if let Some(whole) = crate::search_match::contiguous_range(lower, needle) {
-        return vec![whole];
-    }
-    let mut found: Vec<_> = needle
-        .split_whitespace()
-        .filter_map(|word| crate::search_match::contiguous_range(lower, word))
-        .collect();
-    found.sort_unstable_by_key(|range| (range.start, range.end));
-    found
 }
 
 /// Source ranges arrive sorted. Merge expansions and adjacent matches so the
@@ -123,21 +106,6 @@ mod tests {
         assert!(highlighted_ranges("", "ος", 12).is_empty());
         assert!(highlighted_ranges("Foo bar", "fbrz", 0).is_empty());
         assert!(highlighted_ranges("ΟΣ", "οσ", 12).is_empty());
-    }
-
-    #[test]
-    fn words_typed_in_any_order_are_each_marked() {
-        assert_eq!(
-            highlighted_ranges("Move pane left", "left move", 0),
-            vec![0..4, 10..14]
-        );
-        // Overlapping words mark their union once.
-        assert_eq!(highlighted_ranges("Commit", "mit comm", 0), vec![0..6]);
-        // "settings" found this page by another of its names.
-        assert_eq!(
-            highlighted_ranges("Keyboard", "settings keyboard", 10),
-            vec![10..18]
-        );
     }
 
     #[test]

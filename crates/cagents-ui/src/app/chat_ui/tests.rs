@@ -11382,7 +11382,6 @@ fn a_sole_account_shows_its_usage_and_its_shortcut_shows_it_in_the_bar() {
         accounts.gauge.map(|gauge| gauge.label.as_str()),
         Some("Session usage: 60% left")
     );
-    assert!(!app.chat_control_opens(card, GlobalShortcut::ChatAccount));
     drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
     assert!(!chat_runtime(&app, card).account_picker);
     assert!(!app.chat_picker_owns_keyboard());

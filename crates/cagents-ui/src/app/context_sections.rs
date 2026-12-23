@@ -368,17 +368,7 @@ pub enum Action {
     /// its pane follows no conversation; see
     /// [`Cagents::workspace_folds_in_pane`].
     ToggleInPane(CardId),
-    /// Show `card`'s uncommitted changes and put the keyboard in the commit
-    /// box above them.
-    Commit(CardId),
-    /// `card`'s commit box is to take the keyboard, now or as soon as its
-    /// changes are read; see [`Cagents::commit_box_due`].
-    FocusCommitBox(CardId),
 }
-
-/// How long a commit box still takes the keyboard once its changes are
-/// read. Later than that the reader has gone on with something else.
-const COMMIT_BOX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The space between an expanded section and the header after it, in place
 /// of a rule. With the list's own padding above it and the header's below,
@@ -643,22 +633,6 @@ impl Cagents {
                     save_settings = false;
                 }
             }
-            Action::Commit(card) => {
-                if !self.pane_can_commit(card) {
-                    return Task::none();
-                }
-                self.pane_inspectors
-                    .set_workspace_view(card, WorkspaceView::SourceControl);
-                self.context_sections.changes_shown = true;
-                let reveal = self.reveal_context_section(card, Section::Workspace);
-                // Asked for apart, so it follows whatever gives the pane
-                // the keyboard as the palette closes.
-                return Task::batch([
-                    reveal,
-                    cosmic::task::message(Message::ContextSection(Action::FocusCommitBox(card))),
-                ]);
-            }
-            Action::FocusCommitBox(card) => return self.focus_commit_box(card),
         }
         let save = if save_settings {
             self.save_settings_task(false)
@@ -680,94 +654,6 @@ impl Cagents {
             Task::none()
         };
         Task::batch([save, reload, secondary])
-    }
-
-    /// The worktree `card`'s inspector can commit in: one this window lists
-    /// and reads, rather than a plain folder.
-    fn commit_worktree(&self, card: CardId) -> Option<ActiveWorktreeKey> {
-        if !self.pane_has_inspector(card) {
-            return None;
-        }
-        self.pane_worktree_key(card, &self.work_summary(card).scope)
-            .filter(|key| !self.folder_scope(key))
-    }
-
-    /// Whether `card` has a commit box to go to.
-    pub(super) fn pane_can_commit(&self, card: CardId) -> bool {
-        self.commit_worktree(card).is_some()
-    }
-
-    /// Puts the keyboard in `card`'s commit box, or, while its changes are
-    /// still being read, waits for them. With nothing to commit there is no
-    /// box, and the empty list says so.
-    fn focus_commit_box(&mut self, card: CardId) -> Task<Message> {
-        self.input_focus.commit_box = None;
-        if self.workspace.focused() != Some(card) || !self.pane_inspectors.is_open(card) {
-            return Task::none();
-        }
-        let Some(key) = self.commit_worktree(card) else {
-            return Task::none();
-        };
-        let read = self
-            .source_control_model(&key)
-            .map(|source| &source.data_state);
-        match read {
-            Some(sidebar::SidebarDataState::Ready) => {
-                let tab = if self.sidebar_state.changes_tab() == sidebar::ChangesTab::Changes {
-                    Task::none()
-                } else {
-                    self.dispatch(Message::InspectorSidebar(
-                        card,
-                        SidebarAction::SetChangesTab {
-                            key: key.clone(),
-                            tab: sidebar::ChangesTab::Changes,
-                        },
-                    ))
-                };
-                // Asked of a box that isn't drawn, the keyboard would leave
-                // the pane for nowhere.
-                if !self
-                    .source_control_model(&key)
-                    .is_some_and(|source| sidebar::offers_commit(&self.sidebar_state, source))
-                {
-                    return tab;
-                }
-                let field =
-                    sidebar::commit_message_focus_id_for(sidebar::PanelScope::Pane(card), &key);
-                Task::batch([
-                    tab,
-                    crate::ui_controls::focus_and_reveal(
-                        field,
-                        super::pane_inspector::card_sections_id(card),
-                    )
-                    .map(cosmic::Action::App),
-                ])
-            }
-            Some(sidebar::SidebarDataState::Error(_)) => Task::none(),
-            Some(sidebar::SidebarDataState::Loading) | None => {
-                self.input_focus.commit_box = Some((card, Instant::now()));
-                Task::none()
-            }
-        }
-    }
-
-    /// Once the changes a commit box waits on are read, or it has waited too
-    /// long, what settles it.
-    pub(super) fn commit_box_due(&mut self) -> Option<Task<Message>> {
-        let (card, since) = self.input_focus.commit_box?;
-        if self.workspace.focused() != Some(card) || since.elapsed() > COMMIT_BOX_WAIT {
-            self.input_focus.commit_box = None;
-            return None;
-        }
-        let key = self.commit_worktree(card)?;
-        let read = self.source_control_model(&key)?;
-        if matches!(read.data_state, sidebar::SidebarDataState::Loading) {
-            return None;
-        }
-        self.input_focus.commit_box = None;
-        Some(cosmic::task::message(Message::ContextSection(
-            Action::FocusCommitBox(card),
-        )))
     }
 
     /// Expands `section` and opens `card`'s inspector, for a command that
@@ -2007,41 +1893,6 @@ fn upstream_label(target: &crate::repository::PushTarget) -> Option<String> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-
-    /// Commit changes waits for the worktree's changes to be read, and then
-    /// puts the keyboard in the box above them, if there are any.
-    #[test]
-    fn a_commit_box_takes_the_keyboard_once_its_changes_are_read() {
-        use crate::sidebar::{PanelScope, SourceControlModel, test_support};
-        let (mut app, card) = super::super::pane_inspector::tests::worktree_app();
-        let key = test_support::fix_key();
-        app.open_pane_inspector_now(card);
-        app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
-        drop(app.focus_commit_box(card));
-        assert!(app.input_focus.commit_box.is_some(), "it waits");
-        assert!(app.commit_box_due().is_none());
-        assert!(app.input_focus.commit_box.is_some(), "and goes on waiting");
-
-        app.sidebar_model.source_control = Some(SourceControlModel::ready(
-            key.clone(),
-            &test_support::snapshot(),
-        ));
-        assert!(app.commit_box_due().is_some());
-        assert!(app.input_focus.commit_box.is_none(), "asked for once");
-        let field = sidebar::commit_message_focus_id_for(PanelScope::Pane(card), &key);
-        let focus = app.focus_commit_box(card);
-        assert_eq!(
-            super::super::tests::task_focuses(focus, &field),
-            (true, false)
-        );
-
-        // Read too late, or for a pane no longer in front, it asks nothing.
-        app.input_focus.commit_box = Instant::now()
-            .checked_sub(COMMIT_BOX_WAIT * 2)
-            .map(|since| (card, since));
-        assert!(app.commit_box_due().is_none());
-        assert!(app.input_focus.commit_box.is_none());
-    }
 
     #[test]
     fn the_section_order_is_saved_by_name_and_survives_sections_added_or_dropped_since() {

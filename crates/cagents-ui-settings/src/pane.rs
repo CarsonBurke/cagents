@@ -1387,8 +1387,7 @@ fn settings_category_controls<'a>(
     }
 }
 
-/// The glyph a page of Settings goes by.
-pub fn category_icon(category: SettingsCategory) -> Icon {
+fn category_icon(category: SettingsCategory) -> Icon {
     match category {
         SettingsCategory::Notifications => Icon::Attention,
         SettingsCategory::General => Icon::Settings,
