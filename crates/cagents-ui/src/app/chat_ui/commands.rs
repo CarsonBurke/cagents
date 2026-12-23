@@ -299,6 +299,10 @@ pub(super) struct Outgoing {
     /// The reader's newest message the transcript held when this went to
     /// the provider. Another in its place is this one arriving.
     newest_user: Option<String>,
+    /// Whether `newest_user` was the newest of the reader's messages there
+    /// was, rather than the newest at hand: as it is amid earlier history, on
+    /// a page that shows none of them, or in a chat hidden without its items.
+    from_end: bool,
     /// The messages the provider held for later when this went. A new one
     /// is this one arriving there.
     held: Vec<String>,
@@ -349,6 +353,7 @@ impl Outgoing {
             prompt: prompt::LocalPrompt::new(text, attachments),
             mode,
             newest_user: None,
+            from_end: false,
             held: Vec::new(),
             turns: 0,
             error: None,
@@ -360,14 +365,19 @@ impl Outgoing {
             delivery: chat::DeliveryKey::new_v4(),
             again: None,
         };
-        outgoing.leaves_after(snapshot);
+        // Taken again as it goes, by [`Commands::next`], which knows whether
+        // the transcript is at hand.
+        outgoing.leaves_after(snapshot, false);
         outgoing
     }
 
     /// Notes what `snapshot` holds as this message goes to the provider, so
-    /// that what changes afterwards can be told apart as its doing.
-    fn leaves_after(&mut self, snapshot: &Snapshot) {
+    /// that what changes afterwards can be told apart as its doing. `items`
+    /// says whether `snapshot` carries its transcript.
+    fn leaves_after(&mut self, snapshot: &Snapshot, items: bool) {
         self.newest_user = newest_user_message(snapshot).map(|(id, _)| id.to_owned());
+        self.from_end =
+            items && ends_there(snapshot) && (self.newest_user.is_some() || !snapshot.has_earlier);
         self.held = held_messages(snapshot).map(str::to_owned).collect();
         self.turns = snapshot.turn_generation;
         self.error = snapshot.error.clone();
@@ -389,7 +399,7 @@ impl Outgoing {
     /// once that turn is over. A snapshot without its items, as a hidden
     /// chat's is, can only show where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
-        (items && newest_user_message(snapshot).map(|(id, _)| id) != self.newest_user.as_deref())
+        (items && self.newer_user_message_in(snapshot))
             || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
             || (self.mode == PromptMode::Steer
@@ -397,6 +407,22 @@ impl Outgoing {
                 && !snapshot.busy)
             || (items && snapshot.has_later && snapshot.turn_generation > self.turns)
             || snapshot.exited
+    }
+
+    /// Whether the reader's newest message in `snapshot` arrived since this
+    /// went. As the window moves through history, or a hidden chat is shown,
+    /// another can be the newest there without having arrived. Only a turn
+    /// begun since then tells of a message that starts one; its text doesn't,
+    /// which the reader may have sent before. One that joins the turn under
+    /// way has only its text to tell it by.
+    fn newer_user_message_in(&self, snapshot: &Snapshot) -> bool {
+        let newest = newest_user_message(snapshot).map(|(id, _)| id);
+        if newest.is_none() || newest == self.newest_user.as_deref() {
+            return false;
+        }
+        (self.from_end && ends_there(snapshot))
+            || snapshot.turn_generation > self.turns
+            || (!self.in_transcript() && self.seen_in(snapshot, true))
     }
 
     /// Whether `snapshot`, `waited` out [`TURN_PATIENCE`] since the provider
@@ -463,9 +489,8 @@ impl Outgoing {
         }
         if self.in_transcript() {
             items
-                && newest_user_message(snapshot).is_some_and(|(id, shown)| {
-                    Some(id) != self.newest_user.as_deref() && shown.trim() == text
-                })
+                && self.newer_user_message_in(snapshot)
+                && newest_user_message(snapshot).is_some_and(|(_, shown)| shown.trim() == text)
         } else {
             snapshot
                 .queued_messages
@@ -480,6 +505,11 @@ fn held_messages(snapshot: &Snapshot) -> impl Iterator<Item = &str> {
         .queued_messages
         .iter()
         .map(|message| message.id.as_str())
+}
+
+/// Whether `snapshot`'s items reach the end of the conversation.
+fn ends_there(snapshot: &Snapshot) -> bool {
+    !snapshot.has_later && !snapshot.history_loading
 }
 
 /// The reader's newest message in `snapshot`'s transcript, by ID, with its
@@ -687,7 +717,7 @@ impl Commands {
         snapshot: &Snapshot,
     ) -> Option<Dispatch> {
         self.enqueue(pending, command, snapshot);
-        self.next(snapshot)
+        self.next(snapshot, true)
     }
 
     /// Takes the command in flight once its answer, for `id`, has come.
@@ -720,7 +750,8 @@ impl Commands {
     /// of it has yet to start that turn. A message for a turn that is over
     /// by the time it goes, or never came, goes as a message of its own, and
     /// a request that waited to stop it is dropped: there is nothing to stop.
-    pub(super) fn next(&mut self, snapshot: &Snapshot) -> Option<Dispatch> {
+    /// `items` says whether `snapshot` carries its transcript.
+    pub(super) fn next(&mut self, snapshot: &Snapshot, items: bool) -> Option<Dispatch> {
         if self.in_flight.is_some() {
             return None;
         }
@@ -762,8 +793,8 @@ impl Commands {
                     super::sent_after(snapshot, sent)
                 };
             }
-            if let Some(outgoing) = &mut pending.outgoing {
-                outgoing.leaves_after(snapshot);
+            for outgoing in pending.outgoing.iter_mut().chain(&mut pending.carried) {
+                outgoing.leaves_after(snapshot, items);
             }
             let id = pending.id;
             let delivery = pending.delivery();
@@ -1390,8 +1421,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, chat_runtime, composer_key_messages, live_chat, live_chat_for_provider,
-        permission_key, settle, visible_text,
+        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, live_chat,
+        live_chat_for_provider, permission_key, settle, visible_text,
     };
     use super::*;
 
@@ -1667,6 +1698,7 @@ mod tests {
                 if echoed {
                     let mut snapshot = (*runtime.snapshot).clone();
                     snapshot.generation += 1;
+                    snapshot.turn_generation += 1;
                     snapshot.items = vec![
                         user_text("earlier", "earlier prompt"),
                         user_text("outgoing", "outgoing message"),
@@ -2029,6 +2061,7 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         let mut published = (*runtime.snapshot).clone();
         published.generation += 1;
+        published.turn_generation += 1;
         published
             .items
             .push(user_text("sent", "Summarise the failing tests"));
@@ -2484,7 +2517,7 @@ mod tests {
             ["three"]
         );
         assert_eq!(
-            commands.next(&snapshot).map(|dispatch| dispatch.id),
+            commands.next(&snapshot, true).map(|dispatch| dispatch.id),
             Some(2)
         );
     }
@@ -2611,6 +2644,129 @@ mod tests {
             "{:?}",
             runtime.composer.text()
         );
+    }
+
+    /// The newest message at hand can change with none arriving: as sending
+    /// takes a reader amid earlier history to the end, as one at the end
+    /// goes to earlier history, or as a chat that sent what it held while
+    /// hidden is shown. The provider can still fail to begin the turn, and
+    /// the message comes back then too, even one that repeats the message
+    /// brought to hand.
+    #[test]
+    fn a_message_whose_turn_fails_to_begin_returns_wherever_the_reader_was() {
+        #[derive(Debug)]
+        enum Way {
+            ToTheEnd,
+            ToEarlierHistory,
+            ToEarlierMessages,
+            Shown,
+        }
+        let end = |snapshot: &mut Snapshot| {
+            snapshot.has_later = false;
+            snapshot.items = vec![user_text("recent", "Fix the build")];
+        };
+        let earlier = |snapshot: &mut Snapshot| {
+            snapshot.has_later = true;
+            snapshot.items = vec![user_text("old", "Fix the build")];
+        };
+        for way in [
+            Way::ToTheEnd,
+            Way::ToEarlierHistory,
+            Way::ToEarlierMessages,
+            Way::Shown,
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            publish(&mut app, card, |snapshot| match way {
+                Way::ToTheEnd => earlier(snapshot),
+                Way::ToEarlierHistory => end(snapshot),
+                Way::ToEarlierMessages => snapshot.has_earlier = true,
+                Way::Shown => {
+                    end(snapshot);
+                    snapshot.busy = true;
+                    snapshot.turn_generation += 1;
+                    snapshot.capabilities.queue = false;
+                }
+            });
+            if matches!(way, Way::Shown) {
+                let runtime = chat_runtime_mut(&mut app, card);
+                let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+                runtime.replace_draft(text_editor::Content::with_text("Fix the build"));
+                drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+                let runtime = chat_runtime_mut(&mut app, card);
+                assert_eq!(runtime.followups.len(), 1);
+                runtime.set_visible(false).unwrap();
+                super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+                    snapshot.busy = false;
+                });
+                assert!(chat_runtime(&app, card).presentation_evicted);
+                drop(app.dispatch_queued(target));
+            } else {
+                sending(&mut app, card, "Fix the build");
+            }
+            settle(&mut app, card, Ok(()));
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                match way {
+                    Way::ToEarlierHistory => earlier(snapshot),
+                    _ => end(snapshot),
+                }
+            });
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.commands.outgoing().count(), 1, "{way:?}");
+            assert!(runtime.composer.text().trim().is_empty(), "{way:?}");
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = false;
+                snapshot.error = Some("Codex RPC error: the thread is closed".into());
+            });
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.commands.outgoing().count(), 0, "{way:?}");
+            assert_eq!(
+                runtime.composer.text().trim_end(),
+                "Fix the build",
+                "{way:?}"
+            );
+        }
+    }
+
+    /// A message steered in from amid earlier history joins the turn under
+    /// way, so none begins to tell it by. The end shows it by its text, also
+    /// with a picture listed after it, and not by another message there.
+    #[test]
+    fn a_message_steered_from_earlier_history_is_told_by_its_text() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.capabilities.steer = true;
+            snapshot.has_later = true;
+            snapshot.items = vec![user_text("old", "Look at the logs")];
+        });
+        let runtime = chat_runtime_mut(&mut app, card);
+        let target = runtime.target;
+        runtime.replace_draft(text_editor::Content::with_text("Then fix them"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.has_later = false;
+            snapshot.items = vec![user_text("recent", "And the tests")];
+        });
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.commands.outgoing().count(), 1, "still on its way");
+        publish(&mut app, card, |snapshot| {
+            let mut picture = (*user_text("steer-picture", "")).clone();
+            picture.content = ItemContent::Image {
+                path: "shots/logs.png".into(),
+                description: String::new(),
+                reference: None,
+                steered: true,
+            };
+            snapshot
+                .items
+                .extend([user_text("steer", "Then fix them"), Arc::new(picture)]);
+        });
+        assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
     }
 
     /// Sent again after failing, a message can fail the same way, with the

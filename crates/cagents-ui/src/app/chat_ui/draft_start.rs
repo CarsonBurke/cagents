@@ -3146,7 +3146,8 @@ impl Cagents {
                 forget_evicted_position,
             );
         }
-        let Some(dispatch) = runtime.commands.next(&snapshot) else {
+        let items = !runtime.presentation_evicted;
+        let Some(dispatch) = runtime.commands.next(&snapshot, items) else {
             return Task::none();
         };
         let handle =
