@@ -43,7 +43,7 @@ use crate::{
     settings::PullRequestFilter,
     sidebar::SidebarProject,
     ui_controls::{Icon, listbox::option_id},
-    work::{Board, Forge},
+    work::{Board, Forge, WorkSession as _},
     work_ui::{self, CardRef},
 };
 
@@ -96,6 +96,16 @@ impl Seen {
             Some(_) => Self::Current,
         }
     }
+}
+
+/// What keeps an agent from finishing its work, other than a question for the
+/// person, in the words its chat and the sidebar say it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Halt {
+    /// Its account has no usage left: "Out of usage until 17:00".
+    OutOfUsage(String),
+    /// It stopped before it was done, and nobody asked it to.
+    Stopped(crate::chat::unfinished::Fact),
 }
 
 /// A pull request the window knows a candidate's worktree has.
@@ -285,6 +295,10 @@ pub enum Action {
     ClearSelection,
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
+    /// Opens the chat of the agent on a row that stopped.
+    OpenChat(TerminalId),
+    /// The person says the selected rows' stopped agents left nothing to do.
+    SettleSelected,
     /// The person confirmed dismissing these candidates.
     DismissConfirmed {
         ids: Vec<CandidateId>,
@@ -364,6 +378,10 @@ pub enum Effect {
     /// Ask the person to confirm dismissing these, with what goes with them,
     /// answering [`Action::DismissConfirmed`].
     ConfirmDismiss(Vec<Candidate>),
+    /// Open this agent's chat.
+    OpenChat(TerminalId),
+    /// Tell the daemon the person is done with what these chats left.
+    Settle(Vec<TerminalId>),
     /// Dismiss each candidate, answering [`Action::Dismissed`].
     Discard {
         ids: Vec<CandidateId>,
@@ -406,6 +424,8 @@ pub struct State {
     /// why it last failed while the list shows what was read before.
     list: ListRead,
     sessions: Vec<Session>,
+    /// What keeps each chat's agent from finishing, by the chat.
+    halts: HashMap<TerminalId, Halt>,
     facts: Facts,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
@@ -479,6 +499,7 @@ impl State {
             // Answers to the pages of before name visits that stay outdated.
             visit: self.visit,
             unsent,
+            halts: std::mem::take(&mut self.halts),
             ..Self::default()
         };
     }
@@ -572,6 +593,56 @@ impl State {
             self.facts_revision = Some(revision);
             self.facts = Facts::of(projects);
         }
+    }
+
+    /// Takes what keeps each chat's agent from finishing. The rows look it up
+    /// as they are drawn, so none is worked out again.
+    pub fn set_halts(&mut self, halts: HashMap<TerminalId, Halt>) {
+        self.halts = halts;
+    }
+
+    /// What keeps the agent on `row` from finishing, and its chat: one of
+    /// those in its worktree, or the one that filed it, which the board no
+    /// longer lists once it exits. Nothing while another agent there is at
+    /// work, or waits for the person: the row says that instead.
+    fn halt(&self, row: &Row) -> Option<(TerminalId, &Halt)> {
+        let halt = |chat: TerminalId| Some((chat, self.halts.get(&chat)?));
+        let agents = row
+            .item
+            .and_then(|item| self.board.as_ref()?.items.get(item))
+            .into_iter()
+            .flat_map(|item| &item.sessions)
+            .filter(|session| session.is_agent());
+        if agents
+            .clone()
+            .any(|session| session.is_live() && !self.halts.contains_key(&session.id))
+        {
+            return None;
+        }
+        let filed_by = row
+            .filed
+            .and_then(|filed| self.candidates.get(filed))
+            .filter(|candidate| candidate.state != CandidateState::Discarded)
+            .and_then(|candidate| Some(candidate.author.as_ref()?.session));
+        agents
+            .map(|session| session.id)
+            .chain(filed_by)
+            .filter_map(halt)
+            .max_by_key(|(_, halt)| match halt {
+                Halt::OutOfUsage(_) => (false, None),
+                Halt::Stopped(fact) => (true, fact.at_ms),
+            })
+    }
+
+    /// The chats of the selected rows whose agents stopped.
+    fn selected_stopped(&self) -> Vec<TerminalId> {
+        self.selected_rows()
+            .into_iter()
+            .filter_map(|row| match self.halt(row)? {
+                (chat, Halt::Stopped(_)) => Some(chat),
+                (_, Halt::OutOfUsage(_)) => None,
+            })
+            .collect()
     }
 
     pub fn facts(&self) -> &Facts {
@@ -858,6 +929,14 @@ impl State {
                     return Vec::new();
                 }
                 vec![Effect::ConfirmDismiss(targets)]
+            }
+            Action::OpenChat(chat) => vec![Effect::OpenChat(chat)],
+            Action::SettleSelected => {
+                let stopped = self.selected_stopped();
+                if stopped.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::Settle(stopped)]
             }
             Action::DismissConfirmed {
                 ids,

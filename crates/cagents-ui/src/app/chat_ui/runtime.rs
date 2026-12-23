@@ -2988,6 +2988,16 @@ impl Runtime {
         }
     }
 
+    /// The usage limit that stops the agent now.
+    pub(in crate::app) fn standing_limit(
+        &self,
+    ) -> Option<&crate::agent_execution::directory::UsageLimit> {
+        let now = self.source_now_ms().unwrap_or_default();
+        self.usage_limit
+            .as_ref()
+            .filter(|limit| !limit.has_reset(now))
+    }
+
     pub(in crate::app) fn reported_account_limit(&self) -> bool {
         let now = self.source_now_ms().unwrap_or_default();
         self.usage_limit.as_ref().is_some_and(|limit| {

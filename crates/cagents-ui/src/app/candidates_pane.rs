@@ -9,9 +9,10 @@ use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
-    Action, Dismissals, Effect, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Dismissals, Effect, Halt, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
+use crate::ui_controls::Calendar;
 use crate::work_ui::{CardRef, Destination};
 
 /// How much of the list stays in view over the old rows' line as it unfolds
@@ -183,7 +184,40 @@ impl Cagents {
     pub(super) fn show_candidates_board(&mut self) {
         if self.candidates_enabled() && self.work_ui.shows_candidates() {
             self.candidates_ui.show_board(self.work_ui.board());
+            self.refresh_candidate_halts();
         }
+    }
+
+    /// Marks a chat's agent as stopped by a usage limit, or no longer, where
+    /// the window shows it.
+    pub(super) fn chat_limited(&mut self, card: CardId, limited: bool) {
+        self.sidebar_state.set_card_limited(card, limited);
+        self.refresh_candidate_halts();
+    }
+
+    /// Hands the view what keeps each chat's agent from finishing its work,
+    /// from what the window is told anyway.
+    pub(super) fn refresh_candidate_halts(&mut self) {
+        if !(self.candidates_enabled() && self.work_ui.shows_candidates()) {
+            return;
+        }
+        let mut halts: HashMap<_, _> = self
+            .unfinished_chats()
+            .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
+            .collect();
+        // A turn its limit failed is over for want of usage.
+        let calendar = Calendar::now();
+        halts.extend(self.cards.values().filter_map(|runtime| {
+            let CardRuntime::Chat(runtime) = runtime else {
+                return None;
+            };
+            let limit = runtime.standing_limit()?;
+            Some((
+                runtime.session.id,
+                Halt::OutOfUsage(out_of_usage(limit, &calendar)),
+            ))
+        }));
+        self.candidates_ui.set_halts(halts);
     }
 
     /// Takes the window's projects and settings again, as the Worktrees view
@@ -325,6 +359,13 @@ impl Cagents {
                 move |result| Action::Listed(ticket, result),
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
+            Effect::OpenChat(chat) => {
+                self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
+            }
+            Effect::Settle(chats) => {
+                self.mark_chats_done(&chats);
+                Task::none()
+            }
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
                 ids,
@@ -678,6 +719,27 @@ fn list(
     }
     candidates.truncate(MAX_LISTED);
     Ok(Some(Listed::new(candidates, sessions(client), revision)))
+}
+
+/// What a row says of an agent whose account has no usage left.
+fn out_of_usage(
+    limit: &crate::agent_execution::directory::UsageLimit,
+    calendar: &Calendar,
+) -> String {
+    match limit
+        .resets_at
+        .and_then(|at| jiff::Timestamp::from_second(at).ok())
+    {
+        Some(at) => {
+            let at = calendar.compact(at).in_sentence();
+            // "until Tue", where a past day reads "on Tue".
+            format!(
+                "Out of usage until {}",
+                at.strip_prefix("on ").unwrap_or(&at)
+            )
+        }
+        None => "Out of usage".to_owned(),
+    }
 }
 
 /// One candidate, its newest events and who is working; `None` when

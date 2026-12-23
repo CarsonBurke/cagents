@@ -74,6 +74,7 @@ mod state;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};
+pub(crate) use project_list::MARK_DONE_LABEL;
 #[cfg(test)]
 use project_list::{
     ATTENTION_COUNT_GAP, CardContextCommand, ChannelContextCommand, ChannelMenuCommand,

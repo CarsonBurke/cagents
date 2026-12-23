@@ -610,8 +610,8 @@ impl Cagents {
                 {
                     runtime.usage_limit = handle.limit();
                     runtime.set_agent_addresses(handle.agent_addresses());
-                    self.sidebar_state
-                        .set_card_limited(target.card, runtime.usage_limit.is_some());
+                    let limited = runtime.usage_limit.is_some();
+                    self.chat_limited(target.card, limited);
                     self.sidebar_state
                         .set_card_schedule(target.card, handle.schedule());
                 }

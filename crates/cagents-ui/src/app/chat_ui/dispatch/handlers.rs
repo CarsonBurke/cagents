@@ -409,7 +409,7 @@ impl Cagents {
                 );
                 self.observe_agent_activity_for_card(target.card, Some(activity));
                 self.sync_decision_inbox_summary();
-                self.sidebar_state.set_card_limited(target.card, limited);
+                self.chat_limited(target.card, limited);
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
@@ -461,7 +461,7 @@ impl Cagents {
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let limited = runtime.usage_limit.is_some();
                 let reported_limit = limited && previous != runtime.usage_limit;
-                self.sidebar_state.set_card_limited(target.card, limited);
+                self.chat_limited(target.card, limited);
                 if reported_limit {
                     self.refresh_alternates_for_limit(target)
                 } else {

@@ -658,6 +658,19 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
         "{conflicting}"
     );
+    set(&mut item, |pull_request| {
+        pull_request.mergeable = None;
+        pull_request.review = Some(work::Review::ChangesRequested);
+    });
+    let reviewed = name(&item);
+    assert!(
+        reviewed.contains("#48, Changes requested, Checks: 2 failing, 3 passed, 3 files"),
+        "{reviewed}"
+    );
+    set(&mut item, |pull_request| {
+        pull_request.mergeable = Some(false);
+        pull_request.review = None;
+    });
     item.sessions = vec![work::Session {
         id: TerminalId::new(),
         provider: Some(Provider::Claude),
@@ -675,6 +688,96 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     set(&mut item, |pull_request| pull_request.read = None);
     let lapsed = name(&item);
     assert!(lapsed.contains(", Labels stay upright"), "{lapsed}");
+}
+
+/// A chat nobody asked to stop, as the daemon says it.
+fn cut_off(at_ms: Option<u64>) -> Halt {
+    Halt::Stopped(crate::chat::unfinished::Fact {
+        kind: crate::chat::unfinished::CUT_OFF.into(),
+        words: "cut off".into(),
+        unfinished: true,
+        at_ms,
+        detail: Some("1 command was still running: Run the tests".into()),
+        pull_request: None,
+    })
+}
+
+fn row_name(state: &State) -> String {
+    accessible_nodes(state)
+        .iter()
+        .find(|node| node.node().role() == Role::ListBoxOption)
+        .and_then(|node| node.node().label().map(str::to_owned))
+        .expect("the row")
+}
+
+/// An agent that can't go on is said on its row: the one in the worktree, or
+/// the one that filed the work, whose exited chat the board no longer lists.
+/// Another at work there speaks for the row instead.
+#[test]
+fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
+    let mut filed_work = candidate(1, "Filed", NOW);
+    filed_work.project = "/atlas/.git".into();
+    filed_work.branch = "feat/labels".into();
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    let state = |item: &Item, halts: &[(TerminalId, Halt)]| {
+        let mut state = viewing(
+            board(&["atlas"], vec![item.clone()]),
+            vec![filed_work.clone()],
+        );
+        state.set_halts(halts.iter().cloned().collect());
+        state
+    };
+    let limit = Halt::OutOfUsage("Out of usage until 17:00".into());
+
+    let author = state(&item, &[(session(1), cut_off(None))]);
+    let name = row_name(&author);
+    assert!(
+        name.starts_with("Open Filed, local, Cut off. Open its chat to carry on, "),
+        "{name}"
+    );
+    let stranger = state(&item, &[(session(2), cut_off(None))]);
+    assert!(!row_name(&stranger).contains("Cut off"));
+
+    let agent = |id, state| work::Session {
+        id: session(id),
+        provider: Some(Provider::Claude),
+        title: None,
+        state,
+    };
+    // A limit is told from work even where the provider still says it works.
+    item.sessions = vec![agent(2, ActivityState::Working)];
+    let limited = state(&item, &[(session(2), limit.clone())]);
+    assert!(
+        row_name(&limited).contains(", Out of usage until 17:00, "),
+        "{}",
+        row_name(&limited)
+    );
+    let both = state(
+        &item,
+        &[(session(1), cut_off(None)), (session(2), limit.clone())],
+    );
+    assert!(row_name(&both).contains(", Cut off. "));
+
+    item.sessions = vec![agent(3, ActivityState::Working)];
+    let carried_on = state(&item, &[(session(1), cut_off(None))]);
+    assert!(!row_name(&carried_on).contains("Cut off"));
+}
+
+/// The person can be done with what an agent left without opening its chat.
+#[test]
+fn the_selected_work_whose_agents_stopped_is_marked_as_done() {
+    let mut state = listed(vec![candidate(1, "One", 10), candidate(2, "Two", 20)]);
+    state.set_halts(HashMap::from([
+        (session(1), cut_off(None)),
+        (session(2), Halt::OutOfUsage("Out of usage".into())),
+    ]));
+    assert!(state.update(Action::SettleSelected).is_empty());
+    state.update(Action::SelectAll);
+    let effects = state.update(Action::SettleSelected);
+    assert!(
+        matches!(&effects[..], [Effect::Settle(chats)] if *chats == [session(1)]),
+        "{effects:?}"
+    );
 }
 
 /// A page on `candidate`, read once.
