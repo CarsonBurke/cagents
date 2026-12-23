@@ -95,6 +95,7 @@ impl Cagents {
             }
         }
         self.refresh_sidebar_channels();
+        self.refresh_candidate_halts();
         self.sync_decision_inbox_summary();
     }
 
@@ -152,11 +153,31 @@ impl Cagents {
                 _ => None,
             })
             .collect();
+        self.settle_chats(settled);
+    }
+
+    /// The person says these chats, or earlier sessions of their
+    /// conversations, left nothing to do. Their news is read, as
+    /// [`Self::mark_row_done`]'s is.
+    pub(in crate::app) fn mark_chats_done(&mut self, chats: &[TerminalId]) -> Task<Message> {
+        let (cards, left_by_open): (Vec<_>, Vec<_>) = self
+            .open_chats_left()
+            .filter(|(_, session, _)| chats.contains(session))
+            .map(|(card, _, chat)| (card, chat.session))
+            .unzip();
+        let settled = chats.iter().copied().chain(left_by_open).collect();
+        self.settle_chats(settled);
+        self.mark_cards_read(cards)
+    }
+
+    fn settle_chats(&mut self, settled: BTreeSet<TerminalId>) {
         if settled.is_empty() {
             return;
         }
         // Shown at once; the daemon tells every window.
-        let chats = unfinished
+        let chats = self
+            .notification_ui
+            .unfinished
             .chats
             .iter()
             .filter(|chat| !settled.contains(&chat.session))
@@ -180,6 +201,40 @@ impl Cagents {
             .unwrap_or_default()
             .into_iter()
             .collect()
+    }
+
+    /// What each stopped chat left unfinished, whether or not a pane shows
+    /// it. An open chat also has what an earlier session of its conversation
+    /// left.
+    pub(in crate::app) fn unfinished_chats(&self) -> impl Iterator<Item = (TerminalId, &Fact)> {
+        self.notification_ui
+            .unfinished
+            .chats
+            .iter()
+            .map(|chat| (chat.session, chat))
+            .chain(
+                self.open_chats_left()
+                    .map(|(_, session, chat)| (session, chat)),
+            )
+            .filter(|(_, chat)| chat.fact.unfinished)
+            .map(|(session, chat)| (session, &chat.fact))
+    }
+
+    /// The open chats that left something, by pane and session, each with
+    /// the record of it, which can be an earlier session's.
+    fn open_chats_left(&self) -> impl Iterator<Item = (CardId, TerminalId, &Chat)> {
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| match &card.kind {
+                CardKind::Chat(session) => Some((
+                    card.id,
+                    session.id,
+                    self.notification_ui.unfinished.chat(session)?,
+                )),
+                _ => None,
+            })
     }
 
     /// Every open chat that left something unfinished, by its pane.
