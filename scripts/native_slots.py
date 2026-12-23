@@ -253,6 +253,9 @@ def hold_and_run(lock, count, wait, command):
         return BUSY
     # The copy shares the open file, and so its lock. The rest close on exec.
     kept = fcntl.fcntl(slots[index], fcntl.F_DUPFD, HELD_SLOT_FROM)
+    # Python ignores it, and the command would inherit that: `yes | head` in it
+    # would then report an error.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     os.execvpe(command[0], command, {**os.environ, HELD_SLOT: str(kept)})
 
 

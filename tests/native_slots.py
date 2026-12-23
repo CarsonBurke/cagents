@@ -264,6 +264,10 @@ class NativeSlots(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
 
+    def test_a_commands_pipelines_end_as_they_would_without_it(self) -> None:
+        done = self.tool("run", str(self.lock), "--", "sh", "-c", "yes | head -1")
+        self.assertEqual((done.stdout, done.stderr), ("y\n", ""))
+
     def test_a_command_that_gets_no_slot_never_runs(self) -> None:
         self.assertEqual(self.outcome(self.take(1)), "slot 0")
         done = self.tool("run", "--wait", "0", str(self.lock), "--", "echo", "ran")
