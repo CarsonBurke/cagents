@@ -149,10 +149,14 @@ rm -f -- "$config/fixture-frames.jsonl"
 # there, and the next question lets it fold.
 ask 'What else changed?' < <(printf -- '- Invoice page %s\n' $(seq 40))
 ask 'Thanks' <<<'Glad to help.'
-for _ in $(seq 20); do
-    "$ne" drive scroll --at 660,400 v -- -6 >/dev/null 2>&1
+for _ in $(seq 30); do
+    # Rows out of view are listed too, so its place tells whether it shows.
+    y=$("$ne" drive observe 2>/dev/null | grep 'Add it to the export' | tail -1 |
+        sed -nE 's/^ *\[[at][0-9]+\] +-?[0-9]+, +(-?[0-9]+) .*/\1/p')
+    [ "${y:-0}" -gt 60 ] && break
+    "$ne" drive scroll --at 660,400 v -- -3 >/dev/null 2>&1
     sleep 0.5
-    shows 'Add it to the export' && break
 done
+log "asked at ${y:-nowhere}"
 shot 'Add it to the export' folded
 log done
