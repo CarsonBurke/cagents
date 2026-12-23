@@ -7311,6 +7311,7 @@ fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
     let (mut app, card, target) = live_app(Some("limited"));
     let session = chat_runtime(&app, card).session.id;
     app.settings.candidates_enabled = true;
+    app.settings.candidates_pull_request_filter = crate::settings::PullRequestFilter::Any;
     drop(app.open_candidates(None));
     let generation = app.work_ui.watch_generation();
     drop(app.update_work_ui(board::Action::Watched(
