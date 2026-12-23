@@ -8,15 +8,22 @@ worktrees, branches, and stale Git worktree admin records.
 A linked worktree is eligible for removal only when ALL of the following hold:
 - it is not the primary checkout, the current working tree, or listed with
   --keep;
-- no live process has its working directory inside the worktree;
-- it is at least --min-age-seconds old (default: 3600s) so freshly created
-  worktrees are never raced;
+- no live process has its working directory inside the worktree. An agent
+  using it from another directory is not seen;
+- nothing was committed, checked out or created at its root for
+  --min-age-seconds (default: 3 hours), so freshly created worktrees are never
+  raced;
 - it is not locked and not one of the repository's reserved infrastructure
   checkouts (.worktrees/main-build-sentinel*, .worktrees/prebuild-release*,
   .worktrees/.prebuild, .worktrees/.install-local, .worktrees/gh-pr-status*,
   .worktrees/cev-*);
 - it has no staged, unstaged, or untracked files and no active merge, rebase,
   cherry-pick, revert, or bisect state;
+- it has no ignored files, such as .env, outside folders that tools recreate,
+  such as target/ and node_modules/. docs/configuration.md explains how to
+  change the list of those;
+- it has nothing else its status leaves out: a repository inside such a folder,
+  files marked assume-unchanged or skip-worktree, or refs under refs/worktree/;
 - it is not a fresh branch with no commits of its own (or a detached checkout
   at the base ref tip), unless --include-fresh is passed; and
 - its HEAD is already an ancestor of --base (default: origin/main, falling
@@ -43,7 +50,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-DEFAULT_MIN_AGE_SECONDS = 3600
+DEFAULT_MIN_AGE_SECONDS = 3 * 3600
 
 RESERVED_WORKTREE_NAMES = (
     re.compile(r"^main-build-sentinel(?:$|[-.])"),
@@ -54,15 +61,40 @@ RESERVED_WORKTREE_NAMES = (
     re.compile(r"^cev-"),
 )
 PROTECTED_BRANCHES = frozenset({"main", "master"})
+# Not REBASE_HEAD, which Git leaves behind once a rebase has finished: one that
+# has stopped has a rebase-merge or rebase-apply directory.
 IN_PROGRESS_MARKERS = (
     "MERGE_HEAD",
-    "REBASE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
     "BISECT_LOG",
+    "sequencer",
     "rebase-merge",
     "rebase-apply",
 )
+# Ignored directories that tools recreate, unless the clone's own setting names
+# others. The app's list, in src/repository/ignored_worktree_files.rs.
+DISPOSABLE_CONFIG = "cagents.cleanupDisposableDirectories"
+DISPOSABLE_DIRECTORIES = (
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".gradle",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    "coverage",
+)
+SHOWN_NAMES = 3
 
 
 @dataclass(frozen=True)
@@ -106,6 +138,7 @@ def run_git(
         ["git", "--no-optional-locks", "-C", str(repo), *args],
         capture_output=True,
         text=True,
+        errors="surrogateescape",
         stdin=subprocess.DEVNULL,
         env=env,
     )
@@ -216,6 +249,77 @@ def has_in_progress_git_op(path: Path) -> bool:
 def is_clean_worktree(path: Path) -> bool:
     result = run_git(path, "status", "--porcelain=v1", "--untracked-files=normal")
     return result.returncode == 0 and result.stdout == ""
+
+
+def disposable_directories(repo: Path) -> frozenset[str]:
+    """Return the names of the ignored directories a removal may delete without asking."""
+    result = run_git(repo, "config", "--local", "--get", DISPOSABLE_CONFIG)
+    if result.returncode == 1:
+        return frozenset(DISPOSABLE_DIRECTORIES)
+    if result.returncode != 0:
+        raise RuntimeError(f"Could not read {DISPOSABLE_CONFIG}: {result.stderr.strip()}")
+    try:
+        names = json.loads(result.stdout)
+    except ValueError as error:
+        raise RuntimeError(f"{DISPOSABLE_CONFIG} is not JSON: {error}") from error
+    if not isinstance(names, list) or not all(
+        isinstance(name, str) and name not in ("", ".", "..") and not re.search(r"[/\\\x00-\x1f\x7f]", name)
+        for name in names
+    ):
+        raise RuntimeError(f"{DISPOSABLE_CONFIG} must be a JSON list of plain directory names")
+    return frozenset(names)
+
+
+def shown_names(names: list[str]) -> str:
+    # A name may hold a newline or a terminal's control characters.
+    shown = ", ".join(name if name.isprintable() else ascii(name) for name in names[:SHOWN_NAMES])
+    return f"{shown} and {len(names) - SHOWN_NAMES} more" if len(names) > SHOWN_NAMES else shown
+
+
+def lost_with_worktree(path: Path, disposable: frozenset[str]) -> str | None:
+    """Say what removing `path` would lose that its status leaves out, or None when that is nothing."""
+    # A directory by itself here is one an ignore pattern names, so a tool
+    # may have filled it. `ls-files --directory` would also list build/ where
+    # only build/.env is ignored.
+    status = run_git(path, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching")
+    # Git lists what it can read, and only warns about the rest.
+    if status.returncode != 0 or status.stderr:
+        return "ignored files unreadable"
+    ignored = [entry[3:] for entry in status.stdout.split("\0") if entry.startswith("!! ")]
+    built: list[str] = []
+    kept: list[str] = []
+    for entry in ignored:
+        (built if entry.endswith("/") and Path(entry).name in disposable else kept).append(entry)
+    if kept:
+        return f"ignored files ({shown_names(kept)})"
+
+    unreadable: list[OSError] = []
+    for directory in built:
+        for root, directories, files in os.walk(path / directory, onerror=unreadable.append):
+            if ".git" in directories or ".git" in files:
+                return f"a repository inside ({shown_names([os.path.relpath(root, path)])})"
+    if unreadable:
+        return "ignored files unreadable"
+
+    # A lowercase tag is assume-unchanged. S is skip-worktree, whose file a
+    # sparse checkout leaves out: one that is there may have been edited.
+    index = run_git(path, "ls-files", "-v", "-z")
+    if index.returncode != 0:
+        return "index unreadable"
+    hidden = [
+        name
+        for tag, name in ((entry[:1], entry[2:]) for entry in index.stdout.split("\0") if entry)
+        if tag.islower() or (tag == "S" and os.path.lexists(path / name))
+    ]
+    if hidden:
+        return f"files its status may hide edits to ({shown_names(hidden)})"
+
+    refs = run_git(path, "for-each-ref", "--format=%(refname)", "refs/worktree/")
+    if refs.returncode != 0:
+        return "refs unreadable"
+    if refs.stdout:
+        return f"refs of its own ({shown_names(refs.stdout.splitlines())})"
+    return None
 
 
 def is_ancestor(repo: Path, commit: str, base_ref: str) -> bool:
@@ -369,18 +473,15 @@ def worktree_last_activity(
     common_dir: Path | None = None,
     branch: str | None = None,
 ) -> float | None:
-    """Return the newest mtime across the worktree root, its git admin metadata, and branch reflog."""
+    """Return the newest mtime across the worktree root, its HEAD and reflog, and its branch's reflog.
+
+    The index and the Git directory itself say nothing about work: any program
+    that reads the status there may refresh the index, and so touch both.
+    """
     candidates = [path]
     git_dir = worktree_git_dir(path)
     if git_dir is not None:
-        candidates.extend(
-            [
-                git_dir,
-                git_dir / "HEAD",
-                git_dir / "index",
-                git_dir / "logs" / "HEAD",
-            ]
-        )
+        candidates.extend([git_dir / "HEAD", git_dir / "logs" / "HEAD"])
     if common_dir is not None and branch:
         candidates.append(common_dir / "logs" / "refs" / "heads" / branch)
     newest: float | None = None
@@ -436,6 +537,7 @@ def plan_prune(
     base_sha = resolve_commit(repo, base_ref)
     current_time = time.time() if now is None else now
     live_cwds = active_process_cwds() if process_cwds is None else process_cwds
+    disposable = disposable_directories(repo)
     squash_cache: dict[str, bool] = {}
 
     def squash_merged(commit: str) -> bool:
@@ -529,26 +631,31 @@ def plan_prune(
                 if record.branch:
                     kept_branches_in_use.add(record.branch)
                 continue
-            worktree_decisions.append(
-                WorktreeDecision(str(record.path), record.branch, "remove", f"merged into {base_ref}", record.head)
-            )
-            continue
-
-        if include_gone and record.branch and branches.get(record.branch, ("", ""))[1] == "[gone]":
-            if squash_merged(record.head):
+            landed = f"merged into {base_ref}"
+        elif include_gone and record.branch and branches.get(record.branch, ("", ""))[1] == "[gone]":
+            if not squash_merged(record.head):
                 worktree_decisions.append(
-                    WorktreeDecision(str(record.path), record.branch, "remove", "upstream gone (squashed)", record.head)
+                    WorktreeDecision(
+                        str(record.path), record.branch, "keep", "upstream gone (unmerged changes)", record.head
+                    )
                 )
+                kept_branches_in_use.add(record.branch)
                 continue
-            worktree_decisions.append(
-                WorktreeDecision(str(record.path), record.branch, "keep", "upstream gone (unmerged changes)", record.head)
-            )
-            kept_branches_in_use.add(record.branch)
+            landed = "upstream gone (squashed)"
+        else:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "unmerged", record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
             continue
 
-        worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "unmerged", record.head))
-        if record.branch:
-            kept_branches_in_use.add(record.branch)
+        # Git removes all of this with a worktree, without a word.
+        lost = lost_with_worktree(record.path, disposable)
+        if lost is not None:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", lost, record.head))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+        worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "remove", landed, record.head))
 
     base_branch_name = base_ref.removeprefix("origin/").removeprefix("refs/heads/")
     protected = PROTECTED_BRANCHES | {base_branch_name} | keep_branches
@@ -616,10 +723,11 @@ def apply_prune(
     stray_shots: list[str] | None = None,
     base_ref: str | None = None,
 ) -> None:
+    disposable = disposable_directories(repo)
     for item in worktrees:
         if item.action != "remove":
             continue
-        # Re-check active processes, HEAD SHA, and cleanliness immediately
+        # Re-check active processes, HEAD SHA, and unsaved files immediately
         # before removing each worktree so concurrent commits or processes
         # entering during earlier removals are never raced or lost.
         path = Path(item.path)
@@ -631,6 +739,9 @@ def apply_prune(
             raise RuntimeError(f"Refusing to remove {item.path}: HEAD moved after planning")
         if has_in_progress_git_op(path) or not is_clean_worktree(path):
             raise RuntimeError(f"Refusing to remove {item.path}: worktree became dirty before removal")
+        lost = lost_with_worktree(path, disposable)
+        if lost is not None:
+            raise RuntimeError(f"Refusing to remove {item.path}, which changed after planning: {lost}")
         run_git(repo, "worktree", "remove", str(path), check=True)
 
     if prunable_admin or any(item.action == "remove" for item in worktrees):
@@ -738,6 +849,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # A path may be no UTF-8, and a report must not fail after its removals.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="surrogateescape")
     start_dir = Path(os.path.realpath(args.repository or Path.cwd()))
     cwd = Path(os.path.realpath(Path.cwd()))
     try:

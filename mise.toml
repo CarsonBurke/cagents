@@ -68,7 +68,7 @@ description = "Report missing prerequisites and whether the build host answers"
 run = "scripts/doctor"
 
 [tasks."prune:worktrees"]
-description = "Preview or safely prune clean merged Git worktrees and local branches (pass --apply to remove)"
+description = "Preview or safely prune clean merged Git worktrees and local branches, keeping any with ignored files such as .env (pass --apply to remove)"
 run = "scripts/prune-worktrees"
 
 # Development ----------------------------------------------------------------
