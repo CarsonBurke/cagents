@@ -59,6 +59,73 @@ fn archived_rows_do_not_consume_the_agent_inventory_limit() {
     );
 }
 
+/// #9142: each failed start of a saved conversation used to leave a channel
+/// with nothing in it.
+#[test]
+fn a_saved_conversation_tried_again_after_it_failed_to_start_goes_in_the_same_channel() {
+    let (mut registry, _directory, request) = fixture();
+    let saved = |conversation: &str, key: &str| {
+        let Destination::New(spec) = &request.destination else {
+            unreachable!()
+        };
+        Submit {
+            destination: Destination::Saved(
+                spec.clone(),
+                crate::agent_execution::Saved {
+                    conversation: conversation.into(),
+                    transcript: "/fixture/conversation.jsonl".into(),
+                    title: Some("Fix invoice rounding".into()),
+                },
+            ),
+            idempotency_key: key.into(),
+            ..request.clone()
+        }
+    };
+    let fail = |registry: &mut Registry, accepted: &Accepted| {
+        registry
+            .report_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Finished {
+                    state: State::Failed,
+                    result: Default::default(),
+                },
+                2,
+            )
+            .unwrap();
+    };
+    let first = registry
+        .submit_agent(&Origin::User, &saved("a", "first"), 1)
+        .unwrap();
+    // While it may still start, the conversation is its own.
+    registry
+        .submit_agent(&Origin::User, &saved("a", "too soon"), 1)
+        .unwrap_err();
+    fail(&mut registry, &first);
+    let again = registry
+        .submit_agent(&Origin::User, &saved("a", "again"), 3)
+        .unwrap();
+    assert_ne!(again.agent.id, first.agent.id);
+    assert_eq!(again.agent.channel(), first.agent.channel());
+    // Another conversation's start is no part of it.
+    let other = registry
+        .submit_agent(&Origin::User, &saved("b", "other"), 3)
+        .unwrap();
+    assert_ne!(other.agent.channel(), first.agent.channel());
+    assert_eq!(registry.model().unwrap().channels.len(), 2);
+
+    // Nor is a channel the person removed brought back.
+    fail(&mut registry, &again);
+    let removed = first.agent.channel().unwrap();
+    registry
+        .apply(&ModelEdit::DeleteChannel { id: removed })
+        .unwrap();
+    let last = registry
+        .submit_agent(&Origin::User, &saved("a", "last"), 4)
+        .unwrap();
+    assert_ne!(last.agent.channel(), Some(removed));
+}
+
 #[test]
 fn a_hosting_agent_without_a_run_has_no_latest_run_state() {
     let (mut registry, _, request) = fixture();
