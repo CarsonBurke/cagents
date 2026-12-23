@@ -1683,9 +1683,12 @@ run_session() {
         return 1
     fi
     trap 'finish_session "$?"' EXIT
-    # Others' sessions end, and theirs come back.
-    local room_deadline=$((SECONDS + 300))
-    while ! inotify_room && [ "$SECONDS" -lt "$room_deadline" ] && [ ! -e "$state/stop" ]; do sleep 5 9>&-; done
+    # Others' sessions end, and theirs come back. The session's own limit holds.
+    local room_deadline=$((SECONDS + (limit < 300 ? limit : 300)))
+    if ! inotify_room; then
+        printf 'waiting for inotify instances, which other sessions hold\n'
+        while [ "$SECONDS" -lt "$room_deadline" ] && [ ! -e "$state/stop" ] && ! inotify_room; do sleep 5 9>&-; done
+    fi
     if ! inotify_room; then
         printf '%s\n' "this host's user has too few inotify instances left (fs.inotify.max_user_instances), so the session's accessibility bus would not start and no label could be found; another session's many agents, or a test's, may hold them" >"$state/failed"
         return 1

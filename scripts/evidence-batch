@@ -291,13 +291,15 @@ class Pair:
             if self.settings.again or not self.complete():
                 self.receipt.unlink(missing_ok=True)
                 self.set_aside()
+                if (self.directory / CANCELLED).exists():
+                    raise RuntimeError("the batch was cancelled")
                 status = self.capture()
             self.judge(status)
-            if not send(self.settings.host, self.settings.batch, self.name, self.sheets):
-                self.notes.append(f"its sheet could not be copied to {self.settings.host}")
         except (OSError, RuntimeError, ValueError) as error:
             # One change's trouble is not the others'.
             self.problems.append(f"its pictures could not be judged: {error}")
+        if not send(self.settings.host, self.settings.batch, self.name, self.sheets):
+            self.notes.append(f"its sheet could not be copied to {self.settings.host}")
         if not self.problems:
             self.receipt.write_text(json.dumps({"key": self.key, "complete": True}))
         self.words.write_text(self.report() + "\n")
@@ -505,8 +507,8 @@ def send(host: str, batch: str, name: str, paths: list[Path]) -> bool:
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
     return not subprocess.run(["ssh", *options, host, f"sh -c 'mkdir -p {directory} && rm -f "
                                f"{directory}/{name}.webp {directory}/{name}-sheet[0-9]*.webp'"], stdin=subprocess.DEVNULL).returncode \
-        and not subprocess.run(["scp", "-q", *options, *map(str, paths), f"{host}:{directory}/"],
-                               stdin=subprocess.DEVNULL).returncode
+        and not (paths and subprocess.run(["scp", "-q", *options, *map(str, paths), f"{host}:{directory}/"],
+                                          stdin=subprocess.DEVNULL).returncode)
 
 
 def run(options: argparse.Namespace, main: str) -> int:
