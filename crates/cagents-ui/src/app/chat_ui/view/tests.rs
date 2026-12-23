@@ -8145,7 +8145,8 @@ fn busy_inspector() -> (Cagents, CardId) {
 /// sections lies inside it and none lies over another.
 #[test]
 fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
-    use iced::advanced::widget::{Operation, operation::Focusable};
+    use iced::advanced::widget::{Operation, Tree, operation::Focusable};
+    use iced::advanced::{Layout, layout};
 
     struct Controls(Vec<(Option<widget::Id>, iced::Rectangle)>);
     impl Operation for Controls {
@@ -8216,8 +8217,8 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
 
 fn zz_save(
     element: &Element<'_, crate::app::Message>,
-    tree: &Tree,
-    node: &layout::Node,
+    tree: &iced::advanced::widget::Tree,
+    node: &iced::advanced::layout::Node,
     size: iced::Size,
     width: f32,
     files: bool,
@@ -8235,7 +8236,7 @@ fn zz_save(
             text_color: iced::Color::WHITE,
             ..Style::default()
         },
-        Layout::new(node),
+        iced::advanced::Layout::new(node),
         iced::mouse::Cursor::Unavailable,
         &iced::Rectangle::with_size(size),
     );

@@ -693,7 +693,7 @@ mod tests {
             Self {
                 width,
                 closed,
-                tree: Tree::new(&Self::splitter(width, closed)),
+                tree: Tree::new(Self::splitter(width, closed)),
                 renderer: headless_renderer(),
             }
         }
@@ -956,14 +956,16 @@ mod tests {
 
     #[test]
     fn pointer_drag_tracks_one_origin_and_finishes_once() {
-        let mut state = SplitterState::default();
-        state.drag = Some(ResizeOrigin {
-            pointer_x: 600.0,
-            drawn: 360.0,
-            width: 360.0,
-            began_closed: false,
-            closed: false,
-        });
+        let mut state = SplitterState {
+            drag: Some(ResizeOrigin {
+                pointer_x: 600.0,
+                drawn: 360.0,
+                width: 360.0,
+                began_closed: false,
+                closed: false,
+            }),
+            ..SplitterState::default()
+        };
         assert_eq!(state.dragged_width(Edge::Leading, 560.0), Some(400.0));
         assert_eq!(state.dragged_width(Edge::Leading, 640.0), Some(320.0));
         assert_eq!(state.dragged_width(Edge::Leading, 600.0), Some(360.0));
