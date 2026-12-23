@@ -2881,6 +2881,7 @@ fn adapter() -> Codex {
         pending: BTreeMap::new(),
         requests: BTreeMap::new(),
         request_limit_notified: false,
+        terminals: Default::default(),
         active_items: BTreeMap::new(),
         output_streams: BTreeMap::new(),
         output_windows: BTreeMap::new(),

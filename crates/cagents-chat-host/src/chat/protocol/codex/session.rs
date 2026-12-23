@@ -1776,6 +1776,12 @@ impl Codex {
                 };
                 for mut item in parsed {
                     placing.place_item(&mut item, false);
+                    // Its turn ended, which is all history knows of it.
+                    if self.terminals.holds(&item.id)
+                        && let Some(running) = self.active_items.get(&item.id)
+                    {
+                        item.content.clone_from(&running.content);
+                    }
                     if active && self.activity.is_busy() {
                         // Completed history releases an unseen completion;
                         // live history cannot replace a more recent stream.

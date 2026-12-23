@@ -882,6 +882,7 @@ impl Adapter for Claude {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
         }
+        self.publish_level_tasks(&mut step);
         // A conversation whose schedule cagents keeps shows that one.
         if let Some(schedule) = self.schedule.take_change()
             && !self.owned_schedule

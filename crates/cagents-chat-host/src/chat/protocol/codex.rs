@@ -25,6 +25,7 @@ mod images;
 mod reports;
 pub mod rollout;
 mod session;
+mod terminals;
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -626,6 +627,7 @@ fn create_inner(
         spec.arguments.push("app-server".into());
         spec.stdout_noise = Some(embedded_protocol_frame);
     }
+    let joined_server = matches!(spec.transport, TransportSpec::UnixWebSocket { .. });
     Ok((
         spec,
         Box::new(Codex {
@@ -645,6 +647,10 @@ fn create_inner(
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
             request_limit_notified: false,
+            terminals: terminals::Terminals {
+                joined_server,
+                ..Default::default()
+            },
             active_items: BTreeMap::new(),
             output_streams: BTreeMap::new(),
             output_windows: BTreeMap::new(),
@@ -913,6 +919,8 @@ enum Pending {
     /// undelivered.
     QueueDelete(String),
     QueueList,
+    /// The commands still running past their turns.
+    Terminals,
     ChildResume(String),
     ChildUnsubscribe(String),
     ChildRpc {
@@ -1137,6 +1145,7 @@ struct Codex {
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
     request_limit_notified: bool,
+    terminals: terminals::Terminals,
     active_items: BTreeMap<String, Item>,
     /// What is held of each running command's output between deltas: the
     /// start of an escape sequence the next delta finishes. An entry exists
@@ -1491,6 +1500,7 @@ impl Codex {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
                 self.stop_active_items(step);
+                self.terminals_lost(step);
             }
             // Thread loss ends activity. An unanswered local start and an
             // exact managed outcome retain their own receipt lifetimes.
@@ -1504,7 +1514,7 @@ impl Codex {
                 self.activity.end_turn();
                 self.model_turn_settled = true;
                 TurnBoundary::Settled.publish(&mut step.events);
-                self.stop_active_items(step);
+                self.end_turn_items(true, step);
             }
         } else {
             self.observe_scalar_busy(active);

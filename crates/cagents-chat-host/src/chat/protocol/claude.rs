@@ -6,6 +6,7 @@ use super::saved_plan::SavedPlan;
 use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
+use crate::agent::background::{Task, Tasks};
 use crate::agent::claude::attribution::{launch_attribution_argument, managed_attribution};
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
@@ -1543,6 +1544,13 @@ struct Claude {
     /// The tasks in that level that are activity, unlike a watcher: what an
     /// agent can be waiting on.
     level_activity: HashSet<String>,
+    /// Those that are not agents, whose rows already say how they go, with
+    /// what Claude Code calls each.
+    level_tasks: Vec<(String, Task)>,
+    /// Whether [`Self::level_tasks`] or the calls they came from may have
+    /// changed since they were last published.
+    level_tasks_due: bool,
+    published_tasks: Tasks,
     /// The task that started each task Claude Code reported, oldest first, at
     /// any depth, so work started by a waiting agent's helper still counts as
     /// that agent's.

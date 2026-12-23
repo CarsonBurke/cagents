@@ -289,6 +289,9 @@ impl Claude {
                 // frames, notices, and late launch receipts still name these.
                 background_level,
                 level_activity,
+                level_tasks,
+                level_tasks_due,
+                published_tasks,
                 task_parents,
                 stranded_agents,
                 started_tasks,

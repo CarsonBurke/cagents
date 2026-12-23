@@ -514,8 +514,9 @@ impl Runtime {
             {
                 Some((glyph, label))
             }
-            // The turn stays open on its background commands alone.
-            Some(Icon::AgentBackground) if snapshot.busy => Some((Icon::AgentBackground, label)),
+            // Commands go on in the background, with the turn open for them
+            // or without: a finished stamp alone would read as all being done.
+            Some(Icon::AgentBackground) => Some((Icon::AgentBackground, label)),
             // A recent failed task stays actionable even after the lead finishes.
             Some(Icon::Error) if children.failed > 0 => Some((Icon::Error, label)),
             // Nothing is asked of the reader, but the finished stamp alone
@@ -730,7 +731,7 @@ impl Runtime {
             None if plain == "Working"
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
-                && self.snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
+                && !self.snapshot.waits_on_background_work()
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())
@@ -1153,8 +1154,10 @@ impl Runtime {
     /// for the inline Scheduled link, from one reading of the clock.
     pub(in crate::app::chat_ui) fn closing(&self) -> Option<(String, String, Option<String>)> {
         let snapshot = &self.snapshot;
-        let idle = snapshot.activity() == crate::agent::ActivityState::Idle
-            || (self.silently_parked()
+        let idle = matches!(
+            snapshot.activity(),
+            crate::agent::ActivityState::Idle | crate::agent::ActivityState::Scheduled
+        ) || (self.silently_parked()
                 && !snapshot.busy
                 && !snapshot.waiting
                 && snapshot.requests.is_empty()

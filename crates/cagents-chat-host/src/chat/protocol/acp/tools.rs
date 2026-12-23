@@ -7,6 +7,7 @@
 //! that an update that arrives before the call it revises, or a late copy of
 //! the call itself, cannot take a finished step back to running.
 use super::super::spill::{Bodies, Body};
+use crate::agent::background::{Task, Tasks};
 use crate::chat::{ChangeKind, CommandAction, FileChange, ItemContent, ToolStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -366,6 +367,19 @@ impl Calls {
             .filter(|call| !call.declined && call.state.status().is_live())
             .peekable();
         live.peek().is_some() && live.all(|call| call.background)
+    }
+
+    /// The commands running in the background, oldest first.
+    pub fn in_background(&self) -> Tasks {
+        Tasks::new(
+            self.order.iter().filter_map(|id| {
+                let call = self.calls.get(id).filter(|call| {
+                    call.background && !call.declined && call.state.status().is_live()
+                })?;
+                Some(Task::new(Some(format!("tool:{id}")), &call.title, true))
+            }),
+            true,
+        )
     }
 
     /// Whether a call the agent waits on is still running: one that is
