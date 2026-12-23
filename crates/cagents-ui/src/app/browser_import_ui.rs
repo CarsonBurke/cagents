@@ -208,6 +208,46 @@ mod tests {
         );
     }
 
+    /// Each step replaces the buttons of the one before, the one just pressed
+    /// among them, so each puts the keyboard on its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn every_step_of_the_import_has_the_keyboard() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let focused = |app: &Cagents, task| {
+            tokio::task::block_in_place(|| {
+                super::super::tests::focused_element(app.browser_import_dialog().unwrap(), task)
+            })
+        };
+        let cancel = Some(widget::Id::new("dialog.browser-import.cancel"));
+        let filter = Some(widget::Id::new("dialog.browser-import.filter"));
+        drop(app.update(Message::BrowserImport(Action::Open)));
+
+        // Dropped unrun: it would go on to scan this machine's browsers.
+        drop(app.update_browser_import(Action::Consent));
+        assert!(app.browser_import.step() == Step::Working);
+        let generation = app.browser_import.generation;
+        let asked = app.update_browser_import(Action::Cancel);
+        assert_eq!(focused(&app, asked), cancel);
+        let kept = app.update_browser_import(Action::KeepWorking);
+        assert_eq!(focused(&app, kept), cancel);
+        let scanned = app.update_browser_import(Action::Scanned(generation, Ok(Vec::new())));
+        assert_eq!(focused(&app, scanned), filter);
+        assert_eq!(app.nested_modal_focus_target(), filter);
+        // Within a step the keyboard stays where it is.
+        let typed = app.update_browser_import(Action::Filter("exa".into()));
+        assert_eq!(focused(&app, typed), None);
+        let nothing = app.update_browser_import(Action::Import);
+        assert_eq!(focused(&app, nothing), cancel);
+        let result = app.update_browser_import(Action::Finished(generation, Err("Gone".into())));
+        assert_eq!(focused(&app, result), None);
+
+        // Under another dialog the import moves nothing.
+        app.browser_import.phase = Phase::Scanning;
+        app.dialogs.transient_work_close = Some(window::Id::unique());
+        let covered = app.update_browser_import(Action::Scanned(generation, Ok(Vec::new())));
+        assert_eq!(focused(&app, covered), None);
+    }
+
     #[test]
     fn focused_import_filter_captured_escape_cancels_the_visible_import() {
         let mut app = super::super::tests::context_inspector_test_app(false);
@@ -451,9 +491,39 @@ enum Phase {
     Finished(String),
 }
 
+/// What the dialog asks or shows. Moving to another of these replaces the
+/// control that was pressed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Closed,
+    Intro,
+    Working,
+    ConfirmStop,
+    Selection,
+    Finished,
+}
+
 impl State {
     pub(super) fn open(&self) -> bool {
         !matches!(self.phase, Phase::Closed)
+    }
+    fn step(&self) -> Step {
+        match self.phase {
+            Phase::Closed => Step::Closed,
+            _ if self.confirm_cancel => Step::ConfirmStop,
+            Phase::Intro => Step::Intro,
+            Phase::Scanning | Phase::Extracting | Phase::Importing => Step::Working,
+            Phase::Selection => Step::Selection,
+            Phase::Finished(_) => Step::Finished,
+        }
+    }
+    /// Where the keyboard starts in the step shown: the filter over the
+    /// sites, or the action that backs out.
+    pub(super) fn focus(&self) -> widget::Id {
+        widget::Id::new(match self.step() {
+            Step::Selection => "dialog.browser-import.filter",
+            _ => "dialog.browser-import.cancel",
+        })
     }
     pub(super) fn escape_action(&self) -> Action {
         if self.confirm_cancel {
@@ -531,7 +601,30 @@ fn message(action: Action) -> Message {
 
 impl Cagents {
     pub(super) fn update_browser_import(&mut self, action: Action) -> Task<Message> {
-        let focus_cancel = matches!(&action, Action::Open | Action::Cancel | Action::KeepWorking);
+        let opens = matches!(action, Action::Open);
+        let before = self.browser_import.step();
+        let task = self.advance_browser_import(action);
+        let step = self.browser_import.step();
+        let focus = if step == Step::Closed {
+            if before == Step::Closed {
+                return task;
+            }
+            self.focus_after_dialog()
+        } else if (opens || step != before) && self.browser_import_on_top() {
+            iced::widget::operation::focus(self.browser_import.focus()).map(cosmic::Action::App)
+        } else {
+            return task;
+        };
+        if opens {
+            // The browser tab opened for the import takes the keyboard first.
+            task.chain(focus)
+        } else {
+            // A scan or an import runs on after its step is shown.
+            Task::batch([focus, task])
+        }
+    }
+
+    fn advance_browser_import(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
                 if self.browser_import.busy() {
@@ -559,12 +652,7 @@ impl Cagents {
                     // Create the card in this authorized update. Queuing a
                     // public OpenBrowser message after mounting the intro
                     // would be rejected by the modal input fence.
-                    return self.add_browser(Url::parse("about:blank").unwrap()).chain(
-                        iced::widget::operation::focus(widget::Id::new(
-                            "dialog.browser-import.cancel",
-                        ))
-                        .map(cosmic::Action::App),
-                    );
+                    return self.add_browser(Url::parse("about:blank").unwrap());
                 }
             }
             Action::Consent => {
@@ -848,14 +936,7 @@ impl Cagents {
             }
             _ => {}
         }
-        if focus_cancel && self.browser_import.open() {
-            iced::widget::operation::focus(widget::Id::new("dialog.browser-import.cancel"))
-                .map(cosmic::Action::App)
-        } else if focus_cancel {
-            self.focus_after_dialog()
-        } else {
-            Task::none()
-        }
+        Task::none()
     }
 
     // Match the owners drawn above this surface in App::dialog. Captured

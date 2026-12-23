@@ -512,9 +512,7 @@ impl Cards {
         target: Target,
         theme: SyntaxTheme,
     ) -> impl Iterator<Item = Subscription<Message>> + '_ {
-        let settles = self
-            .settles_at
-            .map(|at| Subscription::run_with(Settling { target, at }, settling));
+        let settles = self.settles_at.map(|at| settles(target, at));
         self.cards
             .values()
             .filter(move |card| card.unread(theme))
@@ -561,6 +559,11 @@ impl Cards {
 struct Settling {
     target: Target,
     at: Instant,
+}
+
+/// Has [`Action::RequestsSettled`] sent at `at`.
+pub(super) fn settles(target: Target, at: Instant) -> Subscription<Message> {
+    Subscription::run_with(Settling { target, at }, settling)
 }
 
 fn settling(wait: &Settling) -> impl iced::futures::Stream<Item = Message> + use<> {

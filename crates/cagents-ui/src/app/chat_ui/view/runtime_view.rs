@@ -3402,15 +3402,17 @@ impl Runtime {
                         ))));
                     }
                     // An Enter or Escape pressed twice on a card is no
-                    // message to send and no turn to stop.
-                    if (matches!(completion_key(&press), Some(CompletionKey::Dismiss))
-                        || submit_chord(
-                            &press,
-                            Some(PromptMode::Send),
-                            Some(PromptMode::Send),
-                            enter_sends,
-                        )
-                        .is_some())
+                    // message to send, line to break or turn to stop.
+                    if (matches!(
+                        completion_key(&press),
+                        Some(CompletionKey::Dismiss | CompletionKey::Confirm)
+                    ) || submit_chord(
+                        &press,
+                        Some(PromptMode::Send),
+                        Some(PromptMode::Send),
+                        enter_sends,
+                    )
+                    .is_some())
                         && self.composer_keys_rest()
                     {
                         return Some(text_editor::Binding::Custom(action(
@@ -3726,6 +3728,7 @@ impl Runtime {
             ))
             .width(Length::Fill),
             menu,
+            card_control_id(target.card, "chat-composer"),
             action(Action::ComposerActions(target, false)),
         ));
         let usage = &snapshot.usage;

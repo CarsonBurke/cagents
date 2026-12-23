@@ -58,6 +58,13 @@ pub enum WorkspaceViewportEvent {
     /// The wheel turned over this pane's content: someone is reading it.
     /// Published only for a pane [`Events::reads_on_scroll`] names.
     PointerScrolled(CardId),
+    /// Tab or Shift+Tab put the keyboard on a control of this pane, which
+    /// spans `from..to` across it, counted from the pane's leading edge.
+    KeyboardStepped {
+        card: CardId,
+        from: f32,
+        to: f32,
+    },
     Reordered {
         card: CardId,
         before: Option<CardId>,
@@ -1078,6 +1085,78 @@ pub fn focus_card_if_outside<Message: Send + 'static>(
     cosmic::iced::advanced::widget::operate(Restore {
         query: Box::new(operation::scoped(container, focusable::count())),
         target,
+    })
+}
+
+/// Which of `panes`, each with the container its content is in, the keyboard
+/// is in and where: [`WorkspaceViewportEvent::KeyboardStepped`] once Tab has
+/// moved it, or nothing while it is outside them all, as in the sidebar or a
+/// menu drawn over the window.
+pub fn keyboard_pane(panes: Vec<(CardId, widget::Id)>) -> Task<WorkspaceViewportEvent> {
+    use cosmic::iced::advanced::widget::operation::{self, Outcome};
+    use cosmic::iced::core::id::IdEq;
+
+    struct Find {
+        panes: Vec<(CardId, widget::Id)>,
+        /// The pane the next traversal enters.
+        entering: Option<(CardId, Rectangle)>,
+        /// The pane being walked.
+        within: Option<(CardId, Rectangle)>,
+        found: Option<WorkspaceViewportEvent>,
+    }
+
+    impl Operation<WorkspaceViewportEvent> for Find {
+        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+            self.entering = id.filter(|_| self.within.is_none()).and_then(|id| {
+                self.panes
+                    .iter()
+                    .find(|(_, container)| IdEq::eq(&id.0, &container.0))
+                    .map(|(card, _)| (*card, bounds))
+            });
+        }
+
+        fn focusable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if let Some((card, pane)) = self.within
+                && state.is_focused()
+            {
+                let across = |x: f32| (x - pane.x).clamp(0.0, pane.width);
+                self.found = Some(WorkspaceViewportEvent::KeyboardStepped {
+                    card,
+                    from: across(bounds.x),
+                    to: across(bounds.x + bounds.width),
+                });
+            }
+        }
+
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn Operation<WorkspaceViewportEvent>),
+        ) {
+            let entered = self.entering.take();
+            if entered.is_some() {
+                self.within = entered;
+            }
+            operate(self);
+            if entered.is_some() {
+                self.within = None;
+            }
+        }
+
+        fn finish(&self) -> Outcome<WorkspaceViewportEvent> {
+            self.found.map_or(Outcome::None, Outcome::Some)
+        }
+    }
+
+    cosmic::iced::advanced::widget::operate(Find {
+        panes,
+        entering: None,
+        within: None,
+        found: None,
     })
 }
 
