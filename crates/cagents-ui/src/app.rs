@@ -1370,10 +1370,7 @@ impl Application for Cagents {
     /// Tab brings the control it reaches into view, whichever list or pane
     /// holds it.
     fn on_focus_step(&mut self) -> Task<Message> {
-        Task::batch([
-            crate::interaction::reveal_focused(),
-            self.find_keyboard_pane(),
-        ])
+        self.show_keyboard()
     }
 
     /// The shell's own theme changed under us.

@@ -111,3 +111,52 @@ fn the_keyboard_follows_into_the_fork_chooser_and_back() {
     assert!(chat_runtime(keyboard.app, card).branch_picker);
     assert_eq!(keyboard.focused(), Some(back));
 }
+
+/// The Enter that chose from a menu, pressed twice, sends no draft from the
+/// message box the keyboard returned to. A click there is no such key.
+#[test]
+fn an_enter_pressed_twice_on_a_menu_row_sends_no_draft() {
+    let (mut app, card) = draft(Provider::Claude);
+    app.settings.chat_enter_sends = true;
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Half a message"));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&card_control_id(card, "chat-actions"));
+    keyboard.press(Named::Enter);
+    keyboard.focus(&card_control_id(card, ComposerRow::Plan.id()));
+    keyboard.press(Named::Enter);
+    let composer = card_control_id(card, "chat-composer");
+    assert_eq!(keyboard.focused(), Some(composer));
+    keyboard.press(Named::Enter);
+    let runtime = chat_runtime(keyboard.app, card);
+    assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+    assert!(runtime.queued.is_none());
+    assert!(runtime.composer_keys_rest());
+
+    runtime.composer_rests.set(None);
+    keyboard.click(&card_control_id(card, "chat-actions"));
+    let runtime = chat_runtime(keyboard.app, card);
+    runtime.rest_composer_keys();
+    assert!(!runtime.composer_keys_rest(), "the next key is its own");
+}
+
+/// The list of projects takes the keyboard only from someone on it.
+#[test]
+fn a_project_list_opened_with_a_click_rings_no_choice() {
+    let (mut app, card) = draft(Provider::Codex);
+    let target = chat_runtime(&app, card).target;
+    let open = Message::ChatUi(Action::ScopePicker(target, ScopeKind::Project, true));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.click(&card_control_id(card, "chat-composer"));
+    keyboard.update(open.clone());
+    let runtime = chat_runtime(keyboard.app, card);
+    assert!(runtime.scope_picker.is_some());
+    assert!(!runtime.picker_keyboard);
+
+    keyboard.press(Named::Shift);
+    assert!(keyboard.app.dismiss_chat_picker());
+    keyboard.update(open);
+    assert!(chat_runtime(keyboard.app, card).picker_keyboard);
+}

@@ -4154,3 +4154,93 @@ fn hosted_live_tooltip_diffs_tree_after_skipped_surface_claim() {
         }))
     ));
 }
+
+/// A key is taken from a control that is cut off, whether by the scrollable
+/// it is in or by what is around that, and from no other.
+#[test]
+fn a_key_is_taken_from_a_named_control_that_is_cut_off() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::{Point, keyboard};
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let wide = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+    let narrow = Rectangle::new(Point::ORIGIN, Size::new(220.0, 200.0));
+    let named = Id::new("answer");
+    let taken = |above: f32, scrolled: f32, viewport: Rectangle, focused: Id| {
+        let button = |id: &Id| {
+            crate::ui_controls::button::secondary("Allow this command")
+                .id(id.clone())
+                .on_press(false)
+        };
+        let list = Id::new("list");
+        let mut content = key_out_of_view(
+            widget::scrollable(
+                widget::column::with_capacity(4)
+                    .push(widget::Space::new().height(above))
+                    .push(
+                        widget::row::with_capacity(2)
+                            .push(widget::Space::new().width(200))
+                            .push(button(&named)),
+                    )
+                    .push(
+                        widget::row::with_capacity(2)
+                            .push(widget::Space::new().width(200))
+                            .push(button(&Id::new("other"))),
+                    )
+                    .push(widget::Space::new().height(600)),
+            )
+            .id(list.clone())
+            .width(Length::Fill)
+            .height(Length::Fill),
+            vec![named.clone()],
+            |event| matches!(event, keyboard::Event::KeyPressed { .. }).then_some(true),
+        );
+        let mut tree = Tree::new(&content);
+        let node = content.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, wide.size()),
+        );
+        let mut scroll = operation::scrollable::scroll_to::<()>(
+            list,
+            operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(scrolled),
+            },
+        );
+        content
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut scroll);
+        let mut focus = operation::focusable::focus::<()>(focused);
+        content
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+        let mut messages = Vec::new();
+        content.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        messages.contains(&true)
+    };
+    assert!(!taken(0.0, 0.0, wide, named.clone()), "all of it shows");
+    assert!(taken(400.0, 0.0, wide, named.clone()), "below the list");
+    assert!(!taken(400.0, 390.0, wide, named.clone()), "scrolled to");
+    assert!(taken(0.0, 0.0, narrow, named.clone()), "past the pane");
+    assert!(!taken(0.0, 0.0, narrow, Id::new("other")), "not asked for");
+}

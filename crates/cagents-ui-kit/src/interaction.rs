@@ -57,7 +57,7 @@ pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;
-pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints};
+pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
 mod rich_tip;
 pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};
 mod surface_tip;
@@ -212,16 +212,18 @@ pub fn control_unclaimed_key<'a, Message: 'a>(
     .into()
 }
 
-/// Takes a key from the focused control inside `content` while some of that
-/// control is scrolled out of view, for `on_key` to show it instead of
-/// letting the key press what can't be seen.
+/// Takes a key from whichever of `controls` has the keyboard while some of it
+/// is out of view, for `on_key` to show it instead of letting the key press
+/// what can't be seen. `content` includes any scrollable the controls are in,
+/// which would otherwise hide from it what the pane around them cuts off.
 pub fn key_out_of_view<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
+    controls: Vec<Id>,
     on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::KeyOutOfView,
+        kind: Kind::KeyOutOfView { controls },
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
     }
@@ -259,6 +261,72 @@ impl Operation for FocusedStop {
             self.0 = Some(bounds);
         }
     }
+}
+
+/// Finds whether one of `controls` has the keyboard while some of it is out of
+/// view: outside `shown`, or scrolled past an edge of a scrollable around it.
+struct FocusOutOfView<'a> {
+    controls: &'a [Id],
+    /// What of the walked content is in view, before it is scrolled.
+    shown: Rectangle,
+    /// `shown` for the content of the scrollable walked next.
+    entering: Option<Rectangle>,
+    found: bool,
+}
+
+impl Operation for FocusOutOfView<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let around = self.shown;
+        if let Some(shown) = self.entering.take() {
+            self.shown = shown;
+        }
+        operate(self);
+        self.shown = around;
+    }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        _content_bounds: Rectangle,
+        translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        // A scrollable lays its content out where it would be unscrolled.
+        let shown = bounds
+            .intersection(&self.shown)
+            .unwrap_or(Rectangle::new(bounds.position(), Size::ZERO));
+        self.entering = Some(shown + translation);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        self.found |= state.is_focused()
+            && id.is_some_and(|id| self.controls.contains(id))
+            && !in_view(bounds, &self.shown);
+    }
+}
+
+fn out_of_view<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+    viewport: &Rectangle,
+    controls: &[Id],
+) -> bool {
+    let mut look = FocusOutOfView {
+        controls,
+        shown: *viewport,
+        entering: None,
+        found: false,
+    };
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut look);
+    look.found
 }
 
 /// Takes the keyboard off a control the pointer isn't on. Text without an ID
@@ -2839,7 +2907,10 @@ enum Kind {
     },
     KeyboardModal,
     UnclaimedKey(Focus),
-    KeyOutOfView,
+    KeyOutOfView {
+        /// The controls that take no key unseen.
+        controls: Vec<Id>,
+    },
     /// Keeps focus among its controls; a `form` only for Tab: see
     /// [`form_focus_scope`].
     FocusScope {
@@ -3392,7 +3463,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::KeyboardList(_) => tree::Tag::of::<KeyboardListTag>(),
             Kind::FocusedKey => tree::Tag::of::<FocusedKeyTag>(),
             Kind::UnclaimedKey(_) => tree::Tag::of::<UnclaimedKeyTag>(),
-            Kind::KeyOutOfView => tree::Tag::of::<KeyOutOfViewTag>(),
+            Kind::KeyOutOfView { .. } => tree::Tag::of::<KeyOutOfViewTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
             Kind::Hover => tree::Tag::of::<HoverTag>(),
@@ -3590,16 +3661,21 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 }
             }
         }
-        if matches!(self.kind, Kind::KeyOutOfView)
+        if let Kind::KeyOutOfView { controls } = &self.kind
             && !shell.is_event_captured()
             && let Event::Keyboard(event) = event
             && let Some(message) = self
                 .on_focused_key
                 .as_ref()
                 .and_then(|on_key| on_key(event))
-            && self
-                .focused_stop(tree, layout, renderer)
-                .is_some_and(|bounds| !in_view(bounds, viewport))
+            && out_of_view(
+                &mut self.content,
+                &mut tree.children[0],
+                layout,
+                renderer,
+                viewport,
+                controls,
+            )
         {
             shell.publish(message);
             shell.capture_event();

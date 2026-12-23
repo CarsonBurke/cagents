@@ -476,6 +476,7 @@ impl Cagents {
             None => match self.workspace.focused() {
                 Some(card) => {
                     self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                    self.rest_composer_of(card);
                     Some(self.card_keyboard_focus(card))
                 }
                 // A button, which is ringed only for someone on the keyboard.

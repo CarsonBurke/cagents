@@ -4301,6 +4301,7 @@ impl Cagents {
             Action::RequestsSettled(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.request_cards.settled();
+                    runtime.composer_rested();
                 }
             }
             Action::RequestFile(target, serial, file, event) => {

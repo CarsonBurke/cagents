@@ -322,12 +322,22 @@ impl Cagents {
         let fallback = match self.workspace.focused() {
             Some(card) if self.card_holds_keyboard(card) => {
                 self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                self.rest_composer_of(card);
                 self.card_keyboard_focus(card)
             }
             Some(card) => self.card_header_widget_id(card),
             None => widget::Id::new(TOOLBAR_FOCUS_ID),
         };
         crate::ui_controls::keep_keyboard(opener, fallback).map(cosmic::Action::App)
+    }
+
+    /// Has the message box of `card`, if it is a chat, ignore a second press of
+    /// the key that closed a menu or dialog over it: the keyboard may be there
+    /// by now, and an Enter meant for the menu must not send a draft.
+    pub(super) fn rest_composer_of(&self, card: CardId) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            runtime.rest_composer_keys();
+        }
     }
 
     /// Pays a debt [`Self::focus_pane_keyboard`] recorded once the chat's
@@ -351,6 +361,15 @@ impl Cagents {
             self.card_keyboard_focus(card),
         )
         .map(cosmic::Action::App)
+    }
+
+    /// Scrolls the control with the keyboard into view, whichever list or pane
+    /// holds it, for a key that led to it.
+    pub(super) fn show_keyboard(&self) -> Task<Message> {
+        Task::batch([
+            crate::interaction::reveal_focused(),
+            self.find_keyboard_pane(),
+        ])
     }
 
     /// Asks which pane Tab moved the keyboard into, for
