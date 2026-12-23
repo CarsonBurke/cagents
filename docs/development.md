@@ -2527,6 +2527,11 @@ scripts/test-lib shared-ui --prefix settings::
 scripts/test-lib ui --prefix browser::
 ```
 
+A name or prefix that selects no test fails the command. When the source shows
+that there is none, `test-lib` says so before it asks for a build. When only the
+built tests can show it, as for a module a macro writes or a feature leaves out,
+the rest of the selection runs first.
+
 On glibc Linux (x86-64 or ARM64), run the provider-update contract from a
 login shell or a hosted session using this command.
 
