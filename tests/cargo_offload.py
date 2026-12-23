@@ -2341,6 +2341,39 @@ fn bounded_allocation() {
         leases = (self.host_home / ".cache/cagents-offload/crate/leases.log").read_text().splitlines()
         self.assertEqual([json.loads(lease)["train"] for lease in leases], [True, False])
 
+    def test_a_listed_worktrees_build_goes_ahead_and_says_so(self):
+        for command in (["add", "--all"],
+                        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "crate"],
+                        ["worktree", "add", "-q", "--detach", ".worktrees/fix"]):
+            self.scope.run(["git", *command], cwd=self.crate, check=True)
+        slots = self.host_home / ".cache/cagents-offload/crate"
+        held = []
+        for index in range(2):
+            (slots / f"slot-{index}").mkdir(parents=True)
+            held.append(open(slots / f"slot-{index}/lock", "a"))
+            self.addCleanup(held[-1].close)
+            fcntl.flock(held[-1], fcntl.LOCK_EX)
+        (slots / "waiting").mkdir()
+        # One that has waited longer than any lead.
+        with open(slots / "waiting/earlier-1", "w") as earlier:
+            earlier.write("1\n")
+            earlier.flush()
+            fcntl.flock(earlier, fcntl.LOCK_EX)
+            (self.crate / ".git" / offload.RELEASE_FIXES).write_text("fix\n")
+            build = self.scope.popen([str(self.gate), "check"], cwd=self.crate / ".worktrees/fix",
+                                     env=self.remote_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                     text=True)
+            lines, told = offload.Lines(build.stderr), []
+            while not told or "behind" not in told[-1]:
+                told.append(lines.next(HANG_GUARD))
+            self.assertIn("going ahead as a release fix: waiting for a build slot on", told[-1])
+            self.assertIn("behind 1 other build;", told[-1])
+        for lock in held:
+            lock.close()
+        self.assertEqual(build.wait(timeout=HANG_GUARD), 0)
+        [lease] = (slots / "leases.log").read_text().splitlines()
+        self.assertEqual((json.loads(lease)["release"], json.loads(lease)["train"]), (True, False))
+
     def test_the_admission_budget_bounds_the_wait_for_a_build_host_slot(self):
         slots = self.host_home / ".cache/cagents-offload/crate"
         held = []
@@ -3010,12 +3043,12 @@ class RemoteRun(unittest.TestCase):
             yield scope.name
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
-              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600, train=False,
+              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600, ahead="",
               workspaces=0):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
-            compiles, encoded, place, str(limit), "train" if train else "", str(workspaces),
+            compiles, encoded, place, str(limit), ahead, str(workspaces),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
             | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
@@ -3709,7 +3742,7 @@ class RemoteRun(unittest.TestCase):
     def test_a_trains_build_goes_ahead_of_those_that_wait(self):
         with self.slots() as base:
             lock, [first, second] = self.in_line(base, "first", "second")
-            train, lines = self.lease(base, slots=1, place="train", train=True)
+            train, lines = self.lease(base, slots=1, place="train", ahead="train")
             self.assertEqual(lines.next(HANG_GUARD), "wait")
             lock.close()
             # The head of the line keeps the slot it is already waiting for.
@@ -3730,7 +3763,7 @@ class RemoteRun(unittest.TestCase):
             long, short = place(base, "long"), place(base, "short")
             long.since = time.time_ns() - (offload.TRAIN_LEAD + 60) * 10**9
             short.since = time.time_ns() - (offload.TRAIN_LEAD - 60) * 10**9
-            train = place(base, "train", offload.TRAIN_LEAD)
+            train = place(base, "train", "train")
             for one in (long, short, train):
                 one.enter()
             line = [path for since, path, _ in sorted((since, path, waiting) for path, since, waiting
@@ -3738,7 +3771,7 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual(line, [long.path, train.path, short.path])
             # Coming back to a place it left, it gains nothing more.
             train.leave()
-            again = place(base, "train", offload.TRAIN_LEAD)
+            again = place(base, "train", "train")
             again.enter()
             self.assertEqual((again.returned, again.since), (True, train.since))
             again.step_out()
@@ -3746,7 +3779,7 @@ class RemoteRun(unittest.TestCase):
             ordinary = place(base, "train")
             ordinary.enter()
             ordinary.leave()
-            train = place(base, "train", offload.TRAIN_LEAD)
+            train = place(base, "train", "train")
             train.enter()
             self.assertLess(train.since, short.since)
             for one in (long, short, train):
@@ -3769,13 +3802,170 @@ class RemoteRun(unittest.TestCase):
                 self.assertFalse(build.in_train(root))
             self.assertFalse(build.in_train(own))
 
+    def test_a_release_fix_goes_ahead_of_those_that_wait_also_once_it_waits(self):
+        with self.slots() as base:
+            lock, [first, second, third] = self.in_line(base, "first", "second", "third")
+            fix, lines = self.lease(base, slots=1, place="fix", ahead="release")
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            # Listed while it waits, it passes all but the one listed before
+            # it, which came later, and the head of the line.
+            third[0].stdin.write(f"{offload.RELEASE_SIGN}\n")
+            third[0].stdin.flush()
+            wait_until(lambda: sum("-release-" in name for name in os.listdir(Path(base, "waiting"))) == 2)
+            last, last_lines = self.lease(base, slots=1, place="last")
+            self.assertEqual(last_lines.next(HANG_GUARD), "wait line 4")
+            lock.close()
+            self.assert_granted(first[1])
+            self.leave(first[0])
+            self.assert_granted(third[1])
+            for waiting in (lines, second[1]):
+                with self.assertRaises(TimeoutError):
+                    waiting.next(1)
+            self.leave(third[0])
+            self.assert_granted(lines)
+            self.leave(fix)
+            self.assert_granted(second[1])
+            self.leave(second[0])
+            self.assert_granted(last_lines)
+            self.leave(last)
+            grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertEqual([grant["release"] for grant in grants], [False, True, True, False, False])
+            self.assertFalse(any(grant["train"] for grant in grants))
+
+    def test_a_build_that_becomes_a_release_fix_says_how_many_are_still_ahead(self):
+        place = self.places()
+        with self.slots() as base:
+            lock = self.hold(base, 0)
+            long = place(base, "long")
+            long.since = time.time_ns() - (offload.RELEASE_LEAD + 60) * 10**9
+            long.enter()
+            other = place(base, "other")
+            other.enter()
+            fix, lines = self.lease(base, slots=1, place="fix")
+            self.assertEqual(lines.next(HANG_GUARD), "wait line 2")
+            fix.stdin.write(f"{offload.RELEASE_SIGN}\n" * 2)
+            fix.stdin.flush()
+            self.assertEqual(lines.next(HANG_GUARD), "wait release 1")
+            lock.close()
+            long.step_out()
+            self.assert_granted(lines)
+            other.step_out()
+            self.leave(fix)
+
+    def test_a_release_fix_passes_only_those_that_came_within_its_lead(self):
+        place = self.places()
+        with self.slots() as base:
+            long, short, fix = place(base, "long"), place(base, "short"), place(base, "fix")
+            long.since = time.time_ns() - (offload.RELEASE_LEAD + 60) * 10**9
+            short.since = time.time_ns() - (offload.RELEASE_LEAD - 60) * 10**9
+            for one in (long, short, fix):
+                one.enter()
+            fix.advance("release")
+            self.assertEqual(self.line(fix), [long.path, fix.path, short.path])
+            # Neither hearing of it again nor coming back gains it more.
+            since = fix.since
+            fix.advance("release")
+            self.assertEqual(fix.since, since)
+            fix.leave()
+            again = place(base, "fix", "release")
+            again.enter()
+            self.assertEqual((again.returned, again.since), (True, since))
+            # Nor does stepping out of line lose it, or being listed there.
+            again.step_out()
+            again.enter()
+            self.assertEqual(self.line(again), [long.path, again.path, short.path])
+            again.step_out()
+            aside = place(base, "aside")
+            aside.enter()
+            aside.step_out()
+            aside.advance("release")
+            self.assertEqual(self.line(aside), [long.path, short.path])
+            aside.enter()
+            self.assertEqual(self.line(aside), [long.path, aside.path, short.path])
+            for one in (long, short, aside):
+                one.step_out()
+
+    def test_a_release_fix_passes_no_train(self):
+        place = self.places()
+        minutes = 60 * 10**9
+        with self.slots() as base:
+            def came(name, ahead, ago):
+                one = place(base, name, ahead)
+                one.came = time.time_ns() - ago * minutes
+                one.since = one.came - offload.TRAIN_LEAD * 10**9 * bool(ahead)
+                return one
+
+            # A train that came later than the fix still goes first, and with
+            # it passes what the fix passed.
+            fix, other, train = came("fix", "release", 50), came("other", "", 100), came("train", "train", 0)
+            for one in (other, fix, train):
+                one.enter()
+            self.assertEqual(self.line(fix), [train.path, fix.path, other.path])
+            # So does one that was in line before the fix was listed, or that
+            # comes back in line.
+            fix.step_out()
+            fix = came("fix", "", 50)
+            fix.enter()
+            fix.advance("release")
+            self.assertEqual(self.line(fix), [train.path, fix.path, other.path])
+            train.step_out()
+            train.enter()
+            self.assertEqual(self.line(fix), [train.path, fix.path, other.path])
+            # A fix that came over a train's lead before it is ahead anyway.
+            for one in (fix, train):
+                one.step_out()
+            fix, train = came("fix", "release", 70), came("train", "train", 0)
+            for one in (train, fix):
+                one.enter()
+            self.assertEqual(self.line(fix), [fix.path, other.path, train.path])
+            for one in (fix, train, other):
+                one.step_out()
+
+    def test_only_listed_worktrees_builds_are_release_fixes(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            common, listed = Path(root, ".git"), Path(root, ".git", offload.RELEASE_FIXES)
+            common.mkdir()
+            tops = [os.path.join(root, ".worktrees", f"w{index}") for index in range(8)]
+            for top in tops:
+                os.makedirs(top)
+            build = offload.Offload("stand-in", None, {})
+
+            def fixes():
+                return [index for index, top in enumerate(tops) if build.ahead(top) == "release"]
+
+            listed.write_text("w1\n")
+            self.assertEqual(fixes(), [])
+            build.common_directory = str(common)
+            self.assertEqual(fixes(), [1])
+            listed.write_text("# for the release\n\n  w3  \nw0\nno such\n../.worktrees/w5\nw\0\n")
+            self.assertEqual(fixes(), [0, 3])
+            # The first few count.
+            listed.write_text("".join(f"w{index}\n" for index in range(8)))
+            self.assertEqual(fixes(), list(range(offload.RELEASE_FIXES_LIMIT)))
+            # An attempt that gives way to other builds is none.
+            build.environment["CAGENTS_BUILD_YIELD"] = "1"
+            self.assertEqual(fixes(), [])
+            del build.environment["CAGENTS_BUILD_YIELD"]
+            listed.write_bytes(b"w1\n\xff\n")
+            self.assertEqual(fixes(), [])
+            listed.unlink()
+            self.assertEqual(fixes(), [])
+            listed.mkdir()
+            self.assertEqual(fixes(), [])
+
+    def line(self, one):
+        """The files of the builds in line where `one` is, the first first."""
+        return [path for _, path in sorted((since, path) for path, since, waiting in one.places() if waiting)]
+
     def places(self):
         """The agent's Place."""
         agent = {"__name__": "agent"}
         source = offload.REMOTE_AGENT
         source = source[source.index("class Place:"):source.index("def repair_incremental(")]
-        exec("import contextlib, fcntl, hashlib, os, time\n"
-             f"PLACE_KEPT = {offload.PLACE_KEPT}\n" + source, agent)
+        exec("import contextlib, fcntl, hashlib, os, threading, time\n"
+             f"PLACE_KEPT = {offload.PLACE_KEPT}\n"
+             f"LEADS = {{'': 0, 'train': {offload.TRAIN_LEAD}, 'release': {offload.RELEASE_LEAD}}}\n" + source, agent)
         return agent["Place"]
 
     def test_a_place_outlasts_a_wait_outside_the_line(self):

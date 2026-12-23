@@ -1492,6 +1492,20 @@ when it was first taken. The gate tells such a lane by the
 train's own worktree and the lock the train holds, not by a setting. The build
 `--evidence` adds starts on the build host itself and waits its ordinary turn.
 
+Builds of worktrees listed in `release-fixes` in the common Git directory
+(`.git/release-fixes` in the main checkout) also get in line an hour before they
+came. The file has the name of one worktree in `.worktrees` a line; blank lines
+and lines that start with `#` don't count, and only the first six names do.
+Whoever coordinates a release keeps it, for the fixes the release waits for, and
+empties it afterwards. Such a build says that it is going ahead as a release fix,
+and `leases.log` records it. A build that is already waiting when its worktree is
+listed moves ahead within half a minute; one that is taken off the list keeps its
+place. The lead stops no running build and passes no merge train: a train goes
+before every release fix that came within the hour before it, and so also before
+the builds which that one passed. Without the file, or if it can't be read,
+nothing goes ahead. Builds that start on the build host itself wait their
+ordinary turn.
+
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
 `tailscale nc`. The client stops and reaps the transport tree when its

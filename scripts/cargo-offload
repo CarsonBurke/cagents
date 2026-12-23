@@ -125,6 +125,17 @@ CALLER_SIGN = 30
 # being in line: it tests several finished pull requests at once. A build that
 # has waited longer than this is passed by none.
 TRAIN_LEAD = 60 * 60
+# The same for a build of a worktree listed in RELEASE_FIXES, except that it
+# stays behind every train it would be behind without this.
+RELEASE_LEAD = 60 * 60
+# The file in the repository's common Git directory that lists the worktrees
+# in `.worktrees` whose builds a release waits for, one name a line, and how
+# many of them count: with everyone listed, nobody would be ahead. Whoever
+# coordinates the release keeps it; no build can say this of itself.
+RELEASE_FIXES = "release-fixes"
+RELEASE_FIXES_LIMIT = 6
+# What a waiting build's caller sends once its worktree is listed.
+RELEASE_SIGN = "release"
 RUN_READY = b"cargo-offload-ready\n"
 # What `--hold` gives the command it runs: the build host, the slot it holds
 # there and the checkout it holds it for, and a lock it keeps while it does.
@@ -935,16 +946,19 @@ sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
-EXPIRED, TRAIN_LEAD, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {TRAIN_LEAD}, {PLACE_KEPT}, {CALLER_SILENCE}
+EXPIRED, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {PLACE_KEPT}, {CALLER_SILENCE}
+LEADS = {{"": 0, "train": {TRAIN_LEAD}, "release": {RELEASE_LEAD}}}
+RELEASE_SIGN = {RELEASE_SIGN.encode()!r}
 ''' + r'''
 import base64, contextlib, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
 DIRECTORIES_MARKER = "cargo-offload-directories "
 
-def until_closed(then, silence=lambda: None):
+def until_closed(then, silence=lambda: None, heard=lambda data: None):
     """Calls `then` once the calling host's side has ended: its connection
     closed, or nothing came through it for `silence()` seconds, if any. A
-    host that lost power or its network closes nothing."""
+    host that lost power or its network closes nothing. Until then, calls
+    `heard` with what comes."""
     def watch():
         incoming = select.poll()
         incoming.register(sys.stdin, select.POLLIN)
@@ -955,8 +969,10 @@ def until_closed(then, silence=lambda: None):
                     if silence() is None:
                         continue
                     break
-                if not os.read(sys.stdin.fileno(), 65536):
+                data = os.read(sys.stdin.fileno(), 65536)
+                if not data:
                     break
+                heard(data)
         except OSError:
             pass
         then()
@@ -1250,16 +1266,23 @@ class Place:
 
     A file is complete once it appears, and its name is never used again, so
     who waits for a locked one waits for that very build. That is always an
-    earlier one: no two wait for each other. One that gets in line `lead`
-    seconds before it came passes those that came within them, and only those."""
+    earlier one: no two wait for each other.
 
-    def __init__(self, base, checkout, lead=0):
+    One that goes `ahead`, as one of LEADS, counts as having come that much
+    earlier, and so passes those that came within that time. The name of its
+    file says so, and when it came. A release fix passes no train by it: the
+    later of the two to get in line goes by when the release fix came."""
+
+    def __init__(self, base, checkout, ahead=""):
         self.directory = os.path.join(base, "waiting")
         # Nothing can come back to the place of a build without a checkout.
         self.checkout = checkout and hashlib.sha256(checkout.encode()).hexdigest()[:24]
-        self.lead = lead
-        self.since = self.path = self.file = None
+        self.ahead = ahead
+        self.came = self.since = self.path = self.file = None
         self.returned = False
+        # Held to change this place, which another thread may do meanwhile.
+        self.own = threading.RLock()
+        self.moved = threading.Event()
 
     @contextlib.contextmanager
     def changing(self):
@@ -1275,14 +1298,36 @@ class Place:
         fcntl.flock(file, fcntl.LOCK_EX)
         file.write(f"{self.since}\n")
         file.flush()
-        self.path = os.path.join(self.directory, f"{self.checkout or 'none'}-{os.urandom(8).hex()}")
+        self.path = os.path.join(self.directory, f"{self.checkout or 'none'}-{os.urandom(8).hex()}"
+                                 + (f"-{self.ahead}-{self.came}" if self.ahead else ""))
         os.replace(new, self.path)
         return file
+
+    @staticmethod
+    def kind(path, since):
+        """As what the build at `path` goes ahead, if it does, and when it
+        came."""
+        parts = os.path.basename(path).split("-")
+        return (parts[2], int(parts[3])) if len(parts) == 4 and parts[3].isdecimal() else ("", since)
+
+    def order(self):
+        """Puts a train before the release fixes in line that came after it,
+        as it counts, and a release fix after the trains it came after."""
+        if not self.ahead:
+            return
+        others = [(since, *self.kind(path, since)) for path, since, waiting in self.places()
+                  if waiting and since is not None and path != self.path]
+        if self.ahead == "train":
+            self.since = min([self.since, *(since - 1 for since, ahead, came in others
+                                            if ahead == "release" and came > self.since)])
+        elif self.ahead == "release":
+            self.since = max([self.since, *(since + 1 for since, ahead, _ in others
+                                            if ahead == "train" and since < self.came)])
 
     def enter(self):
         """Gets in line: where it was before, or at the earliest place its
         checkout left, or at the end."""
-        with self.changing():
+        with self.own, self.changing():
             left = []
             for path, since, waiting in self.places():
                 if waiting:
@@ -1293,28 +1338,58 @@ class Place:
                     elif self.checkout and os.path.basename(path).startswith(f"{self.checkout}-"):
                         left.append((since, path))
             if self.since is None:
-                self.since = time.time_ns() - self.lead * 10**9
+                self.came = time.time_ns()
+                since = self.came
                 if left:
                     since, path = min(left)
-                    self.since = min(self.since, since)
+                    self.came = self.kind(path, since)[1]
                     self.returned = True
                     os.unlink(path)
+                self.since = min(since, self.came - LEADS[self.ahead] * 10**9)
+            self.order()
             self.file = self.write()
+
+    def advance(self, ahead):
+        """Goes ahead from now on, in line or not."""
+        with self.own:
+            if self.ahead:
+                return
+            self.ahead = ahead
+            if self.since is None:
+                return
+            since, path, file = self.since, self.path, self.file
+            try:
+                with self.changing():
+                    self.since = min(since, self.came - LEADS[ahead] * 10**9)
+                    if file is None:
+                        return
+                    self.order()
+                    self.file = self.write()
+                    os.unlink(path)
+            except OSError:
+                if self.file is file:
+                    # It stays where it is, until it hears of this again.
+                    self.ahead, self.since, self.path = "", since, path
+                    return
+            # Those that waited for it look again who is ahead, as it does.
+            file.close()
+            self.moved.set()
 
     def step_out(self):
         """Lets the others pass, for a slot or for a wait outside the line."""
-        file, self.file = self.file, None
-        if file is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(self.path)
-            file.close()
+        with self.own:
+            file, self.file = self.file, None
+            if file is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(self.path)
+                file.close()
 
     def leave(self):
         """Lets the others pass, and leaves the place to the checkout's next
         build."""
         if not self.checkout:
             return self.step_out()
-        with self.changing():
+        with self.own, self.changing():
             # A grant may take it out of line at the same time.
             file = self.file
             if file is not None:
@@ -1341,12 +1416,24 @@ class Place:
 
     def wait(self, told):
         """Waits to be the first in line, telling `told` how many are ahead."""
-        while ahead := sorted((since, path) for path, since, waiting in self.places()
-                              if waiting and since is not None
-                              and (since, path) < (self.since, self.path)):
+        while True:
+            self.moved.clear()
+            with self.own:
+                ahead = sorted((since, path) for path, since, waiting in self.places()
+                               if waiting and since is not None
+                               and (since, path) < (self.since, self.path))
+            if not ahead:
+                return
             told(len(ahead))
             with contextlib.suppress(FileNotFoundError), open(ahead[-1][1]) as earlier:
-                fcntl.flock(earlier, fcntl.LOCK_SH)
+                # Not blocked on the lock: moved ahead of that build, this
+                # one would wait for it while it waits for this one.
+                while not self.moved.is_set():
+                    try:
+                        fcntl.flock(earlier, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.moved.wait(0.5)
 
 def repair_incremental(slot, build, epoch):
     """Evicts suspect crates whole, under this slot's running lock."""
@@ -2305,9 +2392,9 @@ if command == "lease":
     leases = []
     waiting_for = None
     # Whose place in line this is; empty for one that must not keep any.
-    # A merge train's build goes ahead of those that came shortly before it.
-    train = sys.argv[14:15] == ["train"]
-    place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "", TRAIN_LEAD if train else 0)
+    # A merge train's build or a release fix goes ahead of those that came
+    # shortly before it.
+    place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "", sys.argv[14] if len(sys.argv) > 14 else "")
     # How long it may have the slot, however its caller does.
     limit = float(sys.argv[13]) if len(sys.argv) > 13 else None
     proof_gate = threading.Lock()
@@ -2371,7 +2458,10 @@ if command == "lease":
                 # Nor is a place a reason to stay.
                 pass
         os._exit(status)
-    until_closed(release, lambda: None if leases else CALLER_SILENCE)
+    def heard(data):
+        if RELEASE_SIGN in data and not leases:
+            place.advance("release")
+    until_closed(release, lambda: None if leases else CALLER_SILENCE, heard)
     # Waiters line up on a queue lock, and the one at its head takes the
     # first slot that frees.
     # Tests cannot run faithfully under a stray Git marker; the caller learns
@@ -2379,12 +2469,15 @@ if command == "lease":
     marker = enclosing_checkout(temporary_directory(os.path.join(base, "slot-0"), create=False))
     if marker:
         say("marker", json.dumps(marker))
-    announced = False
+    announced = announced_release = False
     def join_queue():
         global announced
         def told(ahead):
-            global announced
-            if not announced:
+            global announced, announced_release
+            if place.ahead == "release" and not announced_release:
+                say("wait release", ahead)
+                announced = announced_release = True
+            elif not announced:
                 say("wait line", ahead)
                 announced = True
         try:
@@ -2592,7 +2685,8 @@ if command == "lease":
                  "previous": previous, "key": key, "waited": round(own_waited or 0, 1),
                  "distance": near, "queue_ms": granted["queue_ms"],
                  "kind": kind, "warm_route": warm_route,
-                 "returned": place.returned, "train": train})
+                 "returned": place.returned, "train": place.ahead == "train",
+                 "release": place.ahead == "release"})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
@@ -3817,11 +3911,12 @@ class Offload:
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(directory), self.incremental, self.lease_kind(),
                         self.compile_identity(directory), self.source_tree(top), self.place(top),
-                        self.command_timeout, "train" if self.in_train(top) else "", self.workspaces),
+                        self.command_timeout, self.ahead(top), self.workspaces),
             timeout=None, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
-        threading.Thread(target=self.show_signs, args=(lease,), daemon=True).start()
+        threading.Thread(target=self.show_signs, args=(lease, lambda: self.ahead(top) == "release"),
+                         daemon=True).start()
         lines = Lines(lease.stdout)
 
         def next_line(limit):
@@ -3857,10 +3952,11 @@ class Offload:
                     elif reason == "same":
                         say(f"waiting for the same build of this checkout on {self.host} to "
                             f"finish, which leaves this one little to compile")
-                    elif reason == "line":
+                    elif reason in ("line", "release"):
                         told.add("slot")
                         ahead = int(words[2])
-                        say(f"waiting for a build slot on {self.host}, behind {ahead} other "
+                        say(("going ahead as a release fix: " if reason == "release" else "")
+                            + f"waiting for a build slot on {self.host}, behind {ahead} other "
                             f"build{'s' if ahead != 1 else ''}"
                             + (f"; if this is stopped, this checkout's next build within "
                                f"{format_duration(PLACE_KEPT)} takes its place in line"
@@ -3927,13 +4023,37 @@ class Offload:
             pass
         return False
 
+    def release_fix(self, top):
+        """Whether the checkout is one of the worktrees listed in
+        RELEASE_FIXES. A list that can't be read names none."""
+        if self.common_directory is None:
+            return False
+        try:
+            with open(Path(self.common_directory, RELEASE_FIXES), encoding="utf-8") as file:
+                lines = [line.strip() for line in file.read(4096).splitlines()]
+        except (OSError, ValueError):
+            return False
+        names = [line for line in lines if line and not line.startswith("#")][:RELEASE_FIXES_LIMIT]
+        worktrees = Path(self.common_directory).parent / ".worktrees"
+        return any(name == os.path.basename(name) and os.path.realpath(worktrees / name) == top
+                   for name in names if "\0" not in name)
+
+    def ahead(self, top):
+        """As what this build goes ahead of others in line, if it does. An
+        attempt that gives way to other builds is no release fix."""
+        if self.in_train(top):
+            return "train"
+        return "release" if self.place(top) and self.release_fix(top) else ""
+
     @staticmethod
-    def show_signs(lease):
+    def show_signs(lease, release=lambda: False):
         """Tells the build host that the lease's caller is still there: if
-        this host loses power or its network, nothing else tells it."""
+        this host loses power or its network, nothing else tells it. Also
+        tells it when the build is a release fix, which a waiting one may
+        become."""
         try:
             while lease.poll() is None:
-                lease.stdin.write("\n")
+                lease.stdin.write(f"{RELEASE_SIGN if release() else ''}\n")
                 lease.stdin.flush()
                 time.sleep(CALLER_SIGN)
         except (OSError, ValueError):
