@@ -712,18 +712,16 @@ mod tests {
     fn files_follow_the_images_and_need_no_mention_in_the_text() {
         let file = || chat::Attachment::file("/fixture/uploads/build.log");
         chat::attachment_assets::with_test_image(|_| {
-            let send = |text: &str, images| {
-                upload(
-                    &attachable(),
-                    text.into(),
-                    images,
-                    vec![file()],
-                    api::SendMode::Queue,
-                )
+            let send = |text: &str, images, mode| {
+                upload(&attachable(), text.into(), images, vec![file()], mode)
             };
             let Ok(chat::Command::Prompt {
                 text, attachments, ..
-            }) = send("Why does it fail?", vec![photo("a.png")])
+            }) = send(
+                "Why does it fail?",
+                vec![photo("a.png")],
+                api::SendMode::Queue,
+            )
             else {
                 panic!("an upload is a prompt");
             };
@@ -732,13 +730,15 @@ mod tests {
             assert_eq!(attachments[1], file());
             let Ok(chat::Command::Prompt {
                 text, attachments, ..
-            }) = send("", Vec::new())
+            }) = send("", Vec::new(), api::SendMode::Queue)
             else {
                 panic!("an upload is a prompt");
             };
             assert_eq!((text.as_str(), attachments), ("", vec![file()]));
             assert_eq!(
-                send("/compact", Vec::new()).unwrap_err().code,
+                send("/compact", Vec::new(), api::SendMode::Send)
+                    .unwrap_err()
+                    .code,
                 api::ErrorCode::BadRequest
             );
         });
