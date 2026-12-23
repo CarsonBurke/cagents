@@ -504,6 +504,12 @@ private fun BottomPanel(
     }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
+    LaunchedEffect(watch.showDraft) {
+        if (watch.showDraft) {
+            decisions.replying = requests.isNotEmpty()
+            watch.showDraft = false
+        }
+    }
     val blocked = state.readOnly ?: when {
         conversation.ended != null -> "This conversation can't be followed right now."
         state.exited -> "This conversation has ended."
