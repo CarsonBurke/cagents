@@ -2566,17 +2566,16 @@ mod tests {
         let titles = ["asks first", "asks last", "asks in two panes"];
         let [first, last, shown] = titles.map(|title| add_live_chat(&mut app, title).0);
         let (mirror, _) = add_mirrored_chat(&mut app, shown);
-        let cards = &mut Arc::make_mut(&mut app.durable).cards;
-        let moved = cards.pop().unwrap();
-        let at = cards.iter().position(|card| card.id == last).unwrap();
-        cards.insert(at, moved);
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .arrange_within(&[first, mirror, last, shown]);
         show_chat(&mut app, mirror, false);
         show_chat(&mut app, shown, true);
         for card in [first, last, shown] {
             ask(&mut app, card);
         }
         let order = app.cards_in_sidebar_order();
-        let place = |card| order.iter().position(|other| *other == card).unwrap();
+        let place = |card: &CardId| order.iter().position(|other| other == card).unwrap();
         assert!([first, mirror, last, shown].is_sorted_by_key(place));
 
         drop(app.focus_workspace_card(first));
