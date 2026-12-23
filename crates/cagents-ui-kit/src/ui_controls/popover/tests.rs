@@ -968,7 +968,8 @@ fn return_focus_focuses_the_opener() {
 /// A Close control pressed from the keyboard hands focus back to the
 /// opener, and so does Escape. Clicked with the pointer, it leaves focus
 /// where the click put it, so the opener doesn't wear the focus ring for
-/// a reader using the mouse.
+/// a reader using the mouse. A popover's own first control takes focus as it
+/// opens by the same rule.
 #[test]
 fn only_a_keyboard_dismissal_returns_focus_to_the_opener() {
     use cosmic::iced::{Event, keyboard, mouse};
@@ -999,7 +1000,13 @@ fn only_a_keyboard_dismissal_returns_focus_to_the_opener() {
         !focuses(return_focus::<()>(opener.clone()), &opener),
         "a click leaves focus where it put it"
     );
+    let enters = || {
+        let task = enter_popover::<()>(widget::Id::new("popover"));
+        cosmic::iced::runtime::task::into_stream(task).is_some()
+    };
+    assert!(!enters(), "nor does a popover the click opened take it");
     assert_eq!(close_control(&[enter], true), dismissed, "Enter");
+    assert!(enters());
     assert!(focuses(return_focus::<()>(opener.clone()), &opener));
     assert_eq!(close_control(&click, false), dismissed, "clicked again");
     assert_eq!(close_control(&[escape()], false), dismissed, "Escape");

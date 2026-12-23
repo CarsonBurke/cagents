@@ -642,9 +642,8 @@ impl State {
                 self.discussion.discard_from_composer = false;
                 self.discussion.submit_error = None;
                 if self.discussion.review_open {
-                    return crate::ui_controls::focus_within(
+                    return crate::ui_controls::enter_popover(
                         self.question_ids.review_popup.clone(),
-                        crate::ui_controls::FocusStep::First,
                     );
                 }
             }

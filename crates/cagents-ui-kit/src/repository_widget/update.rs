@@ -2257,10 +2257,7 @@ impl RepositoryRuntime {
                 if !self.toolbar_overflow_open {
                     return Task::none();
                 }
-                crate::ui_controls::focus_within(
-                    toolbar_overflow_content_id(card),
-                    crate::ui_controls::FocusStep::First,
-                )
+                crate::ui_controls::enter_popover(toolbar_overflow_content_id(card))
             }
             RepositoryAction::CloseToolbarOverflow { .. } => {
                 self.toolbar_overflow_open = false;

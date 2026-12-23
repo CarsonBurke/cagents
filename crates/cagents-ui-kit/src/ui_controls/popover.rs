@@ -115,6 +115,17 @@ pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
     iced::widget::operation::focus(opener)
 }
 
+/// Puts the keyboard on the first control of the popover just opened, whose
+/// content is the container `scope`, unless the reader opened it with the
+/// pointer: focus given after a click would ring that control for a reader
+/// who isn't on the keyboard. The other half of [`return_focus`].
+pub fn enter_popover<T: Send + 'static>(scope: widget::Id) -> iced::Task<T> {
+    if crate::interaction::pointer_pressed_last() {
+        return iced::Task::none();
+    }
+    focus_within(scope, FocusStep::First)
+}
+
 /// `content` answering Escape with `dismiss`, as a popover's surface does:
 /// first when the keyboard is inside it, before a focused field can take
 /// the key to blur itself, and otherwise when nothing in it claims the key.
