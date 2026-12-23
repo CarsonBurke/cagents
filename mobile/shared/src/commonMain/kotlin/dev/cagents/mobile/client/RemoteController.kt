@@ -17,6 +17,7 @@ import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.MessageOutcome
+import dev.cagents.mobile.protocol.MergeOffer
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
@@ -797,7 +798,11 @@ class RemoteController(
     suspend fun workNext(item: String): WorkNext =
         answer(Call.ReadWorkNext(item)).next ?: throw unexpected("what can be done next")
 
-    /** Commits, pushes or opens a pull request, as [step] asks, and says what came of it. */
+    /** What merging the pull request of the work [item] would do; see docs/mobile-api.md#merging. */
+    suspend fun mergeQuestion(item: String, shown: String?): MergeOffer =
+        answer(Call.AskMerge(item, shown)).merge ?: throw unexpected("what merging it would do")
+
+    /** Commits, pushes, opens a pull request or merges one, as [step] asks, and says what came of it. */
     suspend fun takeStep(step: Call): WorkDone =
         answer(step).done ?: throw unexpected("what came of it", ErrorCode.OutcomeUnknown)
 

@@ -5,6 +5,7 @@ use std::time::Duration;
 const ALL: Scope = Scope {
     start_work: true,
     publish: true,
+    merge: true,
 };
 
 /// A daemon of this version.
@@ -15,6 +16,7 @@ const CURRENT: Daemon = Daemon {
     stages_files: true,
     tells_what_was_sent: true,
     starts_attached: true,
+    merges: true,
 };
 
 fn hello(api_min: u32, api_max: u32) -> api::Hello {
@@ -83,6 +85,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "publish",
             "usage",
             "account_default",
+            "merge",
             "answer_unwatched",
             "history",
             "limit_waits",
@@ -151,19 +154,26 @@ fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
     assert!(!welcome.features.contains(&api::Feature::StartWork));
     assert_eq!(
         welcome.withheld,
-        [api::Feature::StartWork, api::Feature::Publish]
+        [
+            api::Feature::StartWork,
+            api::Feature::Publish,
+            api::Feature::Merge
+        ]
     );
     let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
     assert_eq!(
         line["withheld"],
-        serde_json::json!(["start_work", "publish"])
+        serde_json::json!(["start_work", "publish", "merge"])
     );
     // One allowed when the question named only starting agents may still
     // start them, and is refused the rest by name.
     let earlier = Scope::from([Ability::StartWork].into_iter().collect::<Allowed>());
     let served = super::welcome(api::API_VERSION, earlier, None, CURRENT);
     assert!(served.features.contains(&api::Feature::StartWork));
-    assert_eq!(served.withheld, [api::Feature::Publish]);
+    assert_eq!(
+        served.withheld,
+        [api::Feature::Publish, api::Feature::Merge]
+    );
     let push = api::Call::PushWork {
         item: "item".into(),
         seen: "seen".into(),
@@ -186,6 +196,47 @@ fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
         refused.message
     );
     assert!(ALL.admit(&push).is_ok());
+    // One allowed before phones could merge may push, and isn't given merging
+    // unasked.
+    let publishes = Scope::from(
+        [Ability::StartWork, Ability::Publish]
+            .into_iter()
+            .collect::<Allowed>(),
+    );
+    assert!(publishes.admit(&push).is_ok());
+    let served = super::welcome(api::API_VERSION, publishes, None, CURRENT);
+    assert_eq!(served.withheld, [api::Feature::Merge]);
+    assert!(!served.features.contains(&api::Feature::Merge));
+    for call in [
+        api::Call::AskMerge {
+            item: "item".into(),
+            shown: None,
+        },
+        api::Call::MergePullRequest {
+            item: "item".into(),
+            seen: "seen".into(),
+            message: None,
+            anyway: true,
+        },
+    ] {
+        let refused = publishes.admit(&call).unwrap_err();
+        assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+        assert!(
+            refused.message.contains("merge pull requests"),
+            "{}",
+            refused.message
+        );
+        assert!(ALL.admit(&call).is_ok());
+    }
+    // Allowing it would change nothing where the daemon can't merge.
+    let older = Daemon {
+        merges: false,
+        ..CURRENT
+    };
+    let served = super::welcome(api::API_VERSION, publishes, None, older);
+    assert!(served.withheld.is_empty() && !served.features.contains(&api::Feature::Merge));
+    let served = super::welcome(api::API_VERSION, ALL, None, older);
+    assert!(!served.features.contains(&api::Feature::Merge));
     let allowed = super::welcome(api::API_VERSION, ALL, None, CURRENT);
     assert!(allowed.features.contains(&api::Feature::StartWork));
     let line = serde_json::to_value(api::ServerLine::Welcome(allowed)).unwrap();

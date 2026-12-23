@@ -97,6 +97,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** [WorkNext]: committing a branch's changes, pushing them and opening its pull request. */
     Publish("publish"),
 
+    /** [MergeOffer]: merging a pull request, with all that stands against it shown first. */
+    Merge("merge"),
+
     /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
     History("history"),
 
@@ -730,6 +733,42 @@ data class PullRequestOffer(
     val title: String = "",
     val body: String = "",
 )
+
+/**
+ * What merging a pull request would do, as `work.merge_question` answers; see
+ * docs/mobile-api.md#merging.
+ */
+@Serializable
+data class MergeOffer(
+    /** As [CommitOffer.seen]. Null when [held] says why it can't be merged. */
+    val seen: String? = null,
+    val number: Long = 0,
+    val title: String = "",
+    val repository: String = "",
+    /** The branch it merges, and the one it merges into. */
+    val head: String = "",
+    val base: String = "",
+    /** The one commit of it that is merged. */
+    val commit: String = "",
+    /** What the repository's way of merging is called. */
+    val verb: String = "Merge",
+    /** What the commit it makes would say; null when its own commits go in as they are. */
+    val message: MergeWords? = null,
+    /** The lines crediting an AI that [message] goes without. */
+    @SerialName("left_out") val leftOut: List<String> = emptyList(),
+    /** What stands against merging it, which the person may do anyway. */
+    val against: List<String> = emptyList(),
+    /** Why it can't be merged now, and what to do about it. */
+    val held: String? = null,
+    /** Asking again may change that. */
+    val again: Boolean = false,
+    /** It is held because it was merged already. */
+    val merged: Boolean = false,
+)
+
+/** What the commit a merge makes says. */
+@Serializable
+data class MergeWords(val title: String, val body: String = "")
 
 /** What a step came to, in words for the person, and the [url] of a new pull request. */
 @Serializable

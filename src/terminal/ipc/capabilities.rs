@@ -72,8 +72,10 @@ pub enum Capability {
     StartAgent,
     ChatSettle,
     ChatFind,
+    ChatStop,
     PullRequestMerge,
     StartAttached,
+    CheckoutChannel,
 }
 
 impl Capability {
@@ -137,8 +139,10 @@ impl Capability {
         Self::StartAgent,
         Self::ChatSettle,
         Self::ChatFind,
+        Self::ChatStop,
         Self::PullRequestMerge,
         Self::StartAttached,
+        Self::CheckoutChannel,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -202,8 +206,10 @@ impl Capability {
             Self::StartAgent => "agent.start.v1",
             Self::ChatSettle => "chat.settle.v1",
             Self::ChatFind => "chat.find.v1",
+            Self::ChatStop => "chat.stop.v1",
             Self::PullRequestMerge => "pull_request.merge.v1",
             Self::StartAttached => "agent.start_attached.v1",
+            Self::CheckoutChannel => "workspace.checkout_channel.v1",
         }
     }
 
