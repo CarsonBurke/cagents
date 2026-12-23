@@ -8983,3 +8983,37 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
         antigravity::startup_following_choice(&named, Some(&records), false, false).unwrap();
     assert_eq!(explicit.settings.mode.as_deref(), Some("auto"));
 }
+
+#[test]
+fn an_approval_says_how_many_answers_it_leaves_out() {
+    let asked = |options: Vec<Value>| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let mut frame = asks(
+            &session,
+            "run",
+            json!({"toolCallId": "run", "kind": "execute", "title": "Tidy up",
+                "status": "pending", "rawInput": {"command": "make"}}),
+        );
+        frame["params"]["options"] = json!(options);
+        request(&acp.receive(frame).unwrap())
+    };
+    let option = |id: usize, name: &str, kind: &str| json!({"optionId": format!("option-{id}"), "name": name, "kind": kind});
+    let mut options = vec![option(0, "Allow", "allow_once")];
+    options.extend((1..16).map(|id| option(id, &format!("Always {id}"), "allow_always")));
+    let all = asked(options.clone());
+    assert_eq!(all.actions.len(), 16);
+    assert!(!all.description.contains("more answer"), "{all:?}");
+    options.push(option(16, "Reject", "reject_once"));
+    options.push(json!({"name": "No ID"}));
+    let some = asked(options);
+    let says = "Fake ACP agent offers 2 more answers, which can\u{2019}t be shown here.";
+    assert_eq!(some.actions.len(), 16);
+    assert!(some.description.contains(says), "{}", some.description);
+    let subject = some.subject.as_ref().unwrap();
+    assert!(subject.notes.iter().any(|note| note == says));
+    // The refusal is among those left out, so none of the listed is it.
+    assert!(subject.refuses.is_none());
+    assert_eq!(some.main_answer().unwrap().id, "option-0");
+}

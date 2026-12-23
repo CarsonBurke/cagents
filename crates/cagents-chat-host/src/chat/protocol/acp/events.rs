@@ -252,7 +252,9 @@ impl Acp {
                 None
             }
         };
-        let options = params["options"]
+        const MAX_ANSWERS: usize = 16;
+        let offered = params["options"].as_array().map_or(0, Vec::len);
+        let mut options = params["options"]
             .as_array()
             .into_iter()
             .flatten()
@@ -263,8 +265,16 @@ impl Acp {
                     option["kind"].as_str().unwrap_or_default().to_owned(),
                 ))
             })
-            .take(16)
             .collect::<Vec<_>>();
+        // Among all that are offered: one that isn't listed can still make
+        // it unclear which allows the least.
+        let (allows, refuses) = (
+            narrowest(&options, "allow_once"),
+            narrowest(&options, "reject_once"),
+        );
+        options.truncate(MAX_ANSWERS);
+        let listed = |answer: &String| options.iter().any(|(option, _, _)| option == answer);
+        let (allows, refuses) = (allows.filter(listed), refuses.filter(listed));
         let background = self.background_request(subagent.as_deref());
         // Explicit Stop takes background requests with it when the
         // profile's session cancellation also stops background work.
@@ -336,11 +346,22 @@ impl Acp {
             || self.profile.label.to_string(),
             |subagent| self.subagents.name(subagent).to_string(),
         );
-        let subject = chat::Subject {
-            allows: narrowest(&options, "allow_once"),
-            refuses: narrowest(&options, "reject_once"),
+        let mut subject = chat::Subject {
+            allows,
+            refuses,
             ..calls.subject(&call_id, &asker)
         };
+        match offered - options.len() {
+            0 => {}
+            1 => subject.notes.push(format!(
+                "{} offers one more answer, which can\u{2019}t be shown here.",
+                self.profile.label
+            )),
+            more => subject.notes.push(format!(
+                "{} offers {more} more answers, which can\u{2019}t be shown here.",
+                self.profile.label
+            )),
+        }
         step.events.push(Event::Request(Request {
             kind: RequestKind::Approval,
             id: id.clone(),
