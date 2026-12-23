@@ -385,6 +385,35 @@ fn the_commands_view_heads_the_pane_with_the_automation_views_tabs() {
     assert_eq!(tabs[2].description, "Saved commands");
 }
 
+/// #3424: iced's own responsive wrapper offers nothing to assistive
+/// technology, which hid the whole pane from it.
+#[test]
+fn the_commands_pane_is_in_the_accessibility_tree() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let state = State::default();
+    let mut element = state.view();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(900.0, 700.0)),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let names: Vec<_> = nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .filter_map(|node| node.node().label())
+        .collect();
+    assert!(names.contains(&"New command"), "{names:?}");
+}
+
 /// #7962: in a pane beside a chat, the view tabs keep their room, and New
 /// command moves beneath them rather than run past the pane's edge.
 #[test]

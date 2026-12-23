@@ -1082,7 +1082,7 @@ fn row_button<'a>(
 
 impl State {
     pub fn view(&self) -> Element<'_, Action> {
-        widget::responsive(|size| self.view_layout(size)).into()
+        crate::ui_controls::responsive(move |size| self.view_layout(size)).into()
     }
 
     /// The pane's view switcher, with Commands selected. Leaving for another
