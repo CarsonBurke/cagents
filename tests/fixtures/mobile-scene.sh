@@ -14,6 +14,7 @@
 #   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
 #   tests/fixtures/mobile-scene.sh decisions    # optional: more kinds of decision
 #   tests/fixtures/mobile-scene.sh timeline     # optional: longer finished and failed turns
+#   tests/fixtures/mobile-scene.sh history      # optional: conversations nothing has open
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
 # --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
@@ -74,7 +75,7 @@ remember() {
 # when it is no longer in STATE.
 chat() {
     local project=$projects/$1 channel agent listing state spawned_json
-    channel=$(channel_id "$project" "$2")
+    channel=$(channel_id "$project" "$2") || channel=
     [ -n "$channel" ] || { printf 'mobile-scene: no channel %s in %s; run sidebar-rail-scene.sh seed\n' "$2" "$1" >&2; return 1; }
     agent=$(awk -F '\t' -v prompt="$3" '$1 == prompt { id = $2 } END { print id }' "$spawned" 2>/dev/null || true)
     if [ -n "$agent" ]; then
@@ -364,10 +365,55 @@ JSON
     rm -f -- "$frames"
 }
 
+# saved ID AGE DIRECTORY TITLE [PROMPT REPLY]...: a conversation Claude Code
+# keeps of DIRECTORY, last changed AGE ago, which no agent or pane has open.
+saved() {
+    local id=$1 age=$2 cwd=$3 title=$4 folder transcript parent=null number=0
+    shift 4
+    folder=$config/projects/$(jq -Rr 'gsub("[^a-zA-Z0-9]"; "-")' <<<"$cwd")
+    transcript=$folder/$id.jsonl
+    mkdir -p "$folder"
+    while [ $# -gt 0 ]; do
+        number=$((number + 1))
+        jq -cn --arg id "$id" --arg cwd "$cwd" --argjson parent "$parent" --arg turn "$id-$number" --arg prompt "$1" --arg reply "$2" '
+            {type: "user", uuid: ($turn + "-prompt"), parentUuid: $parent, sessionId: $id, cwd: $cwd, message: {role: "user", content: $prompt}},
+            {type: "assistant", uuid: ($turn + "-reply"), parentUuid: ($turn + "-prompt"), sessionId: $id, cwd: $cwd, message: {id: ($turn + "-reply"), role: "assistant", content: [{type: "text", text: $reply}]}}'
+        parent="\"$id-$number-reply\""
+        shift 2
+    done >"$transcript"
+    jq -cn --arg id "$id" --arg title "$title" '{type: "ai-title", sessionId: $id, aiTitle: $title}' >>"$transcript"
+    touch -d "$age ago" "$transcript"
+}
+
+# Conversations from before, for the phone's Resume conversation: across
+# projects and a worktree, one found only by what was said in it ("cent"),
+# and one whose folder is gone.
+cmd_history() {
+    saved 5b0e6a10-0000-4000-8000-000000000001 "3 hours" "$projects/billing-service" "Quarterly revenue report" \
+        "Build the quarterly revenue report from the ledger" \
+        "The report groups the ledger by month and currency. Its totals match the dashboard for the last two quarters." \
+        "The third quarter is off by a cent. Find out why." \
+        "One refund was converted at the rate of the day it was paid out rather than of the sale. I listed it at the end of the report and left the ledger as it is."
+    saved 5b0e6a10-0000-4000-8000-000000000002 "2 days" "$projects/atlas" "Offline map tiles" \
+        "How large would offline tiles for one city be?" \
+        "About 140 MB for zoom levels 0 to 16. Dropping level 16 brings it to 38 MB, and streets stay readable."
+    saved 5b0e6a10-0000-4000-8000-000000000003 "6 days" "$projects/atlas-feature-search" "Search inside attachments" \
+        "Plan how search could cover attached PDFs" \
+        "Extract the text when a file is attached, keep it beside the note, and index both together. Scanned pages would need OCR, which I would leave for later."
+    saved 5b0e6a10-0000-4000-8000-000000000004 "3 weeks" "$projects/glacier-ml" "Learning rate warmup" \
+        "Compare a warmup of 500 and 2,000 steps" \
+        "2,000 steps ends 0.4% lower in validation loss across three seeds, and the runs spread less."
+    # Claude Code can't go on in a folder that isn't there.
+    saved 5b0e6a10-0000-4000-8000-000000000005 "5 weeks" "$projects/atlas/prototypes/globe" "Globe view prototype" \
+        "Sketch a globe view with the existing tiles" \
+        "The sketch renders at 60 frames per second on a laptop. The poles still need their own tiles."
+}
+
 case ${1:-} in
     live) cmd_live ;;
     decisions) cmd_decisions ;;
     timeline) cmd_timeline ;;
+    history) cmd_history ;;
     stream) touch "$config/fixture-release.mobile-stream" ;;
-    *) sed -n '2,26p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,27p' "$0" >&2; exit 2 ;;
 esac

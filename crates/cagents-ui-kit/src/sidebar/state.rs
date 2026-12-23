@@ -1887,6 +1887,11 @@ impl SidebarState {
         self.publish.as_ref()
     }
 
+    /// Whether `key`'s panel is asking how to pull.
+    pub fn asks_how_to_pull(&self, key: &ActiveWorktreeKey) -> bool {
+        self.pull_choice.as_ref() == Some(key)
+    }
+
     /// Clears the commit input. A successful commit calls this; a failed one
     /// must not, because the message is the user's work.
     pub fn clear_commit_message(&mut self) {
@@ -2158,6 +2163,7 @@ impl SidebarState {
         self.changes_tab_settled = false;
         self.changes_tab_chosen = false;
         self.publish = None;
+        self.pull_choice = None;
         self.discard = None;
         // A confirmation names the worktree it was raised for, so it never
         // carries to another one, where it would act on what is not shown.
@@ -2549,8 +2555,16 @@ impl SidebarState {
                 self.git_output_shown = !self.git_output_shown;
             }
             SidebarAction::CancelPublish | SidebarAction::Push { .. } => self.publish = None,
+            SidebarAction::TogglePullChoice { key } => {
+                self.pull_choice = match self.pull_choice.take() {
+                    Some(shown) if shown == *key => None,
+                    _ => Some(key.clone()),
+                };
+            }
+            SidebarAction::Pull { .. } => self.pull_choice = None,
             SidebarAction::ToggleCheckouts
             | SidebarAction::CancelMutation { .. }
+            | SidebarAction::Fetch { .. }
             | SidebarAction::CopyGitOutput { .. }
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
@@ -2609,6 +2623,7 @@ impl SidebarState {
             | SidebarAction::FocusFirstSearchResult
             | SidebarAction::ScrollProjects(_)
             | SidebarAction::ToggleProjects
+            | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
             | SidebarAction::MarkDone(_)

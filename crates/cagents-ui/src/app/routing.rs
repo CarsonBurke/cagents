@@ -187,7 +187,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::ReviewFilePanelResize { .. }
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)
-        | Message::ContextInspector(_)
         | Message::InspectorToolbar(_)
         // The settings pane sits under a dialog like any other card, so a
         // keystroke aimed at the dialog must not edit a setting behind it.
@@ -198,6 +197,10 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
+        // A dialog that opens during a drag still lets it end.
+        Message::ContextInspector(action) => {
+            *action != crate::inspector::InspectorAction::ResizeFinished
+        }
         Message::Repository(action) => !action.allowed_while_modal(),
         Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::CloseContext(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
         Message::ChatUi(action) => !action.allowed_while_modal(),
@@ -248,7 +251,10 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
         Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
-            !action.answers_confirmation() && !action.is_report()
+            // A dialog that opens during a drag still lets it end.
+            !action.answers_confirmation()
+                && !action.is_report()
+                && !matches!(action, SidebarAction::ResizeFinished)
         }
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)

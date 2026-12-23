@@ -91,6 +91,12 @@ pub(super) enum NoticeKey {
     SurfaceVisibility,
     /// Committing this exact project/worktree/path identity.
     GitCommit(ActiveWorktreeKey),
+    /// Pushing from this exact worktree identity.
+    GitPush(ActiveWorktreeKey),
+    /// Fetching into this exact worktree identity.
+    GitFetch(ActiveWorktreeKey),
+    /// Pulling into this exact worktree identity.
+    GitPull(ActiveWorktreeKey),
     /// Returning this chat to a terminal, or saving that it did.
     ChatReturn(CardId),
     /// Closing this chat, which the daemon refused.

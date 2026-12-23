@@ -4445,7 +4445,8 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
         }),
         Message::Palette(palette_ui::Action::Query("note".into())),
         Message::ContextInspector(InspectorAction::Resize {
-            width: app.settings.inspector_width + 0.2,
+            card,
+            width: app.pane_inspector_width(card) + 0.2,
         }),
     ] {
         drop(app.update(message));
@@ -7454,7 +7455,10 @@ fn context_inspector_resize_persists_only_when_the_gesture_finishes() {
     let mut app = context_inspector_test_app(true);
     let path = writable_settings(&mut app, directory.path());
 
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(1600.0));
     let _live_resize = app.update(Message::ContextInspector(InspectorAction::Resize {
+        card,
         width: 384.0,
     }));
     assert_eq!(app.settings.inspector_width, 384.0);
@@ -12971,6 +12975,89 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
 }
 
 #[test]
+fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let kinds = [
+        (
+            MutationKind::Push,
+            MutationOperation::Push,
+            NoticeKey::GitPush(key.clone()),
+        ),
+        (
+            MutationKind::Fetch,
+            MutationOperation::Fetch,
+            NoticeKey::GitFetch(key.clone()),
+        ),
+        (
+            MutationKind::Pull,
+            MutationOperation::Pull,
+            NoticeKey::GitPull(key.clone()),
+        ),
+    ];
+    for (kind, operation, _) in &kinds {
+        for _ in 0..2 {
+            let id = app.begin_mutation(&key, *kind, None).unwrap();
+            let report = MutationReport::worker_failed(*operation, "fixture refusal");
+            source_control_mutated(&mut app, &key, id, Some(report), false);
+        }
+    }
+    assert_eq!(app.notices.len(), 3, "a second refusal replaces the first");
+    for (position, (kind, _, notice)) in kinds.iter().enumerate() {
+        assert!(app.notices.has(notice.clone()));
+        let id = app.begin_mutation(&key, *kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert!(!app.notices.has(notice.clone()));
+        for (_, _, later) in &kinds[position + 1..] {
+            assert!(app.notices.has(later.clone()), "another action's stays");
+        }
+    }
+}
+
+/// Both write the worktree's files, and an undo changes the rows a click
+/// would be waiting for.
+#[test]
+fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    app.sidebar_state.offer_discard_undo(
+        &key,
+        crate::repository::SavedDiscard {
+            recovery: "discard-1".into(),
+            paths: vec![RepoPath::parse("a.rs").unwrap()],
+        },
+    );
+    let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
+    let running = |app: &Cagents| {
+        let mutation = &app.source_control_mutations[&key.canonical_path];
+        (mutation.kind, mutation.queue.behind)
+    };
+    let undo = SidebarAction::UndoDiscard { key: key.clone() };
+    for kind in [MutationKind::Fetch, MutationKind::Pull] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        press(&mut app, undo.clone());
+        assert_eq!(running(&app), (kind, None));
+        source_control_mutated(&mut app, &key, id, None, false);
+    }
+    press(&mut app, undo);
+    for action in [
+        SidebarAction::Fetch {
+            key: key.clone(),
+            remote: "origin".into(),
+        },
+        SidebarAction::Stage {
+            key: key.clone(),
+            selection: vec![PathSelection::new(RepoPath::parse("b.rs").unwrap())],
+        },
+    ] {
+        press(&mut app, action);
+        assert_eq!(running(&app), (MutationKind::RestoreDiscarded, None));
+    }
+}
+
+#[test]
 fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     let mut app = context_inspector_test_app(false);
     let key = install_panel(&mut app);
@@ -13291,6 +13378,27 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
         Some("Push cancelled.")
     );
     assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
+
+    // One that Git had already finished says so where it can be read, not only
+    // among the notices.
+    let pull = app.begin_mutation(&key, MutationKind::Pull, None).unwrap();
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: pull,
+    }));
+    cancel(&mut app, &key);
+    source_control_mutated(&mut app, &key, pull, None, false);
+    let notice = &app.notices.recent().next().unwrap().notice;
+    assert_eq!(notice.message, "The pull was too far along to cancel");
+    assert!(notice.answers_gesture);
+    assert_eq!(notice.severity, NoticeSeverity::Warning);
+
+    // So does a fetch, which may have found nothing to show for it.
+    let fetch = app.begin_mutation(&key, MutationKind::Fetch, None).unwrap();
+    source_control_mutated(&mut app, &key, fetch, None, false);
+    let notice = &app.notices.recent().next().unwrap().notice;
+    assert_eq!(notice.message, "Fetched the remote’s commits");
+    assert!(notice.answers_gesture);
 }
 
 /// Cancel reaches the hook that is running, not only the panel's state.
@@ -18564,6 +18672,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             headline: "Couldn't commit.".into(),
             cause: "pre-commit hook failed: exit status 1".into(),
             output: None,
+            behind: false,
         })
     );
 

@@ -327,7 +327,13 @@ impl Cagents {
         // `SidebarAction`s that arrive right here, so refusing
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
-        if self.modal_is_open() && !action.answers_confirmation() && !action.is_report() {
+        // A dialog that opens during a drag of the edge still lets it end,
+        // which saves the width.
+        if self.modal_is_open()
+            && !action.answers_confirmation()
+            && !action.is_report()
+            && !matches!(action, SidebarAction::ResizeFinished)
+        {
             return ControlFlow::Break(Task::none());
         }
         // Nothing reaches the primary, or this computer's disk, for another
@@ -469,6 +475,11 @@ impl Cagents {
         self.sidebar_state.apply(&action);
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
+            // A step of a drag, whose end saves it.
+            SidebarAction::SetProjectsCollapsed(collapsed) => {
+                self.set_projects_collapsed(collapsed);
+                Task::none()
+            }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)
@@ -982,6 +993,48 @@ impl Cagents {
                     RepositoryRequest::Push(request),
                     |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
                 )
+            }
+            SidebarAction::Fetch { key, remote } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Fetch, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Fetch {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                };
+                let action = MutationOperation::Fetch;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::Pull {
+                key,
+                branch,
+                remote,
+                how,
+            } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Pull, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Pull {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                    branch,
+                    how,
+                };
+                let action = MutationOperation::Pull;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::TogglePullChoice { key } => {
+                let scope = self.inspector_panel_scope();
+                widget::text_input::focus(match self.source_control_model(&key) {
+                    Some(source) if self.sidebar_state.asks_how_to_pull(&key) => {
+                        sidebar::pull_choice_focus_id(scope, source)
+                    }
+                    _ => sidebar::pull_focus_id(scope, &key),
+                })
             }
             SidebarAction::AmendChanged { key, .. } => self.load_amended_message(&key),
             SidebarAction::CancelMutation { key } => {

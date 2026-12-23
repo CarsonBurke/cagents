@@ -399,3 +399,35 @@ fn opening_an_agent_that_has_not_started_saves_its_channel_with_the_navigation_b
     assert_eq!(app.durable.active_channel, Some(channel));
     assert_saved_with_the_burst(&mut app, saved, "an unstarted agent's channel");
 }
+
+/// Dragged shut, the projects pane is its rail, and is saved so once the drag
+/// ends, with the width its toggle reopens it at.
+#[test]
+fn dragging_the_projects_sidebar_shut_saves_it_when_the_drag_ends() {
+    use crate::sidebar::SidebarAction;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    app.settings.sidebar_width = 300.0;
+    let generation = app.settings_persistence.save_generation;
+    for step in [
+        SidebarAction::Resize { width: 180.0 },
+        SidebarAction::Resize { width: 300.0 },
+        SidebarAction::SetProjectsCollapsed(true),
+    ] {
+        drop(app.update(Message::Sidebar(step)));
+    }
+    assert!(app.chrome_ui.projects_collapsed);
+    assert_eq!(app.settings.sidebar_width, 300.0);
+    assert_eq!(app.settings_persistence.save_generation, generation);
+    // Even under a dialog that opened meanwhile.
+    app.device_ui.open = true;
+    drop(app.update(Message::Sidebar(SidebarAction::ResizeFinished)));
+    assert!(app.settings_persistence.save_generation > generation);
+    app.device_ui.open = false;
+    drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleProjects)));
+    assert!(!app.chrome_ui.projects_collapsed);
+    assert_eq!(app.settings.sidebar_width, 300.0);
+}

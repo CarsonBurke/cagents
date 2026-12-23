@@ -145,6 +145,10 @@ pub fn before_image_steers<T>(_: &T) -> bool {
     encoding_before(IMAGE_STEERS)
 }
 
+/// The first protocol whose daemon starts an agent on a conversation in its
+/// provider's history (`agent_execution::Destination::Saved`).
+pub const SAVED_CONVERSATIONS: u16 = 325;
+
 /// The first protocol that says what goes on for an agent that does nothing
 /// itself: `ActivityState::Background`, `ActivityState::LeftRunning` and
 /// `ActivityState::Scheduled`, and beside them the tasks it left running. A

@@ -128,6 +128,19 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         oid: Oid,
     },
+    /// Reads what `remote` holds now into its tracking branches. Appended.
+    Fetch {
+        worktree: PathBuf,
+        remote: String,
+    },
+    /// Fetches `remote` and joins `branch`, the one checked out, with its
+    /// upstream. Appended.
+    Pull {
+        worktree: PathBuf,
+        remote: String,
+        branch: ValidatedBranchName,
+        how: PullHow,
+    },
 }
 
 /// How a device's daemon begins its refusal of a request it can't read,
@@ -236,7 +249,9 @@ impl RepositoryRequest {
             | Self::WorkRange { worktree, .. }
             | Self::RestoreDiscarded { worktree, .. }
             | Self::SavedDiscards { worktree }
-            | Self::CommitMessage { worktree, .. } => worktree,
+            | Self::CommitMessage { worktree, .. }
+            | Self::Fetch { worktree, .. }
+            | Self::Pull { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -297,6 +312,8 @@ impl RepositoryRequest {
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. }
             | Self::RestoreDiscarded { worktree, .. }
+            | Self::Fetch { worktree, .. }
+            | Self::Pull { worktree, .. }
             // Its Git and gh run in the checkout the lock is taken for.
             | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)

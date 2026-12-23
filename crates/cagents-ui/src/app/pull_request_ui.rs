@@ -1439,6 +1439,27 @@ pub(super) mod tests {
         })
     }
 
+    /// GitHub's first answer about `conversation`: these pull requests.
+    pub(in crate::app) fn listed_rows(
+        conversation: TerminalId,
+        pull_requests: Vec<crate::work::ConversationPullRequest>,
+    ) -> Action {
+        Action::Conversation(conversation::Watch::Listed {
+            conversation,
+            revision: 1,
+            list: Arc::new(crate::work::ConversationPullRequests {
+                issues: Vec::new(),
+                generated_at_unix_ms: 0,
+                repository: pull_requests.first().map(|row| row.repository.clone()),
+                pull_requests,
+                transcript: crate::work::TranscriptCoverage::Complete,
+                forge_error: None,
+                worktrees: Vec::new(),
+            }),
+            first: true,
+        })
+    }
+
     /// The Work header copies every pull request listed, or those its
     /// search finds, as the settings choose; a row's menu copies that row's
     /// the way it names. Only the header's button shows it copied.

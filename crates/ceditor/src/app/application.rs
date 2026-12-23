@@ -1344,6 +1344,9 @@ impl Application for Editor {
                         | SidebarAction::CommitMessageChanged { key, .. }
                         | SidebarAction::Commit { key, .. }
                         | SidebarAction::Push { key, .. }
+                        | SidebarAction::Fetch { key, .. }
+                        | SidebarAction::TogglePullChoice { key }
+                        | SidebarAction::Pull { key, .. }
                         | SidebarAction::OpenPublish { key, .. }
                         | SidebarAction::PublishRemoteChanged { key, .. }
                         | SidebarAction::PublishBranchChanged { key, .. } => Some(key),
@@ -1504,6 +1507,31 @@ impl Application for Editor {
                                 Message::Committed(id, submitted, result)
                             })
                         }
+                        SidebarAction::Fetch { remote, .. } => {
+                            self.git_command(id, MutationKind::Fetch, move |service, root| {
+                                upstream::fetch(
+                                    service,
+                                    root,
+                                    &remote,
+                                    &CancellationToken::default(),
+                                )
+                            })
+                        }
+                        SidebarAction::Pull {
+                            branch,
+                            remote,
+                            how,
+                            ..
+                        } => self.git_command(id, MutationKind::Pull, move |service, root| {
+                            upstream::pull(
+                                service,
+                                root,
+                                &remote,
+                                &branch,
+                                how,
+                                &CancellationToken::default(),
+                            )
+                        }),
                         SidebarAction::Push { branch, target, .. } => {
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Push) else {
                                 return Task::none();
