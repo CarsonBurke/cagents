@@ -751,11 +751,16 @@ impl Cagents {
         }
     }
 
-    /// Once the changes a commit box waits on are read, or it has waited too
-    /// long, what settles it.
+    /// Once the changes a commit box waits on are read, what gives it the
+    /// keyboard. One that waited too long, or whose reader went on typing or
+    /// pressing elsewhere, waits no more.
     pub(super) fn commit_box_due(&mut self) -> Option<Task<Message>> {
         let (card, since) = self.input_focus.commit_box?;
-        if self.workspace.focused() != Some(card) || since.elapsed() > COMMIT_BOX_WAIT {
+        if self.workspace.focused() != Some(card)
+            || since.elapsed() > COMMIT_BOX_WAIT
+            // Whoever has pressed something since is busy where they are.
+            || self.input_focus.input_trace.pressed_since(since)
+        {
             self.input_focus.commit_box = None;
             return None;
         }
@@ -2039,6 +2044,16 @@ pub(super) mod tests {
         app.input_focus.commit_box = Instant::now()
             .checked_sub(COMMIT_BOX_WAIT * 2)
             .map(|since| (card, since));
+        assert!(app.commit_box_due().is_none());
+        assert!(app.input_focus.commit_box.is_none());
+
+        // Nor from someone who has gone on typing where they were.
+        app.input_focus.commit_box = Some((card, Instant::now()));
+        app.input_focus
+            .input_trace
+            .record(&iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Left,
+            )));
         assert!(app.commit_box_due().is_none());
         assert!(app.input_focus.commit_box.is_none());
     }
