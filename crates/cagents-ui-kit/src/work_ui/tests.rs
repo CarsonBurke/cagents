@@ -1317,23 +1317,19 @@ fn session(
 #[test]
 fn a_card_says_which_command_its_agent_left_running() {
     use crate::agent::background::{Background, Task, Tasks};
-    let agent = |command: &str, reports_back| crate::work::Session {
+    let agent = |command: &str, state| crate::work::Session {
         background: Some(Background {
-            tasks: Tasks::new([Task::new(None, command, true)], reports_back),
+            tasks: Tasks::new([Task::new(None, command, true)]),
             ..Default::default()
         }),
-        ..session(
-            1,
-            Some(crate::agent::Provider::Claude),
-            ActivityState::Background,
-        )
+        ..session(1, Some(crate::agent::Provider::Claude), state)
     };
-    let build = agent("cargo build", true);
+    let build = agent("cargo build", ActivityState::Background);
     assert_eq!(
         session_state(&build, 0),
         "Waiting for a background command: cargo build"
     );
-    let server = agent("npm run dev", false);
+    let server = agent("npm run dev", ActivityState::LeftRunning);
     assert_eq!(
         session_state(&server, 0),
         "A background command is still running: npm run dev"

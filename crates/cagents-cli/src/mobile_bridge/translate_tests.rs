@@ -439,7 +439,7 @@ fn what_an_agent_left_running_is_said_beside_a_state_every_phone_knows() {
     use cagents::agent::background::{Task, Tasks};
     let mut snapshot = chat::Snapshot {
         ready: true,
-        left_running: Tasks::new([Task::new(None, "npm run dev", true)], false),
+        left_running: Tasks::new([Task::new(None, "npm run dev", true)]),
         ..Default::default()
     };
     let says = |snapshot: &chat::Snapshot| {

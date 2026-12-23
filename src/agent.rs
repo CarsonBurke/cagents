@@ -1048,6 +1048,26 @@ pub fn codex_title_without_status(title: &str) -> &str {
 mod tests {
     use super::*;
 
+    /// An agent that waits for its own background work has not finished, so
+    /// its account is as loaded and its worktree as busy as one at work. One
+    /// that left something running, or is scheduled to go on, has.
+    #[test]
+    fn only_an_agent_that_waits_for_its_background_work_goes_on() {
+        use ActivityState::{Background, Idle, LeftRunning, Question, Scheduled, Working};
+        for (state, goes_on, unfinished, at_rest) in [
+            (Working, true, true, false),
+            (Question, false, true, false),
+            (Background, true, true, true),
+            (LeftRunning, false, false, true),
+            (Scheduled, false, false, true),
+            (Idle, false, false, true),
+        ] {
+            assert_eq!(state.goes_on(), goes_on, "{state:?}");
+            assert_eq!(state.is_unfinished(), unfinished, "{state:?}");
+            assert_eq!(state.at_rest(), at_rest, "{state:?}");
+        }
+    }
+
     /// What a Claude Code, Codex or Omp session exports to the processes it
     /// starts, including the socket another session messages it through.
     const PARENT_SESSION: &[(&str, &str)] = &[

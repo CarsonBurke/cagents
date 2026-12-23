@@ -211,7 +211,7 @@ fn a_chats_row_says_what_its_agent_left_running() {
     };
     let mut window = Window::new();
     let left = Background {
-        tasks: Tasks::new([Task::new(None, "cargo build", true)], true),
+        tasks: Tasks::new([Task::new(None, "cargo build", true)]),
         ..Default::default()
     };
     let observe = |window: &mut Window, state, background| {
@@ -241,8 +241,9 @@ fn a_chats_row_says_what_its_agent_left_running() {
     assert_eq!(says(&window), (None, None, None));
 
     Arc::make_mut(&mut window.app.durable).channels.clear();
-    observe(&mut window, ActivityState::Background, Some(left));
-    assert_eq!(says(&window), (None, waits(), waits()));
+    observe(&mut window, ActivityState::LeftRunning, Some(left));
+    let runs = || Some("A background command is still running: cargo build".to_owned());
+    assert_eq!(says(&window), (None, runs(), runs()));
     observe(&mut window, ActivityState::Idle, None);
     assert_eq!(says(&window), (None, None, None));
 }

@@ -761,6 +761,46 @@ mod tests {
         assert_eq!(report.projects[1].rollup.exited_sessions, 1);
     }
 
+    /// An agent that has something running or a turn scheduled is not counted
+    /// idle, and those with a schedule are told apart.
+    #[test]
+    fn counts_background_and_scheduled_agents_apart_from_idle_ones() {
+        let sessions = [
+            ActivityState::Idle,
+            ActivityState::Background,
+            ActivityState::LeftRunning,
+            ActivityState::Scheduled,
+        ]
+        .map(|state| {
+            let lineage = Lineage(TerminalId::new());
+            member(
+                "a",
+                Provider::Claude,
+                state,
+                lineage,
+                None,
+                None,
+                None,
+                None,
+            )
+        });
+        let totals = build_rollup(&Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: sessions.into(),
+        })
+        .totals;
+        assert_eq!(
+            (
+                totals.active_sessions,
+                totals.background_sessions,
+                totals.scheduled_sessions,
+                totals.idle_sessions
+            ),
+            (0, 2, 1, 1)
+        );
+    }
+
     #[test]
     fn rolls_up_channels_pending_approvals_rate_limits_and_accounts() {
         let channel = crate::model::ChannelId::new();
