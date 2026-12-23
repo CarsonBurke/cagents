@@ -14,13 +14,16 @@
 #   tests/fixtures/busy-workspace-scene.sh streaming     # the five at work
 #   tests/fixtures/busy-workspace-scene.sh launch before 5
 #   tests/fixtures/busy-workspace-scene.sh open before
+#   tests/fixtures/busy-workspace-scene.sh quick-chat before
 #   tests/fixtures/busy-workspace-scene.sh memory before 15
 #   scripts/native-evidence stop
 #   python3 -I tests/fixtures/busy-workspace-scene/summary.py "$CAGENTS_EVIDENCE_TASK/logs" before
 #
 # `launch` closes the window and opens it again on the running chats. `open`
 # goes between the long chats, opens the large change and opens the command
-# palette, eight times each; `comparison` does only the large change. `idle`
+# palette, eight times each; `comparison` does only the large change.
+# `quick-chat` opens the box for a new chat over a long chat eight times and
+# types in it: its parts time the shortcut and the letter after it. `idle`
 # needs the chats at rest: it counts what the daemon does by itself. `memory`
 # samples the window and the daemon once a minute for that many minutes while
 # it goes from channel to channel.
@@ -232,6 +235,25 @@ cmd_comparison() {
     mark "$side" end
 }
 
+# Opens the new-chat box over a long chat, types a letter and closes it.
+cmd_quick_chat() {
+    local side=$1 n
+    show_projects
+    open_channel "Plan the ${names[0]}"
+    rest 3
+    for n in $(seq 8); do
+        mark "$side" quick-chat-shown
+        evidence drive key ctrl+shift+a >/dev/null
+        mark "$side" quick-chat-letter
+        evidence drive type x >/dev/null
+        sleep 1
+        mark "$side" end
+        [ "$n" != 1 ] || evidence shot quick-chat >/dev/null
+        evidence drive key BackSpace Escape >/dev/null
+        sleep 1
+    done
+}
+
 # What the daemon does by itself: threads' wakeups, then every read, file
 # opened and program started.
 cmd_idle() {
@@ -273,6 +295,7 @@ case ${1:-} in
     launch) cmd_launch "${2:?name the side}" "${3:-5}" ;;
     open) cmd_open "${2:?name the side}" ;;
     comparison) cmd_comparison "${2:?name the side}" ;;
+    quick-chat) cmd_quick_chat "${2:?name the side}" ;;
     idle) cmd_idle "${2:?name the side}" "${3:-60}" ;;
     memory) cmd_memory "${2:?name the side}" "${3:?minutes}" ;;
     *) sed -n '2,/^set /{/^#/p}' "$0" >&2; exit 2 ;;
