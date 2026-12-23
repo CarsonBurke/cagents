@@ -260,7 +260,8 @@ cmd_many() {
     rm -f -- "$frames"
     reopen_window
     for n in "${titles[@]}"; do
-        evidence drive click --button right "$n" >/dev/null
+        evidence drive click --button right "Open channel $n" >/dev/null
+        evidence drive wait 'Mark as read' --timeout 10 >/dev/null
         evidence drive click 'Mark as read' >/dev/null
         sleep 1
     done
