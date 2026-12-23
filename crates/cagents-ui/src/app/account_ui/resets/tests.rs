@@ -3025,6 +3025,7 @@ fn a_reset_that_could_not_be_checked_says_why_and_offers_another_check() {
         [
             "1 Weekly reset".to_owned(),
             format!("Some resets couldn't be checked. {reason}."),
+            "Use Weekly reset".to_owned(),
         ]
     );
 
