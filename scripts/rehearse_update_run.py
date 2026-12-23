@@ -3425,7 +3425,7 @@ def main():
     run.add_argument('--restart-after-update',action='store_true',help="after the update close every window, stop NEW's daemon and reopen the windows, as after a reboot: they must still show no failure, and a Complete update must stay Complete")
     run.add_argument('--unsent-text',action='store_true',help='type into a chat in each window before the update and send nothing; the text must still be there after it, and after --restart-after-update and --go-back')
     run.add_argument('--go-back',choices=('converted','unconverted'),
-                     help="after the update, install OLD again: converted follows docs/daemon.md and converts the shared store first; unconverted only runs OLD's installer, then installs NEW again")
+                     help="after the update, run OLD again: converted follows docs/daemon.md and converts the shared store first; unconverted only selects OLD, then selects NEW again")
     run.add_argument('--answer',default='yes')
     run.add_argument('--yes',action='store_true')
     run.add_argument('--working',default='',help='typed at the working-agents choice; empty waits for them')
