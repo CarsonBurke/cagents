@@ -512,6 +512,7 @@ fn an_approval_reaches_the_phone_in_parts() {
                 value: "/srv/app".into(),
             }],
             unshown: String::new(),
+            allows: Some("decision-0".into()),
             main: Some("decision-0".into()),
             refuses: Some("decision-1".into()),
         }
@@ -519,6 +520,7 @@ fn an_approval_reaches_the_phone_in_parts() {
     assert_eq!(requests[0].description, "Fix\\u{202e} it");
     assert!(!parts(1).unshown.is_empty(), "a patch too large to carry");
     assert_eq!(parts(1).main, None);
+    assert_eq!(parts(1).allows.as_deref(), Some("decision-0"));
     assert_eq!(
         parts(2).unshown,
         "Codex didn\u{2019}t say what it wants to change."

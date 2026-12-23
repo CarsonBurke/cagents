@@ -116,8 +116,14 @@ class Decision(val request: PendingRequest, directory: String? = null) {
         else -> DecisionKind.Approval
     }
 
-    /** What an approval or a plan asks, as the computer took it apart; null from one that doesn't. */
-    private val asked = request.parts?.takeIf { kind == DecisionKind.Approval || kind == DecisionKind.Plan }
+    /**
+     * What an approval or a plan asks, as the computer took it apart; null
+     * from one that doesn't. An approval's parts without a heading come from
+     * a computer that doesn't send its command apart either.
+     */
+    private val asked = request.parts?.takeIf {
+        (kind == DecisionKind.Approval && it.heading.isNotBlank()) || kind == DecisionKind.Plan
+    }
     private val heading: String = asked?.heading?.trim().orEmpty().takeIf { kind == DecisionKind.Approval }.orEmpty()
 
     /** Whether a child agent asks, which a Codex title leads with, unless the headline says so itself. */
@@ -214,7 +220,7 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      * words tell only for an older one.
      */
     val primary: Choice? = when {
-        asked != null -> request.actions.firstOrNull { it.id == asked.main }
+        asked != null -> request.actions.firstOrNull { it.id == asked.allows }
         kind == DecisionKind.Plan -> request.actions.firstOrNull { it.id.startsWith(PLAN_APPROVAL) }
         else -> request.actions.firstOrNull { it.stake == Stake.Once }
     }
@@ -225,7 +231,8 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      * shown.
      */
     val recommendsPrimary: Boolean =
-        primary != null && unshown.isEmpty() && (asked != null || kind != DecisionKind.Approval)
+        primary != null && unshown.isEmpty() &&
+            if (asked != null) primary.id == asked.main else kind != DecisionKind.Approval
 
     /** Whether the request has to be read to its end before allowing it is recommended. */
     val readFirst: Boolean get() = kind == DecisionKind.Approval || kind == DecisionKind.Plan

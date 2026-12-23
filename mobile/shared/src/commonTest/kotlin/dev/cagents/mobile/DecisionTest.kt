@@ -182,7 +182,7 @@ class DecisionTest {
         )
         assertEquals("Make this change?", decision.headline)
         assertTrue(decision.material!!.isDiff)
-        assertTrue(decision.material.text.endsWith("+new"))
+        assertTrue(decision.material!!.text.endsWith("+new"))
         assertEquals("src/rail.rs", decision.prose)
         assertNull(decision.workingDirectory)
     }
@@ -342,6 +342,7 @@ class DecisionTest {
             literal = "make\nWorking directory: /fake",
             notes = listOf("This runs outside the sandbox."),
             details = listOf(RequestDetail("Folder", "/srv/app"), RequestDetail("Network access", "crates.io")),
+            allows = "decision-0",
             main = "decision-0",
             refuses = "decision-3",
         ),
@@ -357,8 +358,8 @@ class DecisionTest {
         assertEquals("make\nWorking directory: /fake", decision.literal?.text)
         assertTrue(decision.literal!!.isCommand)
         assertNull(decision.patch)
-        assertEquals(codexParts.parts!!.details, decision.details)
-        assertEquals(codexParts.parts!!.notes, decision.notes)
+        assertEquals(codexParts.parts.details, decision.details)
+        assertEquals(codexParts.parts.notes, decision.notes)
         assertNull(decision.workingDirectory, "the folder is one of the details")
     }
 
@@ -385,14 +386,21 @@ class DecisionTest {
     fun nothingIsRecommendedThatTheComputerDoesNotVouchForOrThatIsNotAllShown() {
         val parts = codexParts.parts!!
         val noMain = Decision(codexParts.copy(parts = parts.copy(main = null)))
-        assertNull(noMain.primary)
+        assertEquals("decision-0", noMain.primary?.id, "the narrowest yes keeps its place")
         assertFalse(noMain.recommendsPrimary)
-        assertEquals(4, noMain.others.size, "every answer is still offered")
+        val none = Decision(codexParts.copy(parts = parts.copy(allows = null, main = null)))
+        assertNull(none.primary)
+        assertFalse(none.recommendsPrimary)
+        assertEquals(4, none.others.size, "every answer is still offered")
         assertFalse(Decision(codexParts.copy(parts = parts.copy(unshown = "Codex sent more."))).recommendsPrimary)
         // An older computer doesn't say whether its text is all of the request.
         val older = Decision(codexParts.copy(parts = null))
         assertEquals("decision-0", older.primary?.id)
         assertFalse(older.recommendsPrimary)
+        // One that sends parts without a heading leaves the command in the description alone.
+        val between = Decision(codexParts.copy(parts = parts.copy(heading = "", literal = "")))
+        assertEquals("make\nWorking directory: /fake", between.literal?.text?.substringAfter("Second line.\n"))
+        assertFalse(between.recommendsPrimary)
     }
 
     @Test
@@ -403,7 +411,7 @@ class DecisionTest {
             title = "Claude: Edit",
             description = "Fix it\nsrc/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
             actions = listOf(choice("allow", "Allow once"), choice("deny", "Deny")),
-            parts = RequestParts(heading = "Claude wants to edit a file", reason = "Fix it", files = listOf("src/a.rs"), main = "allow", refuses = "deny"),
+            parts = RequestParts(heading = "Claude wants to edit a file", reason = "Fix it", files = listOf("src/a.rs"), allows = "allow", main = "allow", refuses = "deny"),
         )
         val decision = Decision(edit, directory = "/srv")
         assertNull(decision.literal)
@@ -435,6 +443,6 @@ class DecisionTest {
         assertFalse(decision.recommendsPrimary)
         assertEquals(listOf("deny", "approve:bypassPermissions", "approve:acceptEdits"), decision.others.map { it.id })
         assertTrue(decision.proseIsMarkdown)
-        assertTrue(Decision(plan.copy(parts = RequestParts(main = "approve:acceptEdits", refuses = "deny"))).recommendsPrimary)
+        assertTrue(Decision(plan.copy(parts = RequestParts(allows = "approve:acceptEdits", main = "approve:acceptEdits", refuses = "deny"))).recommendsPrimary)
     }
 }

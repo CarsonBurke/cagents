@@ -1,6 +1,7 @@
 package dev.cagents.mobile.android
 
 import dev.cagents.mobile.android.ui.DecisionSheetState
+import dev.cagents.mobile.android.ui.asSentence
 import dev.cagents.mobile.android.ui.atEnd
 import dev.cagents.mobile.android.ui.moreBelow
 import dev.cagents.mobile.protocol.PendingRequest
@@ -77,5 +78,12 @@ class DecisionSheetStateTest {
         assertEquals("Scroll to see all 3 files.", moreBelow(47, held = 0, files = 3))
         // Held back, the rest is still missing at the end of the sheet.
         assertEquals("About 280 more lines. Show all of them to read the rest.", moreBelow(0, held = 280, files = 1))
+    }
+
+    @Test
+    fun aHeadlineReadAloudEndsBeforeWhatFollowsIt() {
+        assertEquals("Codex wants to run a command.", asSentence("Codex wants to run a command"))
+        assertEquals("Approve the plan?", asSentence("Approve the plan?"))
+        assertEquals("", asSentence(""))
     }
 }

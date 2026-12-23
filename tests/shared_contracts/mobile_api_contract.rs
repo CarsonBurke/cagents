@@ -1057,6 +1057,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 label: "Folder".into(),
                                 value: "/srv/app".into(),
                             }],
+                            allows: Some("decision-0".into()),
                             main: Some("decision-0".into()),
                             refuses: Some("decision-1".into()),
                             ..RequestParts::default()
@@ -1113,6 +1114,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 value: "/srv/app".into(),
                             }],
                             unshown: "Part of the change can't be shown.".into(),
+                            allows: Some("accept".into()),
                             main: Some("accept".into()),
                             refuses: Some("decline".into()),
                         }),

@@ -788,7 +788,9 @@ data class RequestParts(
     val details: List<RequestDetail> = emptyList(),
     /** What of the request can't be shown, as a sentence. */
     val unshown: String = "",
-    /** The action that allows the least, and the only one that may be the main answer. */
+    /** The action that allows the least, which comes first. */
+    val allows: String? = null,
+    /** The same action, when it may be drawn as the main answer; none may be when this is null. */
     val main: String? = null,
     /** The action that refuses this request and nothing more. */
     val refuses: String? = null,

@@ -13,6 +13,7 @@ import dev.cagents.mobile.android.ui.MarkdownBlock.Rule
 import dev.cagents.mobile.android.ui.MarkdownBlock.Table
 import dev.cagents.mobile.android.ui.fitColumns
 import dev.cagents.mobile.android.ui.markdownBlocks
+import dev.cagents.mobile.android.ui.wholeMarkdown
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
@@ -22,6 +23,8 @@ import dev.cagents.mobile.protocol.TextAppend
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -29,6 +32,25 @@ private val bullet = ListMarker.Bullet
 private fun number(n: Int, delimiter: Char = '.') = ListMarker.Number(n, delimiter)
 
 class MarkdownTest {
+    @Test
+    fun aPlanIsSetAsMarkdownOnlyWhereThatShowsAllOfIt() {
+        assertNotNull(
+            wholeMarkdown(
+                "# Dark mode\n\nFollow *the* **theme** in `a.rs`, for Vec<String>.\n\n1. Move the colors\n2. Read them\n   - nested\n\n" +
+                    "> A quote\n\n```rust\nlet a = 1;\n```\n\n| a | b |\n| --- | :-: |\n| one | `x` |\n\n---\n\nSee https://a.example/b. Caf\u00e9.\n",
+            ),
+        )
+        for (plan in listOf(
+            "See [notes](https://a.example/push)",
+            "See [notes](https://a.example \"push to main\")",
+            "```sh push to main\nls\n```",
+            "| a |\n| --- |\n| b | push to main |\n",
+            "3. First\n7. Second",
+        )) {
+            assertNull(wholeMarkdown(plan), plan)
+        }
+    }
+
     @Test
     fun aFenceKeepsItsLanguageForTheBlocksHeading() {
         assertEquals(

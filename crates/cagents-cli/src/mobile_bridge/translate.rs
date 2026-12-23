@@ -458,6 +458,7 @@ fn request_parts(request: &chat::Request) -> Option<api::RequestParts> {
             })
             .collect(),
         unshown,
+        allows: subject.allows.clone(),
         main: request.main_answer().map(|action| action.id.clone()),
         refuses: subject.refuses.clone(),
     })

@@ -451,7 +451,7 @@ fun DecisionReminder(requests: List<PendingRequest>, state: DecisionSheetState, 
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(16.dp),
         modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-            .semantics { contentDescription = "$waiting: ${decision.headline} Open to decide." },
+            .semantics { contentDescription = "$waiting: ${asSentence(decision.headline)} Open to decide." },
     ) {
         Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(kindIcon(decision.kind), null, tint = status.attention, modifier = Modifier.size(18.dp))
@@ -469,6 +469,9 @@ fun DecisionReminder(requests: List<PendingRequest>, state: DecisionSheetState, 
         }
     }
 }
+
+/** [text] with the full stop it lacks, so what is read out after it stays apart. */
+internal fun asSentence(text: String): String = if (text.lastOrNull()?.let { it in ".?!\u2026" } == false) "$text." else text
 
 /** What the sheet is headed with: a small line above, if any, and the question. */
 private fun headingOf(decision: Decision): Pair<String?, String> {
@@ -545,11 +548,12 @@ private fun DecisionPanel(
     val held = maxOf(literal.size + patch.size - INLINE_LINES, 0)
     // Another request, or this one changed, is read from its start, and
     // nothing measured of the last one counts for it.
-    val scroll = rememberSaveable(request, saver = ScrollState.Saver) { ScrollState(0) }
+    val scroll = remember(request) { ScrollState(0) }
     val fit = room?.fit
     // Whether the sheet holds back any of the request, which the whole request shows.
     val clipped = room != null && (scroll.maxValue > 0 || held > 0)
-    if (room != null && held == 0) {
+    // Behind the whole request, this one's end isn't what the person sees.
+    if (room != null && held == 0 && state.expandedFor != request.id) {
         LaunchedEffect(request, scroll) {
             snapshotFlow { atEnd(scroll.value, scroll.maxValue) }.first { it }
             state.noteEnd(request)
@@ -589,7 +593,7 @@ private fun DecisionPanel(
     if (room == null) {
         Column(Modifier.padding(top = 12.dp)) {
             header({ state.expandedFor = null })
-            val list = rememberSaveable(request, saver = LazyListState.Saver) { LazyListState() }
+            val list = remember(request) { LazyListState() }
             LaunchedEffect(request, list) {
                 snapshotFlow { list.layoutInfo.visibleItemsInfo.isNotEmpty() && !list.canScrollForward }.first { it }
                 state.noteEnd(request)
@@ -879,7 +883,7 @@ private fun Lead(decision: Decision) {
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) { Prose(decision.prose) }
+            Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) { PlanText(decision.prose) }
         }
         else -> when {
             decision.prose.isBlank() -> Unit
@@ -957,6 +961,17 @@ private fun Fields(
             },
         )
         if (index < decision.fields.lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+}
+
+/** A plan, all of it: its text as written where Markdown would pass over any. */
+@Composable
+private fun PlanText(text: String) {
+    val blocks = remember(text) { wholeMarkdown(text) }
+    if (blocks == null) {
+        SelectionContainer { Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth()) }
+    } else {
+        MarkdownBlocks(blocks, Modifier.fillMaxWidth(), MaterialTheme.typography.bodyLarge, wholeCode = true)
     }
 }
 

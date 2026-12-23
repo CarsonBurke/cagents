@@ -328,13 +328,14 @@ internal fun MarkdownText(
     MarkdownBlocks(remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }, modifier, style, color)
 }
 
-/** [blocks] one beneath the other, as [MarkdownText] sets them. */
+/** [blocks] one beneath the other, as [MarkdownText] sets them; with [wholeCode], code is laid out in full, wrapped. */
 @Composable
 internal fun MarkdownBlocks(
     blocks: List<MarkdownBlock>,
     modifier: Modifier = Modifier,
     style: TextStyle = MaterialTheme.typography.bodyLarge,
     color: Color = MaterialTheme.colorScheme.onSurface,
+    wholeCode: Boolean = false,
 ) {
     // A list item's marker takes a column of its own, wide enough for the
     // answer's longest number, and a nested list's marker sits where its
@@ -345,12 +346,12 @@ internal fun MarkdownBlocks(
     val markerWidth = with(LocalDensity.current) { (style.fontSize * maxOf(1.5f, 0.62f * longestMarker)).toDp() }
     val step = markerWidth + MARKER_GAP
     SelectionContainer {
-        MarkdownColumn(blocks, style, color, markerWidth, step, modifier)
+        MarkdownColumn(blocks, style, color, markerWidth, step, modifier, wholeCode)
     }
 }
 
 @Composable
-private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, modifier: Modifier = Modifier) {
+private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, modifier: Modifier, wholeCode: Boolean) {
     Column(modifier) {
         blocks.forEachIndexed { index, block ->
             if (index > 0) {
@@ -359,19 +360,20 @@ private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color:
                 Spacer(Modifier.height(if (tight) 4.dp else 8.dp))
             }
             // Its own scope, so a block already shown is skipped as the answer streams on.
-            MarkdownBlockView(block, style, color, markerWidth, step)
+            MarkdownBlockView(block, style, color, markerWidth, step, wholeCode)
         }
     }
 }
 
 @Composable
-private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Color, markerWidth: Dp, step: Dp) {
+private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, wholeCode: Boolean) {
     when (block) {
         is MarkdownBlock.Code -> Code(
             block.text,
             modifier = Modifier.padding(start = step * block.depth),
             caption = block.language.ifEmpty { "Code" },
             copyable = true,
+            whole = wholeCode,
         )
         is MarkdownBlock.Heading -> Text(
             inlineMarkdown(block.text),
@@ -414,6 +416,7 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
                         drawRoundRect(bar, Offset(x, 0f), Size(width, size.height), CornerRadius(2.dp.toPx()))
                     }
                     .padding(start = QUOTE_BAR + 12.dp),
+                wholeCode,
             )
         }
         MarkdownBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
@@ -610,7 +613,8 @@ private fun Delivery(id: String, body: ItemBody.Delivery) {
  * than wrapping; while more of it lies past an edge, that edge fades out
  * and a thin bar beneath shows how much there is and where the view is.
  * A [caption] heads it, as a code block's language does, with a copy
- * button when [copyable].
+ * button when [copyable]. A [whole] one is laid out in full instead, its
+ * long lines wrapped, so none of it is out of sight.
  */
 @Composable
 fun Code(
@@ -620,6 +624,7 @@ fun Code(
     modifier: Modifier = Modifier,
     caption: String? = null,
     copyable: Boolean = false,
+    whole: Boolean = false,
 ) {
     val background = MaterialTheme.colorScheme.surfaceContainerHigh
     val thumb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
@@ -644,17 +649,21 @@ fun Code(
                 )
             }
             Box(
-                Modifier
-                    .heightIn(max = 360.dp)
-                    .sidewaysScrollAffordance(horizontal, background, thumb)
-                    .verticalScroll(rememberScrollState())
-                    .horizontalScroll(horizontal),
+                if (whole) {
+                    Modifier
+                } else {
+                    Modifier
+                        .heightIn(max = 360.dp)
+                        .sidewaysScrollAffordance(horizontal, background, thumb)
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(horizontal)
+                },
             ) {
                 Text(
                     shown,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
-                    softWrap = false,
+                    softWrap = whole,
                     modifier = Modifier.padding(10.dp).widthIn(min = 0.dp),
                 )
             }

@@ -1826,9 +1826,12 @@ pub struct RequestParts {
     /// empty when the rest is all of it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unshown: String,
-    /// The `actions` entry that allows the least, and the only one to draw as
-    /// the main answer. Absent when none is known to be that, or when
-    /// something is `unshown`.
+    /// The `actions` entry that allows the least, which comes first. Absent
+    /// when none is known to be that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows: Option<String>,
+    /// `allows` again, when it may be drawn as the main answer. Absent when
+    /// something is `unshown`, and then no answer may be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
     /// The `actions` entry that refuses this request and nothing more.

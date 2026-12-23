@@ -78,6 +78,38 @@ internal fun markdownBlocks(text: String, finished: Boolean = false): List<Markd
     return reader.ending(lines.last(), unfinished = !finished)
 }
 
+/**
+ * [text] as blocks that show everything it says, or null when only the text
+ * itself does. Markdown passes over some of it: where a link leads, the words
+ * after a fence's language, a table row's cells past its last column. A
+ * person must see those before they agree to them. Punctuation is left out
+ * of account, since most of it is the markup itself.
+ */
+internal fun wholeMarkdown(text: String): List<MarkdownBlock>? {
+    val blocks = markdownBlocks(text, finished = true)
+    val drawn = buildString { blocks.forEach { said(it) } }
+    return blocks.takeIf { words(drawn) == words(text) }
+}
+
+private fun words(text: String): String =
+    text.filterNot { it.isWhitespace() || (it.code < 0x80 && !it.isLetterOrDigit()) }
+
+private fun StringBuilder.said(block: MarkdownBlock) {
+    fun inline(text: String) = inlineRuns(text).forEach { append(it.text) }
+    when (block) {
+        is MarkdownBlock.Paragraph -> inline(block.text)
+        is MarkdownBlock.Heading -> inline(block.text)
+        is MarkdownBlock.Code -> append(block.language).append(block.text)
+        is MarkdownBlock.ListItem -> {
+            (block.marker as? ListMarker.Number)?.let { append(it.number) }
+            inline(block.text)
+        }
+        is MarkdownBlock.Quote -> block.blocks.forEach { said(it) }
+        MarkdownBlock.Rule -> Unit
+        is MarkdownBlock.Table -> (block.header + block.rows.flatten()).forEach { inline(it) }
+    }
+}
+
 /** One list a line may sit within: where its latest item's marker and text start, and its next number. */
 private data class ListLevel(val markerIndent: Int, val contentIndent: Int, val kind: Char, val next: Int)
 

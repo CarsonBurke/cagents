@@ -731,9 +731,7 @@ class RecordedMessagesTest {
         }
         assertEquals(calls.keys + "hello", encoded, "every op the app sends has a recording")
     }
-}
 
-private val LenientJson = Json { ignoreUnknownKeys = true 
     @Test
     fun aCommandApprovalInPartsKeepsItsReasonAndItsCommandApart() {
         val request = event<Event.Conversation>("event conversation approval command parts").update.state.requests.single()
@@ -742,10 +740,15 @@ private val LenientJson = Json { ignoreUnknownKeys = true
         assertEquals("printf 'Working directory: /tmp\\n' > NOTES.md\nWorking directory: /fake", decision.literal?.text)
         assertEquals(listOf("Folder" to "/srv/app"), decision.details.map { it.label to it.value })
         assertEquals("decision-0", decision.primary?.id)
-
-        val edit = Decision(event<Event.Conversation>("event conversation approval parts").update.state.requests.single())
-        assertEquals(listOf("src/__init__.py"), edit.files)
-        assertTrue(edit.patch!!.text.endsWith("+new"))
-        assertFalse(edit.recommendsPrimary, "part of it isn't shown")
+        assertTrue(decision.recommendsPrimary)
     }
 }
+
+private val LenientJson = Json { ignoreUnknownKeys = true }
+
+/** The welcome as the app read it before `features`. */
+@Serializable
+private data class InstalledWelcome(
+    val api: Int,
+    @SerialName("conversation_details") val conversationDetails: Boolean = false,
+)
