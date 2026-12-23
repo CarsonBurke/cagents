@@ -37,7 +37,7 @@ pub mod courier_tests;
 mod delivery;
 mod login_probe;
 use crate::chat::DeliveryKey;
-pub use delivery::Deliveries;
+pub use delivery::{Deliveries, Delivery, Unanswered};
 mod actor;
 mod execution;
 mod handle;
@@ -131,6 +131,8 @@ fn session_id_if_available<T>(
     };
     Some(session_id(&state).clone())
 }
+/// How many prompts may await the provider's own answer at once.
+const MAX_PROMPT_REPLIES: usize = 64;
 /// How long a caller waits for the actor to acknowledge a command before its
 /// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
@@ -565,6 +567,11 @@ pub enum Update {
         generation: u64,
         schedule: super::Schedule,
     },
+    /// The commands the provider runs in the background changed; see
+    /// [`super::Snapshot::background_commands`]. For the daemon alone, which
+    /// reads a retained helper's from its resident metadata.
+    #[serde(skip)]
+    BackgroundCommands(Vec<String>),
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {
@@ -1092,8 +1099,9 @@ struct Actor {
     pending: VecDeque<QueuedWrite>,
     /// The provider's first model and effort replies may arrive separately.
     first_model_reply: Option<CommandReply>,
-    /// The interactive caller waiting for the provider's exact prompt reply.
-    prompt_reply: Option<(String, CommandReply)>,
+    /// The interactive callers waiting for the provider's exact reply to
+    /// their prompt, by its request, oldest first.
+    prompt_replies: VecDeque<(String, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it
@@ -1132,6 +1140,8 @@ struct Actor {
     /// The schedule last published with [`Update::Schedule`], in full, so a
     /// frame that leaves it alone costs one comparison.
     published_schedule: super::Schedule,
+    /// The commands last published with [`Update::BackgroundCommands`].
+    published_commands: Vec<String>,
     published_error: Option<String>,
     last_present: Instant,
     first_frame: bool,

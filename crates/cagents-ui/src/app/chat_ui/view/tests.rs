@@ -1014,6 +1014,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             &answer_context,
             &request,
             &answers,
+            false,
             None,
             true,
             RequestSurface::Transcript,
@@ -1157,6 +1158,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         &answer_context,
         &request,
         &answers,
+        false,
         None,
         true,
         RequestSurface::Transcript,
@@ -1185,7 +1187,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         .collect();
     assert_eq!(names, [question, "plain"]);
 
-    // This view denies without a note, so it offers no box for one.
+    // A refusal can carry a note, whose box waits to be asked for.
     let approval = chat::Request {
         kind: chat::RequestKind::Approval,
         id: "run".into(),
@@ -1194,19 +1196,36 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         fields: vec![field(chat::DENIAL_NOTE, vec![], false)],
         actions: vec![choice("allow"), choice(chat::DENY)],
     };
-    let mut element = request_view(
-        target,
-        &answer_context,
-        &approval,
-        &answers,
-        None,
-        true,
-        RequestSurface::Transcript,
-        None,
-    );
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
-    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    assert!(inputs.0.is_empty(), "{:?}", inputs.0);
+    for noting in [false, true] {
+        let mut element = request_view(
+            target,
+            &answer_context,
+            &approval,
+            &answers,
+            noting,
+            None,
+            true,
+            RequestSurface::Transcript,
+            None,
+        );
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+        let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+        assert_eq!(inputs.0.len(), usize::from(noting), "{:?}", inputs.0);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let buttons: Vec<_> = a11y_nodes(&nodes)
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+            .filter_map(|node| node.node().label())
+            .collect();
+        let expected = if noting {
+            ["Remove note", "deny", "allow"]
+        } else {
+            ["deny", "Deny with a note", "allow"]
+        };
+        assert_eq!(buttons, expected);
+    }
 }
 
 #[test]
@@ -1238,6 +1257,7 @@ fn pending_request_title_is_live_in_the_conversation_only() {
             &answer_context,
             &request,
             &answers,
+            false,
             None,
             false,
             surface,
@@ -7245,7 +7265,39 @@ fn fixture_accounts() -> ChatAccounts<'static> {
         gauge: None,
         choosable: true,
         choices: Default::default(),
+        held: None,
+        rerouted: None,
     }
+}
+
+/// A draft says why it won't start on the reader's default only while Send
+/// may choose its account: one that names a skill or a command starts on the
+/// account it shows, and a started chat has its account already.
+#[test]
+fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let accounts = ChatAccounts {
+        rerouted: Some("This account is out."),
+        ..fixture_accounts()
+    };
+    assert_eq!(runtime.rerouted(&accounts), None);
+
+    runtime.connection = Connection::Draft;
+    Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
+        name: "review".into(),
+        description: String::new(),
+        invocation: "/review".into(),
+    }];
+    for (draft, said) in [
+        ("", accounts.rerouted),
+        ("Fix the layout", accounts.rerouted),
+        ("/review the layout", None),
+        ("/resume layout", None),
+    ] {
+        runtime.replace_draft(text_editor::Content::with_text(draft));
+        assert_eq!(runtime.rerouted(&accounts), said, "{draft:?}");
+    }
+    assert_eq!(runtime.rerouted(&fixture_accounts()), None);
 }
 
 #[test]
@@ -7820,6 +7872,8 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 gauge: Some(&gauge),
                 choosable,
                 choices: Default::default(),
+                held: None,
+                rerouted: None,
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
@@ -12512,6 +12566,80 @@ fn a_grant_that_is_remembered_is_the_broadest_answer() {
     );
 }
 
+/// What an answer remembers is named on its button, whatever words the name
+/// holds, and written out beneath the answers, where a keyboard reaches it.
+#[test]
+fn what_an_approval_would_remember_is_named_and_written_out() {
+    let answer = |id: &str, label: &str, terms: &str| chat::Choice {
+        id: id.into(),
+        label: label.into(),
+        description: terms.into(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "codex".into(),
+        title: "Command approval".into(),
+        description: "npm run cancel-jobs".into(),
+        fields: vec![],
+        actions: vec![
+            answer("decision-0", "Allow once", ""),
+            answer(
+                "decision-1",
+                "Allow and remember npm run cancel-jobs",
+                "Remembers commands starting with: npm run cancel-jobs",
+            ),
+            answer(
+                "decision-2",
+                "Allow and remember deny.example.com",
+                "Remembers to allow network access to deny.example.com",
+            ),
+            answer(
+                "decision-3",
+                "Deny and remember every.example.com",
+                "Remembers to refuse network access to every.example.com",
+            ),
+            // One this version doesn't know is as broad as it may be.
+            answer("decision-4", "Accept for folder", "path: /srv"),
+        ],
+    };
+    assert_eq!(
+        ordered_answers(&request)
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "decision-3",
+            "decision-0",
+            "decision-1",
+            "decision-2",
+            "decision-4"
+        ]
+    );
+    let answers = Answers::new();
+    let answer_context = AnswerContext::fixture(TerminalId::new());
+    for surface in [RequestSurface::Transcript, RequestSurface::Permissions] {
+        let mut element = request_view(
+            Target {
+                card: CardId::new(),
+                generation: 1,
+            },
+            &answer_context,
+            &request,
+            &answers,
+            false,
+            None,
+            true,
+            surface,
+            None,
+        );
+        let said = super::super::test_support::texts(&mut element, iced::Size::new(520.0, 1000.0));
+        for choice in &request.actions[1..] {
+            let terms = format!("{}: {}", choice.label, choice.description);
+            assert!(said.contains(&terms), "{terms}: {said:?}");
+        }
+    }
+}
+
 /// A plan is approved by its primary answer, in the provider's order, with
 /// keeping it planning last. Once the reader says what should change, only
 /// keeping it planning sends that: it becomes primary, Enter sends it, and
@@ -15229,7 +15357,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 
 /// What the queue draws at `width`: its height, and the names of what it
 /// shows and offers.
-fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
+pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
     let mut element = runtime.queue_view(false, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));

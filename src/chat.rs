@@ -4,6 +4,7 @@ use crate::agent::{ActivityState, Provider};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
+pub mod claude_login;
 pub mod command_reading;
 pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
@@ -32,6 +33,7 @@ pub(crate) mod shell;
 pub mod step_title;
 pub mod tool_title;
 pub mod turn_outcome;
+pub mod unfinished;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
@@ -95,6 +97,19 @@ pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 pub const ACP_ALLOW_ONCE_DESCRIPTION: &str = "Allow this time";
 pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
 
+/// How a label starts for an answer that keeps a rule past its request. What
+/// the rule covers follows, in words of the provider's choosing, so what such
+/// an answer does is read from its start and never from the rest.
+pub const ALLOW_AND_REMEMBER: &str = "Allow and remember";
+pub const DENY_AND_REMEMBER: &str = "Deny and remember";
+
+/// Whether `choice` is a decision Codex offers with terms, so it does more
+/// than answer its request. Codex's decisions are numbered, and only one with
+/// terms is described; one this version can't read has no other sign of it.
+pub fn decides_with_terms(choice: &Choice) -> bool {
+    choice.id.starts_with("decision-") && !choice.description.is_empty()
+}
+
 /// Reserved prefix for daemon-originated sandbox-escape approval request IDs.
 /// Prompt-answering automations and `cagents agent answer` never see these
 /// requests; only a person's desktop or mobile answer can admit them.
@@ -119,6 +134,10 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
     // protocol's own `auth_required` error.
     if provider.speaks_acp() {
         return message.starts_with(ACP_SIGN_IN_PREFIX);
+    }
+    if provider == Provider::Claude {
+        return claude_login::ClaudeLogin::parse(message)
+            .is_some_and(claude_login::ClaudeLogin::renewed_by_sign_in);
     }
     if provider != Provider::Codex {
         return false;
@@ -1222,6 +1241,19 @@ pub struct Snapshot {
     /// snapshot outlives it.
     #[serde(skip)]
     pub background_tasks: usize,
+    /// The shell commands among [`Self::background_tasks`] that end by
+    /// themselves as far as the provider knows, by what each does: never a
+    /// watcher, which the provider marks. Closing the provider loses their
+    /// work. Kept when it exits, as what it was still running, and off the
+    /// client wire for the same reason as the count.
+    #[serde(skip)]
+    pub background_commands: Vec<String>,
+    /// Whether the conversation was at work, or waiting on the user, when
+    /// its provider ended: `None` while it runs. Recorded before the actor
+    /// takes anything down, since closing a run clears what it was doing.
+    /// Off the client wire for the same reason as the count.
+    #[serde(skip)]
+    pub worked_at_exit: Option<bool>,
     /// Whether the provider takes commands, so that what waits to be sent
     /// can wait for it rather than for a refusal.
     pub ready: bool,
@@ -1991,16 +2023,29 @@ pub struct TextCopySources {
 }
 
 impl Command {
-    /// A direct Oh My Pi submission waits for the provider's exact reply.
+    /// Whether the message this carries is answered by the provider's own
+    /// reply to it, rather than once it is written: one Oh My Pi is sent, or
+    /// one Codex is given for its running turn or its queue. Without that
+    /// reply the provider may have the message all the same, so its outcome
+    /// is unknown and not a refusal.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
-        provider == crate::agent::Provider::Omp
-            && matches!(
-                self,
+        use crate::agent::Provider;
+        matches!(
+            (provider, self),
+            (
+                Provider::Omp,
                 Self::Prompt {
                     mode: PromptMode::Send,
                     ..
                 }
+            ) | (
+                Provider::Codex,
+                Self::Prompt {
+                    mode: PromptMode::Steer | PromptMode::Queue,
+                    ..
+                }
             )
+        )
     }
 
     /// Whether the command gives the provider work: a turn, a reply to its
@@ -2646,7 +2691,7 @@ const SHORT_NAME_CHARS: usize = 60;
 
 /// The first non-empty line of the first text that has one, cut to the
 /// length a list of names can show.
-pub(crate) fn short_name<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+pub fn short_name<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let line = texts
         .into_iter()
         .find_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))?;
@@ -3948,6 +3993,9 @@ pub enum Event {
     /// How many background tasks the provider now reports live; see
     /// [`Snapshot::background_tasks`].
     BackgroundTasks(usize),
+    /// The commands the provider now reports running in the background; see
+    /// [`Snapshot::background_commands`].
+    BackgroundCommands(Vec<String>),
     /// The plan the provider is now working to, replacing any earlier one.
     ///
     /// A plan is republished whole on every revision, so the newest event is

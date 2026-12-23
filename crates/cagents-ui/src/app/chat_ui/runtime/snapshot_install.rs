@@ -501,6 +501,8 @@ impl Runtime {
         }
         self.answers
             .retain(|(id, _), _| snapshot.requests.iter().any(|request| &request.id == id));
+        self.denial_notes
+            .retain(|id| snapshot.requests.iter().any(|request| &request.id == id));
         for request in &snapshot.requests {
             for field in &request.fields {
                 self.answers
@@ -629,6 +631,7 @@ impl Runtime {
             && failure::same_prompt(self.session.launch.provider, current_anchor, next_anchor)
         {
             let provider = self.session.launch.provider;
+            self.signed_in_turn = Some(snapshot.turn_generation);
             self.failures.retain(|note| {
                 !failure::same_prompt(provider, note.message.as_deref(), current_anchor)
                     || !chat::requires_sign_in(provider, &note.text)

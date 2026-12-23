@@ -86,6 +86,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Choosing a new agent's model, reasoning effort and account: [StartOffer.models] and [StartProvider.accounts]. */
     StartChoices("start_choices"),
+
+    /** [Work]: the branches and pull requests in progress, and what each says and changes. */
+    Work("work"),
 }
 
 /**
@@ -379,6 +382,185 @@ data class Allowance(
 )
 
 // ---------------------------------------------------------------------------
+// Work in progress
+// ---------------------------------------------------------------------------
+
+/** What the person could read, change or land; see docs/mobile-api.md#work-in-progress. */
+@Serializable
+data class Work(
+    /** Every project the computer follows work in, even with none now. */
+    val projects: List<WorkProject> = emptyList(),
+    /** Last touched first. */
+    val items: List<WorkItem> = emptyList(),
+)
+
+@Serializable
+data class WorkProject(
+    /** As [Project.id] names it. */
+    val id: String,
+    val name: String = "",
+    /** Its branches or pull requests haven't been read once yet, so more may come. */
+    val reading: Boolean = false,
+    /** Why what is listed for it may be missing something or out of date. */
+    val problem: String? = null,
+)
+
+/** A branch or a pull request, or a branch with its pull request. */
+@Serializable
+data class WorkItem(
+    /** Names the item in requests; a branch keeps it when it gets a pull request. */
+    val id: String,
+    /** Its project, by [WorkProject.id]. */
+    val project: String = "",
+    /** The best name there is for the work. */
+    val title: String = "",
+    /** The first sentence written about what it does. */
+    val summary: String? = null,
+    /** Null for a pull request whose branch isn't on the computer. */
+    val branch: String? = null,
+    @SerialName("pull_request") val pullRequest: WorkPullRequest? = null,
+    /** What its commits change, once the computer has measured it. */
+    val size: WorkSize? = null,
+    /** Files with changes not yet committed. */
+    val uncommitted: Int = 0,
+    /** The computer has commits that its pull request lacks. */
+    val unpushed: Boolean = false,
+    /** Unix milliseconds of the last change to it, to the minute. */
+    @SerialName("touched_at") val touchedAt: Long? = null,
+    /** Nothing has touched it for as long as the person's settings call stale. */
+    val stale: Boolean = false,
+    /** The sessions at work in its checkout, by [Session.id]. */
+    val sessions: List<String> = emptyList(),
+)
+
+@Serializable
+data class WorkSize(
+    @SerialName("added_lines") val addedLines: Long = 0,
+    @SerialName("removed_lines") val removedLines: Long = 0,
+    val files: Long = 0,
+)
+
+/** What a list shows of a pull request. */
+@Serializable
+data class WorkPullRequest(
+    val number: Long,
+    val url: String = "",
+    val state: PullRequestState = PullRequestState.Unknown,
+    val draft: Boolean = false,
+    /** Null without a decision. */
+    val review: ReviewState? = null,
+    /** Null when it has none. */
+    val checks: CheckCounts? = null,
+    /** It can't merge until someone resolves its conflicts. */
+    val conflicts: Boolean = false,
+    /** Unix milliseconds of its last change on GitHub, which puts what was read of it out of date. */
+    @SerialName("updated_at") val updatedAt: Long? = null,
+)
+
+@Serializable(with = PullRequestState.Serializer::class)
+enum class PullRequestState(override val wire: String) : WireEnum {
+    Open("open"),
+    Merged("merged"),
+    Closed("closed"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<PullRequestState>("PullRequestState", entries, Unknown)
+}
+
+@Serializable(with = ReviewState.Serializer::class)
+enum class ReviewState(override val wire: String) : WireEnum {
+    Approved("approved"),
+    ChangesRequested("changes_requested"),
+
+    /** The repository asks for a review it hasn't had. */
+    Required("required"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<ReviewState>("ReviewState", entries, Unknown)
+}
+
+@Serializable
+data class CheckCounts(
+    val passed: Int = 0,
+    val failed: Int = 0,
+    val pending: Int = 0,
+    val cancelled: Int = 0,
+    val skipped: Int = 0,
+)
+
+/** A pull request as GitHub has it now, as `work.pull_request` answers. */
+@Serializable
+data class PullRequestPage(
+    val number: Long,
+    val url: String = "",
+    val title: String = "",
+    /** GitHub-flavoured Markdown; empty when it has none. */
+    val body: String = "",
+    val state: PullRequestState = PullRequestState.Unknown,
+    val draft: Boolean = false,
+    val conflicts: Boolean = false,
+    val review: ReviewState? = null,
+    val author: String? = null,
+    /** The branch it merges, and the one it merges into. */
+    val head: String = "",
+    val base: String = "",
+    /** The commits it is about, for [Call.ReadWorkChanges]. */
+    val range: String? = null,
+    /** Those that failed first, then those still running. */
+    val checks: List<Check> = emptyList(),
+)
+
+@Serializable
+data class Check(
+    val name: String = "",
+    /** The workflow it belongs to, when it has one. */
+    val workflow: String? = null,
+    val state: CheckState = CheckState.Unknown,
+    /** Where its log is. */
+    val url: String? = null,
+)
+
+@Serializable(with = CheckState.Serializer::class)
+enum class CheckState(override val wire: String) : WireEnum {
+    Failed("failed"),
+    Pending("pending"),
+    Passed("passed"),
+    Cancelled("cancelled"),
+    Skipped("skipped"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<CheckState>("CheckState", entries, Unknown)
+}
+
+/** What an item changes, as `work.changes` answers. */
+@Serializable
+data class WorkChanges(
+    /** The commits [files] compares, for [Call.ReadWorkFile]; null when the item has none of its own. */
+    val range: String? = null,
+    /** Newest first, without merges. */
+    val commits: List<WorkCommit> = emptyList(),
+    /** It has older commits that [commits] leaves out. */
+    @SerialName("more_commits") val moreCommits: Boolean = false,
+    /** What the commits change, by path. */
+    val files: List<FileChange> = emptyList(),
+    /** What is changed in the checkout and not committed, by path. */
+    val uncommitted: List<FileChange> = emptyList(),
+    /** How many files the two lists leave out. */
+    @SerialName("more_files") val moreFiles: Int = 0,
+)
+
+@Serializable
+data class WorkCommit(
+    val id: String,
+    val subject: String = "",
+    /** The message below the subject. */
+    val body: String = "",
+    val author: String = "",
+    /** Unix milliseconds when it was committed. */
+    val at: Long = 0,
+)
+
+// ---------------------------------------------------------------------------
 // Conversations
 // ---------------------------------------------------------------------------
 
@@ -624,6 +806,9 @@ enum class DetailKind(override val wire: String) : WireEnum {
     Output("output"),
     Diff("diff"),
     Image("image"),
+
+    /** There is nothing to read here; [DetailPage.text] says why. */
+    Note("note"),
     Unknown("");
 
     object Serializer : WireEnumSerializer<DetailKind>("DetailKind", entries, Unknown)

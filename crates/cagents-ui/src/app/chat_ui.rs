@@ -3,7 +3,7 @@ use super::*;
 use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
-use crate::app::account_ui::ChatAccounts;
+use crate::app::account_ui::{ChatAccounts, HeldBy};
 use crate::app::device_keys::CloseEndpoint;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
@@ -220,6 +220,7 @@ mod text_copy;
 mod thumbnails;
 mod tool_text;
 mod turn;
+mod unanswered;
 mod update_held;
 mod update_recovery;
 mod view;
@@ -3339,7 +3340,8 @@ fn commands_due(target: Target) -> Task<Message> {
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that sending it again delivers it
-/// at most once.
+/// at most once. Commands reach the conversation in the order this is called:
+/// Stop goes ahead of a message's answer, never of the message.
 fn run_chat_command(
     target: Target,
     dispatch: commands::Dispatch,
@@ -3349,7 +3351,9 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        ..
     } = dispatch;
+    let handle = handle.map(|handle| (handle.place(), handle));
     cosmic::task::future(async move {
         let prompt = matches!(
             &command,
@@ -3359,13 +3363,12 @@ fn run_chat_command(
             }
         );
         let result = match handle {
-            Some(handle) => tokio::task::spawn_blocking(move || match delivery {
-                Some(key) => handle.send_once_with_receipt(command, key),
-                None => handle.send(command).map_err(chat::StartFailure::from),
-            })
-            .await
-            .map_err(|error| chat::StartFailure::from(error.to_string()))
-            .and_then(|result| result),
+            Some((place, handle)) => {
+                tokio::task::spawn_blocking(move || handle.send_from(place, command, delivery))
+                    .await
+                    .map_err(|error| chat::StartFailure::from(error.to_string()))
+                    .and_then(|result| result)
+            }
             None => Err("The conversation disconnected before this was sent.".into()),
         };
         let action = if prompt
@@ -3374,6 +3377,11 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
+        } else if delivery.is_some()
+            && let Err(failure) = &result
+            && failure.recovery == chat::Recovery::NotAdmitted
+        {
+            Action::MessageRefused(target, id, failure.message.clone())
         } else {
             Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
         };
@@ -4072,6 +4080,10 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
+    sign_in_check: Option<auth_recovery::Check>,
+    /// The turn whose refused sign-in was found to work again, after which
+    /// nothing says why its message has no answer.
+    signed_in_turn: Option<u64>,
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
@@ -4335,6 +4347,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// The pending requests whose refusal the reader is writing a note for.
+    denial_notes: HashSet<String>,
     /// Each pending plan, by its request.
     plans: HashMap<String, PendingPlan>,
     commands: commands::Commands,
@@ -5016,7 +5030,7 @@ fn model_list_to_top(target: Target) -> Task<Message> {
 pub(in crate::app) mod tests;
 
 #[cfg(test)]
-mod test_support;
+pub(in crate::app) mod test_support;
 
 #[cfg(test)]
 #[path = "chat_ui/first_start_checkpoint_tests.rs"]

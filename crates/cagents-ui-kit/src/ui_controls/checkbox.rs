@@ -15,7 +15,7 @@ use cosmic::{
         Event, Length, Point, Rectangle, Size,
         advanced::{
             Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
-            text::{self, LineHeight, paragraph},
+            text::{self, LineHeight, Wrapping, paragraph},
             widget::{Id, Operation, Tree, operation::Focusable, text as label, tree},
         },
         keyboard, touch,
@@ -103,6 +103,7 @@ pub struct Checkbox<'a, Message> {
     name: Option<Cow<'a, str>>,
     description: Option<Cow<'a, str>>,
     width: Length,
+    wrapping: Wrapping,
     size: f32,
     text: Label,
 }
@@ -119,6 +120,7 @@ impl<'a, Message> Checkbox<'a, Message> {
             name: None,
             description: None,
             width: Length::Shrink,
+            wrapping: Wrapping::default(),
             size: tile::SIZE,
             text: Label {
                 size: design::TEXT_BODY,
@@ -208,6 +210,13 @@ impl<'a, Message> Checkbox<'a, Message> {
 
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
+        self
+    }
+
+    /// Breaks a word of the label that is too long for a line, for one that
+    /// holds a name somebody chose, such as a branch's.
+    pub fn break_words(mut self) -> Self {
+        self.wrapping = Wrapping::WordOrGlyph;
         self
     }
 
@@ -508,6 +517,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Checkbox<'_, Message> 
                 width: self.width,
                 size: Some(self.text.size.into()),
                 line_height: LineHeight::Absolute(self.text.line.into()),
+                wrapping: self.wrapping,
                 ..label::Format::default()
             },
         );

@@ -2112,7 +2112,7 @@ impl Cagents {
             self.sidebar_state.reattribute_card_attention(id, owner);
         }
         self.refresh_attention_projection();
-        self.refresh_row_schedules(crate::chat::now_ms().unwrap_or_default());
+        self.refresh_chat_rows(crate::chat::now_ms().unwrap_or_default());
         background_owners
     }
 

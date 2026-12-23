@@ -705,9 +705,7 @@ pub(in crate::app) mod tests {
             .selected_project_removal_blocker(reviewing)
             .expect("PR checkout reconciliation blocks project removal");
         assert!(
-            review_blocker.contains(
-                "Wait for checkout reconciliation to settle before closing or updating the window."
-            ),
+            review_blocker.contains("A pull request is still being checked out."),
             "{review_blocker}"
         );
         assert_eq!(app.selected_project_removal_blocker(idle), None);
@@ -1341,10 +1339,18 @@ impl Cagents {
                             .worktrees()
                             .map(|(_, worktree, path)| (worktree, path))
                             .collect::<Vec<_>>(),
+                        false,
                     ),
                 );
             }
         } else {
+            let working = dialog
+                .targets
+                .iter()
+                .filter_map(|target| target.consent.as_ref())
+                .flat_map(|consent| consent.working_agents(&self.sidebar_state))
+                .collect::<Vec<_>>();
+            rows.extend(self.stopped_cards(&working).map(super::notice_warning));
             let (cascade, note) = self.group_cascade(dialog);
             rows.extend(cascade.map(super::notice_body));
             rows.push(super::notice_detail(note));
