@@ -1,0 +1,55 @@
+[package]
+name = "cagents-link"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The iroh endpoint: only the `cagents-link` executable selects it. The rest
+# of cagents depends on this package without it, for what is saved about a
+# link, the messages the executable speaks and the words for its failures, so
+# no other graph resolves iroh or a QUIC stack.
+engine = ["dep:clap", "dep:iroh", "dep:rustix", "dep:tokio", "dep:toml"]
+
+[lib]
+bench = false
+
+[[bin]]
+name = "cagents-link"
+path = "src/main.rs"
+required-features = ["engine"]
+test = false
+bench = false
+
+[[test]]
+name = "tunnel"
+required-features = ["engine"]
+
+[dependencies]
+# Private files, locks and digests.
+cagents-os = { path = "../cagents-os" }
+base64.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+clap = { workspace = true, features = ["derive"], optional = true }
+# Without its defaults: no metrics, no UPnP or NAT-PMP requests to the router,
+# and no address lookup or relay beyond those a link names.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"], optional = true }
+rustix = { workspace = true, features = ["net"], optional = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
+toml = { workspace = true, optional = true }
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["net"] }
+# A relay inside the test process: nothing here speaks to a public one.
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server", "tls-ring"] }

@@ -25,11 +25,11 @@ import script_loader  # noqa: E402
 CONFIG = ROOT / "mise.toml"
 SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
 LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "editor": set(),
-         "dictate": {"engine"}}
+         "dictate": {"engine"}, "link": {"engine"}}
 # The UI lane selects the application and its view packages. The CLI, host
 # and UI lanes also select their shared library tests.
 PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts"},
-            "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
+            "editor": {"ceditor"}, "dictate": {"cagents-dictate"}, "link": {"cagents-link"}}
 
 
 # Which lane task checks each lane of main's build check.
@@ -38,7 +38,7 @@ ALL_TARGETS = ('arg "[cargo_args]..." var=#true double_dash="required" default="
                'help="Cargo arguments, after --; they replace the default --all-targets"')
 NO_ARGUMENTS = 'arg "[unexpected]..." var=#true hide=#true'
 SENTINEL_LANES = {"cli": "cli", "host": "host", "daemon": "host", "ui": "ui", "app": "ui",
-                  "dictate": "dictate", "editor": "editor", "transcript": "ui",
+                  "dictate": "dictate", "link": "link", "editor": "editor", "transcript": "ui",
                   "cef": "cef"}
 
 
@@ -100,7 +100,7 @@ class Structure(unittest.TestCase):
                 self.assertIn("--locked", arguments)
                 self.assertEqual(features(arguments), expected)
                 self.assertEqual(packages(arguments), PACKAGES[lane])
-                if lane in {"cli", "host", "ui", "dictate"}:
+                if lane in {"cli", "host", "ui", "dictate", "link"}:
                     self.assertIn("--no-default-features", arguments)
 
     def test_the_check_lanes_cover_every_lane_of_mains_build_check(self):
@@ -183,7 +183,7 @@ class Structure(unittest.TestCase):
                 with self.subTest(task=name):
                     # One lane, however often the command names it.
                     self.assertLessEqual(
-                        len(set(re.findall(r"\{\{\s*vars\.(cli|host|ui|editor|dictate)\b", command))), 1)
+                        len(set(re.findall(r"\{\{\s*vars\.(cli|host|ui|editor|dictate|link)\b", command))), 1)
                     selected = features(expanded.split())
                     self.assertFalse({"host", "ui"} <= selected, command)
                     self.assertFalse({"host", "browser-protocol-fixture"} <= selected, command)

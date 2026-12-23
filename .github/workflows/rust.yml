@@ -101,9 +101,14 @@ jobs:
           - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'editor') && 'editor' || 'none' }}
         include: >-
           ${{ fromJSON(
+          contains(inputs.lanes, 'ui') && contains(inputs.lanes, 'host') && contains(inputs.lanes, 'link') && '[{"lane":"ui"},{"lane":"host"},{"lane":"link"}]' ||
           contains(inputs.lanes, 'ui') && contains(inputs.lanes, 'host') && '[{"lane":"ui"},{"lane":"host"}]' ||
+          contains(inputs.lanes, 'ui') && contains(inputs.lanes, 'link') && '[{"lane":"ui"},{"lane":"link"}]' ||
+          contains(inputs.lanes, 'host') && contains(inputs.lanes, 'link') && '[{"lane":"host"},{"lane":"link"}]' ||
           contains(inputs.lanes, 'ui') && '[{"lane":"ui"}]' ||
-          contains(inputs.lanes, 'host') && '[{"lane":"host"}]' || '[]') }}
+          contains(inputs.lanes, 'host') && '[{"lane":"host"}]' ||
+          contains(inputs.lanes, 'link') && '[{"lane":"link"}]' ||
+          '[]') }}
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

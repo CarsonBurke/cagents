@@ -139,6 +139,7 @@ def sentinel_check_lanes(root: Path) -> dict[str, list[str]]:
             features_override=(),
         ),
         "dictate": lanes["dictate"].cargo_package_args(),
+        "link": lanes["link"].cargo_package_args(),
         "cef": lanes["cef"].cargo_package_args(),
         "editor": lanes["editor"].cargo_package_args(),
         "transcript": lanes["transcript"].cargo_package_args(),
@@ -157,5 +158,6 @@ def sentinel_test_lanes(root: Path) -> dict[str, list[str]]:
         ),
         "editor": lanes["editor"].cargo_package_args(include_no_default_features=True),
         "dictate": lanes["dictate"].cargo_package_args(include_no_default_features=True),
+        "link": lanes["link"].cargo_package_args(include_no_default_features=True),
         "cef": lanes["cef"].cargo_package_args(include_no_default_features=True),
     }

@@ -35,7 +35,7 @@ cargo fmt ${check:+"$check"} \
     -p cagents-conversation-history -p cagents-window-store \
     -p cagents-ui -p cagents-ui-accounts -p cagents-ui-composer -p cagents-ui-kit \
     -p cagents-ui-settings -p cagents-ui-transcript -p cagents-ui-terminal \
-    -p cagents-dictate -p cagents-browser -p ceditor -p cagents-browser-import \
+    -p cagents-dictate -p cagents-link -p cagents-browser -p ceditor -p cagents-browser-import \
     -p cagents-iced-contracts -p cagents-cosmic-text-contracts -p cagents-mobile-api \
     -p ghostty-vt-sys -p ghostty-vt || cargo_status=$?
 

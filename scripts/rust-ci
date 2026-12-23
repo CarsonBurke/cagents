@@ -79,7 +79,7 @@ import script_reads
 # Those a pull request runs whenever its change needs them, and those too long
 # for that, which run when asked for: before a merge train or a review.
 PULL_REQUEST_LANES = ("cli", "editor")
-REQUESTED_LANES = ("ui", "host")
+REQUESTED_LANES = ("ui", "host", "link")
 LANES = (*PULL_REQUEST_LANES, *REQUESTED_LANES)
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
@@ -544,7 +544,7 @@ def main(arguments=None):
             command.add_argument("--sha", default="")
     command = commands.add_parser("request")
     command.add_argument("target")
-    command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
+    command.add_argument("--lanes", default="ui,host")
     options = parser.parse_args(arguments)
     try:
         if options.command == "request":

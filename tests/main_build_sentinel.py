@@ -157,7 +157,7 @@ if Path('broken-' + lane).exists():
         for package in ("cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit",
                         "cagents-cli", "cagents-host", "ghostty-vt", "cagents-chat-host",
                         "cagents-terminal-host", "cagents-terminal-client", "cagents-work-client", "cagents-os",
-                        "cagents-ids", "cagents-repository", "cagents-ui-terminal", "cagents-dictate",
+                        "cagents-ids", "cagents-repository", "cagents-ui-terminal", "cagents-dictate", "cagents-link",
                         "cagents-browser", "ceditor", "cagents-ui-settings", "cagents-ui-transcript",
                         "cagents-git-watch", "cagents-source-control", "cagents-conversation-history",
                         "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import",
@@ -540,7 +540,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "dictate", "cef", "editor", "transcript"])
+                         ["cli", "host", "daemon", "ui", "dictate", "link", "cef", "editor", "transcript"])
 
     def test_commit_before_the_dictation_helper_skips_only_its_lane(self):
         self.tick()
@@ -549,7 +549,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "app", "cef", "editor", "transcript"])
+                         ["cli", "host", "daemon", "ui", "app", "link", "cef", "editor", "transcript"])
 
     def test_failure_is_reported_and_closed_issue_reopened_then_recovery_reported(self):
         self.tick()

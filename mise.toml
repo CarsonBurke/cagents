@@ -35,6 +35,9 @@ transcript = "--locked --no-default-features --package cagents-ui-transcript"
 # The dictation helper with its speech engine: onnxruntime, audio capture and
 # model downloads, which no other lane resolves.
 dictate = "--locked --no-default-features --package cagents-dictate --features engine"
+# The tunnel to another computer with its iroh endpoint, which no other lane
+# resolves.
+link = "--locked --no-default-features --package cagents-link --features engine"
 # The CEF browser host with Chromium's runtime, which no other lane resolves.
 cef = "--locked --no-default-features --package cagents-browser --features engine"
 
@@ -137,6 +140,11 @@ description = "Type-check and lint the dictation helper lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.dictate}} "$@"'
 
+[tasks."check:link"]
+description = "Type-check and lint the computer link lane"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.link}} "$@"'
+
 [tasks."check:browser-import"]
 description = "Type-check and lint the browser profile import without the browser"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
@@ -223,6 +231,14 @@ usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-t
 run = [
   'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.dictate}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.dictate}} --lib --bins --examples ;; esac',
+]
+
+[tasks."test:link"]
+description = "Test the computer link lane"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = [
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.link}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.link}} --lib --bins --examples ;; esac',
 ]
 
 [tasks."test:editor"]

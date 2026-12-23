@@ -48,30 +48,35 @@ WINDOW_STORE = {"cagents-window-store": "the window database"}
 # Chromium's runtime links only into the CEF browser host; the application
 # talks to that host over a socket through the same crate without it.
 CEF = {"cef-dll-sys": "CEF"}
+# The tunnel between computers runs as an executable of its own; everything
+# else shares only what it saves and says.
+IROH = {"iroh": "iroh", "noq": "a QUIC stack"}
 FORBIDDEN = {
-    "cli": {**ACCOUNTS, **UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **TERMINAL_UI, **GHOSTTY, **SQLITE, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
-    "host": {**ACCOUNTS, **WORK_CLIENT, **UI, **ACCESSIBILITY, **DIESEL, **TERMINAL_UI, **CEF, **CLI, **WAYLAND},
-    "ui": {**GHOSTTY, **CEF, **DAEMON, **CLI, **DIESEL},
+    "cli": {**IROH, **ACCOUNTS, **UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **TERMINAL_UI, **GHOSTTY, **SQLITE, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
+    "host": {**IROH, **ACCOUNTS, **WORK_CLIENT, **UI, **ACCESSIBILITY, **DIESEL, **TERMINAL_UI, **CEF, **CLI, **WAYLAND},
+    "ui": {**IROH, **GHOSTTY, **CEF, **DAEMON, **CLI, **DIESEL},
     # ceditor builds on the UI kit, never on the application above it.
-    "editor": {**GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **DIESEL, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
-    "accounts": {**GHOSTTY, **CEF, **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **APPLICATION, **TRANSCRIPT, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI,
+    "editor": {**IROH, **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **DIESEL, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
+    "accounts": {**IROH, **GHOSTTY, **CEF, **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **APPLICATION, **TRANSCRIPT, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI,
                  **DAEMON, **CLI, **GIT_WATCH, "cagents-ui-kit": "the UI kit",
                  "cagents-ui-composer": "the UI composer", "cagents-ui-settings": "UI settings"},
-    "composer": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
-    "settings": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "composer": {**IROH, **GHOSTTY, **CEF, **DIESEL, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
+    "settings": {**IROH, **GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
     # The transcript's leaves build and test beneath the application.
-    "transcript": {**GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "transcript": {**IROH, **GHOSTTY, **CEF, **DIESEL, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
     # The browser's profile import is a leaf the integrated browser links.
-    "browser_import": {**UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH,
+    "browser_import": {**IROH, **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH,
                        **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
-    "dictate": {**UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **CEF, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
-    "cef": {**UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "dictate": {**IROH, **UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **CEF, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "cef": {**IROH, **UI, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **GHOSTTY, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "link": {**UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL, **SQLITE, **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH,
+             **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI, **WINDOW_STORE, "cagents": "the shared library"},
 }
 # The shared root crate under `--features ui` must stay renderer-, portal-,
 # image-codec-, accessibility-, and Diesel-free (#6124, #8267, #8285, #8289, #8290).
 ROOT_UI_SELECTION = ("--locked", "--no-default-features", "--package", "cagents", "--features", "ui")
 ROOT_UI_FORBIDDEN = {
-    **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL,
+    **IROH, **UI, **RENDERERS, **ACCESSIBILITY, **PORTAL, **IMAGE, **DIESEL,
     **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI,
 }
 

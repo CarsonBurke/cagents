@@ -105,6 +105,7 @@ DIAGNOSTICS_TAIL = 5000
 # says it does.
 LANE_MANIFESTS = {lane: "crates/cagents-ui/Cargo.toml" for lane in APPLICATION_LANES}
 LANE_MANIFESTS["dictate"] = "crates/cagents-dictate/Cargo.toml"
+LANE_MANIFESTS["link"] = "crates/cagents-link/Cargo.toml"
 LANE_MANIFESTS["cef"] = "crates/cagents-browser/Cargo.toml"
 LANE_MANIFESTS["editor"] = "crates/ceditor/Cargo.toml"
 LANE_MANIFESTS["daemon"] = "crates/cagents-host/Cargo.toml"
@@ -112,14 +113,15 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # Each test lane's selection after `test --locked --all-targets --no-fail-fast`,
 # in the ordinary test profile. Together they run every test a release used to
 # run itself: the shared library without features, with `host` beside the
-# daemon, and with `ui` beside the application, the editor, the dictation helper
-# and the CEF browser host. A missing standalone package skips its
+# daemon, and with `ui` beside the application, the editor, the dictation helper,
+# the computer link and the CEF browser host. A missing standalone package skips its
 # lane. When an older commit owns some targets in the shared library, the lane
 # still tests them there.
 TEST_LANES = lane_manifest.sentinel_test_lanes(Path(__file__).resolve().parents[1])
 TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
                        "dictate": "crates/cagents-dictate/Cargo.toml",
+                       "link": "crates/cagents-link/Cargo.toml",
                        "cef": "crates/cagents-browser/Cargo.toml"}
 CORE_WORKTREE = "main-build-sentinel-core"
 UI_TEST_TRACK = frozenset({"ui"})
@@ -663,7 +665,8 @@ def report(repository, directory, state):
             "Checks use `scripts/cargo-gate clippy --locked --no-default-features --all-targets` "
             "in separate CLI, host, shared UI (`--features ui`), application "
             "(`-p cagents-ui`), dictation helper "
-            "(`-p cagents-dictate --features engine`) and CEF browser host "
+            "(`-p cagents-dictate --features engine`), computer link "
+            "(`-p cagents-link --features engine`) and CEF browser host "
             "(`-p cagents-browser --features engine`) lanes, as well as `-p ceditor` and "
             "the daemon as it ships (the host lane with `--lib --bins`). "
             "The Apple Silicon lanes run `mise run check:macos:{cli,host,ui}`, once with "
