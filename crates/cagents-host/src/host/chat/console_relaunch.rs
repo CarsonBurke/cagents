@@ -610,6 +610,7 @@ pub(super) fn prepare(
         hold(
             host,
             requested.id,
+            &identity.record,
             sources,
             Some(handle.retained_runs()),
             error,
