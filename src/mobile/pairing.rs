@@ -35,6 +35,9 @@ use sha2::{Digest, Sha256};
 
 use crate::digest::hex;
 
+mod computers;
+pub use computers::computer_name;
+
 /// How long a pairing code works.
 pub const PAIRING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// What starts the comment of a one-time pairing key's line.
@@ -581,7 +584,8 @@ pub fn installed_cli() -> io::Result<PathBuf> {
 /// replacement under a lock, with the previous contents kept beside it.
 ///
 /// Every change adds or removes only lines this module writes, and every
-/// line it writes carries `restrict` and a forced command. It creates
+/// line it writes carries `restrict` and, but for a paired computer's
+/// ([`computers`]), a forced command. It creates
 /// `~/.ssh` (0700) and the file (0600) when they are missing, and refuses a
 /// file it shouldn't replace: a symlink, which something else manages, or
 /// one that another user owns or can write, which sshd ignores.

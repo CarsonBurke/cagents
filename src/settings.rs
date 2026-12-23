@@ -432,6 +432,16 @@ pub fn save_resume_sessions_after_reboot(
     save_unlocked(path, &settings)
 }
 
+/// Sets `computer_links` in the settings file at `path`, leaving every other
+/// setting as [`save_resume_sessions_after_reboot`] does.
+pub fn save_computer_links(path: impl AsRef<Path>, enabled: bool) -> Result<(), SettingsError> {
+    let path = path.as_ref();
+    let _lock = settings_lock(path)?;
+    let mut settings = load_unlocked(path)?.settings;
+    settings.computer_links = enabled;
+    save_unlocked(path, &settings)
+}
+
 const fn default_work_stale_after_days() -> u16 {
     crate::work::DEFAULT_STALE_AFTER_DAYS
 }
@@ -1171,6 +1181,13 @@ pub struct AppSettings {
     /// [`resume_sessions_after_reboot`].
     #[serde(default)]
     pub resume_sessions_after_reboot: bool,
+    /// Whether this computer may reach the ones it is paired with, and let
+    /// them reach it, through `cagents-link`'s tunnels. Off by default. That
+    /// program reads it from this file, and ends every tunnel soon after it
+    /// is turned off; `cagents remote-access on` and `cagents device pairing`
+    /// set it.
+    #[serde(default)]
+    pub computer_links: bool,
     /// Whether commits that agents on this computer make credit cagents as
     /// co-author. Off by default. The daemon reads it from this file when it
     /// starts an agent; see [`crate::agent::coauthor`].
@@ -1415,6 +1432,7 @@ impl Default for AppSettings {
             inspector_show_work: default_inspector_show_work(),
             relaunch_agents_on_upgrade: default_relaunch_agents_on_upgrade(),
             resume_sessions_after_reboot: false,
+            computer_links: false,
             credit_cagents_in_commits: false,
             check_for_updates: default_check_for_updates(),
             update_providers_automatically: default_check_for_updates(),

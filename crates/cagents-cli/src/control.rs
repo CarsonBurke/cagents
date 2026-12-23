@@ -49,6 +49,7 @@ mod mobile_notify;
 #[cfg(test)]
 mod project_channel_authority_tests;
 mod providers;
+mod remote_access;
 mod resume;
 mod sessions;
 #[cfg(test)]
@@ -500,6 +501,9 @@ where
         TopCommand::Device {
             command: cagents::control::grammar::devices::DeviceCommand::RetireWindow { .. },
         } => Some("Device-window retirement requires your own terminal"),
+        TopCommand::RemoteAccess { command } if command.changes_access() => {
+            Some("Letting other computers in requires your own terminal")
+        }
         // An agent must never link a device or grant itself access to one.
         TopCommand::Device { command } if command.changes_access() => {
             Some("Device links, grants and updates require your own terminal")
@@ -568,6 +572,7 @@ where
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. },
             } | TopCommand::Mobile { .. }
+                | TopCommand::RemoteAccess { .. }
                 | TopCommand::Provider {
                     command: ProviderCommand::Storage { .. },
                 }
@@ -767,7 +772,9 @@ where
         };
     }
 
-    if matches!(&cli.command, TopCommand::Mobile { command } if !command.uses_daemon()) {
+    if matches!(&cli.command, TopCommand::Mobile { command } if !command.uses_daemon())
+        || matches!(&cli.command, TopCommand::RemoteAccess { .. })
+    {
         return match execute(cli.command) {
             Ok(output) => {
                 emit_success(cli.global.json, output);
@@ -1096,6 +1103,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
             | TopCommand::Diagnostics
             | TopCommand::Gh { .. }
             | TopCommand::Device { .. }
+            | TopCommand::RemoteAccess { .. }
             // A paired console already has its exact daemon endpoint and
             // opaque execution authority. It starts during daemon restore,
             // while the updater still holds the installation launch fence.
@@ -1166,6 +1174,7 @@ fn execute_with_model_context(
         TopCommand::Linear(command) => linear::execute(command),
         TopCommand::Gh { command } => gh::execute(command),
         TopCommand::Device { command } => devices::execute(command),
+        TopCommand::RemoteAccess { command } => remote_access::execute(command),
         TopCommand::Automation { command } => match service_context {
             Some(context) => automations::execute_with_context(command, &context),
             None => automations::execute(command),
@@ -1565,7 +1574,7 @@ fn launch_error_on(device: Option<&cagents::device::Device>, error: io::Error) -
             Reachability::from_legacy_message(&device.name, &error.to_string())
     {
         return AppError {
-            details: Some(json!({ "device": device.name, "host": device.host })),
+            details: Some(json!({ "device": device.name, "host": device.ssh_host() })),
             ..AppError::new(reachability.error_kind(), error)
         };
     }

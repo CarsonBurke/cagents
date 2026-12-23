@@ -18,6 +18,7 @@ pub mod linear;
 pub mod messages;
 pub mod mobile_notify;
 pub mod providers;
+pub mod remote_access;
 pub mod resume;
 pub mod sessions;
 pub mod transcript;
@@ -305,6 +306,11 @@ pub enum TopCommand {
     Device {
         #[command(subcommand)]
         command: devices::DeviceCommand,
+    },
+    /// Let your other computers reach this one without setting up SSH for them.
+    RemoteAccess {
+        #[command(subcommand)]
+        command: remote_access::RemoteAccessCommand,
     },
     /// Set up optional phone notifications for agent attention.
     Mobile {

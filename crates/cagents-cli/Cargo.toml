@@ -28,6 +28,7 @@ cagents-mobile-api = { path = "../mobile-api" }
 cagents-terminal-client = { path = "../cagents-terminal-client" }
 cagents-work-client = { path = "../cagents-work-client" }
 cagents = { path = "../..", default-features = false }
+cagents-link = { path = "../cagents-link" }
 base64.workspace = true
 clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
