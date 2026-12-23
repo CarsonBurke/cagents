@@ -72,6 +72,7 @@ pub enum Capability {
     StartAgent,
     ChatSettle,
     ChatFind,
+    PullRequestMerge,
     AgentPlaces,
 }
 
@@ -136,6 +137,7 @@ impl Capability {
         Self::StartAgent,
         Self::ChatSettle,
         Self::ChatFind,
+        Self::PullRequestMerge,
         Self::AgentPlaces,
     ];
 
@@ -200,6 +202,7 @@ impl Capability {
             Self::StartAgent => "agent.start.v1",
             Self::ChatSettle => "chat.settle.v1",
             Self::ChatFind => "chat.find.v1",
+            Self::PullRequestMerge => "pull_request.merge.v1",
             Self::AgentPlaces => "agent.places.v1",
         }
     }

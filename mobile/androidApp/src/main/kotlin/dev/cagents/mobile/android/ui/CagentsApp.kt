@@ -3,7 +3,9 @@ package dev.cagents.mobile.android.ui
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
@@ -22,10 +24,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,9 +67,14 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     val snackbar = remember { SnackbarHostState() }
     val attention by app.attention.collectAsStateWithLifecycle()
 
+    val uris by rememberUpdatedState(LocalUriHandler.current)
     LaunchedEffect(app) {
         // A new message replaces the one showing rather than queueing behind it.
-        app.messages.collectLatest { snackbar.showSnackbar(it) }
+        app.messages.collectLatest { message ->
+            val link = message.link?.takeIf(::isWebAddress)
+            val chosen = snackbar.showSnackbar(message.text, actionLabel = link?.let { "Open" }, duration = if (link == null) SnackbarDuration.Short else SnackbarDuration.Long)
+            if (link != null && chosen == SnackbarResult.ActionPerformed && !uris.opened(link)) snackbar.showSnackbar(NO_BROWSER)
+        }
     }
 
     // A chat that moves to another account goes on under another id: stay with it.

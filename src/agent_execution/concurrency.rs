@@ -254,13 +254,16 @@ pub struct Places {
 /// What a person changes about the places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
-    Limits(Limits),
-    /// Closes the agent, whoever started it, if this interruption still
-    /// holds its place. Nothing else but its owner's next prompt frees it.
-    CloseInterrupted {
-        agent: AgentId,
-        run: RunId,
+    /// Sets the limits named, together. Naming both replaces a file that
+    /// can't be used; one alone keeps the other as the file has it now.
+    Limits {
+        per_caller: Option<usize>,
+        total: Option<usize>,
     },
+    /// Closes the agent, whoever started it, if this interruption still
+    /// holds its place and its chat is not working all the same. Nothing
+    /// else but its owner's next prompt frees it.
+    CloseInterrupted { agent: AgentId, run: RunId },
 }
 
 /// One agent that holds a place.
@@ -558,6 +561,11 @@ impl Setting {
             cached.stamp = Some(stamp);
             let limits = match stamp {
                 Stamp::Absent => Ok(Limits::default()),
+                // What an editor leaves for a moment before it writes.
+                Stamp::Present { length: 0, .. } => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "it is empty; delete it to use the defaults",
+                )),
                 Stamp::Unreadable(_) | Stamp::Present { .. } => load_from(directory),
             };
             cached.problem = match limits {
@@ -580,15 +588,19 @@ impl Setting {
         (cached.limits, cached.problem.clone())
     }
 
-    /// Replaces both limits, whatever the file held.
-    pub fn replace(&self, limits: Limits) -> Result<(), UpdateError> {
+    /// Changes the named limits; naming both replaces whatever the file held.
+    pub fn change(
+        &self,
+        per_caller: Option<usize>,
+        total: Option<usize>,
+    ) -> Result<(), UpdateError> {
         let Some(directory) = &self.directory else {
             return Err(UpdateError::Write(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the agent limits cannot be configured here",
             )));
         };
-        update_in(directory, Some(limits.per_caller), Some(limits.total)).map(drop)
+        update_in(directory, per_caller, total).map(drop)
     }
 }
 
@@ -831,8 +843,16 @@ mod tests {
             per_caller: 1,
             total: 2,
         };
-        setting.replace(lowered).unwrap();
+        // One limit alone can't repair the file; both together can.
+        assert!(setting.change(None, Some(2)).is_err());
+        setting.change(Some(1), Some(3)).unwrap();
+        setting.change(None, Some(2)).unwrap();
         assert_eq!(setting.read(), (lowered, None));
+        // As an editor leaves it before it writes.
+        std::fs::write(temp.path().join(FILE_NAME), "").unwrap();
+        let (limits, problem) = setting.read();
+        assert_eq!(limits, lowered);
+        assert!(problem.is_some());
         std::fs::remove_file(temp.path().join(FILE_NAME)).unwrap();
         assert_eq!(setting.current(), Limits::default());
         let fixed = Limits {

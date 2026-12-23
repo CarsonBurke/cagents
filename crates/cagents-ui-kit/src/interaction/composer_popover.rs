@@ -15,19 +15,25 @@ const GAP: f32 = space::XS;
 ///
 /// Any press outside the popup closes it with `on_close`, the anchor
 /// included, so a press on the control that opened it closes it rather than
-/// reopening it.
+/// reopening it. Closed from the keyboard, it returns the keyboard to
+/// `opener`: see [`crate::ui_controls::keep_keyboard`].
 pub fn composer_popover<'a, Message: Clone + 'static>(
     anchor: impl Into<Element<'a, Message>>,
     popup: Option<Element<'a, Message>>,
+    opener: Id,
     on_close: Message,
 ) -> Element<'a, Message> {
     Element::new(ComposerPopover {
         anchor: anchor.into(),
         popup: popup.map(|content| {
-            opaque(
-                widget::container(content)
-                    .padding(space::XS)
-                    .class(crate::design::elevated()),
+            notes_popover_input(
+                opaque(
+                    widget::container(content)
+                        .id(crate::ui_controls::popover_scope(&opener))
+                        .padding(space::XS)
+                        .class(crate::design::elevated()),
+                ),
+                opener,
             )
         }),
         on_close,
@@ -413,6 +419,7 @@ mod tests {
             )
             .width(300),
             popup,
+            Id::new("composer.actions"),
             Action::Close,
         ))
         .padding(cosmic::iced::Padding::from([8.0, 8.0]).left(120.0))

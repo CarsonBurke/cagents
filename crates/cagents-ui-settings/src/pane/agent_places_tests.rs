@@ -56,7 +56,7 @@ fn the_places_say_who_holds_them_and_only_an_interrupted_one_offers_to_close() {
     };
     for width in [320.0, 900.0] {
         let read = read(&shown, width);
-        assert!(says(&read, "3 of 32 work now."));
+        assert!(says(&read, "3 of 32 places in use."));
         assert!(says(&read, "Started by “Fix the sidebar”"));
         assert!(says(&read, "2 of 8"));
         assert!(says(&read, "Started by you"));
@@ -82,11 +82,39 @@ fn a_full_house_says_no_other_can_start_and_the_rest_wait_behind_a_button() {
         ..Default::default()
     };
     let few = read(&shown, 900.0);
-    assert!(says(&few, "10 work now, so no other can start."));
+    assert!(says(&few, "10 of 10 places in use, so no other can start."));
     assert!(says(&few, "Show all 10"));
     assert!(!says(&few, "Agent 9."));
     shown.all = true;
     assert!(says(&read(&shown, 900.0), "Agent 9."));
+}
+
+#[test]
+fn a_failed_read_and_a_failed_close_say_so_beside_what_is_listed() {
+    let places = Places {
+        limits: Limits {
+            per_caller: 8,
+            total: 32,
+        },
+        problem: None,
+        holders: vec![place("Cut short", State::Interrupted, Caller::Person)],
+    };
+    let read = read(
+        &AgentPlaces {
+            places: Some(&places),
+            unread: Some("Couldn't view agents."),
+            unclosed: Some((places.holders[0].holder.agent, "It is working again.")),
+            ..Default::default()
+        },
+        900.0,
+    );
+    assert!(says(
+        &read,
+        "This may be out of date. Couldn't view agents."
+    ));
+    assert!(says(&read, "Try again"));
+    assert!(says(&read, "It is working again."));
+    assert!(says(&read, "Close Cut short"));
 }
 
 #[test]

@@ -13,16 +13,23 @@ macro_rules! context {
     };
 }
 pub(super) use context;
+/// The checks of a pull request's head, as [`list_checks`] reads them. A
+/// rollup lists a hundred at a time; its own state and count say what all of
+/// them come to.
+macro_rules! checks {
+    () => {
+        concat!(
+            "commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
+            context!(),
+            "}}}}}}"
+        )
+    };
+}
+pub(super) const CHECKS: &str = checks!();
 /// Review and check state, which GitHub computes per pull request (a hundred
 /// rollups can time out a query), so it is asked for open ones alone, as is
-/// the description, of which only its first sentence is kept. A rollup lists
-/// a hundred checks at a time; its own state and count say what all of them
-/// come to.
-pub(super) const REVIEW: &str = concat!(
-    "body mergeable reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{",
-    context!(),
-    "}}}}}}"
-);
+/// the description, of which only its first sentence is kept.
+pub(super) const REVIEW: &str = concat!("body mergeable reviewDecision ", checks!());
 /// Further pages of one pull request's checks, at the commit they belong to.
 const MORE_CHECKS: &str = concat!(
     "query CagentsPullRequestChecks($owner:String!,$name:String!,$number:Int!,$cursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{",

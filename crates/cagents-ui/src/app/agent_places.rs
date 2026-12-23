@@ -4,9 +4,10 @@
 
 use super::work_ui::transport;
 use super::*;
-use crate::agent_execution::concurrency::{Change, Limits, Places};
+use crate::agent_execution::concurrency::{Change, Places};
 use crate::live_read::{LiveRead, Ticket};
 use cagents_ui_settings::{AgentPlaces, AgentPlacesAction};
+use std::collections::VecDeque;
 
 /// How often the places are read while they are on screen.
 const POLL: Duration = Duration::from_secs(5);
@@ -14,11 +15,13 @@ const POLL: Duration = Duration::from_secs(5);
 pub(super) struct State {
     read: LiveRead,
     places: Option<Places>,
-    /// The change the daemon has not answered yet, and its number: an answer
-    /// to an earlier one says nothing of the last.
-    change: Option<(u64, Change)>,
-    changes: u64,
+    /// The changes the daemon has not answered yet. The first is on its way
+    /// and the rest follow one at a time, so the last choice is written last.
+    changes: VecDeque<Change>,
+    /// Why the last choice of a limit wasn't made.
     refused: Option<String>,
+    /// The agent that wasn't closed, and why.
+    unclosed: Option<(AgentId, String)>,
     all: bool,
 }
 
@@ -27,9 +30,9 @@ impl Default for State {
         Self {
             read: LiveRead::new(POLL),
             places: None,
-            change: None,
-            changes: 0,
+            changes: VecDeque::new(),
             refused: None,
+            unclosed: None,
             all: false,
         }
     }
@@ -44,10 +47,7 @@ pub enum Action {
         ticket: Ticket,
         result: Result<Places, String>,
     },
-    Changed {
-        change: u64,
-        result: Result<Places, String>,
-    },
+    Changed(Result<Places, String>),
 }
 
 impl State {
@@ -58,40 +58,57 @@ impl State {
     pub(super) fn shown(&self) -> AgentPlaces<'_> {
         AgentPlaces {
             places: self.places.as_ref(),
-            chosen: match self.change {
-                Some((_, Change::Limits(limits))) => Some(limits),
-                _ => None,
-            },
+            chosen: self.places.as_ref().and_then(|places| {
+                let mut limits = places.limits;
+                let mut chosen = false;
+                for change in &self.changes {
+                    if let Change::Limits { per_caller, total } = *change {
+                        limits.per_caller = per_caller.unwrap_or(limits.per_caller);
+                        limits.total = total.unwrap_or(limits.total);
+                        chosen = true;
+                    }
+                }
+                chosen.then_some(limits)
+            }),
             unread: self.read.error(),
             refused: self.refused.as_deref(),
-            closing: match self.change {
-                Some((_, Change::CloseInterrupted { agent, .. })) => Some(agent),
-                _ => None,
-            },
+            unclosed: self
+                .unclosed
+                .as_ref()
+                .map(|(agent, error)| (*agent, error.as_str())),
+            closing: self.changes.iter().find_map(|change| match change {
+                Change::CloseInterrupted { agent, .. } => Some(*agent),
+                Change::Limits { .. } => None,
+            }),
             all: self.all,
         }
     }
 
-    /// Numbers `change`, which the settings show as made until it is answered.
-    fn begin(&mut self, change: Change) -> u64 {
-        self.changes += 1;
-        self.change = Some((self.changes, change));
-        self.refused = None;
+    /// Takes `change`, which the settings show as made until it is answered,
+    /// and returns it if it is to be sent now.
+    fn begin(&mut self, change: Change) -> Option<Change> {
+        match change {
+            Change::Limits { .. } => self.refused = None,
+            Change::CloseInterrupted { .. } => self.unclosed = None,
+        }
+        self.changes.push_back(change);
         // A read from before the change would show what it replaced.
         self.read.cancel();
-        self.changes
+        (self.changes.len() == 1).then_some(change)
     }
 
-    fn finish(&mut self, change: u64, result: Result<Places, String>) {
-        if self.change.is_none_or(|(waiting, _)| waiting != change) {
-            return;
-        }
-        self.change = None;
-        match result {
-            Ok(places) => self.places = Some(places),
-            Err(error) => self.refused = Some(error),
+    /// The answer to the change on its way. Returns the one to send next.
+    fn finish(&mut self, result: Result<Places, String>) -> Option<Change> {
+        let change = self.changes.pop_front()?;
+        match (result, change) {
+            (Ok(places), _) => self.places = Some(places),
+            (Err(error), Change::Limits { .. }) => self.refused = Some(error),
+            (Err(error), Change::CloseInterrupted { agent, .. }) => {
+                self.unclosed = Some((agent, error));
+            }
         }
         self.owe();
+        self.changes.front().copied()
     }
 }
 
@@ -125,7 +142,7 @@ impl Cagents {
     /// Reads the places when a read is due and nothing is being changed,
     /// whose answer brings them.
     pub(super) fn agent_places_caught_up(&mut self) -> Task<Message> {
-        if !self.agent_places_watched() || self.agent_places.change.is_some() {
+        if !self.agent_places_watched() || !self.agent_places.changes.is_empty() {
             return Task::none();
         }
         self.agent_places
@@ -147,12 +164,12 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Changed { change, result } => {
-                self.agent_places.finish(change, result);
-                self.agent_places_caught_up()
-            }
-            Action::Asked(AgentPlacesAction::Limits(limits)) => {
-                self.change_agent_places(Change::Limits(limits))
+            Action::Changed(result) => match self.agent_places.finish(result) {
+                Some(next) => send(next),
+                None => self.agent_places_caught_up(),
+            },
+            Action::Asked(AgentPlacesAction::Limits { per_caller, total }) => {
+                self.change_agent_places(Change::Limits { per_caller, total })
             }
             Action::Asked(AgentPlacesAction::Close(agent, run)) => {
                 self.change_agent_places(Change::CloseInterrupted { agent, run })
@@ -171,16 +188,18 @@ impl Cagents {
     }
 
     fn change_agent_places(&mut self, change: Change) -> Task<Message> {
-        let number = self.agent_places.begin(change);
-        ask(
-            Some(change),
-            super::request_failure::Activity::ChangeAgentPlaces,
-            move |result| Action::Changed {
-                change: number,
-                result,
-            },
-        )
+        self.agent_places
+            .begin(change)
+            .map_or_else(Task::none, send)
     }
+}
+
+fn send(change: Change) -> Task<Message> {
+    ask(
+        Some(change),
+        super::request_failure::Activity::ChangeAgentPlaces,
+        Action::Changed,
+    )
 }
 
 fn read(ticket: Ticket) -> Task<Message> {
@@ -225,6 +244,7 @@ fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_execution::concurrency::Limits;
 
     fn places(total: usize) -> Places {
         Places {
@@ -238,17 +258,25 @@ mod tests {
     }
 
     #[test]
-    fn the_last_choice_shows_until_its_own_answer() {
+    fn choices_are_sent_one_at_a_time_and_show_until_the_last_is_answered() {
+        let total = |total| Change::Limits {
+            per_caller: None,
+            total: Some(total),
+        };
         let mut state = State::default();
         state.places = Some(places(32));
-        let first = state.begin(Change::Limits(places(16).limits));
-        let last = state.begin(Change::Limits(places(64).limits));
-        state.finish(first, Ok(places(16)));
+        assert_eq!(state.begin(total(16)), Some(total(16)));
+        assert_eq!(state.begin(total(64)), None);
         assert_eq!(state.shown().chosen, Some(places(64).limits));
-        state.finish(last, Err("The agent limits could not be saved".into()));
+        assert_eq!(state.finish(Ok(places(16))), Some(total(64)));
+        assert_eq!(state.shown().chosen, Some(places(64).limits));
+        assert_eq!(
+            state.finish(Err("The agent limits could not be saved".into())),
+            None
+        );
         let shown = state.shown();
         assert_eq!(shown.chosen, None);
-        assert_eq!(shown.places, Some(&places(32)));
+        assert_eq!(shown.places, Some(&places(16)));
         assert!(shown.refused.is_some());
         assert!(
             state.read.due(Instant::now()),

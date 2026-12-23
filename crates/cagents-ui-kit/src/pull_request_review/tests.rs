@@ -500,7 +500,8 @@ fn unchanged_revision_refreshes_branch_names_and_preserves_loaded_checks() {
                 .expect("compact GraphQL refresh");
             assert!(query.contains("baseRefName"));
             assert!(query.contains("headRefName"));
-            assert!(!query.contains("statusCheckRollup"));
+            // Read for what stands against merging, not into the metadata.
+            assert!(query.contains("fragment Mergeable on PullRequest"));
             Ok(crate::repository::ProcessOutput {
                 success: true,
                 exit_code: Some(0),

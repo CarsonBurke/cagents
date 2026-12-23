@@ -159,7 +159,7 @@ fun ChannelScreen(
         )
     }
 
-    CompositionLocalProvider(LocalLive provides link.live) {
+    CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         when {
             place != null && place.tabs.isNotEmpty() -> key(place.key) {
                 Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere?.let { { it(null) } })
@@ -585,8 +585,9 @@ private fun TabsSheet(
     onNewTab: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
+        Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
             Box(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)) { PlaceTitle(place, place.key, among, short = false) }
             Column(Modifier.selectableGroup()) {
                 place.tabs.forEachIndexed { index, session ->

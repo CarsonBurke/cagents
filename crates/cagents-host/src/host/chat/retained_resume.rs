@@ -203,7 +203,9 @@ fn validate_evidence(
     }
     validate_retired_identity(ownership, retirement, evidence)?;
     if source.id != evidence.owner.terminal
-        || (source != evidence.source && !evidence.aliases.contains(source))
+        || !std::iter::once(evidence.source)
+            .chain(evidence.aliases)
+            .any(|issued| source == issued || dropped_console(source, issued))
         || evidence.confirmed != source.launch.session_id.as_deref()
         || evidence.confirmed.is_none()
     {
@@ -355,6 +357,7 @@ const SURVIVOR: &str = "A process from this conversation's earlier Claude sessio
 /// not acknowledged is lost with it and is never resubmitted; the successor
 /// starts on the saved conversation with no input.
 fn abandoned_for_start(
+    host: &SharedHost,
     ownership: &NativeActorOwnership,
     source: &Session,
     proof: &HostSessionProof,
@@ -371,7 +374,10 @@ fn abandoned_for_start(
             .session_id
             .as_ref()
             .is_some_and(|id| Some(id) != source.launch.session_id.as_ref())
-        || issued.terminal.is_some()
+        || issued
+            .terminal
+            .as_deref()
+            .is_some_and(|terminal| !is_console_of(terminal, source))
         || source.terminal.is_some()
     {
         // A paired CLI view can still hold the conversation.
@@ -386,10 +392,34 @@ fn abandoned_for_start(
     {
         return Err(SetupError::Unavailable(SURVIVOR.into()));
     }
+    if let Some(console) = &issued.terminal {
+        super::console_relaunch::require_ended(host, console).map_err(SetupError::Unavailable)?;
+    }
     let captured = ownership
         .scope()
         .map_err(|_| "The ended Claude actor has no captured physical account identity")?;
     same_account_home_for_start(source, captured)
+}
+
+/// Whether `terminal` is the console of the agent that ran in `source`. It
+/// shows the conversation and never writes it.
+fn is_console_of(terminal: &crate::model::TerminalSession, source: &Session) -> bool {
+    terminal.id == source.id && crate::agent_execution::console_agent(&terminal.launch).is_some()
+}
+
+/// Whether `source` is `issued` without the console it was paired with, which
+/// its agent's record drops once that has ended.
+fn dropped_console(source: &Session, issued: &Session) -> bool {
+    source.terminal.is_none()
+        && issued
+            .terminal
+            .as_deref()
+            .is_some_and(|terminal| is_console_of(terminal, source))
+        && *source
+            == Session {
+                terminal: None,
+                ..issued.clone()
+            }
 }
 
 /// How the pane's same-boot actors ended, as far as one census scan proves.
@@ -432,6 +462,12 @@ pub(super) fn inspect_resume_retirement(
     source: &Session,
 ) -> Result<ResumeRetirement, String> {
     inspect_resume_retirement_for_start(host, source).map_err(|error| error.to_string())
+}
+
+/// Whether the retained provider that ran in `source` on this boot is proved
+/// ended, with what its helper left running.
+pub(in crate::host) fn provider_ended(host: &SharedHost, source: &Session) -> Result<bool, String> {
+    Ok(inspect_resume_retirement(host, source)?.is_classified())
 }
 
 pub(super) fn inspect_resume_retirement_for_start(
@@ -883,7 +919,7 @@ pub(super) fn prepare_resume_verified_for_start(
                 continue;
             }
             let Some(retirement) = retirement else {
-                abandoned_for_start(&ownership, source, &proof)?;
+                abandoned_for_start(host, &ownership, source, &proof)?;
                 if matched {
                     return Err("The saved Claude pane matches more than one ended actor".into());
                 }
@@ -929,7 +965,7 @@ pub(super) fn prepare_resume_verified_for_start(
                                 .into(),
                         );
                     }
-                    abandoned_for_start(&ownership, source, &proof)?;
+                    abandoned_for_start(host, &ownership, source, &proof)?;
                     if matched {
                         return Err(
                             "The saved Claude pane matches more than one ended actor".into()

@@ -19,6 +19,7 @@ pub(super) enum Activity {
     ChangeAgentPlaces,
     ViewWork,
     PinWork,
+    MergePullRequest,
     ViewCandidates,
     /// Sending feedback, dismissing, promoting, or opening a candidate's
     /// channel.
@@ -87,6 +88,7 @@ impl Activity {
             Self::ChangeAgentPlaces => "change which agents may run",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
+            Self::MergePullRequest => "merge this pull request",
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
             Self::ControlBrowser => "control agents' browser pages",

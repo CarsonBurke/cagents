@@ -47,7 +47,14 @@ fn a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent() {
         per_caller: 4,
         total: 12,
     };
-    let held = super::super::places::answer(&host, Some(Change::Limits(limits))).unwrap();
+    let held = super::super::places::answer(
+        &host,
+        Some(Change::Limits {
+            per_caller: Some(limits.per_caller),
+            total: Some(limits.total),
+        }),
+    )
+    .unwrap();
     assert_eq!(held.limits, limits);
     assert_eq!(held.problem, None);
     let [place] = &held.holders[..] else {

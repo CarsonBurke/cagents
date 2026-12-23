@@ -28,10 +28,12 @@ pub struct AgentPlaces<'a> {
     pub places: Option<&'a Places>,
     /// The limits just chosen, until the daemon has taken them.
     pub chosen: Option<Limits>,
-    /// Why the places couldn't be read.
+    /// Why the last read failed, with the places as they were before it.
     pub unread: Option<&'a str>,
-    /// Why the last change wasn't made.
+    /// Why the last choice of a limit wasn't made.
     pub refused: Option<&'a str>,
+    /// The agent that wasn't closed, and why.
+    pub unclosed: Option<(AgentId, &'a str)>,
     /// The interrupted agent being closed.
     pub closing: Option<AgentId>,
     /// Whether every agent is listed, not only the first [`FIRST`].
@@ -41,7 +43,11 @@ pub struct AgentPlaces<'a> {
 /// What a person does about the places.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentPlacesAction {
-    Limits(Limits),
+    /// Change the limits named, together.
+    Limits {
+        per_caller: Option<usize>,
+        total: Option<usize>,
+    },
     Open(TerminalId),
     /// Close this agent, whose interrupted run keeps its place.
     Close(AgentId, RunId),
@@ -51,6 +57,8 @@ pub enum AgentPlacesAction {
 
 const KEYWORDS: &str = "agents at once concurrency limit concurrent running parallel places slots \
                         per_caller total agent-concurrency interrupted";
+
+const IN_USE: &str = "Agents using a place";
 
 /// How many agents are listed before the rest are asked for.
 const FIRST: usize = 8;
@@ -76,40 +84,48 @@ pub(super) fn group<'a>(shown: &AgentPlaces<'a>) -> Group<'a, Action> {
 }
 
 fn unread<'a>(error: Option<&'a str>) -> Setting<'a, Action> {
-    let said: Element<'a, Action> = match error {
-        Some(error) => ui_controls::labeled_controls(
-            design::body(error),
-            [ui_controls::button::secondary("Try again")
-                .on_press(Action::AgentPlaces(AgentPlacesAction::Retry))
-                .into()],
-        )
-        .min_label(180.0)
-        .label_gap(space::S)
-        .into(),
+    let said = match error {
+        Some(error) => read_again(error.to_owned()),
         None => design::description("Reading…").into(),
     };
-    setting_field("Working now", "", said)
-        .stacked()
-        .keywords(KEYWORDS)
+    setting_field(IN_USE, "", said).stacked().keywords(KEYWORDS)
+}
+
+fn read_again<'a>(said: String) -> Element<'a, Action> {
+    ui_controls::labeled_controls(
+        design::body(said),
+        [ui_controls::button::secondary("Try again")
+            .on_press(Action::AgentPlaces(AgentPlacesAction::Retry))
+            .into()],
+    )
+    .min_label(180.0)
+    .label_gap(space::S)
+    .into()
 }
 
 fn total<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> {
     let limits = shown.chosen.unwrap_or(places.limits);
     let used = places.holders.len();
     let detail = if used >= limits.total {
-        format!("{used} work now, so no other can start.")
+        format!(
+            "{used} of {} places in use, so no other can start.",
+            limits.total
+        )
     } else {
-        format!("{used} of {} work now.", limits.total)
+        format!("{used} of {} places in use.", limits.total)
     };
+    // One limit alone can't replace a file that can't be used.
+    let repair = places.problem.is_some();
     limit(
         "All agents together",
         detail,
         limits.total,
         MAX_LIMIT,
         Limits::default().total,
-        move |total| Limits {
-            per_caller: limits.per_caller.min(total),
-            total,
+        move |total| AgentPlacesAction::Limits {
+            per_caller: (repair || limits.per_caller > total)
+                .then_some(limits.per_caller.min(total)),
+            total: Some(total),
         },
     )
     // Under the first of the two, which either change is about.
@@ -118,15 +134,16 @@ fn total<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action>
 
 fn per_caller<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> {
     let limits = shown.chosen.unwrap_or(places.limits);
+    let repair = places.problem.is_some();
     limit(
         "Started by one chat or automation",
         "What you start yourself counts only toward all agents together.",
         limits.per_caller,
         limits.total,
         Limits::default().per_caller.min(limits.total),
-        move |per_caller| Limits {
-            per_caller,
-            ..limits
+        move |per_caller| AgentPlacesAction::Limits {
+            per_caller: Some(per_caller),
+            total: repair.then_some(limits.total),
         },
     )
 }
@@ -137,7 +154,7 @@ fn limit<'a>(
     current: usize,
     most: usize,
     default: usize,
-    chosen: impl Fn(usize) -> Limits + 'static,
+    chosen: impl Fn(usize) -> AgentPlacesAction + 'static,
 ) -> Setting<'a, Action> {
     let mut offered: Vec<usize> = OFFERED
         .into_iter()
@@ -158,7 +175,7 @@ fn limit<'a>(
         })
         .collect();
     settings_widgets::choice(label, detail, labels, selected, move |index| {
-        Action::AgentPlaces(AgentPlacesAction::Limits(chosen(offered[index])))
+        Action::AgentPlaces(chosen(offered[index]))
     })
     .keywords(KEYWORDS)
 }
@@ -166,7 +183,7 @@ fn limit<'a>(
 /// The agents that hold places, under who started them.
 fn held<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> {
     let detail = if places.holders.is_empty() {
-        "No agent is working."
+        "None now."
     } else if places.holders.iter().any(interrupted) {
         "An interrupted agent keeps its place until you close it or whoever started it goes on with it, as it may not have finished."
     } else {
@@ -193,6 +210,19 @@ fn held<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> 
         for place in held.into_iter().take(room) {
             room = room.saturating_sub(1);
             rows.push(row(place, shown.closing));
+            if let Some((_, error)) = shown
+                .unclosed
+                .filter(|(agent, _)| *agent == place.holder.agent)
+            {
+                rows.push(
+                    widget::container(
+                        design::description(error)
+                            .class(cosmic::theme::Text::Custom(design::warning_text)),
+                    )
+                    .padding([0.0, space::S, space::XS, space::S])
+                    .into(),
+                );
+            }
         }
     }
     let count = places.holders.len();
@@ -209,6 +239,10 @@ fn held<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> 
                 .into(),
         );
     }
+    // What is listed may have changed since.
+    let stale = shown
+        .unread
+        .map(|error| read_again(format!("This may be out of date. {error}")));
     let list: Element<'a, Action> = if rows.is_empty() {
         iced::widget::Space::new().into()
     } else {
@@ -222,7 +256,14 @@ fn held<'a>(shown: &AgentPlaces<'a>, places: &'a Places) -> Setting<'a, Action> 
             .width(Length::Fill)
             .into()
     };
-    setting_field("Working now", detail, list)
+    let list = match stale {
+        Some(stale) => widget::column::with_children(vec![stale, list])
+            .spacing(space::S)
+            .width(Length::Fill)
+            .into(),
+        None => list,
+    };
+    setting_field(IN_USE, detail, list)
         .stacked()
         .keywords(KEYWORDS)
 }

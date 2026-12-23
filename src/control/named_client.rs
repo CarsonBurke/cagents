@@ -361,6 +361,20 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// What merging a pull request would do, or the merge itself, for the
+    /// person; see [`crate::github::merging`]. `Ok(None)` from a daemon that
+    /// can't merge, which is sent nothing.
+    pub fn merge_pull_request(
+        &mut self,
+        request: cagents_repository::github::merging::Request,
+    ) -> Result<Option<cagents_repository::github::merging::Reply>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::MergePullRequest(request),
+            Instant::now() + cagents_repository::github::merging::DEADLINE,
+        )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// One pull request or card and who worked on it, asked for as
     /// `authority`'s session; see [`crate::work::show`]. `Ok(None)` from a
     /// daemon that predates this read. The daemon may first scan the project

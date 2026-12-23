@@ -2547,7 +2547,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Whether the configuration has a push look for submodule commits that no
     /// remote has. One that has it push them too is held to the look alone:
     /// what goes to other repositories was not shown.
-    fn submodule_check(
+    pub(super) fn submodule_check(
         &self,
         worktree: &Path,
         cancellation: &CancellationToken,

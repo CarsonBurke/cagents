@@ -189,6 +189,12 @@ impl Repository for Computer {
             } => {
                 RepositoryReply::WorkRange(git.work_range(&worktree, &base, &head, &never).unwrap())
             }
+            RepositoryRequest::PushRemote { worktree, branch } => {
+                RepositoryReply::PushRemote(git.push_remote(&worktree, &branch, &never).unwrap())
+            }
+            RepositoryRequest::PushPreview { request, commit } => {
+                RepositoryReply::PushPreview(git.push_preview(&request, &commit, &never).unwrap())
+            }
             RepositoryRequest::Diff(request) => {
                 RepositoryReply::Diff(git.diff(&request, &never).unwrap())
             }

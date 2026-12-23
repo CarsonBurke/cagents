@@ -3,38 +3,40 @@
 
 use super::*;
 use crate::agent_execution::{
-    concurrency::{Caller, Change, FILE_NAME, Holder, Limits, Place, Places, UpdateError},
+    concurrency::{Caller, Change, FILE_NAME, Holder, Place, Places, UpdateError},
     directory::Scope,
 };
 
 /// What holds places now, once `change` is made.
 pub(in crate::host) fn answer(host: &SharedHost, change: Option<Change>) -> Result<Places, String> {
     match change {
-        Some(Change::Limits(limits)) => replace(host, limits)?,
+        Some(Change::Limits { per_caller, total }) => set(host, per_caller, total)?,
         Some(Change::CloseInterrupted { agent, run }) => {
             let origin = {
                 let registry = registry(host)?;
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
                 registry.agent(agent)?.origin
             };
-            close_owned(host, &origin, agent, Some(run))?;
+            close_idle_interrupted(host, &origin, agent, run)?;
         }
         None => {}
     }
     read(host)
 }
 
-fn replace(host: &SharedHost, limits: Limits) -> Result<(), String> {
+fn set(host: &SharedHost, per_caller: Option<usize>, total: Option<usize>) -> Result<(), String> {
     let setting = registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .concurrency_setting();
-    setting.replace(limits).map_err(|error| match error {
-        UpdateError::Invalid(error) => error,
-        UpdateError::Read(error) | UpdateError::Write(error) => {
-            format!("The agent limits could not be saved: {error}")
-        }
-    })
+    setting
+        .change(per_caller, total)
+        .map_err(|error| match error {
+            UpdateError::Invalid(error) => error,
+            UpdateError::Read(error) | UpdateError::Write(error) => {
+                format!("The agent limits could not be saved: {error}")
+            }
+        })
 }
 
 fn read(host: &SharedHost) -> Result<Places, String> {
@@ -79,7 +81,9 @@ fn read(host: &SharedHost) -> Result<Places, String> {
             let session = agent.session.as_ref().map(HostedSession::id);
             Place {
                 holder: Holder {
-                    state: agent_state(host, &agent, holder.state),
+                    // An interrupted one may work all the same, on a prompt
+                    // typed in its chat. It is not to be closed then.
+                    state: chat_activity(host, &agent).unwrap_or(holder.state),
                     ..holder
                 },
                 provider: agent.spec.provider,
@@ -105,7 +109,7 @@ fn read(host: &SharedHost) -> Result<Places, String> {
         limits,
         problem: problem.map(|error| {
             format!(
-                "{FILE_NAME} can’t be used, so these are the last limits that could be. Choose one to replace the file. {error}"
+                "{FILE_NAME} can’t be used, so the limits shown here apply. Choose one to replace the file. {error}"
             )
         }),
         holders,

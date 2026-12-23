@@ -264,6 +264,9 @@ fun describeAge(elapsed: Duration): String = when {
  */
 val LocalLive = compositionLocalOf { true }
 
+/** How far the clock of the computer a screen shows is ahead of the phone's, as [Link.clockAhead]. */
+val LocalClockAhead = compositionLocalOf { 0L }
+
 /**
  * One line of status with what the person can do about it. Actions sit
  * beside the text, or beneath it with [actionsBelow], so a long reason keeps its width.
