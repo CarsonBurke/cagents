@@ -861,12 +861,17 @@ pub enum StandIn<'a> {
 /// itself or waits for the person, so there is nothing to mark as done.
 pub const OUT_OF_USAGE: &str = "out_of_usage";
 
+/// The kind of a [`Fact`](crate::chat::unfinished::Fact) a window tells its
+/// rows of a chat that could not start, whose message is still to be sent.
+pub const START_REFUSED: &str = "start_refused";
+
 /// Whether the person can say that `fact` left nothing to do. One without
-/// usage goes on, and so does one that only lost its console.
+/// usage goes on, and so does one that only lost its console; one that never
+/// started has its message left.
 pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
     !matches!(
         fact.kind.as_str(),
-        OUT_OF_USAGE | crate::chat::unfinished::CONSOLE_DISCONNECTED
+        OUT_OF_USAGE | START_REFUSED | crate::chat::unfinished::CONSOLE_DISCONNECTED
     )
 }
 

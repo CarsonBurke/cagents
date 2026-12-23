@@ -2450,6 +2450,9 @@ impl Application for Cagents {
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
+            self.owe_projection(OwedProjection::full());
+        }
         // Whatever the update did to the strip, once every handler it ran
         // has finished, the workspace's slots follow it, and the strip
         // follows the mode. Scrolling and frames change neither.

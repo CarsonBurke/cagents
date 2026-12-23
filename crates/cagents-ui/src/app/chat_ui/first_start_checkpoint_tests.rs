@@ -2986,7 +2986,57 @@ fn accepted_reply_without_user_publication_completion_first_is_a_control() {
 #[path = "first_start_checkpoint_tests/passive_peer_tests.rs"]
 mod passive_peer_tests;
 
+/// Connects `app` to a registry, whose requests are returned.
+pub(super) fn connect_registry(
+    app: &mut Cagents,
+) -> crate::app::workspace_model_sync::TestModelRequests {
+    let (published, requests) = test_model_channel();
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.workspace_model_tx = published;
+    requests
+}
+
+/// Answers the seed of the new `channel` that holds only `card`.
+pub(super) fn admit_new_channel(
+    app: &mut Cagents,
+    requests: &crate::app::workspace_model_sync::TestModelRequests,
+    channel: crate::model::ChannelId,
+    card: CardId,
+) {
+    use crate::workspace_model::views::{Pane, Scope};
+    let scope = Scope::Channel(channel);
+    let seed = std::iter::from_fn(|| requests.try_recv().ok())
+        .find(|edit| matches!(edit, ModelEdit::SeedView { scope: seeded, .. } if *seeded == scope))
+        .expect("the new channel is published");
+    let mut view = View::empty(channel);
+    view.revision = 1;
+    view.panes
+        .push(Pane::from_card(app.card_state(card).unwrap(), None).unwrap());
+    acknowledge_seed(app, seed, view);
+}
+
+/// Ends the failed first start in `card`, whose message then goes back to
+/// its composer.
+pub(super) fn retire_failed_first_send(app: &mut Cagents, card: CardId) {
+    let target = app.chat_ui.first_send_rollbacks[&card].target;
+    drop(app.update(Message::ChatUi(Action::Retired(target, Ok(())))));
+    let view = app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.panes.iter().any(|pane| pane.id == card))
+        .expect("its channel is shared")
+        .clone();
+    let read = retired_first_send_read(app, target, view);
+    drop(app.update(Message::ChatUi(read)));
+}
+
 fn read_retired_first_send(app: &mut Cagents, target: Target, view: View) {
+    let read = retired_first_send_read(app, target, view);
+    drop(app.handle_chat_ui(read));
+}
+
+fn retired_first_send_read(app: &Cagents, target: Target, view: View) -> Action {
     let verified = super::FirstSendWorkspace::View(
         app.workspace_model.identity,
         crate::workspace_model::delta::Mirror::default().install_at(
@@ -2995,7 +3045,7 @@ fn read_retired_first_send(app: &mut Cagents, target: Target, view: View) {
             app.workspace_model.sequence + 1,
         ),
     );
-    drop(app.handle_chat_ui(Action::FirstSendRollbackRead(target, true, Ok(verified))));
+    Action::FirstSendRollbackRead(target, true, Ok(verified))
 }
 
 #[test]

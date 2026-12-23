@@ -946,3 +946,6 @@ impl Cagents {
         };
     }
 }
+
+#[cfg(test)]
+mod tests;

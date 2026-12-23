@@ -1,0 +1,435 @@
+use super::*;
+use crate::app::chat_ui::first_start_checkpoint_tests::{
+    admit_new_channel, connect_registry, retire_failed_first_send,
+};
+use crate::app::chat_ui::new_chat_scope_tests::add_project;
+use crate::app::chat_ui::tests::{
+    answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, draft_chat_in,
+    open_session_at, settle_first_start_checkpoint,
+};
+use crate::app::tests::{
+    KeyPress, Keyboard as Window, context_inspector_test_app, editing_repository_app,
+    live_codex_view_app,
+};
+use keyboard::key::Named;
+
+const API: &str = "/workspace/acme-api";
+const SHOP: &str = "/workspace/web-shop";
+
+fn shortcut() -> keyboard::Event {
+    KeyPress::character("a")
+        .modified("A")
+        .code(keyboard::key::Code::KeyA)
+        .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT)
+        .event()
+}
+
+fn typed(character: char) -> keyboard::Event {
+    let mut event = KeyPress::character(&character.to_string()).event();
+    if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+        *text = Some(character.to_string().into());
+    }
+    event
+}
+
+/// Presses each key in turn, with the window drawn again between them.
+fn press(window: &mut Window<'_>, events: impl IntoIterator<Item = keyboard::Event>) {
+    for event in events {
+        let (messages, answered) = window.deliver_event(event);
+        for message in messages {
+            window.update(message);
+        }
+        window.update(answered);
+    }
+}
+
+/// Presses every key before the window has answered the first of them.
+fn press_at_once(window: &mut Window<'_>, events: impl IntoIterator<Item = keyboard::Event>) {
+    let (messages, heard) = window.deliver_together(events.into_iter().collect());
+    for message in messages.into_iter().chain(heard) {
+        window.update(message);
+    }
+}
+
+fn write(window: &mut Window<'_>, text: &str) {
+    press(window, text.chars().map(typed));
+}
+
+fn named(key: Named) -> keyboard::Event {
+    KeyPress::named(key).event()
+}
+
+/// The box's own chat, while it is open.
+fn shown(app: &Cagents) -> &Runtime {
+    chat_runtime(app, app.quick_chat.shown_card().expect("the box is open"))
+}
+
+fn text(app: &Cagents) -> String {
+    shown(app).composer.text().trim_end().to_owned()
+}
+
+fn composer(app: &Cagents) -> widget::Id {
+    card_control_id(shown(app).target.card, "chat-composer")
+}
+
+/// The chats of `project`'s channels.
+fn chats_in(app: &Cagents, project: ProjectId) -> Vec<CardId> {
+    app.durable
+        .channels
+        .iter()
+        .filter(|channel| channel.project_id == project)
+        .flat_map(|channel| channel.cards.iter().copied())
+        .collect()
+}
+
+/// A window in the first of two projects, whose focused pane is a chat.
+fn in_a_chat() -> (Cagents, [ProjectId; 2], CardId) {
+    in_a_chat_with(Provider::Claude)
+}
+
+fn in_a_chat_with(provider: Provider) -> (Cagents, [ProjectId; 2], CardId) {
+    let mut app = context_inspector_test_app(false);
+    let api = add_project(&mut app, "acme-api", API);
+    let shop = add_project(&mut app, "web-shop", SHOP);
+    let card = draft_chat_in(&mut app, provider, Path::new(SHOP));
+    drop(app.workspace.resize_viewport(1600.0));
+    (app, [api, shop], card)
+}
+
+/// A window whose focused pane is a terminal.
+fn in_a_terminal() -> (Cagents, CardId, tempfile::TempDir) {
+    let (mut app, card, directory) = live_codex_view_app();
+    drop(app.workspace.resize_viewport(1600.0));
+    // A terminal has the keyboard only in a window that does.
+    app.refresh_ui.focused = true;
+    (app, card, directory)
+}
+
+/// Opens the box over whatever has the keyboard, closes it, and sends from
+/// it, and says what had the keyboard before and after each.
+fn opens_and_returns(mut app: Cagents, pane: CardId) {
+    if app.sidebar_model.projects.is_empty() {
+        add_project(&mut app, "acme-api", API);
+    }
+    let origin = app.card_keyboard_focus(pane);
+    let order: Vec<_> = app.workspace.order().collect();
+    let channel = app.durable.active_channel;
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+
+    press(&mut window, [shortcut()]);
+    let composer = composer(window.app);
+    assert_eq!(window.focused(), Some(composer.clone()));
+    press(&mut window, [named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(origin.clone()));
+
+    press(&mut window, [shortcut()]);
+    write(&mut window, "hello");
+    assert_eq!(text(window.app), "hello");
+    press(&mut window, [named(Named::Enter)]);
+    assert!(!window.app.quick_chat.is_shown(), "Enter closes the box");
+    assert_eq!(window.focused(), Some(origin));
+    assert_eq!(window.app.workspace.focused(), Some(pane));
+    assert_eq!(window.app.workspace.order().collect::<Vec<_>>(), order);
+    assert_eq!(window.app.durable.active_channel, channel);
+}
+
+#[test]
+fn the_keyboard_returns_to_the_chat_it_came_from() {
+    let (app, _, card) = in_a_chat();
+    opens_and_returns(app, card);
+}
+
+#[test]
+fn the_keyboard_returns_to_the_terminal_it_came_from() {
+    let (app, card, _directory) = in_a_terminal();
+    opens_and_returns(app, card);
+}
+
+#[test]
+fn the_keyboard_returns_to_the_editor_it_came_from() {
+    let (mut app, card) = editing_repository_app();
+    drop(app.workspace.resize_viewport(1600.0));
+    opens_and_returns(app, card);
+}
+
+/// Letters pressed with the shortcut, before the window has drawn the box,
+/// are the message's and reach nothing else.
+#[test]
+fn typing_right_after_the_shortcut_is_kept_in_order() {
+    let (mut app, _, card) = in_a_chat();
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+
+    press_at_once(
+        &mut window,
+        [shortcut(), typed('f'), typed('i'), typed('x')],
+    );
+    assert_eq!(text(window.app), "fix");
+    write(&mut window, " it");
+    assert_eq!(text(window.app), "fix it");
+    assert!(
+        chat_runtime(window.app, card)
+            .composer
+            .text()
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_message_typed_and_sent_before_the_box_is_drawn_starts_its_chat() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, [_, shop], card) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    let before = chats_in(window.app, shop).len();
+
+    press_at_once(
+        &mut window,
+        [shortcut(), typed('g'), typed('o'), named(Named::Enter)],
+    );
+    // The clipboard was still being read.
+    settle_clipboard(window.app, None);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(chats_in(window.app, shop).len(), before + 1);
+    assert_eq!(window.focused(), Some(origin));
+    assert!(
+        chat_runtime(window.app, card)
+            .composer
+            .text()
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn escape_keeps_the_message_for_the_next_time() {
+    let (mut app, [api, _], card) = in_a_chat();
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    write(&mut window, "Fix the checkout");
+    let target = shown(window.app).target;
+    window.update(Message::ChatUi(Action::ChooseProject(target, api)));
+    assert_eq!(text(window.app), "Fix the checkout");
+    press(&mut window, [named(Named::Escape)]);
+
+    press(&mut window, [shortcut()]);
+    assert_eq!(text(window.app), "Fix the checkout");
+    let chosen = &shown(window.app).session.launch.recipe.working_directory;
+    assert_eq!(chosen, Path::new(API), "and the project chosen for it");
+
+    // The shortcut again, while the box is open, loses nothing either.
+    press(&mut window, [shortcut()]);
+    assert_eq!(text(window.app), "Fix the checkout");
+    let composer = composer(window.app);
+    assert_eq!(window.focused(), Some(composer));
+
+    // Nor does closing the window.
+    let mut unsent = window.app.unsent_text();
+    assert!(!unsent.is_empty());
+    let (mut next, ..) = in_a_chat();
+    next.restore_quick_chat(&mut unsent);
+    drop(next.open_quick_chat());
+    assert_eq!(text(&next), "Fix the checkout");
+}
+
+#[test]
+fn enter_twice_starts_one_chat() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, [_, shop], card) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    let before = chats_in(window.app, shop).len();
+    press(&mut window, [shortcut()]);
+    settle_clipboard(window.app, None);
+    write(&mut window, "Fix the checkout");
+    press_at_once(&mut window, [named(Named::Enter), named(Named::Enter)]);
+    assert_eq!(chats_in(window.app, shop).len(), before + 1);
+
+    // It works again at once, for another chat.
+    press(&mut window, [shortcut()]);
+    settle_clipboard(window.app, None);
+    assert_eq!(text(window.app), "");
+    write(&mut window, "Another");
+    press(&mut window, [named(Named::Enter)]);
+    assert_eq!(chats_in(window.app, shop).len(), before + 2);
+}
+
+#[test]
+fn the_box_opens_in_the_project_the_person_is_in() {
+    let folder = |app: &mut Cagents| {
+        drop(app.open_quick_chat());
+        let folder = shown(app).session.launch.recipe.working_directory.clone();
+        drop(app.close_quick_chat());
+        folder
+    };
+    let (mut app, ..) = in_a_chat();
+    assert_eq!(folder(&mut app), Path::new(SHOP));
+    // An empty message has no project of its own to keep.
+    let _ = draft_chat_in(&mut app, Provider::Claude, Path::new(API));
+    assert_eq!(folder(&mut app), Path::new(API));
+
+    // In a pane of no project, the last one a chat was open in.
+    let (mut app, _, _directory) = in_a_terminal();
+    let _ = add_project(&mut app, "acme-api", API);
+    let _ = add_project(&mut app, "web-shop", SHOP);
+    let terminal = app.workspace.focused().unwrap();
+    let _ = draft_chat_in(&mut app, Provider::Claude, Path::new(SHOP));
+    drop(app.workspace.focus(terminal));
+    assert_eq!(folder(&mut app), Path::new(SHOP));
+}
+
+fn picture(content: &str) -> Ready {
+    Ready::new(Picture {
+        bytes: chat::attachment_assets::fixture_bytes(content),
+        mime: "image/png".into(),
+    })
+    .expect("a picture")
+}
+
+/// Answers the read the box is waiting for.
+fn settle_clipboard(app: &mut Cagents, picture: Option<Ready>) {
+    if let Some(read) = app.quick_chat.reading.as_ref().map(|reading| reading.id) {
+        drop(app.update(Message::QuickChat(BoxAction::Clipboard(read, picture))));
+    }
+}
+
+#[test]
+fn a_clipboard_picture_is_put_in_once() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|_| {
+        let (mut app, ..) = in_a_chat();
+        let pictures = |app: &Cagents| shown(app).attachment_inserts.count();
+        drop(app.open_quick_chat());
+        settle_clipboard(&mut app, Some(picture("first")));
+        assert_eq!(pictures(&app), 1);
+        drop(app.close_quick_chat());
+
+        drop(app.open_quick_chat());
+        settle_clipboard(&mut app, Some(picture("first")));
+        assert_eq!(pictures(&app), 1, "it is there already");
+        settle_clipboard(&mut app, Some(picture("first")));
+        assert_eq!(pictures(&app), 1);
+        drop(app.close_quick_chat());
+
+        // A new window remembers the last one put in.
+        let mut unsent = app.unsent_text();
+        unsent.chat = None;
+        let (mut next, ..) = in_a_chat();
+        next.restore_quick_chat(&mut unsent);
+        drop(next.open_quick_chat());
+        settle_clipboard(&mut next, Some(picture("first")));
+        assert_eq!(pictures(&next), 0);
+        drop(next.close_quick_chat());
+        drop(next.open_quick_chat());
+        settle_clipboard(&mut next, Some(picture("second")));
+        assert_eq!(pictures(&next), 1);
+    });
+}
+
+fn staged_picture() -> Attachment {
+    Attachment {
+        path: "/pictures/checkout.png".into(),
+        reference: Some(chat::ImageReference {
+            id: uuid::Uuid::from_u128(1),
+            number: 1,
+            device: uuid::Uuid::from_u128(2),
+            name: "checkout.png".into(),
+            sha256: "a".repeat(64),
+            extension: "png".into(),
+        }),
+    }
+}
+
+/// Sends "Fix the checkout" and a picture from the box and returns its card,
+/// off screen.
+fn send(app: &mut Cagents) -> (CardId, Task<Message>) {
+    drop(app.open_quick_chat());
+    settle_clipboard(app, None);
+    let target = shown(app).target;
+    let runtime = chat_runtime_mut(app, target.card);
+    runtime.replace_draft(text_editor::Content::with_text("Fix the checkout"));
+    runtime.attachments.push(staged_picture());
+    let started = app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send)));
+    assert!(!app.quick_chat.is_shown());
+    assert!(app.card_index(target.card).is_some());
+    (target.card, started)
+}
+
+/// The sidebar marks the refused chat failed, and the box has the message
+/// again, with why.
+fn comes_back(app: &mut Cagents, card: CardId, reason: &str) {
+    let refused = app.refused_start_reason(card).unwrap_or_default();
+    assert!(refused.contains(reason), "{refused}");
+    assert!(
+        app.window_facts().contains_key(&card),
+        "its row says the chat could not start"
+    );
+    assert_eq!(app.sidebar_state.failed_cards().collect::<Vec<_>>(), [card]);
+    drop(app.update(Message::QuickChat(BoxAction::Pressed)));
+    assert_eq!(text(app), "Fix the checkout");
+    assert_eq!(shown(app).attachments, [staged_picture()]);
+    let note = shown(app).composer_note().unwrap_or_default();
+    assert!(note.contains(reason), "{note}");
+    assert!(
+        app.card_state(card)
+            .is_none_or(|closed| !closed.existence.is_open()),
+        "and not in two places"
+    );
+    assert!(app.window_facts().is_empty());
+}
+
+#[test]
+fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, ..) = in_a_chat_with(Provider::Codex);
+    let _ = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    let (card, _) = send(&mut app);
+    let target = chat_runtime(&app, card).target;
+    let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+    drop(app.update(Message::ChatUi(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::Refused {
+            refusal: SendRefusal::AccountUnavailable,
+            note: "No account has usage left.".into(),
+        },
+    ))));
+    comes_back(&mut app, card, "No account has usage left.");
+}
+
+#[test]
+fn a_chat_whose_start_failed_comes_back_to_the_box() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, ..) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    let requests = connect_registry(&mut app);
+    let (card, started) = send(&mut app);
+    let channel = app
+        .durable
+        .channels
+        .iter()
+        .find(|channel| channel.cards.contains(&card))
+        .expect("it has a channel")
+        .id;
+    admit_new_channel(&mut app, &requests, channel, card);
+    settle_first_start_checkpoint(&mut app, card, started);
+    let attempt = chat_runtime_attempt(&app, card);
+    answer_start(
+        &mut app,
+        attempt,
+        Err(chat::StartFailure::retry("The agent is not installed.")),
+    );
+    retire_failed_first_send(&mut app, card);
+    comes_back(&mut app, card, "The agent is not installed.");
+}
