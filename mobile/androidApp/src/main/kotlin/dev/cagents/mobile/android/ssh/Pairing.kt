@@ -91,12 +91,14 @@ class Pairing(
 /**
  * Whether this code is for [computer], to the same account there. The host
  * key says so, whatever addresses or port the code lists. A code names the
- * computer's Ed25519 key: one known only by a key of another type, trusted on
- * first use, or by none, is known by its port and addresses.
+ * computer's Ed25519 key: one known only by a key of another type may or may not
+ * be it, so it isn't taken for it. One no key is known of, never connected to,
+ * is known by its port and addresses.
  */
 internal fun PairingCode.names(computer: ConnectionSettings): Boolean {
     if (!computer.isComplete || computer.user != user) return false
     computer.hostKeys[HostKeyStore.ED25519]?.let { return it == hostKey }
+    if (computer.hostKeys.isNotEmpty()) return false
     val addresses = computer.hosts.map { it.trim().lowercase() }.toSet()
     return computer.port == port && hosts.any { it.trim().lowercase() in addresses }
 }

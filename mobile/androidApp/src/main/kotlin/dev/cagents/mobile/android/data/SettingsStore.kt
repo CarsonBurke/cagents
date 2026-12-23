@@ -16,11 +16,16 @@ class SettingsStore(context: Context, private val trusted: (hostKeyId: String) -
     private val _settings = MutableStateFlow(_computers.value.current ?: ConnectionSettings())
 
     private fun read(): Computers {
-        val stored = prefs.getString(COMPUTERS, null) ?: return Computers.before(readOne(), trusted)
+        val stored = prefs.getString(COMPUTERS, null) ?: return migrated()
         Computers.of(stored)?.let { return it }
         // Set aside rather than written over.
         prefs.edit().putString(UNREADABLE, stored).apply()
-        return Computers.before(readOne(), trusted)
+        return migrated()
+    }
+
+    /** Kept at once: which computer it is mustn't depend on keys forgotten later. */
+    private fun migrated(): Computers = Computers.before(readOne(), trusted).also {
+        if (it.current != null) prefs.edit().putString(COMPUTERS, it.stored()).apply()
     }
 
     /** The one computer, as kept before there could be several. It stays as it was, for an earlier version of the app. */

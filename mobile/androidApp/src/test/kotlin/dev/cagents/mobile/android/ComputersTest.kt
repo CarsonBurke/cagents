@@ -46,8 +46,6 @@ class ComputersTest {
         assertEquals("Desk", moved.current?.name)
         // Its own key at the new address says it is the one it was.
         assertEquals(moved, moved.trusting(moved.all[0].key, ED, "SHA256:workstation"))
-        // As does a key of a type not seen before: a computer has one of each.
-        assertEquals(both.all[0].computerId, moved.trusting(moved.all[0].key, "ecdsa", "SHA256:e").all[0].computerId)
     }
 
     @Test
@@ -60,6 +58,29 @@ class ComputersTest {
         // Shown, it still shows.
         val shown = both.choosing(both.all[0].key)
         assertEquals("workstation", shown.trusting(both.all[0].key, ED, "SHA256:replacement").current?.name)
+    }
+
+    @Test
+    fun aKeyOfAnotherTypeIsNoProofItIsTheSameComputer() {
+        val one = Computers.before(workstation, mapOf("workstation.example:22" to ("ecdsa" to "SHA256:e"))::get)
+        val moved = one.saving(one.current!!.copy(hosts = listOf("10.0.0.7"), hostKeys = emptyMap()), one.current)
+        assertEquals(one.current?.computerId, moved.current?.computerId)
+        val trusted = moved.trusting(moved.current!!.key, ED, "SHA256:other").current!!
+        assertNotEquals(one.current?.computerId, trusted.computerId)
+        assertEquals(mapOf(ED to "SHA256:other"), trusted.hostKeys)
+        // Nor does a code that lists its address, for a computer with another key.
+        val paired = one.saving(studio, one.current).current!!
+        assertNotEquals(one.current?.computerId, paired.computerId)
+        assertEquals(studio.hostKeys, paired.hostKeys)
+    }
+
+    @Test
+    fun withNoKeyEverKnownAnotherAddressIsAnotherComputer() {
+        val one = Computers.before(workstation) { null }
+        assertEquals(one.current?.computerId, one.saving(one.current!!.copy(name = "Desk"), one.current).current?.computerId)
+        assertNotEquals(one.current?.computerId, one.saving(one.current!!.copy(hosts = listOf("10.0.0.7")), one.current).current?.computerId)
+        // The first key it presents is its own.
+        assertEquals(one.current?.computerId, one.trusting(one.current!!.key, ED, "SHA256:first").current?.computerId)
     }
 
     @Test
@@ -95,7 +116,9 @@ class ComputersTest {
         assertTrue(code("SHA256:workstation", hosts = listOf("10.9.9.9")).names(one))
         assertFalse(code("SHA256:other").names(one))
         assertFalse(code("SHA256:workstation", user = "kim").names(one))
-        // With no such key known, by where it is.
+        // One of another type may be another computer's.
+        assertFalse(code("SHA256:any").names(one.copy(hostKeys = mapOf("ecdsa" to "SHA256:e"))))
+        // With no key known, by where it is.
         assertTrue(code("SHA256:any").names(one.copy(hostKeys = emptyMap())))
         assertFalse(code("SHA256:any", hosts = listOf("10.9.9.9")).names(one.copy(hostKeys = emptyMap())))
     }
