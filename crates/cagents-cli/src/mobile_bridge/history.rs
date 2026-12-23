@@ -212,12 +212,16 @@ impl Open {
     }
 }
 
-/// The name of the project `scope` belongs to, when the person closed it.
-fn closed_project(model: &WorkspaceModel, scope: &Scope) -> Option<String> {
-    let repository: &Path = match scope {
-        Scope::Channel(channel) => &model.channel(*channel)?.repository,
-        Scope::Worktree { repository, .. } => repository,
-    };
+/// The project `scope` belongs to, unless its channel is gone.
+fn project_of<'a>(model: &'a WorkspaceModel, scope: &'a Scope) -> Option<&'a Path> {
+    match scope {
+        Scope::Channel(channel) => model.channel(*channel).map(|channel| &*channel.repository),
+        Scope::Worktree { repository, .. } => Some(repository),
+    }
+}
+
+/// The name of the project at `repository`, when the person closed it.
+fn closed_project(model: &WorkspaceModel, repository: &Path) -> Option<String> {
     if !model
         .closed_projects
         .iter()
@@ -246,7 +250,8 @@ fn closed_project(model: &WorkspaceModel, scope: &Scope) -> Option<String> {
 /// project.
 fn open_sessions(model: &WorkspaceModel) -> HashMap<(Provider, String), Open> {
     let panes = model.views.iter().flat_map(|view| {
-        let closed = closed_project(model, &view.scope);
+        let closed =
+            project_of(model, &view.scope).and_then(|project| closed_project(model, project));
         view.panes
             .iter()
             .map(move |pane| (pane.kind.clone(), closed.clone()))
@@ -260,7 +265,11 @@ fn open_sessions(model: &WorkspaceModel) -> HashMap<(Provider, String), Open> {
                 HostedSession::Chat(session) => CardKind::Chat(session),
                 HostedSession::Terminal(session) => CardKind::Terminal(session),
             };
-            Some((kind, None))
+            // Closing a project takes its channels and panes with it, and
+            // leaves an agent only the project it was started for.
+            let project = project_of(model, &agent.placement)
+                .unwrap_or(&agent.spec.target.repository);
+            Some((kind, closed_project(model, project)))
         });
     let mut open = HashMap::new();
     for (kind, closed_project) in panes.chain(agents) {

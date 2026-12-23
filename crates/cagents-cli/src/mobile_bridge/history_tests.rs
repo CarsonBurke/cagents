@@ -407,11 +407,23 @@ fn a_conversation_a_pane_has_is_opened_there_and_reopened_when_it_stopped() {
 #[test]
 fn a_conversation_open_in_a_closed_project_says_where_instead_of_offering_to_go_on() {
     let mut computer = Computer::new();
+    // Closing it took its name, its channels and their panes: all that is
+    // left is the agent, placed in a channel that is gone.
     computer
         .model
         .projects
         .retain(|project| project.repository != Path::new(CLOSED));
-    open_pane(&mut computer, Path::new(CLOSED));
+    let mut submit = start_of(&computer, "Fix invoice rounding");
+    let Destination::Saved(spec, _) = &mut submit.destination else {
+        unreachable!("a saved conversation");
+    };
+    spec.target.repository = CLOSED.into();
+    let (mut agent, _) = carried_out(submit, None);
+    let Some(HostedSession::Chat(session)) = &mut agent.session else {
+        unreachable!("a chat");
+    };
+    session.launch.session_id = Some(CONVERSATION.into());
+    computer.model.agents = vec![agent];
     computer.histories = vec![found(vec![hit(&computer.checkout.main, 0)])];
     let (done, _) = computer.ask("history.search", json!({}));
     let Ok(Done::Saved(saved)) = done else {
