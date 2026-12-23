@@ -1,13 +1,16 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.ConnectFailure
+import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.Glance
 import dev.cagents.mobile.client.WakeCheck
 import dev.cagents.mobile.client.WakeKind
 import dev.cagents.mobile.client.WakeLedger
 import dev.cagents.mobile.client.WakeLedgerStore
 import dev.cagents.mobile.client.glance
+import dev.cagents.mobile.client.onOwnConnection
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.Welcome
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
@@ -15,6 +18,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -127,10 +131,14 @@ class WakeCheckTest {
     }
 
     @Test
-    fun aCheckTooSoonAfterTheLastRunsLater() = runTest {
+    fun aCheckTooSoonAfterTheLastWaitsOutTheGap() = runTest {
         val rig = Rig(Ledger(WakeLedger(lastCheckAt = 97_000).woken(WakeKind.Needed)))
-        assertEquals(WakeCheck.Outcome.Later(7.seconds), rig.check(glanced).run())
-        assertEquals(0, rig.looks)
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(listOf(7.seconds), rig.slept)
+        assertEquals(1, rig.looks)
+        // Another run the same burst queued finds nothing left, and queues none.
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(1, rig.looks)
     }
 
     @Test
@@ -193,6 +201,41 @@ class WakeCheckTest {
         val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Finished))).apply { fails = true }
         rig.check(glanced).run()
         assertEquals(0, rig.unknown)
+    }
+
+    @Test
+    fun aCallOnItsOwnConnectionFollowsTheWelcomeAndHangsUp() = runTest {
+        val bridge = FakeBridge()
+        val calling = async {
+            onOwnConnection(bridge, "cagents-android", "1.0") { welcome, call ->
+                call(Call.Ping)
+                welcome.serverVersion
+            }
+        }
+        val connection = bridge.acceptWelcomed()
+        val request = connection.next()
+        assertEquals("ping", request.op)
+        connection.ok(request)
+        assertEquals("0.2.3", calling.await())
+        assertTrue(connection.isClosedByClient())
+        assertEquals(1, bridge.opens)
+    }
+
+    @Test
+    fun aCallTheComputerNeverAnswersFails() = runTest {
+        val bridge = FakeBridge()
+        val calling = async {
+            runCatching { onOwnConnection(bridge, "cagents-android", "1.0") { _, call -> call(Call.Ping) } }
+        }
+        val connection = bridge.acceptWelcomed()
+        connection.next()
+        connection.hangUp()
+        assertIs<ConnectionLost>(calling.await().exceptionOrNull())
+
+        val silent = FakeBridge().apply { hangs = 1 }
+        assertFailsWith<ConnectFailure.Network> {
+            onOwnConnection(silent, "cagents-android", "1.0", timeout = 500.milliseconds) { _, call -> call(Call.Ping) }
+        }
     }
 
     @Test

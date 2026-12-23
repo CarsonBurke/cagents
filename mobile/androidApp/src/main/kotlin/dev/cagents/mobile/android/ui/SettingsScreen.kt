@@ -724,10 +724,14 @@ private fun NotificationsSection(push: PushRegistrar) {
                     PushStatus.Blocked -> "Notifications are blocked in system settings"
                     PushStatus.Refused -> "Your computer didn't accept this phone. Pair it again to turn this on."
                     PushStatus.Failed -> "Your computer couldn't turn this on. It tries again when cagents next connects."
+                    PushStatus.Unsuitable -> "Your computer can't send to this phone's push service."
+                    PushStatus.NeedsUpdate -> "Update cagents on your computer to turn this on."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = when (status) {
-                    PushStatus.Unavailable, PushStatus.Blocked, PushStatus.Refused, PushStatus.Failed -> MaterialTheme.colorScheme.error
+                    PushStatus.Unavailable, PushStatus.Blocked, PushStatus.Refused, PushStatus.Failed,
+                    PushStatus.Unsuitable, PushStatus.NeedsUpdate,
+                    -> MaterialTheme.colorScheme.error
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )

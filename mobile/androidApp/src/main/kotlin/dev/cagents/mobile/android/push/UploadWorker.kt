@@ -10,7 +10,10 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import dev.cagents.mobile.android.graph
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Keeps Android from ending the app while a message's files go to the
@@ -22,15 +25,25 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     override suspend fun doWork(): Result {
         val uploads = applicationContext.graph.uploads
         if (uploads.first() == 0) return Result.success()
+        coroutineScope {
+            // Shown again when the app lock is turned on or off: it decides what the lock screen shows.
+            val showing = launch { applicationContext.graph.lock.enabled.collect { show() } }
+            uploads.first { it == 0 }
+            showing.cancel()
+        }
+        return Result.success()
+    }
+
+    private suspend fun show() {
         try {
             setForeground(getForegroundInfo())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IllegalStateException) {
             // The app was put away before this ran, or has used up the day's
             // allowance. The files still go for as long as Android lets them.
             Log.w("cagents", "Couldn't keep the app running for an upload", e)
         }
-        uploads.first { it == 0 }
-        return Result.success()
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo = ForegroundInfo(

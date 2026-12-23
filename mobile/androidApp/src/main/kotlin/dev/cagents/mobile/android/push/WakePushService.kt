@@ -13,13 +13,20 @@ import org.unifiedpush.android.connector.data.PushMessage
 /**
  * Hears from the push distributor: the endpoint it made for the phone, and
  * each wake the computer sends there. A wake only says what kind of thing
- * happened; [WakeWorker] asks the computer what.
+ * happened; [WakeWorker] asks the computer what. [RegisterWorker] tells the
+ * computer a new endpoint.
  */
 class WakePushService : PushService() {
     override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
         val link = graph.computers.byId(instance)
         // For one removed since: its messages would wake the phone for nothing.
-        if (link == null) UnifiedPush.unregister(this, instance) else link.push.onNewEndpoint(endpoint, instance)
+        if (link == null) {
+            UnifiedPush.unregister(this, instance)
+            return
+        }
+        val keys = endpoint.pubKeySet
+        // The app may not be open for long, or at all: the computer is told without it.
+        if (link.push.onNewEndpoint(endpoint.url, keys?.pubKey, keys?.auth, instance)) RegisterWorker.enqueue(this, instance)
     }
 
     override fun onMessage(message: PushMessage, instance: String) {

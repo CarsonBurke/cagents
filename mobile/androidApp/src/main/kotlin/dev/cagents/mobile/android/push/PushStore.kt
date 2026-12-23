@@ -1,6 +1,5 @@
 package dev.cagents.mobile.android.push
 
-import android.content.Context
 import android.content.SharedPreferences
 import dev.cagents.mobile.client.WakeLedger
 import dev.cagents.mobile.client.WakeLedgerStore
@@ -12,12 +11,11 @@ import kotlinx.coroutines.flow.asStateFlow
 data class Offer(val instance: String, val vapid: String?)
 
 /**
- * Notifications' saved state for one computer, in the preferences [file]: the person's switch, the subscription and
+ * Notifications' saved state for one computer, in [prefs]: the person's switch, the subscription and
  * what the computer acknowledged, the wakes received, and the alerts shown.
  * The push service, the worker and the app all use one in a process.
  */
-class PushStore(context: Context, file: String) : WakeLedgerStore {
-    private val prefs: SharedPreferences = context.getSharedPreferences(file, Context.MODE_PRIVATE)
+class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
 
     private val _enabled = MutableStateFlow(prefs.getBoolean(ENABLED, false))
     val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
@@ -47,6 +45,10 @@ class PushStore(context: Context, file: String) : WakeLedgerStore {
         _offer.value = offer
     }
 
+    /**
+     * Written at once: the process may end straight after the distributor
+     * gives a new endpoint, and the work that tells the computer reads it here.
+     */
     @Synchronized
     fun setSubscription(subscription: Subscription?) {
         prefs.edit()
@@ -55,7 +57,7 @@ class PushStore(context: Context, file: String) : WakeLedgerStore {
             .putString(SUB_ENDPOINT, subscription?.endpoint)
             .putString(SUB_P256DH, subscription?.p256dh)
             .putString(SUB_AUTH, subscription?.auth)
-            .apply()
+            .commit()
         _subscription.value = subscription
     }
 
