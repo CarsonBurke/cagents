@@ -241,3 +241,35 @@ fn they_are_read_without_the_rest_of_the_pull_request() {
         "a pull request that isn't there"
     );
 }
+
+/// Whoever is told of a review is pointed at that one, by a number that
+/// nothing else in its address can change.
+#[test]
+fn a_review_is_known_by_the_number_its_address_ends_in() {
+    let at = |url: Value| {
+        let mut verdict = verdict("R1", "CHANGES_REQUESTED", "ann");
+        verdict["url"] = url;
+        let read = read(&reviewed(&[verdict], comments(&[], None)), Vec::new());
+        read.unwrap()[0].number
+    };
+    let page = "https://github.example/o/r/pull/7";
+    assert_eq!(
+        at(json!(format!("{page}#pullrequestreview-3521867004"))),
+        Some(3_521_867_004)
+    );
+    for other in [
+        json!(null),
+        json!(page),
+        json!(format!("{page}#pullrequestreview-")),
+        json!(format!("{page}#pullrequestreview-+7")),
+        json!(format!("{page}#pullrequestreview-7 and more")),
+        json!(format!("{page}#pullrequestreview-99999999999999999999999")),
+    ] {
+        assert_eq!(at(other.clone()), None, "{other}");
+    }
+
+    let mut comment = record("R3", 'c', "changes needed", "Cy");
+    comment["url"] = json!(format!("{page}#pullrequestreview-12"));
+    let read = read(&reviewed(&[], comments(&[comment], None)), Vec::new());
+    assert_eq!(read.unwrap()[0].number, Some(12));
+}

@@ -14,9 +14,9 @@ use super::*;
 
 /// What [`GitHubService::standing_objections`] reads of a `pullRequest`, for a
 /// query that spreads `...Reviewed` in it.
-pub(super) const FRAGMENT: &str = "fragment Reviewed on PullRequest{latestOpinionatedReviews(first:100,writersOnly:true){nodes{id state author{login} commit{oid}} pageInfo{hasNextPage endCursor}} recorded:reviews(last:100,states:[COMMENTED]){nodes{id body authorCanPushToRepository viewerDidAuthor commit{oid}} pageInfo{hasPreviousPage startCursor}} history:commits(last:100){nodes{commit{oid}}}}";
+pub(super) const FRAGMENT: &str = "fragment Reviewed on PullRequest{latestOpinionatedReviews(first:100,writersOnly:true){nodes{id url state author{login} commit{oid}} pageInfo{hasNextPage endCursor}} recorded:reviews(last:100,states:[COMMENTED]){nodes{id url body authorCanPushToRepository viewerDidAuthor commit{oid}} pageInfo{hasPreviousPage startCursor}} history:commits(last:100){nodes{commit{oid}}}}";
 const ONLY_REVIEWED: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){...Reviewed}}}";
-const OLDER: &str = "query($owner:String!,$name:String!,$number:Int!,$before:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){recorded:reviews(last:100,before:$before,states:[COMMENTED]){nodes{id body authorCanPushToRepository viewerDidAuthor commit{oid}} pageInfo{hasPreviousPage startCursor}}}}}";
+const OLDER: &str = "query($owner:String!,$name:String!,$number:Int!,$before:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){recorded:reviews(last:100,before:$before,states:[COMMENTED]){nodes{id url body authorCanPushToRepository viewerDidAuthor commit{oid}} pageInfo{hasPreviousPage startCursor}}}}}";
 
 /// A review written down by a reviewer who may only comment: the commit it
 /// read, its verdict, and who it is by. One of only the change since another
@@ -35,6 +35,9 @@ static RECORD: LazyLock<Regex> = LazyLock::new(|| {
 pub struct Objection {
     /// GitHub's ID of the review.
     pub review: String,
+    /// The number of the review, which its address on the pull request's page
+    /// ends in: `None` where GitHub gave another kind of address.
+    pub number: Option<u64>,
     /// The reviewer, by the name the review gives or else their login.
     pub by: String,
     /// The commit it was made at, unless GitHub no longer knows.
@@ -79,6 +82,7 @@ struct Reviewed {
 #[derive(Debug, Deserialize)]
 struct Verdict {
     id: String,
+    url: Option<String>,
     state: String,
     author: Option<GitHubActor>,
     commit: Option<Commit>,
@@ -102,6 +106,7 @@ struct PageBefore {
 #[serde(rename_all = "camelCase")]
 struct Comment {
     id: String,
+    url: Option<String>,
     body: String,
     author_can_push_to_repository: bool,
     viewer_did_author: bool,
@@ -190,10 +195,19 @@ impl<E: ProcessExecutor> GitHubService<E> {
     }
 }
 
+/// The number of the review at `url`. Only digits are ever taken from it.
+/// GitHub's own field for it, `databaseId`, is too small for newer reviews.
+fn review_number(url: Option<&str>) -> Option<u64> {
+    let (_, number) = url?.rsplit_once("#pullrequestreview-")?;
+    let is_number = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    is_number.then(|| number.parse().ok())?
+}
+
 /// A comment in the form [`RECORD`] reads.
 #[derive(Debug)]
 struct Record<'a> {
     review: &'a str,
+    number: Option<u64>,
     head: &'a str,
     since: Option<&'a str>,
     is_approval: bool,
@@ -215,6 +229,7 @@ impl<'a> Record<'a> {
         }
         Some(Self {
             review: &comment.id,
+            number: review_number(comment.url.as_deref()),
             head,
             since: part("since"),
             is_approval: part("verdict")? == "approved",
@@ -246,6 +261,7 @@ fn standing(verdicts: Vec<Verdict>, comments: &[Comment], history: &[String]) ->
             let head = verdict.commit.map(|commit| commit.oid);
             Objection {
                 review: verdict.id,
+                number: review_number(verdict.url.as_deref()),
                 by: verdict
                     .author
                     .map_or_else(|| "Someone".to_owned(), |author| author.login),
@@ -260,6 +276,7 @@ fn standing(verdicts: Vec<Verdict>, comments: &[Comment], history: &[String]) ->
             .any(|later| later.settles(record));
         (!record.is_approval && !is_settled).then(|| Objection {
             review: record.review.to_owned(),
+            number: record.number,
             by: record.by.to_owned(),
             head: Some(record.head.to_owned()),
             commits_since: commits_since(record.head),

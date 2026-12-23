@@ -501,7 +501,7 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     chat.ends(false);
     let mut store = store::Store::open(&path).unwrap();
     let entry = chat.0.entries.get(&chat.1.id).cloned();
-    store.write(&[(chat.1.id, entry)], &[], NOW).unwrap();
+    store.write(&[(chat.1.id, entry)], &[], &[], NOW).unwrap();
     let day = 24 * 60 * 60 * 1000;
     assert_eq!(store.load(NOW + 29 * day).unwrap().len(), 1);
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
@@ -533,4 +533,45 @@ fn the_latest_exchange_outlives_the_daemon() {
     });
     assert!(restarted.all, "another daemon's count means nothing here");
     assert_eq!(restarted.chats, first.chats);
+}
+
+/// A chat told to stop is not set to work again by itself, whichever daemon
+/// looks, until it goes on.
+#[test]
+fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chats.sqlite3");
+    let (chat, successor) = (session(None), session(None));
+    let none = BTreeSet::new();
+    let halted = |handle: &Handle, id| handle.is_halted(&[id].into());
+    {
+        let (handle, writer) = Handle::at(&path).unwrap();
+        assert!(handle.halt(chat.id, 3));
+        assert!(!handle.halt(chat.id, 3));
+        // The start of the turn that was stopped can be told late.
+        let _ = handle.turn_started(chat.id, 3, &none);
+        // The person's exit of cagents, and the chat's leaving it, are no
+        // reason to go on.
+        handle.exit_confirmed();
+        let _ = handle.removed(chat.id);
+        handle.exiting();
+        drop(writer);
+    }
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        assert!(halted(&handle, chat.id));
+        // Another provider counts its turns from one again.
+        let _ = handle.turn_started(chat.id, 1, &none);
+        assert!(!halted(&handle, chat.id));
+        assert!(handle.halt(chat.id, 1));
+    }
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        assert!(halted(&handle, chat.id));
+        // Its conversation goes on in the session that succeeded it.
+        let _ = handle.turn_started(successor.id, 1, &[chat.id].into());
+        assert!(!halted(&handle, chat.id));
+    }
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    assert!(!halted(&handle, chat.id));
 }

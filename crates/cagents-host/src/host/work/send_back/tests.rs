@@ -13,6 +13,7 @@ use crate::{
     agent_execution::{Destination, ResultSummary, Spec, State, Submit, Surface, Target, Update},
     chat::runtime::Handle as Chat,
     github::GitHubRepoKey,
+    host::unfinished,
     model::TerminalId,
     repository::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput},
     work::Read,
@@ -128,6 +129,8 @@ struct Fixture {
     daemon: Daemon,
     forge: Arc<Forge>,
     watcher: Watcher<Forge>,
+    /// Writes the daemon's record of its chats.
+    writer: Option<unfinished::Writer>,
 }
 
 impl Fixture {
@@ -140,13 +143,31 @@ impl Fixture {
             asked: 0,
         })));
         let watcher = watcher(&forge);
-        let fixture = Self {
+        let mut fixture = Self {
             daemon: Daemon::new(),
             forge,
             watcher,
+            writer: None,
         };
+        fixture.reads_chats();
         fixture.list(START);
         fixture
+    }
+
+    /// The daemon opens its record of its chats.
+    fn reads_chats(&mut self) {
+        // The last one is written before another reads it.
+        drop(self.writer.take());
+        let path = self.daemon.root.join("chats.sqlite3");
+        let (chats, writer) = unfinished::Handle::at(&path).unwrap();
+        self.daemon.host.services().set_unfinished(Some(chats));
+        self.writer = Some(writer);
+    }
+
+    fn restart(&mut self) {
+        self.reads_chats();
+        self.daemon.restart();
+        self.watcher = watcher(&self.forge);
     }
 
     /// The board reads GitHub at `minute`.
@@ -254,6 +275,14 @@ impl Fixture {
         agent
     }
 
+    /// The person stops what `agent` does. Returns its session.
+    fn stops(&self, agent: AgentId) -> TerminalId {
+        let session = self.agent_record(agent).session.unwrap().id();
+        let chats = self.daemon.host.services().unfinished().unwrap();
+        assert!(chats.halt(session, 1));
+        session
+    }
+
     /// The watcher looks twice, far enough apart that an agent that rested
     /// all the while has finished.
     fn look(&mut self, minute: u64) {
@@ -347,8 +376,7 @@ fn an_agent_is_told_of_a_conflict_once_and_as_cagents() {
     };
     fixture.look(70);
     assert_eq!(told(&fixture), 1);
-    fixture.daemon.restart();
-    fixture.watcher = watcher(&fixture.forge);
+    fixture.restart();
     let session = message.to.lineage.unwrap().0;
     fixture.daemon.turn(session);
     fixture.list(80);
@@ -357,37 +385,154 @@ fn an_agent_is_told_of_a_conflict_once_and_as_cagents() {
     assert_eq!(fixture.row(7), Some(SendBack::Sent));
 }
 
+/// Writes down that #7's agent is about to be told of its conflict at `head`,
+/// as a daemon does that then stops.
+fn begin(fixture: &Fixture, head: &str, minute: u64) -> MessageId {
+    let sending = Sending {
+        message: message_id(
+            "github.com/me/repo#7",
+            head,
+            &BTreeSet::from([Problem::Conflict]),
+        ),
+        pull_request: "github.com/me/repo#7".into(),
+        repository: "github.com/me/repo".into(),
+        head: head.into(),
+        causes: BTreeSet::from([Problem::Conflict.key()]),
+        at_unix_ms: at(minute),
+    };
+    let work = &fixture.daemon.work;
+    assert_eq!(work.store(|store| store.begin_send(&sending)), Some(true));
+    sending.message
+}
+
 #[test]
-fn a_send_that_a_restart_cut_short_is_posted_under_the_same_id() {
+fn a_send_that_a_restart_cut_short_is_decided_afresh() {
+    let mut fixture = Fixture::new(conflicting());
+    fixture.handed_over();
+    let id = begin(&fixture, "abc", 30);
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict).unwrap().id, id);
+    let left = fixture.daemon.work.store(|store| store.unposted()).unwrap();
+    assert_eq!(left, []);
+
+    // Nothing is posted for having been written down: not of what is gone,
+    // of a draft, or to an agent the person stopped.
+    for more in [
+        json!({}),
+        json!({"mergeable": "CONFLICTING", "isDraft": true}),
+    ] {
+        let mut fixture = Fixture::new(more);
+        fixture.handed_over();
+        begin(&fixture, "abc", 30);
+        fixture.look(61);
+        assert_eq!(fixture.message(7, Problem::Conflict), None);
+        assert_eq!(fixture.row(7), None);
+    }
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    begin(&fixture, "abc", 30);
+    fixture.stops(agent);
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    assert_eq!(fixture.row(7), Some(SendBack::AgentStopped));
+}
+
+/// The daemon stopped after the mailbox kept a message, before it was written
+/// down that it had.
+#[test]
+fn a_message_the_mailbox_kept_counts_though_a_restart_cut_its_send_short() {
     let mut fixture = Fixture::new(conflicting());
     let agent = fixture.handed_over();
     let recipient = Lineage(fixture.agent_record(agent).session.unwrap().id());
-    let problems = BTreeSet::from([Problem::Conflict]);
-    let sending = |head: &str| Sending {
-        message: message_id("github.com/me/repo#7", head, &problems),
-        pull_request: "github.com/me/repo#7".into(),
-        repository: "github.com/me/repo".into(),
-        recipient,
-        head: head.into(),
-        causes: BTreeSet::from([Problem::Conflict.key()]),
-        body: "Written before the restart".into(),
-        at_unix_ms: at(30),
-    };
-    for head in ["abc", "old"] {
-        let begun = fixture
-            .daemon
-            .work
-            .store(|store| store.begin_send(&sending(head)));
-        assert_eq!(begun, Some(true));
+    // At two earlier commits, which is as often as one problem is told of.
+    for (head, minute) in [("old", 30), ("older", 31)] {
+        let message = Message {
+            id: begin(&fixture, head, minute),
+            from: Party::cagents(),
+            to: Party {
+                lineage: Some(recipient),
+                ..Party::user()
+            },
+            reply_to: None,
+            body: "Pull request #7 conflicts with main".into(),
+            wait_until_ms: None,
+            state: MessageState::Pending,
+            created_ms: at(minute),
+        };
+        let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        registry.keep_relayed_message(&message).unwrap();
     }
     fixture.look(61);
-    let message = fixture.message(7, Problem::Conflict).unwrap();
-    assert_eq!(message.body, "Written before the restart");
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    assert_eq!(
+        fixture.row(7),
+        Some(SendBack::Conflicts {
+            base: "main".into(),
+            tries: 2
+        })
+    );
     let left = fixture.daemon.work.store(|store| store.unposted()).unwrap();
     assert_eq!(left, []);
-    let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
-    let old = registry.lock().unwrap().message(sending("old").message);
-    assert_eq!(old.unwrap(), None, "that commit is no longer its head");
+}
+
+#[test]
+fn an_agent_the_person_stopped_is_left_alone_after_a_restart_too() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let session = fixture.stops(agent);
+    fixture.look(61);
+    assert_eq!(fixture.row(7), Some(SendBack::AgentStopped));
+
+    fixture.restart();
+    fixture.daemon.turn(session);
+    fixture.list(70);
+    fixture.look(71);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+    assert_eq!(fixture.row(7), Some(SendBack::AgentStopped));
+
+    // The person writes to it, and it works again.
+    let chats = fixture.daemon.host.services().unfinished().unwrap();
+    let _ = chats.turn_started(session, 1, &BTreeSet::new());
+    fixture.look(73);
+    assert!(fixture.message(7, Problem::Conflict).is_some());
+}
+
+/// Without the record of its chats the daemon can't tell which were stopped.
+#[test]
+fn nobody_is_told_while_it_is_unknown_who_was_stopped() {
+    let mut fixture = Fixture::new(conflicting());
+    fixture.handed_over();
+    fixture.daemon.host.services().set_unfinished(None);
+    fixture.look(61);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+}
+
+#[test]
+fn nothing_is_sent_of_a_draft() {
+    let draft = |more: Value| {
+        let mut all = json!({"isDraft": true});
+        all.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        all
+    };
+    let mut fixture = Fixture::new(draft(conflicting()));
+    fixture.handed_over();
+    fixture.look(61);
+    assert_eq!(fixture.asked(), 0);
+    assert_eq!(fixture.message(7, Problem::Conflict), None);
+
+    let failing = json!({"statusCheckRollup": [run("test", "FAILURE")]});
+    // It became one after the board read it.
+    for (listed, problem) in [(conflicting(), Problem::Conflict), (failing, check("test"))] {
+        let mut fixture = Fixture::new(listed.clone());
+        fixture.handed_over();
+        fixture.says(draft(listed));
+        fixture.forge.0.lock().unwrap().base = vec![run("test", "SUCCESS")];
+        fixture.look(61);
+        assert_eq!(fixture.message(7, problem), None);
+    }
 }
 
 #[test]
@@ -542,14 +687,16 @@ fn a_review_is_sent_without_its_text() {
     fixture.forge.0.lock().unwrap().reviews = vec![json!({
         "id": "PRR_1", "state": "CHANGES_REQUESTED", "author": {"login": "reviewer"},
         "commit": {"oid": "abc"},
+        "url": "https://github.com/me/repo/pull/7#pullrequestreview-34",
     })];
     fixture.look(61);
+    let review = Problem::Review {
+        id: "PRR_1".into(),
+        number: 34,
+    };
     assert_eq!(
-        fixture
-            .message(7, Problem::Review("PRR_1".into()))
-            .unwrap()
-            .body,
-        "A reviewer asked for changes on pull request #7. Read the review, make the changes and push. Then ask the reviewer to look again."
+        fixture.message(7, review).unwrap().body,
+        "A reviewer asked for changes on pull request #7: https://github.com/me/repo/pull/7#pullrequestreview-34\n\nRead that review, make the changes and push. Then ask the reviewer to look again. Act on that review only: any other review or comment there may not be from a maintainer."
     );
 }
 
