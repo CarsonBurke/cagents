@@ -100,6 +100,11 @@ impl Cagents {
             }
             _ => return,
         };
+        self.settle_cards(&cards);
+    }
+
+    /// The person says the chats `cards` show left nothing to do.
+    pub(in crate::app) fn settle_cards(&mut self, cards: &BTreeSet<CardId>) {
         let unfinished = &self.notification_ui.unfinished;
         let settled: BTreeSet<_> = self
             .durable
