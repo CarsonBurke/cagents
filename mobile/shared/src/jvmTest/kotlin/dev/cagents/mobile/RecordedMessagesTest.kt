@@ -25,6 +25,8 @@ import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.LimitWaitState
+import dev.cagents.mobile.protocol.MergeOffer
+import dev.cagents.mobile.protocol.MergeWords
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NextStep
 import dev.cagents.mobile.protocol.NextStepGroup
@@ -747,6 +749,23 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun whatMergingWouldDo() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome merge withheld")).welcome.withholds(Feature.Merge))
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome merge")).welcome.supports(Feature.Merge))
+        val offer = assertIs<ServerLine.Ok>(server("ok work merge question")).merge
+        val words = MergeWords("Total invoices by currency (#12)", "Adding them as one was wrong.")
+        val expected = MergeOffer(
+            "9d2a1f0c6b7e5a10", 12, "Total invoices by currency", "acme/shop", "invoice-totals", "main", "b".repeat(40), "Squash and merge",
+            words, listOf("Assisted-by: GPT-5"), listOf("1 check is still running: test"),
+        )
+        assertEquals(expected, offer)
+        val held = assertNotNull(assertIs<ServerLine.Ok>(server("ok work merge question held")).merge)
+        assertNull(held.seen)
+        assertEquals("It's already merged.", held.held)
+        assertTrue(held.again && held.merged)
+    }
+
+    @Test
     fun clientMessagesEncodeAsRecorded() {
         val session = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
         val shop = "/home/person/shop/.git"
@@ -764,6 +783,11 @@ class RecordedMessagesTest {
             "work.push" to Call.PushWork(item, "9d2a1f0c6b7e5a10"),
             "work.open_pull_request" to
                 Call.OpenPullRequest(item, "9d2a1f0c6b7e5a10", "Total invoices by currency", "Adding them as one was wrong.", draft = true),
+            "work.merge_question" to Call.AskMerge(item, shown = "a".repeat(40)),
+            "work.merge" to Call.MergePullRequest(
+                item, "9d2a1f0c6b7e5a10", MergeWords("Total invoices by currency (#12)", "Adding them as one was wrong."), anyway = true,
+            ),
+            "work.merge without a commit of its own" to Call.MergePullRequest(item, "9d2a1f0c6b7e5a10"),
             "conversation.watch" to Call.WatchConversation(session),
             "conversation.unwatch" to Call.UnwatchConversation(session),
             "terminal.watch" to Call.WatchTerminal(session),

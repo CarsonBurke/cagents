@@ -168,13 +168,11 @@ impl Cagents {
         );
         dialog_ui::scrolling_surface_with_actions(
             widget::column::with_children(rows).spacing(space::M),
-            widget::row::with_children(vec![
+            dialog_ui::confirmation_actions(
                 crate::ui_controls::button::secondary("Cancel")
-                    .on_press_maybe(state.can_close().then_some(Message::Device(Action::Close)))
-                    .into(),
-                open.into(),
-            ])
-            .spacing(space::S),
+                    .on_press_maybe(state.can_close().then_some(Message::Device(Action::Close))),
+                open,
+            ),
             640.0,
             dialog_ui::MAX_HEIGHT,
         )

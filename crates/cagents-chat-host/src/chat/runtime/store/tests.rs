@@ -1196,6 +1196,93 @@ fn the_prompt_cagents_sent_is_kept_as_its_note() {
     }
 }
 
+/// The provider's marker reads as the person's stop until the prompt that
+/// carries the turn on shows cagents stopped it, whichever arrives first.
+#[test]
+fn a_turn_an_update_stopped_says_cagents_stopped_it() {
+    use crate::chat::{
+        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CUT_OFF_NOTICE, STOPPED_BY_UPDATE_NOTICE,
+        STOPPED_NOTICE, stopped_notice,
+    };
+    let says = |store: &mut Store, id: &str| {
+        let items = store.window().unwrap().items;
+        let item = items.iter().find(|item| item.id == id).unwrap();
+        match &item.content {
+            ItemContent::Delivery { summary, .. } => summary.clone(),
+            other => panic!("{id} is no marker: {other:?}"),
+        }
+    };
+    let history = |items, has_earlier| Event::History {
+        items,
+        has_earlier,
+        unfetched: None,
+    };
+    let marker = |id: &str| Item {
+        at: Some(7),
+        ..stopped_notice(id.into())
+    };
+
+    // Read back together, beside a stop of the person's own.
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(history(
+            vec![
+                marker("theirs"),
+                opening_item("asked", "Try the other way"),
+                marker("updated"),
+                opening_item("carried-on", CONTINUE_AFTER_UPDATE),
+                marker("cut"),
+                opening_item("resumed", CONTINUE_AFTER_CUT),
+                marker("last"),
+            ],
+            true,
+        ))
+        .unwrap();
+    assert_eq!(says(&mut store, "theirs"), STOPPED_NOTICE);
+    assert_eq!(says(&mut store, "updated"), STOPPED_BY_UPDATE_NOTICE);
+    assert_eq!(says(&mut store, "cut"), CUT_OFF_NOTICE);
+    assert_eq!(says(&mut store, "last"), STOPPED_NOTICE);
+
+    // Carried on live, after a notice of the provider's own.
+    store
+        .apply(Event::Item(Item {
+            role: Role::System,
+            ..history_item("note", "The model changed")
+        }))
+        .unwrap();
+    store
+        .apply(Event::Item(opening_item("live", CONTINUE_AFTER_UPDATE)))
+        .unwrap();
+    assert_eq!(says(&mut store, "last"), STOPPED_BY_UPDATE_NOTICE);
+    let items = store.window().unwrap().items;
+    let last = items.iter().find(|item| item.id == "last").unwrap();
+    assert_eq!(last.at, Some(7), "the marker keeps when the turn stopped");
+
+    // A reread of the provider's plain marker doesn't take it back.
+    store
+        .apply(Event::LatestHistory {
+            items: vec![marker("last")],
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    store.apply(Event::Item(marker("last"))).unwrap();
+    assert_eq!(says(&mut store, "last"), STOPPED_BY_UPDATE_NOTICE);
+
+    // The marker ends an earlier page than the prompt that explains it.
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(history(
+            vec![opening_item("carried-on", CONTINUE_AFTER_UPDATE)],
+            true,
+        ))
+        .unwrap();
+    store
+        .apply(history(vec![marker("updated")], false))
+        .unwrap();
+    assert_eq!(says(&mut store, "updated"), STOPPED_BY_UPDATE_NOTICE);
+}
+
 /// Paging slides the window by half: the half a reader paging that way
 /// is in stays loaded, so what is on screen never leaves the window.
 #[test]

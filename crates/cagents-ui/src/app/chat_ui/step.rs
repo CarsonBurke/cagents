@@ -1142,13 +1142,21 @@ impl Runtime {
     }
 
     pub(super) fn stopped_turn_caption(&self, item: &chat::Item) -> Option<&'static str> {
-        chat::is_stopped_notice(&item.content).then(|| {
-            // Compaction can start a new turn before it has a transcript row.
-            if self.selected_subagent.is_none() && self.provider_compacting() {
-                "You stopped an earlier turn"
-            } else {
-                chat::STOPPED_NOTICE
-            }
+        let ItemContent::Delivery { summary, .. } = &item.content else {
+            return None;
+        };
+        if !chat::is_stopped_notice(&item.content) {
+            return None;
+        }
+        // Compaction can start a new turn before it has a transcript row.
+        let earlier = self.selected_subagent.is_none() && self.provider_compacting();
+        Some(match (summary.as_str(), earlier) {
+            (chat::STOPPED_BY_UPDATE_NOTICE, false) => chat::STOPPED_BY_UPDATE_NOTICE,
+            (chat::STOPPED_BY_UPDATE_NOTICE, true) => "cagents stopped an earlier turn to update",
+            (chat::CUT_OFF_NOTICE, false) => chat::CUT_OFF_NOTICE,
+            (chat::CUT_OFF_NOTICE, true) => "An earlier turn was cut off",
+            (_, false) => chat::STOPPED_NOTICE,
+            (_, true) => "You stopped an earlier turn",
         })
     }
 

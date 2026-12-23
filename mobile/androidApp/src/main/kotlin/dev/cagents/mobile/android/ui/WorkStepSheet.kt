@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -101,9 +102,16 @@ private val CommitOffer.everyFile: Long get() = files.size.toLong() + moreFiles
 
 private val FirstStaged.everyFile: Long get() = files.size.toLong() + moreFiles
 
-/** The next step with a branch, in reach of a thumb, and beside it one that can be taken as well. Each opens a sheet that shows it first. */
+/** Whether the bar offers to merge, and whether that is what comes next for the pull request. */
+internal enum class MergeButton { None, Offered, Next }
+
+/**
+ * The next step with a branch, in reach of a thumb, and beside it one that can
+ * be taken as well; and merging its pull request, which stands out only once
+ * it is what comes next. Each opens a sheet that shows it first.
+ */
 @Composable
-internal fun StepBar(next: WorkNext, enabled: Boolean, onOpen: (WorkStep) -> Unit) {
+internal fun StepBar(next: WorkNext?, merge: MergeButton, enabled: Boolean, onMerge: () -> Unit, onOpen: (WorkStep) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(
             Modifier
@@ -113,10 +121,23 @@ internal fun StepBar(next: WorkNext, enabled: Boolean, onOpen: (WorkStep) -> Uni
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            next.steps.asReversed().forEach { step ->
-                val label = @Composable { Text(stepLabel(step, next), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                val size = Modifier.weight(1f).heightIn(min = 48.dp)
-                if (step == next.steps.first()) Button({ onOpen(step) }, size, enabled) { label() } else TextButton({ onOpen(step) }, size, enabled) { label() }
+            val steps = next?.steps.orEmpty()
+            if (merge != MergeButton.None) {
+                val alone = steps.isEmpty()
+                val size = (if (alone) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
+                val label = @Composable { Text("Merge…", maxLines = 1) }
+                when {
+                    !alone -> TextButton(onMerge, size, enabled) { label() }
+                    merge == MergeButton.Next -> Button(onMerge, size, enabled) { label() }
+                    else -> FilledTonalButton(onMerge, size, enabled) { label() }
+                }
+            }
+            if (next != null) {
+                steps.asReversed().forEach { step ->
+                    val label = @Composable { Text(stepLabel(step, next), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    val size = Modifier.weight(1f).heightIn(min = 48.dp)
+                    if (step == steps.first()) Button({ onOpen(step) }, size, enabled) { label() } else TextButton({ onOpen(step) }, size, enabled) { label() }
+                }
             }
         }
     }
@@ -198,7 +219,7 @@ internal fun StepSheet(item: String, model: WorkItemModel, steps: WorkSteps, wor
 }
 
 @Composable
-private fun Heading(text: String) =
+internal fun Heading(text: String) =
     Text(text, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 16.dp).semantics { heading() })
 
 @Composable

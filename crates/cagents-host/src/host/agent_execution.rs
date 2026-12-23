@@ -52,11 +52,11 @@ pub(super) mod working_directory;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
-    AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive,
+    AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control,
 };
 #[cfg(test)]
-pub(super) use ownership::{cancel_agent_run, reconcile_agent_run};
+pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.

@@ -368,7 +368,58 @@ pub struct PullRequestOffer {
     pub body: String,
 }
 
-/// What a commit, a push or a new pull request came to.
+/// The merge that would be made, or why it can't be now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeOffer {
+    /// As [`CommitOffer::seen`]. Absent exactly when [`Self::held`] says why
+    /// it can't be merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+    pub number: u64,
+    pub title: String,
+    /// Where it is, such as `acme/shop`.
+    pub repository: String,
+    /// The branch it merges, and the one it merges into.
+    pub head: String,
+    pub base: String,
+    /// The one commit of it that is merged, whole.
+    pub commit: String,
+    /// What the repository's way of merging is called, such as "Squash and
+    /// merge".
+    pub verb: String,
+    /// What the commit it makes would say. Absent when it makes none, and
+    /// the pull request's own commits go in as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<MergeWords>,
+    /// The lines crediting an AI that `message` goes without, for the person
+    /// to put back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+    /// What stands against merging it, each in words for the person, who may
+    /// merge anyway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub against: Vec<String>,
+    /// Why it can't be merged now, and what to do about it, in words for the
+    /// person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// It is held only until GitHub says more: asking again may change that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    /// It is held because it was merged already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
+}
+
+/// What the commit a merge makes says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeWords {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+}
+
+/// What a commit, a push, a new pull request or a merge came to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkDone {
     /// In words for the person.

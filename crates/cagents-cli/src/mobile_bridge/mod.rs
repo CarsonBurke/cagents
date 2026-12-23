@@ -28,6 +28,7 @@ mod conversation;
 mod details;
 mod files;
 mod history;
+mod merge;
 mod overview;
 mod partials;
 mod presence;
@@ -61,6 +62,7 @@ use cagents::{
     control::{ControlClient, ControlError},
     mobile::access::{self, Ability, Allowed, Claim},
     model::{HostSessionProof, TerminalId},
+    terminal::ipc::capabilities::Capability::PullRequestMerge,
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -100,6 +102,8 @@ pub struct Scope {
     pub start_work: bool,
     /// It may commit, push and open pull requests.
     pub publish: bool,
+    /// It may merge pull requests.
+    pub merge: bool,
 }
 
 impl From<Allowed> for Scope {
@@ -107,6 +111,7 @@ impl From<Allowed> for Scope {
         Self {
             start_work: allowed.allows(Ability::StartWork),
             publish: allowed.allows(Ability::Publish),
+            merge: allowed.allows(Ability::Merge),
         }
     }
 }
@@ -119,6 +124,7 @@ impl Scope {
             api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
             api::Access::StartWork => (self.start_work, "start work"),
             api::Access::Publish => (self.publish, "commit, push or open pull requests"),
+            api::Access::Merge => (self.merge, "merge pull requests"),
         };
         if allowed {
             return Ok(());
@@ -133,11 +139,12 @@ impl Scope {
         })
     }
 
-    /// The features [`FEATURES`] lists that this pairing doesn't allow.
+    /// The features this bridge knows that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
         [
             (self.start_work, api::Feature::StartWork),
             (self.publish, api::Feature::Publish),
+            (self.merge, api::Feature::Merge),
         ]
         .into_iter()
         .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
@@ -450,6 +457,8 @@ struct Daemon {
     stages_files: bool,
     /// It says what became of a message whose answer was lost.
     tells_what_was_sent: bool,
+    /// It merges pull requests.
+    merges: bool,
 }
 
 impl Daemon {
@@ -460,6 +469,7 @@ impl Daemon {
             limit_waits: control.tells_limit_waits(),
             stages_files: control.stages_files(),
             tells_what_was_sent: control.tells_what_was_sent(),
+            merges: control.supports(PullRequestMerge),
         }
     }
 }
@@ -468,16 +478,22 @@ impl Daemon {
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
 /// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
-/// [`api::Feature::ResumeUploads`] and [`api::Feature::MessageKeys`] only when
-/// the daemon serves them. What `scope` doesn't allow is withheld.
+/// [`api::Feature::ResumeUploads`], [`api::Feature::MessageKeys`] and
+/// [`api::Feature::Merge`] only when the daemon serves them. What `scope`
+/// doesn't allow is withheld, unless the daemon couldn't do it anyway.
 fn welcome(
     api_version: u32,
     scope: Scope,
     push: Option<api::PushKey>,
     daemon: Daemon,
 ) -> api::Welcome {
-    let withheld = scope.withheld();
+    let mut withheld = scope.withheld();
     let mut features = FEATURES.to_vec();
+    if daemon.merges {
+        features.push(api::Feature::Merge);
+    } else {
+        withheld.retain(|feature| *feature != api::Feature::Merge);
+    }
     features.retain(|feature| !withheld.contains(feature));
     if daemon.answers_pending {
         features.push(api::Feature::AnswerUnwatched);
@@ -1066,6 +1082,26 @@ impl Bridge {
                         });
                     }
                     Ok(done)
+                })
+            }
+            call @ (api::Call::AskMerge { .. } | api::Call::MergePullRequest { .. }) => {
+                let request = merge::Request::of(call).expect("a merge");
+                let slot = if request.merges() {
+                    Slot::take(
+                        &self.publish_slot,
+                        1,
+                        "The computer is still merging or pushing other work; try again \
+                         shortly.",
+                    )
+                } else {
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )
+                }?;
+                self.apart(id, "mobile-merge", slot, move |control, _| {
+                    request.run(control)
                 })
             }
             api::Call::AcknowledgeNotification { id: notice } => {

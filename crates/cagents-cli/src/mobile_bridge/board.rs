@@ -571,6 +571,28 @@ pub(super) fn unexpected(message: String) -> api::Error {
     unavailable(&message)
 }
 
+/// The item of `board` that the phone knows as `id`.
+fn listed<'a>(board: &'a Board, id: &str) -> Result<&'a Item, api::Error> {
+    board
+        .items
+        .iter()
+        .find(|item| item_id(item) == id)
+        .ok_or_else(|| not_found("This work is no longer on the computer."))
+}
+
+/// The pull request of the item of `board` that the phone knows as `id`.
+pub(super) fn pull_request_of(board: &Board, id: &str) -> Result<PullRequestKey, api::Error> {
+    pull_request_key(listed(board, id)?)
+}
+
+fn pull_request_key(item: &Item) -> Result<PullRequestKey, api::Error> {
+    let pull_request = item
+        .pull_request
+        .as_ref()
+        .ok_or_else(|| not_found("This branch has no pull request."))?;
+    PullRequestKey::from_url(&pull_request.url).map_err(|error| unavailable(&error))
+}
+
 pub(super) struct Reader<'a, R> {
     pub(super) item: &'a Item,
     pub(super) project: Option<&'a Project>,
@@ -584,11 +606,7 @@ impl<'a, R: Repository> Reader<'a, R> {
         id: &str,
         repository: &'a mut R,
     ) -> Result<Self, api::Error> {
-        let item = board
-            .items
-            .iter()
-            .find(|item| item_id(item) == id)
-            .ok_or_else(|| not_found("This work is no longer on the computer."))?;
+        let item = listed(board, id)?;
         let project = board
             .projects
             .iter()
@@ -610,15 +628,6 @@ impl<'a, R: Repository> Reader<'a, R> {
             .ok_or_else(|| unavailable("The project has no checkout on the computer to read."))
     }
 
-    fn key(&self) -> Result<PullRequestKey, api::Error> {
-        let pull_request = self
-            .item
-            .pull_request
-            .as_ref()
-            .ok_or_else(|| not_found("This branch has no pull request."))?;
-        PullRequestKey::from_url(&pull_request.url).map_err(|error| unavailable(&error))
-    }
-
     fn review(&mut self, operation: ReviewOperation) -> Result<ReviewAnswer, api::Error> {
         let request = RepositoryRequest::Review {
             worktree: self.checkout()?,
@@ -635,7 +644,7 @@ impl<'a, R: Repository> Reader<'a, R> {
     }
 
     fn pull_request(&mut self) -> Result<Box<PullRequest>, api::Error> {
-        let key = self.key()?;
+        let key = pull_request_key(self.item)?;
         match self.review(ReviewOperation::PullRequest(key))? {
             ReviewAnswer::PullRequest(pull_request) => Ok(pull_request),
             _ => Err(unavailable("GitHub's answer isn't a pull request.")),
@@ -718,7 +727,7 @@ impl<'a, R: Repository> Reader<'a, R> {
     /// them: into refs of its own, leaving every branch and checkout alone.
     /// They end at `newer` instead when the computer has that beyond them.
     fn fetched_range(&mut self, newer: Option<Oid>) -> Result<WorkRange, api::Error> {
-        let repository = self.key()?.repository;
+        let repository = pull_request_key(self.item)?.repository;
         let pull_request = self.pull_request()?;
         let remote = match self.review(ReviewOperation::MatchRemote(repository))? {
             ReviewAnswer::MatchedRemote(Some(remote)) => remote,
