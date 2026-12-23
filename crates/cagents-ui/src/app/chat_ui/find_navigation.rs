@@ -1206,6 +1206,20 @@ fn notice_reader(cached: Option<&CachedItem>) -> Option<(u64, &markdown::Text)> 
         &notice.body.full,
     ))
 }
+/// The lines a message of the reader's own quotes, each a block of its own.
+fn quote_readers(cached: Option<&CachedItem>) -> impl Iterator<Item = (u64, &Arc<str>)> {
+    cached
+        .and_then(|cached| Some((cached.item.as_ref()?, cached.prompt.as_ref()?)))
+        .into_iter()
+        .flat_map(|(item, prompt)| {
+            prompt.quotes.iter().enumerate().map(|(index, quote)| {
+                (
+                    selection::logical_identity(&item.id, &prompt::quote_path(index)),
+                    quote.code(),
+                )
+            })
+        })
+}
 fn reader_proofs(cached: Option<&CachedItem>) -> Vec<(u64, SourceProof<str>)> {
     let mut proofs: Vec<_> = tools(cached)
         .map(|tool| {
@@ -1220,6 +1234,8 @@ fn reader_proofs(cached: Option<&CachedItem>) -> Vec<(u64, SourceProof<str>)> {
     {
         proofs.push((identity, SourceProof(text)));
     }
+    proofs
+        .extend(quote_readers(cached).map(|(id, lines)| (id, SourceProof(Arc::downgrade(lines)))));
     proofs
 }
 #[cfg(test)]
@@ -1626,7 +1642,7 @@ impl Runtime {
                 }
             } else {
                 for part in &plan.parts {
-                    self.find_disclosure.part(part, self.unfolded.edit());
+                    self.find_disclosure.part(part, &mut self.unfolded);
                 }
                 if plan.expand && !opens_step {
                     self.find_disclosure.item(&plan.id, &mut self.expanded);
@@ -1857,8 +1873,31 @@ fn raw_scan_inner(
                     ));
                 }
             }
-            let raw_disclosure =
-                !matches!(&item.content, ItemContent::Delivery { .. }) && raw.raw_disclosure;
+            // A message's quotes are folded to chips beside its own words: a
+            // match in the lines of one opens that one, and only a match in
+            // the words opens the words.
+            let mut words = true;
+            if let (true, chat::Role::User, ItemContent::Text { text, .. }) =
+                (matched, &item.role, &item.content)
+            {
+                let (quotes, own) = quotes::parts(text);
+                if !quotes.is_empty() {
+                    words = matches_checked(own.trim(), &pattern, current)?;
+                }
+                for (index, quote) in quotes.iter().enumerate() {
+                    if matches_checked(quote.code(), &pattern, current)?
+                        || matches_checked(quote.note().unwrap_or_default(), &pattern, current)?
+                    {
+                        let part = prompt::quote_part(index);
+                        charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
+                        parts.push(format!("{}#{part}", item.id));
+                        break;
+                    }
+                }
+            }
+            let raw_disclosure = !matches!(&item.content, ItemContent::Delivery { .. })
+                && raw.raw_disclosure
+                && words;
             let card = coordinated
                 .iter()
                 .any(chat::coordination::Coordination::is_card);
@@ -2417,6 +2456,7 @@ fn capture_raw(runtime: &Runtime) -> RawInput {
                         if let Some((identity, text)) = notice_reader(cached) {
                             tools.push((identity, text.plain()));
                         }
+                        tools.extend(quote_readers(cached).map(|(id, lines)| (id, lines.clone())));
                         let report = runtime
                             .selected_subagent
                             .is_none()
@@ -2525,6 +2565,9 @@ fn small_raw_work(runtime: &Runtime) -> bool {
         }
         if let Some((_, text)) = notice_reader(cached) {
             work = work.saturating_add(text.len()).saturating_add(query);
+        }
+        for (_, lines) in quote_readers(cached) {
+            work = work.saturating_add(lines.len()).saturating_add(query);
         }
         work = work
             .saturating_add(item.id.len())
