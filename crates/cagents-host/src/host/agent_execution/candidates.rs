@@ -47,9 +47,13 @@ pub(in crate::host) fn author(
         }
         snapshot.items.last().map(|item| item.id.clone())
     });
-    let identity = super::directory::live_session(host, session).map(|live| identity(&live));
+    let live = super::directory::live_session(host, session);
     let registry = registry(host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let identity = live.map(|live| AuthorIdentity {
+        title: live.shown_name(&registry),
+        provider: live.provider,
+    });
     let saved_channel = registry
         .session_channels(&[session])?
         .remove(&session)
@@ -110,13 +114,18 @@ pub(in crate::host) struct Roster {
 impl Roster {
     pub(in crate::host) fn read(host: &SharedHost) -> Self {
         let live = super::live_sessions(host);
-        let lineages = registry(host).map_or_else(
+        let (lineages, mut names) = registry(host).map_or_else(
             |_| Default::default(),
             |registry| {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                registry
+                let names: HashMap<_, _> = live
+                    .iter()
+                    .filter_map(|entry| Some((entry.id, entry.shown_name(&registry)?)))
+                    .collect();
+                let lineages = registry
                     .session_lineages(live.iter().map(|entry| entry.id))
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                (lineages, names)
             },
         );
         let mut roster = Self::default();
@@ -126,7 +135,13 @@ impl Roster {
                 .get(&entry.id)
                 .copied()
                 .unwrap_or(Lineage(entry.id));
-            roster.sessions.insert(entry.id, identity(&entry));
+            roster.sessions.insert(
+                entry.id,
+                AuthorIdentity {
+                    title: names.remove(&entry.id),
+                    provider: entry.provider,
+                },
+            );
             roster.lineages.entry(lineage).or_insert(entry.id);
             let Some(activity) = activity(entry.state) else {
                 continue;
@@ -184,23 +199,11 @@ impl Roster {
     }
 }
 
-fn identity(live: &super::directory::Live) -> AuthorIdentity {
-    AuthorIdentity {
-        title: live
-            .title
-            .as_ref()
-            .filter(|title| !title.trim().is_empty())
-            .or(live.terminal_title.as_ref())
-            .cloned(),
-        provider: live.provider,
-    }
-}
-
 fn activity(state: ActivityState) -> Option<Activity> {
     if state.waits_on_user() {
         Some(Activity::Waiting)
     } else {
-        (state == ActivityState::Working).then_some(Activity::Working)
+        state.goes_on().then_some(Activity::Working)
     }
 }
 

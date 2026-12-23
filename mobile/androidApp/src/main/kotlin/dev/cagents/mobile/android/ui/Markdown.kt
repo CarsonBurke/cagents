@@ -3,8 +3,8 @@ package dev.cagents.mobile.android.ui
 // ---------------------------------------------------------------------------
 // The Markdown an agent's answer uses, read as CommonMark reads it: fenced
 // code, headings, paragraphs, bulleted and numbered lists nested by
-// indentation, block quotes, rules, and GitHub's pipe tables. Inline `code`,
-// **bold** and *emphasis* are styled when shown.
+// indentation, block quotes, rules, and GitHub's pipe tables. Within a block's
+// text, [inlineRuns] tells `code`, **bold**, *emphasis* and links apart.
 // ---------------------------------------------------------------------------
 
 internal sealed interface MarkdownBlock {
@@ -610,3 +610,49 @@ internal class IncrementalMarkdown {
         return new.regionMatches(0, text, 0, read)
     }
 }
+
+/** A stretch of a block's text set one way. */
+internal data class InlineRun(
+    val text: String,
+    val code: Boolean = false,
+    val bold: Boolean = false,
+    val emphasis: Boolean = false,
+    /** Where it leads, when it is a link: as written, so not always a web address. */
+    val link: String? = null,
+)
+
+/** [text] as the runs it is set in, without the marks that say how. */
+internal fun inlineRuns(text: String): List<InlineRun> = buildList { inlineRuns(text, InlineRun("")) }
+
+private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun) {
+    fun plain(from: Int, to: Int) {
+        if (to > from) add(set.copy(text = text.substring(from, to)))
+    }
+    var last = 0
+    // Links don't nest, and a web address within one is its text.
+    val pattern = if (set.link == null) inlinePattern else inlineWithoutLinks
+    for (match in pattern.findAll(text)) {
+        plain(last, match.range.first)
+        last = match.range.last + 1
+        val groups = match.groupValues
+        when {
+            groups[1].isNotEmpty() -> add(set.copy(text = groups[1], code = true))
+            groups[2].isNotEmpty() -> inlineRuns(groups[2], set.copy(bold = true))
+            groups[3].isNotEmpty() -> inlineRuns(groups[3], set.copy(emphasis = true))
+            groups.size > 4 && groups[4].isNotEmpty() -> inlineRuns(groups[4], set.copy(link = groups[5].removeSurrounding("<", ">")))
+            else -> {
+                // A sentence's full stop after an address isn't part of it.
+                val address = match.value.trimEnd('.', ',', ';', ':', '!', '?')
+                add(set.copy(text = address, link = address))
+                last = match.range.first + address.length
+            }
+        }
+    }
+    plain(last, text.length)
+}
+
+private const val CODE_OR_EMPHASIS = """`([^`]+)`|\*\*(?=\S)(.+?)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])"""
+private const val LINK = """\[((?:[^\[\]`]|`[^`]*`)+)\]\((<[^>]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)"""
+private const val WEB_ADDRESS = """\bhttps?://[^\s<>"'`\[\]()|*]+(?:\([^\s()]*\)[^\s<>"'`\[\]()|*]*)*"""
+private val inlinePattern = Regex("$CODE_OR_EMPHASIS|$LINK|$WEB_ADDRESS")
+private val inlineWithoutLinks = Regex(CODE_OR_EMPHASIS)

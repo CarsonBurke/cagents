@@ -79,14 +79,67 @@ impl PublishDraft {
     }
 }
 
-/// The highest-priority Git change among a folder's descendants.
-/// Variants are ordered from lowest to highest priority.
+/// What Git says of a file, or the most telling of what it says of a
+/// folder's contents. Variants are ordered from lowest to highest priority,
+/// for a folder's descendants and for a file changed in more than one way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FolderGitStatus {
+pub enum TreeGitStatus {
     Untracked,
-    /// A staged or unstaged change.
+    /// A staged or unstaged change. A folder's any such change.
     Modified,
+    TypeChanged,
+    Renamed,
+    Copied,
+    Added,
+    Deleted,
     Conflicted,
+}
+
+impl TreeGitStatus {
+    fn of(entry: &ChangedPath) -> Self {
+        match (entry.area, entry.kind) {
+            (ChangeArea::Conflict, _) | (_, ChangeKind::Unmerged) => Self::Conflicted,
+            (ChangeArea::Untracked, _) => Self::Untracked,
+            (_, ChangeKind::Added) => Self::Added,
+            (_, ChangeKind::Copied) => Self::Copied,
+            (_, ChangeKind::Renamed) => Self::Renamed,
+            (_, ChangeKind::TypeChanged) => Self::TypeChanged,
+            (_, ChangeKind::Deleted) => Self::Deleted,
+            _ => Self::Modified,
+        }
+    }
+
+    /// What a folder says of a descendant with this status.
+    fn of_folder(self) -> Self {
+        match self {
+            Self::Untracked | Self::Conflicted => self,
+            _ => Self::Modified,
+        }
+    }
+
+    pub(super) fn tone(self) -> BadgeTone {
+        match self {
+            Self::Untracked | Self::Added => BadgeTone::Success,
+            Self::Modified | Self::TypeChanged | Self::Renamed | Self::Copied => BadgeTone::Neutral,
+            Self::Deleted | Self::Conflicted => BadgeTone::Danger,
+        }
+    }
+
+    pub(super) fn describe(self, directory: bool) -> &'static str {
+        match (self, directory) {
+            (Self::Untracked, false) => "Untracked",
+            (Self::Modified, false) => "Modified",
+            (Self::TypeChanged, false) => "Type changed",
+            (Self::Renamed, false) => "Renamed",
+            (Self::Copied, false) => "Copied",
+            (Self::Added, false) => "Added",
+            (Self::Deleted, false) => "Deleted",
+            (Self::Conflicted, false) => "Conflicted",
+            (Self::Untracked, true) => "Contains untracked files",
+            (Self::Conflicted, true) => "Contains conflicts",
+            (_, true) => "Contains changes",
+        }
+    }
 }
 
 /// One row of the `Files` tree.
@@ -96,8 +149,8 @@ pub struct FileRow {
     pub depth: usize,
     pub directory: bool,
     pub ignored: bool,
-    /// Present for folder rows with a changed descendant in the snapshot.
-    pub folder_git_status: Option<FolderGitStatus>,
+    /// `None` for what Git has nothing to say about.
+    pub git_status: Option<TreeGitStatus>,
     pub(super) chrome: FileRowChrome,
 }
 
@@ -429,6 +482,13 @@ pub struct ReviewPosition {
 }
 
 impl ReviewPosition {
+    /// The pane's file while the list holds it, or the one that took its
+    /// place; the last one once it has left the end.
+    pub fn current(&self) -> Option<&ReviewFile> {
+        let (Ok(index) | Err(index)) = self.at;
+        self.files.get(index).or_else(|| self.files.last())
+    }
+
     /// The file before or after this one. Neither end wraps around: the
     /// last file is where a review of the list ends.
     pub fn neighbor(&self, forward: bool) -> Option<&ReviewFile> {
@@ -622,11 +682,18 @@ pub struct SourceControlModel {
     /// The mutation currently in flight, which disables every command.
     pub mutation: Option<MutationKind>,
     pub mutation_wait: MutationWait,
+    /// The stage and unstage clicks being settled, for an owner that queues
+    /// more of them behind the running mutation; `None` for one that doesn't.
+    pub index_clicks: Option<Arc<IndexClicks>>,
+    /// Those Git has settled, until the read that shows them lands.
+    pub(super) settled_clicks: IndexClicks,
     /// The most recent mutation failure, retained until the next attempt.
     pub error: Option<MutationProblem>,
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,
+    /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
+    pub upstream_replaced: u64,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
@@ -731,51 +798,89 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
                 depth: entry.depth,
                 directory: entry.directory,
                 ignored: false,
-                folder_git_status: None,
+                git_status: None,
                 chrome,
             }
         })
         .collect()
 }
 
-pub(super) fn folder_git_statuses(status: &StatusSnapshot) -> HashMap<&Path, FolderGitStatus> {
-    let mut folders = HashMap::new();
-    for entry in &status.entries {
-        let status = match entry.area {
-            ChangeArea::Untracked => FolderGitStatus::Untracked,
-            ChangeArea::Staged | ChangeArea::Unstaged => FolderGitStatus::Modified,
-            ChangeArea::Conflict => FolderGitStatus::Conflicted,
-        };
-        // A rename changes the source folder as well as the destination.
-        let rename_source = entry
-            .old_path
-            .as_ref()
-            .filter(|_| entry.kind == ChangeKind::Renamed);
-        for path in std::iter::once(&entry.path).chain(rename_source) {
-            for folder in path
-                .as_path()
-                .ancestors()
-                .skip(1)
-                .take_while(|folder| !folder.as_os_str().is_empty())
+/// The status of every path Git reports, and of each folder above one.
+#[derive(Default)]
+struct TreeGitStatuses<'a> {
+    files: HashMap<&'a Path, TreeGitStatus>,
+    folders: HashMap<&'a Path, TreeGitStatus>,
+}
+
+impl<'a> TreeGitStatuses<'a> {
+    fn new(snapshot: &'a RepositorySnapshot) -> Self {
+        let mut statuses = Self::default();
+        for entry in &snapshot.status.entries {
+            let status = TreeGitStatus::of(entry);
+            statuses.file(&entry.path, status);
+            // A rename changes the source folder as well as the destination.
+            if let Some(source) = &entry.old_path
+                && entry.kind == ChangeKind::Renamed
             {
-                match folders.entry(folder) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(status);
-                    }
-                    Entry::Occupied(mut slot) if *slot.get() < status => {
-                        slot.insert(status);
-                    }
-                    // A previous change already propagated at least this far
-                    // and gave every higher ancestor at least this status.
-                    Entry::Occupied(_) => break,
+                statuses.folders_above(source, status);
+            }
+        }
+        // A collapsed Untracked section leaves its files out of the status;
+        // the listing still told them apart.
+        if snapshot.status.untracked_omitted {
+            let paths = &snapshot.files.paths;
+            for path in snapshot
+                .files
+                .untracked
+                .iter()
+                .filter_map(|index| paths.get(*index as usize))
+            {
+                statuses.file(path, TreeGitStatus::Untracked);
+            }
+        }
+        statuses
+    }
+
+    fn file(&mut self, path: &'a RepoPath, status: TreeGitStatus) {
+        self.files
+            .entry(path.as_path())
+            .and_modify(|known| {
+                // Git calls a file it was told to forget both deleted and
+                // untracked, and only the second is true of the file here.
+                *known = if status.min(*known) == TreeGitStatus::Untracked {
+                    TreeGitStatus::Untracked
+                } else {
+                    status.max(*known)
+                };
+            })
+            .or_insert(status);
+        self.folders_above(path, status);
+    }
+
+    fn folders_above(&mut self, path: &'a RepoPath, status: TreeGitStatus) {
+        let status = status.of_folder();
+        for folder in path
+            .as_path()
+            .ancestors()
+            .skip(1)
+            .take_while(|folder| !folder.as_os_str().is_empty())
+        {
+            match self.folders.entry(folder) {
+                Entry::Vacant(slot) => {
+                    slot.insert(status);
                 }
+                Entry::Occupied(mut slot) if *slot.get() < status => {
+                    slot.insert(status);
+                }
+                // A previous change already propagated at least this far
+                // and gave every higher ancestor at least this status.
+                Entry::Occupied(_) => break,
             }
         }
     }
-    folders
 }
 
-/// The Files tree's rows and folder statuses built together from one snapshot.
+/// The Files tree's rows and Git statuses, built together from one snapshot.
 pub(super) fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> {
     let mut paths;
     let paths = if snapshot.files.ignored.is_empty() {
@@ -796,7 +901,7 @@ pub(super) fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> 
         .iter()
         .map(|path| path.as_path())
         .collect();
-    let folder_statuses = folder_git_statuses(&snapshot.status);
+    let statuses = TreeGitStatuses::new(snapshot);
     for row in &mut files {
         row.ignored = ignored.contains(&row.path)
             || row
@@ -808,8 +913,22 @@ pub(super) fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> 
         if row.ignored && !row.directory && snapshot.files.paths.binary_search(&row.path).is_ok() {
             row.ignored = false;
         }
-        if row.directory {
-            row.folder_git_status = folder_statuses.get(row.path.as_path()).copied();
+        let statuses = if row.directory {
+            &statuses.folders
+        } else {
+            &statuses.files
+        };
+        // An ignored file that Git calls deleted is one it was told to forget.
+        if let Some(status) = statuses.get(row.path.as_path())
+            && !(row.ignored && *status == TreeGitStatus::Deleted)
+        {
+            row.git_status = Some(*status);
+            row.chrome.accessible_name = format!(
+                "{}, {}",
+                row.chrome.accessible_name,
+                status.describe(row.directory).to_lowercase()
+            )
+            .into_boxed_str();
         }
     }
 

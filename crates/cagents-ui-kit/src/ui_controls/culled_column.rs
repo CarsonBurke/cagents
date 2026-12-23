@@ -71,6 +71,7 @@ pub fn culled_column<'a, Message: 'a>(
         spacing: 0.0,
         estimate: 48.0,
         kept: Vec::new(),
+        restart: 0,
         mounted: Vec::new(),
     }
 }
@@ -82,6 +83,8 @@ pub struct CulledColumn<'a, Message> {
     estimate: f32,
     /// Keys whose rows stay built wherever the viewport is.
     kept: Vec<u64>,
+    /// What the rows are for; see [`Self::restart_on`].
+    restart: u64,
     /// The rows built in the last layout, by index, in order.
     mounted: Vec<(usize, Element<'a, Message, Theme, Renderer>)>,
 }
@@ -103,6 +106,15 @@ impl<Message> CulledColumn<'_, Message> {
     /// a row whose menu is open, so its overlay and state outlive scrolling.
     pub fn keep_built(mut self, keys: impl IntoIterator<Item = u64>) -> Self {
         self.kept.extend(keys);
+        self
+    }
+
+    /// Goes back to the top when `restart` is not what the last layout was
+    /// given, as for each new search: its first results are what the user
+    /// wants to see, not the row they were reading before it. The scrollable
+    /// must be in [`keep_in_place`].
+    pub fn restart_on(mut self, restart: u64) -> Self {
+        self.restart = restart;
         self
     }
 }
@@ -131,6 +143,8 @@ struct State {
     /// being read to stay where it was drawn, when a layout since
     /// [`keep_in_place`] last scrolled has moved that row.
     follow: Option<f32>,
+    /// The `restart` the last layout was given.
+    restart: u64,
     /// The span of content, from the column's top, that the mounted rows
     /// cover; a viewport inside it needs no new layout.
     covered: Range<f32>,
@@ -139,6 +153,9 @@ struct State {
     /// The height of the scrollable's viewport, which the visible span is
     /// shorter than when the column is.
     screen: std::cell::Cell<f32>,
+    /// How much the scrollable holds beneath the column, such as its padding,
+    /// as [`keep_in_place`] last found.
+    beneath: f32,
     /// The key whose widget holds keyboard focus, as operations last found.
     focused: Option<u64>,
     /// The focused key the last layout built around.
@@ -359,6 +376,14 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
     ) -> layout::Node {
         let width = limits.max().width;
         let state = tree.state.downcast_mut::<State>();
+        if std::mem::replace(&mut state.restart, self.restart) != self.restart
+            && let Some((_, height)) = state.viewport.get()
+        {
+            state.reading.set(None);
+            state.viewport.set(Some((0.0, height)));
+            // Above the column, to show what the scrollable has there too.
+            state.follow = Some(f32::NEG_INFINITY);
+        }
         // The row the user is reading stays put however the rows above it
         // change. While a filter hides it, nothing is followed and the
         // scrollable keeps its offset, as it would without culling.
@@ -369,9 +394,9 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         // No further than the view can scroll: a row being read with too
         // little after it to reach the top stays as far up as it can, and
         // asks for nothing more until the user moves.
-        let screen = state.screen.get();
+        let past_view = state.beneath - state.screen.get();
         let target = |tops: &[f32]| {
-            let end = (tops[tops.len() - 1] - self.spacing - screen).max(0.0);
+            let end = (tops[tops.len() - 1] - self.spacing + past_view).max(0.0);
             anchor.map(|(index, offset)| (tops[index] + offset).min(end))
         };
         if (state.width - width).abs() > 0.5 {
@@ -699,9 +724,12 @@ struct KeepInPlace<'a, Message> {
 struct Held(bool);
 
 /// Takes where the first culled column wants its viewport, without visiting
-/// rows: the target from the column's top, and the column's own top.
+/// rows: the target from the column's top, and the column's own top. Tells
+/// the column how much of the outermost scrollable's content is beneath it.
 #[derive(Default)]
 struct TakeFollow {
+    /// Where the scrollable's content ends.
+    end: Option<f32>,
     found: bool,
     follow: Option<(f32, f32)>,
 }
@@ -711,11 +739,25 @@ impl Operation for TakeFollow {
             operate(self);
         }
     }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        content_bounds: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        self.end
+            .get_or_insert(content_bounds.y + content_bounds.height);
+    }
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
         if !self.found
             && let Some(state) = state.downcast_mut::<State>()
         {
             self.found = true;
+            state.beneath = self
+                .end
+                .map_or(0.0, |end| (end - bounds.y - bounds.height).max(0.0));
             self.follow = state.follow.take().map(|top| (top, bounds.y));
         }
     }
@@ -988,6 +1030,16 @@ mod tests {
         height: fn(usize) -> f32,
         kept: impl IntoIterator<Item = u64>,
     ) -> cosmic::Element<'a, ()> {
+        keyed_column(keys, built, height, kept).into()
+    }
+
+    /// [`keyed`], to set up further.
+    fn keyed_column<'a>(
+        keys: Vec<u64>,
+        built: Rc<RefCell<Vec<usize>>>,
+        height: fn(usize) -> f32,
+        kept: impl IntoIterator<Item = u64>,
+    ) -> CulledColumn<'a, ()> {
         let names = keys.clone();
         culled_column(keys, move |index| {
             built.borrow_mut().push(index);
@@ -1005,7 +1057,6 @@ mod tests {
         .spacing(SPACING)
         .estimate(ROW)
         .keep_built(kept)
-        .into()
     }
 
     struct Harness<'a> {
@@ -1583,6 +1634,51 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_shows_the_top_though_the_row_being_read_is_still_listed() {
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let restarted = |keys, restart| {
+            keep_in_place(
+                cosmic_widget::scrollable(
+                    keyed_column(keys, Rc::default(), uneven, std::iter::empty())
+                        .restart_on(restart),
+                )
+                .id(Id::new("lane"))
+                .height(Length::Fill),
+            )
+        };
+        let all: Vec<u64> = (0..3000).collect();
+        let mut ui = UserInterface::build(
+            restarted(all.clone(), 0),
+            SCREEN,
+            Cache::new(),
+            &mut renderer,
+        );
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                Id::new("lane"),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(1500.0 * (ROW + SPACING)),
+                },
+            ),
+        );
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        assert!(Positions::of(&mut ui, &renderer).0 > 0.0);
+
+        // Every row is still listed, and laid out twice before a redraw.
+        for _ in 0..2 {
+            let cache = ui.into_cache();
+            ui = UserInterface::build(restarted(all.clone(), 1), SCREEN, cache, &mut renderer);
+        }
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        let positions = Positions::of(&mut ui, &renderer);
+        assert_eq!(positions.0, 0.0);
+        assert_eq!(positions.on_screen("row-0"), Some(0.0));
+    }
+
+    #[test]
     fn a_filter_that_leaves_the_row_being_read_last_settles_at_the_end() {
         let mut renderer = super::super::accessibility_probe::headless_renderer();
         let mut ui = UserInterface::build(
@@ -1643,5 +1739,67 @@ mod tests {
             (is + uneven(key as usize) - SCREEN.height).abs() <= 0.5,
             "row-{key} is at {is}"
         );
+    }
+
+    #[test]
+    fn the_end_of_the_list_stays_in_view_with_what_is_beneath_it() {
+        const PADDING: f32 = 12.0;
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let padded = || {
+            keep_in_place(
+                cosmic_widget::scrollable(
+                    cosmic_widget::container(keyed(
+                        (0..60).collect(),
+                        Rc::default(),
+                        uneven,
+                        std::iter::empty(),
+                    ))
+                    .padding(PADDING),
+                )
+                .id(Id::new("lane"))
+                .height(Length::Fill),
+            )
+        };
+        let mut ui = UserInterface::build(padded(), SCREEN, Cache::new(), &mut renderer);
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        // To the very end, once the rows there have been measured.
+        for _ in 0..3 {
+            ui.operate(
+                &renderer,
+                &mut operation::scrollable::scroll_to(
+                    Id::new("lane"),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(f32::MAX),
+                    },
+                ),
+            );
+            settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        }
+        let beneath_last = |ui: &mut UserInterface<'_, (), Theme, Renderer>,
+                            renderer: &Renderer| {
+            let last = Positions::of(ui, renderer).on_screen("row-59").unwrap();
+            SCREEN.height - last - uneven(59)
+        };
+        assert!((beneath_last(&mut ui, &renderer) - PADDING).abs() <= 0.5);
+        // The view is built again, as each time the list is read.
+        for _ in 0..3 {
+            let cache = ui.into_cache();
+            ui = UserInterface::build(padded(), SCREEN, cache, &mut renderer);
+            for _ in 0..2 {
+                let redraw = Event::Window(window::Event::RedrawRequested(
+                    cosmic::iced::time::Instant::now(),
+                ));
+                let _ = ui.update(
+                    &[redraw],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+            }
+        }
+        let gap = beneath_last(&mut ui, &renderer);
+        assert!((gap - PADDING).abs() <= 0.5, "{gap} beneath the last row");
     }
 }

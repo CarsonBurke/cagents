@@ -225,12 +225,17 @@ pub(super) fn preview(key: &Key, id: &str) -> ProbeResult<(String, PathBuf)> {
     if !cwd.is_absolute() {
         return Err(());
     }
-    let title = thread["name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
-        .or_else(|| thread["preview"].as_str())
-        .unwrap_or("Untitled conversation");
-    Ok((title.chars().take(240).collect(), cwd))
+    Ok((title(thread), cwd))
+}
+
+/// The name of a conversation the account's server describes.
+fn title(thread: &Value) -> String {
+    use crate::workspace_model::{NEW_CHAT, channel_title, request_title};
+    let given = |field: &str| thread[field].as_str();
+    given("name")
+        .and_then(channel_title)
+        .or_else(|| given("preview").and_then(request_title))
+        .unwrap_or_else(|| NEW_CHAT.into())
 }
 
 /// Every thread this account's shared server holds open, for user selection.
@@ -260,12 +265,7 @@ pub(super) fn candidates(key: &Key) -> ProbeResult<Vec<(String, String, PathBuf)
         if !cwd.is_absolute() {
             continue;
         }
-        let title = thread["name"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .or_else(|| thread["preview"].as_str())
-            .unwrap_or("Untitled conversation");
-        candidates.push((id.clone(), title.chars().take(240).collect(), cwd));
+        candidates.push((id.clone(), title(thread), cwd));
     }
     // Pagination is not an atomic listing. Membership changes invalidate this sweep.
     if client.loaded()? != ids {

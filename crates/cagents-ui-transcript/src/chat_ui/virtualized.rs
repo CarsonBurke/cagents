@@ -2481,8 +2481,11 @@ impl Operation for UpdateViewport {
                 y: bounds.y - self.translation.y,
                 ..bounds
             };
+            // Out of view, it shows nothing, but where that is still decides
+            // which rows are nearest.
             self.clip = Some(self.clip.map_or(bounds, |clip| {
-                clip.intersection(&bounds).unwrap_or_default()
+                clip.intersection(&bounds)
+                    .unwrap_or_else(|| Rectangle::new(clip.position(), Size::ZERO))
             }));
             self.translation += translation;
         }
@@ -2518,17 +2521,6 @@ impl Operation for UpdateViewport {
             };
             let wanted = visible(&state.offsets, top, height);
             if wanted != state.realized {
-                eprintln!(
-                    // PROBE
-                    "probe wanted={wanted:?} realized={:?} rows={} top={top} height={height} observed={:?} total={} bounds={}",
-                    state.realized,
-                    state.offsets.len(),
-                    state
-                        .observed
-                        .map(|seen| (seen.top, seen.height, seen.bottom)),
-                    state.offsets.total(),
-                    bounds.height
-                );
                 self.changed = true;
                 operation::invalidate_layout();
             }

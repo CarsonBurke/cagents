@@ -144,6 +144,23 @@ checkbox in a dialog too tall for its window, lost that line of its focus ring.
 Without it, content is cut off as upstream does. The regression is in
 crates/cagents-ui-kit/src/dialog_ui.rs.
 
+## Markdown text read back and rebuilt (cagents #7498)
+
+`markdown::Text::from_runs` builds a `Text` from `Run`s, stretches of text in
+one style, and `Text::runs` reads one back as them. Upstream keeps a `Text`'s
+spans private, so an `Item` can't be changed once `markdown::parse` made it.
+
+Why: GitHub links `#12` and bare addresses that `parse` leaves as text.
+crates/cagents-ui-kit/src/github_markdown adds those links to the `Item`s, and
+reads a section's first sentence from them. Coverage:
+`github_markdown::read::tests` in that crate.
+
+`parse_with_raw_code` also reads no front matter, which GitHub has none of: it
+would hide what a comment sets between two rules. `markdown::OPTIONS` names what
+it does read, so the check for a text that nests too deep sees what it will.
+
+Remove this when upstream lets a `Text` be built from its spans.
+
 ## Smooth mouse-wheel notch animation (cagents #3501)
 
 `Scrollable` animates discrete mouse-wheel notches (`ScrollDelta::Lines`)

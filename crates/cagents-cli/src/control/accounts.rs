@@ -151,6 +151,11 @@ fn info_json(report: &Report) -> Result<Value, AppError> {
     Ok(data)
 }
 
+/// Every account as last read, for what a listing calls them.
+pub(super) fn usage_names(client: &mut ControlClient) -> Result<Report, AppError> {
+    read_report(client, effective_authority(), list::query(None))
+}
+
 fn read_report(
     client: &mut ControlClient,
     authority: Authority,
@@ -267,6 +272,15 @@ fn human(
             tier.map(|tier| format!(" (reported tier {tier})"))
                 .unwrap_or_default()
         ));
+        let refresh = || {
+            format!(
+                "`cagents account info --account {} --refresh`",
+                super::format::shell_word(&match typed {
+                    Some(typed) => typed.to_owned(),
+                    None => reference::typeable(account, &report.accounts, limited),
+                })
+            )
+        };
         if let Some(usage) = &account.usage {
             lines.push(format!(
                 "  Usage: {}, as of {} ({}){}",
@@ -278,13 +292,7 @@ fn human(
                 ),
                 source_words(usage.source),
                 if account.stale {
-                    format!(
-                        "; stale, read it again with `cagents account info --account {} --refresh`",
-                        super::format::shell_word(&match typed {
-                            Some(typed) => typed.to_owned(),
-                            None => reference::typeable(account, &report.accounts, limited),
-                        })
-                    )
+                    format!("; stale, read it again with {}", refresh())
                 } else {
                     String::new()
                 }
@@ -326,10 +334,22 @@ fn human(
                 ));
             }
             lines.extend(
-                cagents::account::resets::cli_inventory_lines(&usage.resets, now_secs)
+                usage
+                    .inventory_lines(now_secs)
                     .into_iter()
                     .map(|line| format!("  {line}")),
             );
+            if let Some(reason) = usage.resets_unread() {
+                lines.push(format!(
+                    "  Resets couldn't be checked{}. Check again with {}",
+                    if reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", super::format::plain(reason))
+                    },
+                    refresh()
+                ));
+            }
             if let Some(credits) = &account.credits {
                 lines.push(format!("  Extra usage: {}", credits.summary()));
                 if let Some(remaining) = &account.credits_remaining {

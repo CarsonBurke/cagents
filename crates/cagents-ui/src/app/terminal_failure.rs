@@ -1533,6 +1533,7 @@ impl Cagents {
                     }
                     if result.is_err() {
                         self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
                             "The transcript folder is unavailable",
                         ));
                     }
@@ -1546,7 +1547,7 @@ impl Cagents {
                     .card_state(card)
                     .is_some_and(|state| state.existence.is_open())
                 {
-                    self.status = Some(TransientNotice::warning(error.to_string()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, error.to_string()));
                 }
                 Task::none()
             }
@@ -1613,13 +1614,15 @@ impl Cagents {
                     details.retry_refusal =
                         Some(readable.unwrap_or_else(|| refused_text(code, &consequence)));
                     self.status = Some(
-                        TransientNotice::error(terminal_notice(
-                            pane.as_deref(),
-                            &format!("Retry didn't start anything. {message}"),
-                        ))
+                        TransientNotice::error(
+                            Raised::Asked,
+                            terminal_notice(
+                                pane.as_deref(),
+                                &format!("Retry didn't start anything. {message}"),
+                            ),
+                        )
                         .with_details(refusal)
-                        .with_key(NoticeKey::TerminalStart(card))
-                        .answering_request(),
+                        .with_key(NoticeKey::TerminalStart(card)),
                     );
                 } else {
                     if details.consequence == RECONNECT {

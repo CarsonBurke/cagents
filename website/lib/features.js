@@ -137,7 +137,7 @@ export const features = {
       "Branches in progress on one board, from first commit to merged",
       "Removal stops before it would lose uncommitted work",
     ],
-    docs: { href: `${DOCS}worktrees/#work-board`, label: "Read the worktrees guide" },
+    docs: { href: `${DOCS}worktrees/`, label: "Read the worktrees guide" },
   },
   review: {
     path: "review/",
@@ -153,7 +153,7 @@ export const features = {
       "See which pull requests need your review",
       "Stage a file or a single change, and commit",
     ],
-    docs: { href: `${DOCS}review/#pull-request-review`, label: "Read the review guide" },
+    docs: { href: `${DOCS}review/`, label: "Read the review guide" },
   },
   ceditor: {
     path: "ceditor/",

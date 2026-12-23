@@ -648,6 +648,7 @@ fn a_busy_picker_reports_refusals_from_a_row_and_enter() {
     assert!(app.notices.recent().any(|entry| {
         entry.notice
             == TransientNotice::error(
+                Raised::Asked,
                 "A conversation is already opening. Wait for it to open, then try again.",
             )
             && entry.repeats == 2

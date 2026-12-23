@@ -308,7 +308,7 @@ between crates.
 
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
-lane of the main build sentinel; `tests/mise_tasks.py` fails when a member is
+lane that runs on `main`, on GitHub or in the main build sentinel; `tests/mise_tasks.py` fails when a member is
 missing from any of them. A leaf package goes in the lane whose graph links it,
 with the features it ships with: `cagents-mobile-api` in the CLI lane and
 `ghostty-vt-sys` in the host lane. The browser's profile import is in the UI
@@ -335,8 +335,9 @@ downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
 Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
-tests included, and `check` runs all three. Before review a change needs the
-lanes it touches that [CI doesn't run](#rust-lanes-in-ci). A lane's test task, without arguments, does the
+tests included, and `check` runs all three. Before it lands, a change needs to
+compile once in the lane it mainly changes; [`main`'s runs](#rust-lanes-in-ci)
+cover the rest. A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
@@ -921,10 +922,12 @@ whose peaks coincide after all.
 
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
-busy host, these attempts can exit 124 and resume later. After two deferrals
-the pass joins the ordinary queue and uses the build slice's CPU weight and
+busy host, these attempts can exit 124 and resume later. After half an hour of
+that for a check, or two deferrals for bisection and tests, the
+work joins the ordinary queue and uses the build slice's CPU weight and
 shared jobserver while holding shares.
-Checks resume the same revision. Tests resume a pass with completed lanes on
+A check moves on to the newest commit until its first lane has run, and then
+resumes the same revision. Tests resume a pass with completed lanes on
 its exact revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
 have released their shares keep reduced CPU priority. Native Before builds
@@ -1056,11 +1059,29 @@ the single `cagents` crate is most of each.
 
 ### Watching main after merges
 
-GitHub CI tests only [some lanes](#rust-lanes-in-ci), each pull request against
-the `main` of its last push. On fw16,
-`scripts/main-build-sentinel --repository /absolute/path/to/cagents` fetches main
-at most once every two minutes and checks its newest commit whenever it has
-moved. A passing tip vouches for the commits merged before it: for one of them
+No CI runs on pull requests: `main` is built and tested after changes land, by
+[GitHub](#rust-lanes-in-ci) and by fw16, each doing what the other doesn't.
+GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes. fw16 checks
+the lanes GitHub has no equal of, tests the engines, and builds the release
+bundles and the executables native evidence uses.
+
+| Checked on `main` | Where |
+| --- | --- |
+| `cli`, `editor`, `ui` and `host`: all targets with the opt-in test code, linted without warnings, and tested | GitHub |
+| `daemon`, `ui` and `transcript`: code as it ships, without test code's features | fw16 |
+| `dictate` and `cef`: linted, and tested with their engines | fw16 |
+| Apple Silicon, as it ships and its test code | fw16 |
+| No lane resolves another's dependency graph | fw16 |
+
+`tests/lane_manifest.py` fails when the lanes fw16 leaves to GitHub, or their
+packages or features, are not what GitHub's workflow runs.
+
+On fw16, `scripts/main-build-sentinel --repository /absolute/path/to/cagents`
+fetches main at most once every two minutes. It checks the newest commit
+GitHub's Rust workflow has started testing, so that both can vouch for the same
+one, or main's newest commit once the oldest unchecked one is an hour old.
+While builds leave it no slot, it gives way for up to half an hour, moving on to
+the newest such commit. A passing tip vouches for the commits merged before it: for one of them
 to hide a break, a later one would have to undo it. When the tip fails after a
 passing check, the sentinel bisects the first-parent commits in between for
 each lane the tip fails, checking only that lane, and comments on the issue
@@ -1068,15 +1089,14 @@ the earliest commit at which each fails. It does not fetch again until it has
 finished the bisection and posted its report. Each tip it checks
 gets separate `scripts/cargo-gate clippy --locked --no-default-features`
 commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
-The host and `app` lanes include the Git watcher, and `app` also checks the
-Settings package. The dictation and CEF lanes select their engines.
-The editor lane lints the kit with its production features. The application
-tests enable the kit's `test-support` feature in the `app` lane.
+The dictation and CEF lanes select their engines.
 
-The `daemon` lane checks `--lib --bins` for the host packages. The host lane's
-test targets enable the shared library's `test-support` feature.
-`mise run check:host -- --lib --bins` runs the same production check locally.
-The `transcript` lane checks the chat pane's rendering leaves with
+GitHub's lanes check all targets at once, and test targets turn on features
+such as the shared library's `test-support` for the whole build. A warning in
+code that only those features use shows only in a build without them.
+The `daemon` lane therefore checks `--lib --bins` for the host packages, and
+`mise run check:host -- --lib --bins` runs the same check locally. The `ui` lane
+checks the shared library with that feature alone, and the `transcript` lane checks the chat pane's rendering leaves with
 `-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`
 uses that same narrow check after running the selected tests.
 
@@ -1122,7 +1142,7 @@ Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
 after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
-it uses the newest checked commit. If main has moved by the time a check ends,
+it uses the newest checked commit that GitHub's Rust run passed. If main has moved by the time a check ends,
 the next tick checks the new tip before any evidence build or test lane runs.
 Once a main fetch is due, a running pass likewise
 yields after its current lane and saves completed results for that revision.
@@ -1136,7 +1156,10 @@ another commit's tests meanwhile also waits for the pass to end. A release can r
 exact commit's tests without waiting for the window and reuse its saved code
 results. It retries lanes with infrastructure or fixture-marker refusals.
 
-Each pass runs every lane's tests in the ordinary test profile on the
+A commit's verdict covers every lane. Where GitHub's Rust run passed at exactly
+that commit, its four lanes count as passed, marked `github` in the verdict, and
+the pass runs the others. A release that asks for a commit GitHub hasn't passed
+gets every lane here. Each lane runs its tests in the ordinary test profile on the
 sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
 the shared library with `host` and the daemon, the shared library with `ui`
@@ -1152,9 +1175,8 @@ release smoke checks the packaged
 artifacts' production identity. The UI lane runs the application, shared library, transcript, and Git watcher
 test targets.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
-time, and `logs/SHA-test-LANE.log` its output. Automatic passes start on the
-newest checked commit when it compiles and keep testing that revision across
-new merges. An automatic pass pauses while main fails compilation. On failure
+time, and `logs/SHA-test-LANE.log` its output. An automatic pass keeps testing
+its revision across new merges. An automatic pass pauses while main fails compilation. On failure
 the sentinel keeps one issue
 titled **Main test sentinel: test failure**, as for compilation, quoting each
 failing test with its output and each lane's command. When a later commit
@@ -1171,6 +1193,23 @@ across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
+The sentinel also reads GitHub's own runs on `main`, which test what landed but
+tell nobody when they fail. For each of the Rust, Script contracts, Script
+contracts, more and Mobile app workflows whose newest finished run failed, it
+keeps an issue titled **Main GitHub sentinel: WORKFLOW failed**, with a link to
+the run, the jobs and steps that failed, their failed tests or errors, and the
+commits since the last run that passed. A later run that passes closes it; a
+cancelled or replaced run changes nothing. It reads at the start of a tick and
+after each lane, at most once in five minutes, with one conditional request that
+covers every workflow and one more for a failed run's jobs and each failed job's
+log. When GitHub limits requests, it waits as long as the answer says. What it
+last read is in `github-runs.json` in the state directory. See
+`scripts/github_runs.py`. The Rust workflow's issue lists each lane whose code
+failed, and `scripts/land-pr` [holds landings into those](#landing-a-pull-request).
+A lane stopped by something else, such as a full disk or a step that ran out of
+time, is named only in what the run said. It holds no landing unless its code had
+failed before: a lane that failed holds them until it passes.
+
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
 
@@ -1184,7 +1223,8 @@ then builds the newest checked commit. While a
 pass of another commit is running, it builds at most one tip each half hour.
 It keeps the executables under `builds/` for the six newest built commits,
 about 0.6 GiB each. This build joins the ordinary queue and uses the shared
-jobserver. A failed evidence build doesn't stop the tests. The sentinel
+jobserver. If the executables don't compile, the commit no longer counts as
+compiled: it is not tested, and no new bundle is started from it. The sentinel
 allows up to three build attempts for the current revision, including
 retries after interruption or publication failure. Native evidence copies a
 cached build when available and builds the requested commit when needed.
@@ -1322,7 +1362,10 @@ size and digest. It is built in a `.partial` directory and renamed into
 store keeps three bundles (`--keep N`), plus any that a release has pinned in
 the past day. It retains a passing bundle of the current version when
 available and there is room for both it and a newer build. The build cache and
-smoke runtime image live under `~/.cache/cagents-prebuild`. The manual
+smoke runtime image live under `~/.cache/cagents-prebuild`. Each release builder
+has a build cache of its own there, so a changed one starts afresh; the next
+build removes the caches of builders that neither it nor `main` uses, and the
+smoke images of earlier versions, unless something has them locked. The manual
 `scripts/release build` command uses its own caches.
 
 A background prebuild never delays the sentinel's verdicts or anyone else's
@@ -1376,6 +1419,16 @@ It gives the most recently written logs priority. The failure record keeps
 the retry state and the last 4,000 characters of output. `wait` points to that
 record even after the full log expires.
 
+The sentinel checks the store hourly and opens **Main Rust build sentinel: no
+release bundles** when bundles have stopped coming: three commits' builds have
+failed since the newest bundle, or `main` has had commits to bundle for two days.
+Builds stopped by failing tests don't count. The two days run from when a commit
+passed its tests, whatever fails later; an untested commit counts only after the
+last one that failed. Commits of a version already released are left out. The
+issue closes once `main`'s newest compiled commit is bundled, or a
+bundle is less than two days behind it. `status` prints the same finding first,
+as `problem`.
+
 Install the service on fw16 beside the sentinel, in
 `~/.config/systemd/user/cagents-prebuild.service`:
 
@@ -1385,7 +1438,7 @@ Description=Prebuild cagents release bundles of main
 
 [Service]
 Type=oneshot
-ExecStart=/absolute/path/to/cagents/scripts/prebuild-release --repository /absolute/path/to/cagents
+ExecStart=/absolute/path/to/cagents/.worktrees/prebuild-release-bootstrap/scripts/prebuild-release --repository /absolute/path/to/cagents
 TimeoutStartSec=infinity
 ```
 
@@ -1393,7 +1446,11 @@ Then run `systemctl --user daemon-reload`; it needs no timer. Like the sentinel,
 `scripts/prebuild-release` keeps `.worktrees/prebuild-release-runner` at
 `origin/main` and hands each run over to the copy there so merged fixes take
 effect automatically (`CAGENTS_PREBUILD_HANDED_OVER=1` runs the checkout's own
-copy instead). The service also owns the detached `.worktrees/.prebuild`
+copy instead). The unit starts from `.worktrees/prebuild-release-bootstrap`, which
+nothing moves; create it once with
+`git worktree add --detach .worktrees/prebuild-release-bootstrap origin/main`. Don't
+start it from the main checkout: one older than the hand-over never updates
+itself. The service also owns the detached `.worktrees/.prebuild`
 checkout. Its offline regression is `python3 -I -B tests/prebuild_release.py -v`.
 
 ### Building on another host
@@ -2626,93 +2683,48 @@ for integration targets, broader suites and explicit ignored-test workflows.
 and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
-runs, so it also fails on a warning from the workspace's crates.
+runs, so it also fails on a warning from the workspace's crates. The `host` lane
+runs the daemon's own unit tests beside its other test programs, which take about
+as long together. Those tests must not share a port, a fixed path or other machine
+state with another program's. The artifact described below has a log for each part,
+`test.log` and `test-others.log`.
 
-A pull request runs `cli` and `editor`, each when its merge result changes
-something in that lane by the rule `scripts/land-pr` uses, and both when it
-changes how lanes run in CI. A file under `scripts/` counts only for lanes that
-build Rust which uses it: `scripts/script_reads.py` finds the scripts Rust names
-as a whole string literal, such as `"scripts/cef-dist"`, with what they import.
-Each lane runs without the scripts it isn't known to use, so a test that needs
-one of those fails. Write the path as one literal, or name it in that file's
-`OTHERS`.
+Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
+changes only guides, the website or the mobile clients, which no lane builds or
+reads; `tests/lane_reads.py` holds the workflow to that. One run goes at a time
+and always finishes. Pushes made meanwhile wait as one: GitHub keeps only the
+newest queued run, so it tests everything that landed since the last. A failure
+therefore belongs to one of the commits after the last run that passed.
 
-A lane the change can't affect builds nothing: its job passes seconds after it
-starts, and its log says `needed=false`. When a pull request changes only paths
-that neither lane builds or reads, such as `crates/cagents-ui` or most scripts,
-the workflow's `paths` filter keeps both jobs from starting, so they wait for no
-runner. `tests/lane_reads.py` holds the filter to the same rule, and fails when a
-path would start no workflow at all, since `scripts/land-pr` waits for a first
-check. A newer push cancels the older run.
-`scripts/land-pr` also waits for a run that has listed no check yet, as one does
-while the run it supersedes is ending.
+A file under `scripts/` counts only for lanes that build Rust which uses it:
+`scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
+such as `"scripts/cef-dist"`, with what they import. Each lane runs without the
+scripts it isn't known to use, so a test that needs one of those fails. Write the
+path as one literal, or name it in that file's `OTHERS`.
 
-GitHub keeps a cancelled run's checks beside those of the run that replaced it,
-and its overall state for the pull request stays `FAILURE`, which is what
-`scripts/gh-pr-status` shows. `scripts/land-pr` looks further when nothing worse
-than a cancelled check is listed: it ignores a cancelled run once another run of
-the same workflow, for the same head and branch and into `main`, has passed as a
-whole and began all its jobs after the cancelled one ended. The base is in the
-run's title, so a new workflow for pull requests needs the same `run-name`. A job of the cancelled run that the
-newer one skipped or renamed needs nothing more. It waits for a newer run that is
-still going, and refuses when there is none, when any check or job failed, and when a
-list is longer than one page or can't be read.
-
-The `ui` and `host` lanes hold a runner for much longer, so they run only when
-asked for: once for the head that goes to review, or for a merge train's union.
-Ask with a pull request's number, or a branch:
+To run lanes on a branch before it lands, which nothing requires, ask with a pull
+request's number or a branch:
 
 ```sh
 scripts/rust-ci request NUMBER
 scripts/rust-ci request NUMBER --lanes host
-scripts/rust-ci request merge-train/NAME --lanes cli,editor,ui,host
 ```
 
 It prints the run, which tests the exact head the pull request or branch had,
-without merging `main` into it, and runs every lane you name whether or not the
-change affects it. The branch must already contain this version of the workflow,
-and can't be a fork's.
-
-Every branch and pull request shares the 20 runners, so a request asks for no
-more than it needs:
-
-- A lane that already ran at that head, or is running or queued, isn't started
-  again, whether it was requested or the pull request runs it. The command names
-  the run and how it ended, with the `gh run rerun` command for a failed one. A
-  pull request's lane tests its merge with `main` rather than the head alone,
-  and one still queued may yet find that the change needs nothing from it.
-- While a merge train's lane waits for a runner, or a check of a pull request
-  that isn't a draft does, the command says what it is waiting for and keeps
-  running. It starts the lanes at the head the branch has then, after 30 minutes
-  at the latest, so run it in the background if your shell stops long commands.
-  The branch's own checks don't hold it back, and a `merge-train/` branch's
-  request never waits.
-- Requests waiting on one machine share one look at GitHub every two minutes,
-  kept in `~/.cache/cagents-rust-ci`. If GitHub refuses one, they look again when
-  it says to, or after two minutes, and still try to start at the same limit.
-  If GitHub refuses that too, the command fails and has started nothing.
-- Once the new run is started, the branch's requests for older heads are
-  cancelled if none of their lanes had started and the new request names them all.
-  One that can't be cancelled is named, and runs too.
-
-Read the result from the run. `scripts/gh-pr-status` and `scripts/land-pr` don't
-look at requested runs, so a pull request can show green and land while its
-requested `ui` or `host` lane is failing or still running.
+without merging `main` into it, and runs every lane you name, `ui` and `host` by
+default. The branch must already contain this version of the workflow, and can't
+be a fork's. A lane that already ran at that head, or is running or queued, isn't
+started again: the command names the run and how it ended, with the
+`gh run rerun` command for a failed one. The branch's requests for older heads
+are cancelled if none of their lanes had started and the new request names them
+all. Read the result from the run; `scripts/land-pr` doesn't look at it.
 
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
-shell. The job's summary and `verdict.json` name each test that still skipped,
-found by what it printed, and those need fw16. When you write such a test, have it
+shell. Nothing else tests `main` in these lanes, so a run of `main` fails when a
+test still skipped, found by what it printed; the job's summary and
+`verdict.json` name it. A requested run only names it. When you write such a test, have it
 print `skipped: ` and the reason, and add its tool to the workflow.
-
-`scripts/land-pr` refuses a pull request when its merge with the current `main`
-needs a lane CI has not run on its head: the head was last pushed before CI
-covered the lane, say, or the pull request was retargeted. Closing and reopening
-it starts the lanes at the same head, so a review of that head still stands:
-
-```sh
-gh pr close NUMBER -R CarsonBurke/cagents && gh pr reopen NUMBER -R CarsonBurke/cagents
-```
 
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
@@ -2723,27 +2735,17 @@ share with releases, Pages and the script contracts.
 #### Script contracts
 
 GitHub's script contracts run the Python suites listed in
-`scripts/script-contracts`. Every job checks out the event's own commit: a pull
-request's merge result, which is also where GitHub reads the workflow from, so
-the suite list and the files it tests always come from the same tree. There are
-at most four jobs, since every pull request of the account shares its 20 hosted
-runners. Each job works out the same plan and runs its own part, five suites at
-once. The first, in `script-contracts.yml`, also makes the source checks: it
-refuses missing, symlinked or unlisted suites and shell syntax errors, then
-checks formatting and the protocol contract, before its suites start. The other
-three are in `script-contracts-more.yml`. When a change needs fewer jobs than
-it started, the rest end as soon as they have planned.
-
-Each workflow's `paths` filter keeps it from starting, and from waiting for a
-runner, for a pull request that can't need it: the first when only the website,
-the mobile clients or guides change, the second also when only Rust sources do.
-`tests/script_contracts.py` holds the filters to the plan. GitHub shows nothing
-for a workflow it did not start, so `scripts/land-pr` works out from the merge
-with the current `main` which of the two are needed, by `main`'s own copy of the
-planner, and refuses a pull request whose head has no run of one. A run also
-doesn't count when its title says it was planned to merge into another branch,
-as a stacked pull request's was before it was retargeted. Closing and reopening
-the pull request starts what is missing at the same head, as for the Rust lanes.
+`scripts/script-contracts` on every push to `main`, and on no pull request. As
+with the Rust lanes, a started run finishes and one queued run covers every push
+made meanwhile. Every job checks out the pushed commit, so the suite list and
+the files it tests always come from the same tree. There are at most four jobs,
+since everything the account runs shares its 20 hosted runners. Each job works
+out the same plan and runs its own part, five suites at once. The first, in
+`script-contracts.yml`, also makes the source checks: it refuses missing,
+symlinked or unlisted suites and shell syntax errors, then checks formatting and
+the protocol contract, before its suites start. The other three are in
+`script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
+has planned.
 
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than
@@ -2753,30 +2755,26 @@ suite shares its runner with four others, which may be its own shards, so its
 tests must keep files, ports and home directories in places of their own, and
 must not count processes or files that they did not make.
 
-A pull request runs the suites that its change can affect: those whose own file
-it changes, and those that declare a changed file. A suite declares the files it
+Every push to `main` runs every suite. `plan --base REF` lists the ones a branch's
+change can affect, for running before it lands: those whose own file it changes,
+and those that declare a changed file. A suite declares the files it
 tests or reads as `sources`, or as `reads` globs when there are too many to
 list. A check that only looks through the whole tree, such as the credential
 guard, gives it as `scans`, which select the suite but don't count as declaring
-the file. A pull request runs every suite when it changes what runs them (the
+the file. The plan has every suite when the change edits what runs them (the
 script, the workflow or its setup action), or a file that no suite declares and
 that isn't in `UNREAD`: the Rust, mobile and website trees, `tests/fixtures/`
 and Markdown, which suites read only where they say so, and `UNTESTED`, the
-scripts no suite runs. When only suites' entries change in the script, a pull
-request runs the suites with a new or edited entry, and those that read the
-script, instead. The source checks run whenever the first workflow does, among
-them the planner's own suite, `tests/script_contracts.py`, which the selection
-could skip. A pull request whose change Git cannot say is refused, since each of
-its jobs has to plan the same suites.
+scripts no suite runs. When only suites' entries change in the script, it has
+the suites with a new or edited entry, and those that read the script, instead.
 
 Declarations stay complete because a suite fails when it opens, imports, links
 to or starts a tracked file that it doesn't declare, wherever it runs, and names
 the file. What this can't see is a file that a program started by the suite
 reads, one that Git reads from the repository's history, one the suite only
 lists or checks for, and a script it starts by a relative path other than as the
-program or its first operand, or without `subprocess`. A change to such a file alone
-would not run the suite on its pull request; the `main` push after it runs
-every suite and would fail. When a suite starts a script that loads another,
+program or its first operand, or without `subprocess`. `plan --base` leaves the
+suite out for a change to such a file alone. When a suite starts a script that loads another,
 declare both. `verify` refuses a glob that matches no file.
 
 Run the same steps locally:
@@ -2881,9 +2879,9 @@ recordings required by the published and qualified update sources. When
 working beside a PR that already took a number under the earlier rule,
 preserve its artifacts until it lands or its author migrates it.
 
-Script CI compares a pull request's merge result with the merge's base parent,
-and a main push with the revision it replaced, fetching that exact object if the
-checkout is shallow. The guard refuses changed
+`scripts/land-pr` compares a pull request's merge with the `main` it lands on, and
+script CI compares a main push with the revision it replaced, fetching that exact
+object if the checkout is shallow. The guard refuses changed
 or deleted base snapshots and unbumped selected declarations relative to that
 base, including its first adoption before snapshots existed. A missing base
 fails explicitly. A local check without `--base-ref` confirms the current
@@ -3149,8 +3147,7 @@ that installed apps leave queued with no check runs are ignored, as GitHub's
 own pages ignore them. A finished suite with check runs is judged by its runs,
 each the latest of its name, so a cancelled run that was rerun does not fail
 CI. Cache entries an earlier CLI paused until the GraphQL reset give way to
-this choice once their two-minute interval has passed. `scripts/land-pr` reads these like GraphQL snapshots,
-since it decides on CI alone.
+this choice once their two-minute interval has passed.
 
 To clear bootstrap artifacts, first ensure no status command or builder is
 running. Remove the inactive `.worktrees/gh-pr-status-build` worktree (and any
@@ -3252,89 +3249,17 @@ slot; this is not enforcement of an account-wide GitHub quota.
 
 ### Testing ready pull requests together
 
-When a reviewer has approved a pull request, you can queue the exact commit they
-read, and have its full lanes run together with the others that are ready:
-
-```sh
-scripts/merge-train add 1234 --reviewed FULL_SHA
-```
-
-Take the SHA from the review, not from your checkout: a push made since then
-isn't reviewed. `add` follows the pull request until it lands or leaves the
-queue, and says why. It lands it with `scripts/land-pr --expect-head` once every
-lane it reaches has passed, so one that builds no Rust lands as soon as its CI
-is green, without waiting for the build host. `add` can take hours for the rest.
-Run it in the background with the longest timeout your tool allows, and run it
-again if that ends it.
-
-Full lanes run once for all the pull requests that are ready, not once for
-each. Whoever follows also runs the train when nobody else does, so there is
-nothing to start or keep running. The train merges what is queued onto the
-current `origin/main`, checks that union out in `.worktrees/merge-train` and
-runs `mise run test:LANE` once for every lane the changes need, as `land-pr`
-works those out. Those lanes go ahead of other builds that wait for a slot, up
-to [a limit](#building-on-another-host). The union is never pushed. A lane that
-GitHub CI runs on the pull request counts only from there, and a change that
-waits only for its CI waits for no union. If CI never ran a lane the change
-needs, the change leaves the queue: close and reopen the pull request to start
-it, then add the change again with `--retry`.
-
-`--reviewed` is your claim, recorded with your worktree's name or `--by NAME`;
-it is refused when the pull request is at another commit. A change to an
-interface, the mobile apps or the website also needs its before and after
-screenshots in the description, or `--nothing-visible REASON`, before it rides.
-
-A pull request that contains commits of another open one is refused until that
-one has landed, because it would take those commits to `main` even if the other
-fails or is dropped. `add` says which has to land first. The queue looks again
-just before it lands anything.
-
-Stopping `add`, or losing the machine it runs on, loses nothing. The queue, the
-union, each finished lane and what tracing a failure has found are in
-`.git/merge-train/queue.json`. The next `add` that is waiting carries on from
-there, and running yours again rejoins. If nobody follows a group any more once
-part of it has landed, adding a landed one again names what is still queued, and
-`run` lands it. One train runs at a time. `scripts/merge-train run` runs it
-until the queue is empty, `list` shows it, and `drop PR` takes one out.
-
-When a lane fails, only its failing tests run again, on the same union. One that
-passes then is reported as flaky. For the rest, the train looks for the first
-merge they fail with, starting at the change that edits the test's file, and the
-change it finds leaves the queue. A compiler error or warning is traced by
-building what the lane builds. The tests that ran beside a warning say only
-which tests to trace: the lane still has to pass without that change. A test
-that fails on `main` too is nobody's fault here. The others ride the next union,
-which runs only what they still need. Only Cargo's complete account of a failure
-counts. A crashed test binary, a lost build host or a commit that doesn't
-compile says nothing about a test. A lane that ends without a verdict runs once
-more, then the changes that still need it leave without blame.
-
-A change that left stays out until its head moves and you add the new one, or
-`--retry` queues the same head again. One that conflicts with `main` leaves
-at once; one that conflicts only with another queued change waits for the next
-union.
-
-A change can reach a lane only beside another, as when it edits a file that the
-other moved. It then needs that lane too for as long as they land together. A
-lane that passes on a union counts for each head in it that reaches the lane,
-for as long as the others that do have landed or are still queued. If one leaves
-or gets a new head, the lane runs again without it, whatever took it out.
-Changes tested together land one after another, once all of them have passed and
-`land-pr --dry-run` would let each of them. If one is refused even then, `add`
-says which changes `main` now holds without it, and the rest run its lanes
-again. `main` may also have moved since the union was made. Its [test
-sentinel](#watching-main-after-merges) reports what breaks either way. A push
-after review needs a new review and `add`; `main` moving does not.
-
-If `add` itself is broken, or a fix for a `main` that doesn't compile can't pass
-because a test fails there too, run the lanes with the form below and land the
-change with [`scripts/land-pr`](#landing-a-pull-request).
-
-To test a set without landing it, name pull requests or local branches:
+Nothing has to pass before it lands beyond what [`scripts/land-pr`](#landing-a-pull-request)
+checks. When changes are worth trying together first, or need one After build
+between them, name the pull requests or local branches:
 
 ```sh
 scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/train
 ```
+
+It merges them onto the current `origin/main`, checks that union out in
+`.worktrees/merge-train`, and runs `mise run test:LANE` once for every lane they
+reach. It lands nothing and never pushes the union. One train runs at a time.
 
 One that conflicts is left out, naming the files and which of the others edit
 them. `--merge-only` stops there, which takes seconds and compiles nothing. The
@@ -3356,9 +3281,9 @@ Logs stay in `.git/merge-train/UNION/`. Offline coverage:
 
 ### Landing a pull request
 
-Once CI is green and the reviewer is satisfied, land the PR with the command
-below. [`scripts/merge-train add`](#testing-ready-pull-requests-together) runs it
-for you once the PR's lanes have passed.
+Land a PR once its reviewer agrees with the concept and the overall
+implementation. Smaller findings can follow in another PR. There is no CI to
+wait for: `main` is built and tested [after it lands](#watching-main-after-merges).
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents
@@ -3368,8 +3293,8 @@ When approval applies to a specific commit, pass `--expect-head FULL_SHA`.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
-It squash-merges the PR pinned to the head CI passed on (a REST merge with
-`sha=`), so nothing lands that was not tested. The squash message is the PR
+It squash-merges the PR pinned to the head it checked (a REST merge with
+`sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
 title with `(#1234)` and a `*` bullet per commit message, with AI attribution
 lines removed: a `…-by:` trailer whose value is Claude, Anthropic, OpenAI,
 Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
@@ -3387,16 +3312,14 @@ It refuses a PR that is closed, a draft, from another repository or based on
 something other than `main`, and a `-R` that is not this checkout's `origin`.
 It also refuses when the local branch has commits the PR lacks, a worktree on
 the branch has uncommitted changes or a merge in progress, any worktree is
-rebasing the branch, or another landing of the same PR is running. It waits
-for CI on the head through `scripts/gh-pr-status`, reading again only when the
-shared cache can refresh, about every two minutes, or later when `retry_at`
-says so. Unknown or missing checks count as not passed. Once every listed check
-has passed it also reads the head's workflow runs, and waits for any that has
-not finished: one that has started no job yet lists no check. A stale or failed read
-decides nothing, even about the same head, because checks can be rerun on it;
-the script waits for a read that succeeds. A read from before the head was
-known, or one that has not yet caught up with the script's own push, cannot
-report that the head moved.
+rebasing the branch, or another landing of the same PR is running.
+
+It then asks GitHub whether the PR merges, reading again for up to a minute
+while GitHub works that out. The merge with the current `main` must pass
+`scripts/check-older-clients`, and `scripts/check-protocol-contract` when it
+changes what that covers: two PRs can take the same protocol number, and
+`main`'s own runs skip commits.
+
 When GitHub refuses the merge because `main` moved while it was merging
 (`Base branch was modified`, HTTP 405), it reads the PR again after a short
 pause: a conflict now takes the conflict path above, and otherwise it merges
@@ -3404,8 +3327,9 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
-Before waiting for CI, it checks the main test sentinel's issue (**Main test
-sentinel: test failure**), whose body lists the lanes failing on `main`. From
+Before anything else, it checks the two issues that list the lanes failing on
+`main`: **Main test sentinel: test failure** for those tested on fw16, and
+**Main GitHub sentinel: Rust failed** for GitHub's own run. From
 the PR's diff against its merge base with `main`, without asking GitHub, it
 works out which of the sentinel's lanes build something the PR changes. It
 resolves each lane's packages and features through the manifests at the PR's
@@ -3424,9 +3348,9 @@ directories, which is `build/`; the script's tests check both against every
 `include!`, every `CARGO_MANIFEST_DIR` path with literal parts and the scripts
 build scripts run. A PR that touches no lane reads nothing.
 
-Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
+Otherwise `scripts/gh-test-sentinel` reads both issues through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
-one read of the issue per two minutes, after a search that finds its number
+one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
 lanes, the failing commit and the issue. The lanes, not the issue's state,
 decide, and the sentinel clears the list when every lane passes. Until
@@ -3443,7 +3367,8 @@ or no merge base with `main` does not block the landing; the script says so. A
 snapshot kept from an earlier read still applies while a refresh fails.
 
 Only the sentinel closes its issues (this one, **Main Rust build sentinel:
-compilation failure** and **Main Rust build sentinel: watcher error**), once
+compilation failure**, **Main Rust build sentinel: watcher error** and the
+**Main GitHub sentinel** ones), once
 `main` passes. A fix that lands may not be enough, and an issue closed early
 says `main` is healthy when nobody has checked. `Fixes #3839` still works as a
 way to say so: the script changes a closing keyword for one of these issues to
@@ -3468,7 +3393,7 @@ After "done" comes where to see it: a test, a screenshot, the file, or what you
 ran and what it showed. After "not done" comes why, or the issue it went to.
 Without the heading, or with a line that says neither, the landing is refused
 (exit 5) with the lines to add, made from the issue's lists. Editing the
-description is enough; CI doesn't run again. An issue with no list needs only
+description is enough. An issue with no list needs only
 `Fixes #N`. If the list holds causes or steps and the issue asks for one thing,
 one line is enough. Count what was asked outside the lists and in comments too.
 For a PR that finishes only part, write "Part of #N" and leave the issue open; a
@@ -3483,21 +3408,19 @@ Per the merge policy, it does not bring the branch up to date with `main`
 merely because `main` moved, and it compiles nothing. When the branch
 conflicts with `main` in Git, it stops and lists the conflicting files for you
 to resolve. When GitHub reports a conflict that Git merges cleanly, or with
-`--update` when CI is stale against a change the branch depends on, it makes
+`--update`, it makes
 the merge commit `git merge` would make (signed when `commit.gpgsign` is
 set), with `git merge-tree` and `git commit-tree` so no checkout is touched,
 and pushes it plainly. It never rebases or force-pushes, and a push rejected
 because someone else pushed stops the landing. Pull the branch afterwards if
 you keep working on it.
 
-`--dry-run` makes the same checks, reads CI once without waiting, prints the
+`--dry-run` makes the same checks, prints the
 squash message it would use, and pushes and merges nothing; when it would
 first push a merge with `main`, it says so rather than judge the current
-head. `--timeout MINUTES` bounds the wait for CI (default 60). Exit status: 0
-merged (for a dry run, nothing in the way, though CI may still be running), 3
-conflicts with `main`, 4 the head moved, 5 refused, 6 CI failed, 7 CI did not
-finish in time, 2 usage, 1 anything else. Offline coverage, `python3 -I -B tests/land_pr.py
--v`, uses disposable Git history and stand-ins for `gh`, `gh-pr-status` and
+head. Exit status: 0 merged (for a dry run, nothing in the way), 3 conflicts with
+`main`, 4 the head moved, 5 refused, 2 usage, 1 anything else. Offline coverage, `python3 -I -B tests/land_pr.py
+-v`, uses disposable Git history and stand-ins for `gh` and
 `gh-test-sentinel`.
 
 ## Native evidence

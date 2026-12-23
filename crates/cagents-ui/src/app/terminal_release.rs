@@ -241,6 +241,7 @@ impl Cagents {
                 .card_state(card)
                 .map(|state| self.card_display_title(state).to_owned());
             self.notices.record(TransientNotice::warning(
+                Raised::Asked,
                 super::shared_views::pane_closed_here_kept_elsewhere(title.as_deref()),
             ));
         }
@@ -329,7 +330,7 @@ impl Cagents {
                 self.report_close_kept_while(
                     card,
                     CloseKeptCondition::ViewsConnecting,
-                    TransientNotice::warning(message),
+                    TransientNotice::warning(Raised::Asked, message),
                 );
                 return false;
             }
@@ -666,7 +667,7 @@ impl Cagents {
                             "a Cagents window on the computer it ran on"
                         }
                     };
-                    self.notices.record(TransientNotice::warning(format!(
+                    self.notices.record(TransientNotice::warning(Raised::Background, format!(
                         "This window can't confirm that {subject} has ended. Check it from {check}."
                     )));
                 }
@@ -725,6 +726,7 @@ impl Cagents {
             .card_state(card)
             .map(|state| self.card_display_title(state).to_owned());
         self.notices.record(TransientNotice::warning(
+            Raised::Background,
             super::shared_views::pane_closed_here_kept_elsewhere(title.as_deref()),
         ));
     }
@@ -763,8 +765,10 @@ impl Cagents {
             self.resolve_notice(NoticeKey::TerminalRelease);
             return;
         };
-        self.notices
-            .record(TransientNotice::warning(message).with_key(NoticeKey::TerminalRelease));
+        self.notices.record(
+            TransientNotice::warning(Raised::Background, message)
+                .with_key(NoticeKey::TerminalRelease),
+        );
     }
 
     /// How a notice names the terminal of closed pane `card`.

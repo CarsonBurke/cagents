@@ -1553,7 +1553,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
         Deletion {
             target: target.clone(),
             started_at: Instant::now(),
-            consent: Answer::clean().consent().unwrap(),
+            consent: Answer::clean().consent(false).unwrap(),
             failure: None,
         },
     );
@@ -1587,7 +1587,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
             Deletion {
                 started_at,
                 target: target.clone(),
-                consent: Answer::clean().consent().unwrap(),
+                consent: Answer::clean().consent(false).unwrap(),
                 failure: None,
             },
         );
@@ -1636,7 +1636,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
         Deletion {
             started_at: Instant::now(),
             target: target.clone(),
-            consent: Answer::clean().consent().unwrap(),
+            consent: Answer::clean().consent(false).unwrap(),
             failure: None,
         },
     );
@@ -1673,7 +1673,7 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
     let target = app.project_target(project, Some(linked.id)).unwrap();
-    drop(app.start_worktree_deletion(target, Answer::clean().consent().unwrap()));
+    drop(app.start_worktree_deletion(target, Answer::clean().consent(false).unwrap()));
 
     let pane = CardId::new();
     let url = "https://example.test".parse::<url::Url>().unwrap();
@@ -2311,7 +2311,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
         Deletion {
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
-            consent: Answer::clean().consent().unwrap(),
+            consent: Answer::clean().consent(false).unwrap(),
             failure: None,
         },
     );
@@ -2651,7 +2651,7 @@ fn the_window_leaves_a_worktree_being_deleted_and_stays_where_the_user_went() {
     );
     let sidebar_view = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
     let panel_worktree = app.sidebar_state.active_worktree().cloned();
-    let warning = TransientNotice::warning("That worktree is being deleted.");
+    let warning = TransientNotice::warning(Raised::Asked, "That worktree is being deleted.");
     assert!(!app.notices.recent().any(|entry| entry.notice == warning));
     let _ = app.update(Message::Sidebar(open));
     assert_eq!(app.active_workspace.as_ref(), Some(&repository));
@@ -3717,7 +3717,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
     assert!(app.project_ui.is_deleting(id));
     assert_eq!(
         Some(&app.project_ui.deletions[&id].consent),
-        shown.consent().as_ref()
+        shown.consent(false).as_ref()
     );
 
     // An ordinary failure is retried on the same confirmation.
@@ -3731,8 +3731,109 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
     assert!(app.project_ui.is_deleting(id));
     assert_eq!(
         Some(&app.project_ui.deletions[&id].consent),
-        shown.consent().as_ref()
+        shown.consent(false).as_ref()
     );
+}
+
+/// The tick follows the review until the person answers, and what they
+/// confirmed goes with the deletion.
+#[test]
+fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
+    use crate::worktree_content::Verdict;
+    let repository = PathBuf::from("/repo/.git");
+    let primary =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/.worktrees/feature".into(),
+        Some("feature".into()),
+    );
+    let id = linked.id;
+    let Answer::Reviewed(clean) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut merged = (*clean).clone();
+    merged.merged_pull_request = Some(12);
+    let crate::worktree_deletion::Content::Inspected(inspection) = &mut merged.content else {
+        unreachable!()
+    };
+    inspection.verdict = Verdict::Landed;
+    let merged = Answer::Reviewed(Arc::new(merged));
+    for (untick, deletes) in [(false, true), (true, false)] {
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(id),
+            command: ProjectCommand::Delete,
+        }));
+        app.project_ui.answer_deletion_check(id, merged.clone());
+        if untick {
+            drop(app.handle_project_action(Action::DeleteBranchToo("feature".into(), false)));
+        }
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&id].consent),
+            merged.consent(deletes).as_ref()
+        );
+
+        // What changed meanwhile is asked about again; the branch isn't.
+        let target = app.project_ui.deletions[&id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+        }));
+        drop(app.handle_project_action(Action::RetryDelete(id)));
+        app.project_ui.answer_deletion_check(id, merged.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&id].consent),
+            merged.consent(deletes).as_ref()
+        );
+    }
+}
+
+/// An answer about one branch says nothing of another that the worktree is on
+/// by the second look, ticked or not.
+#[test]
+fn a_branch_choice_is_about_that_branch() {
+    let landed = |branch: &str, pull_request: Option<u64>| {
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = Arc::unwrap_or_clone(review);
+        review.merged_pull_request = pull_request;
+        if let crate::worktree_deletion::Content::Inspected(inspection) = &mut review.content {
+            inspection.branch = Some(branch.into());
+            inspection.verdict = crate::worktree_content::Verdict::Landed;
+        }
+        Answer::Reviewed(Arc::new(review))
+    };
+    for (merged, other) in [(Some(12), None), (None, Some(12))] {
+        let (mut app, _directory, project, [first, _]) = two_worktrees();
+        drop(app.handle_project_action(Action::Command {
+            project_id: project,
+            worktree_id: Some(first.id),
+            command: ProjectCommand::Delete,
+        }));
+        app.project_ui
+            .answer_deletion_check(first.id, landed("feature", merged));
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        let target = app.project_ui.deletions[&first.id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+        }));
+        drop(app.handle_project_action(Action::RetryDelete(first.id)));
+        let now = landed("other", other);
+        app.project_ui.answer_deletion_check(first.id, now.clone());
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&first.id].consent),
+            now.consent(other.is_some()).as_ref()
+        );
+    }
 }
 
 /// Several worktrees finish one after another, and each replaces the last
@@ -3753,7 +3854,7 @@ fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
         Some("second".into()),
     );
     app.sidebar_model.projects[0].worktrees.push(second.clone());
-    let consent = || Answer::clean().consent().unwrap();
+    let consent = || Answer::clean().consent(false).unwrap();
     for id in [first.id, second.id] {
         drop(app.delete_selected_worktree(project, id, consent()));
     }
@@ -3972,7 +4073,7 @@ fn selected_worktrees_go_only_on_their_reviews() {
         for worktree in &worktrees {
             assert_eq!(
                 Some(&app.project_ui.deletions[&worktree.id].consent),
-                clean_review_of(worktree).consent().as_ref()
+                clean_review_of(worktree).consent(false).as_ref()
             );
         }
     };
@@ -4035,7 +4136,10 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
     for (id, worktree) in ids.iter().zip(&worktrees) {
         let ((_, confirmed, _), consent) = &app.candidates_selection_ui.confirmed[id];
         assert_eq!(*confirmed, worktree.id);
-        assert_eq!(Some(consent), clean_review_of(worktree).consent().as_ref());
+        assert_eq!(
+            Some(consent),
+            clean_review_of(worktree).consent(false).as_ref()
+        );
     }
 }
 
@@ -4045,7 +4149,7 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
 fn a_blocker_never_hides_where_a_failed_deletion_saved_work() {
     let (mut app, _directory, _, [first, _]) = two_worktrees();
     let project = app.sidebar_model.projects[0].id;
-    drop(app.delete_selected_worktree(project, first.id, Answer::clean().consent().unwrap()));
+    drop(app.delete_selected_worktree(project, first.id, Answer::clean().consent(false).unwrap()));
     let target = app.project_ui.deletions[&first.id].target.clone();
     let capture = Box::new(app.capture_worktree_removal(&target));
     app.sidebar_model.projects[0]

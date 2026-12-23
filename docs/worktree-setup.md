@@ -1,11 +1,18 @@
 # Worktree setup
 
-A project's primary checkout may contain `.cagents/worktree.toml`:
+A new worktree holds only what Git tracks, so files such as `.env` and installed
+dependencies are missing from it. Put `.cagents/worktree.toml` in the project's
+primary checkout to have cagents copy files into each new worktree and run
+commands there:
 
 ```toml
 copy = [".env", ".env.*", "config/**/*.pem"]
 setup = ["pnpm install", "pnpm build"]
 ```
+
+The new worktree dialog then shows a **Worktree setup** section with what it will
+copy and run. Choose **Trust commands** once you have read them; they run in a
+terminal in the new worktree. **Skip setup** leaves both out for that worktree.
 
 ## CLI commands
 
@@ -44,8 +51,7 @@ cagents work setup prepare .worktrees/my-feature --skip
   override variables cleared, keeping the worktree and completed copies intact
   if a command fails.
 
-UI integration (interactive setup terminals, row status, and explicit resume
-controls) remains a companion change.
+## What setup copies and runs
 
 `setup` also accepts one string. Each entry is a shell command; entries run in
 order and stop after the first failure in the returned shell recipe.
@@ -63,6 +69,8 @@ Directory traversal and copies refuse symbolic links and do not cross into neste
 Git checkouts, including other managed worktrees or the destination itself. Glob patterns support
 `*`, `?`, character classes and recursive `**` directory components.
 
+## How copies and setup are carried out
+
 Copy output stays in an unnamed Linux file until publication from its retained
 descriptor. Filesystems must support `O_TMPFILE` and linking that inode through
 `/proc/self/fd`; unsupported operations fail explicitly, without a named temporary
@@ -72,8 +80,7 @@ filesystem mounted beneath that checkout. Failures can leave newly created
 directories or earlier completed copies; preparation is not one atomic operation.
 
 The preparation API accepts a per-creation Skip choice, which bypasses both
-copies and commands. The planned **Skip setup** UI and
-`cagents worktree create --no-setup` CLI flag are not available in this core PR.
+copies and commands.
 A failed or cancelled preparation keeps the created worktree and any completed copies for inspection; it never automatically
 deletes work. Callers expose progress, errors and terminal cancellation.
 

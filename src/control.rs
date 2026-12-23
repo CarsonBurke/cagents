@@ -205,12 +205,12 @@ pub enum ControlError {
         expected: TerminalId,
         actual: TerminalId,
     },
-    #[error("timed out {phase} within the {} total budget for a terminal snapshot. Retrying may help.", reply_budget(*budget))]
+    #[error("This terminal couldn't be read within {}. Try again. (timed out {phase})", reply_budget(*budget))]
     SnapshotTimeout {
         phase: &'static str,
         budget: Duration,
     },
-    #[error("timed out listing the terminal inventory")]
+    #[error("The list of terminals took too long to arrive. Try again.")]
     TerminalListTimeout,
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
@@ -702,6 +702,12 @@ impl ControlClient {
 
     pub(crate) fn protocol(&self) -> u16 {
         self.protocol
+    }
+
+    /// Whether the daemon searches its providers' histories and goes on with
+    /// a conversation in one ([`crate::agent_execution::Destination::Saved`]).
+    pub fn continues_saved_conversations(&self) -> bool {
+        self.protocol >= terminal::ipc::SAVED_CONVERSATIONS
     }
 
     /// Whether the daemon shows a pane or agent in another project's channel
@@ -1361,17 +1367,22 @@ impl ControlClient {
     pub fn mobile_sessions_with_requests(
         &mut self,
     ) -> Result<Option<Vec<crate::agent_execution::directory::Member>>, ControlError> {
-        use terminal::ipc::capabilities::Capability;
-        if !self.supports(Capability::ChatAnswerPending)
-            || !self.supports(Capability::MobileSessions)
-        {
+        use terminal::ipc::{
+            capabilities::Capability,
+            named::{MobileSessions, MobileSessionsV2},
+        };
+        if !self.supports(Capability::ChatAnswerPending) {
             return Ok(None);
         }
         self.stream
             .set_read_timeout(Some(io_timeout()))
             .map_err(ControlError::Configure)?;
-        Ok(self
-            .request_named(terminal::ipc::named::MobileSessions)?
+        let sessions = if self.supports(Capability::MobileSessionsV2) {
+            self.request_named(MobileSessionsV2)?.map(|reply| reply.0)
+        } else {
+            self.request_named(MobileSessions)?.map(|reply| reply.0)
+        };
+        Ok(sessions
             .flatten()
             .map(|sessions| sessions.into_iter().map(Into::into).collect()))
     }
@@ -1532,7 +1543,8 @@ impl ControlClient {
     pub fn answers_pending(&self) -> bool {
         use terminal::ipc::capabilities::Capability;
         self.supports(Capability::ChatAnswerPending)
-            && (self.supports(Capability::MobileSessions)
+            && (self.supports(Capability::MobileSessionsV2)
+                || self.supports(Capability::MobileSessions)
                 || self.supports(Capability::ChatPendingRequests))
     }
 
@@ -3369,6 +3381,37 @@ impl ControlClient {
                 }
             }
         }
+    }
+
+    /// Has the daemon reconnect `terminal_id` if it is the console of an agent
+    /// it holds, which it lists only from then on. A terminal the daemon does
+    /// not have is left alone.
+    pub fn reconnect_held_console(&mut self, terminal_id: TerminalId) -> Result<(), ControlError> {
+        // It starts the console, so it can take as long as a spawn.
+        let deadline = Instant::now() + TERMINAL_SPAWN_REPLY_TIMEOUT;
+        let response = match self.request_attached_before(
+            ClientRequest::Attach {
+                terminal_id,
+                after_generation: 0,
+                after_event_sequence: 0,
+            },
+            terminal_id,
+            Some(RequestDeadline::Request(deadline)),
+        ) {
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::TerminalNotFound,
+                ..
+            }) => return Ok(()),
+            response => response?,
+        };
+        let ServerResponse::Attached { .. } = response else {
+            return Err(unexpected_response("a terminal attachment", &response));
+        };
+        self.terminal_streams.insert(terminal_id);
+        let replayed = self
+            .read_attachment_replay_before(terminal_id, Some(deadline))
+            .and_then(|_| self.restore_read_timeout());
+        self.finish_attachment(terminal_id, replayed)
     }
 
     fn finish_attachment<T>(

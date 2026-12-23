@@ -73,10 +73,7 @@ impl Cagents {
     /// `review_repositories`.
     pub(super) fn device_github_host(&self, project_id: ProjectId) -> Option<String> {
         self.repository_load
-            .github_availability
-            .get(&project_id)
-            .and_then(GitHubAvailability::repository_key)
-            .or_else(|| self.repository_load.review_repositories.get(&project_id))
+            .read_repository(project_id)
             .map(GitHubRepoKey::authority)
     }
 
@@ -374,6 +371,7 @@ impl Cagents {
             .and_then(GitHubAvailability::repository_key)
         else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 self.device_github_missing(project_id),
             ));
             return Task::none();
@@ -387,6 +385,7 @@ impl Cagents {
             Ok(url) => self.open_clicked_link(url),
             Err(error) => {
                 self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
                     "Couldn't open the repository on GitHub: its address isn't valid.",
                     error,
                 ));

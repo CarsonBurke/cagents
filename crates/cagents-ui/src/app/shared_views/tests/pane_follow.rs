@@ -167,7 +167,10 @@ fn holds(app: &Cagents, channel: ChannelId, card: CardId) -> bool {
 }
 
 fn notice(app: &Cagents) -> Option<&str> {
-    app.pane_follow_notice().map(pane_follow::Notice::text)
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(crate::app::NoticeKey::PaneMoved))
+        .map(|entry| entry.notice.message.as_str())
 }
 
 #[test]
@@ -241,7 +244,7 @@ fn the_notice_goes_once_the_pane_it_offers_moves_on() {
 }
 
 #[test]
-fn coming_back_to_the_window_restarts_the_notice() {
+fn the_notice_counts_down_once_someone_is_at_the_window() {
     let (mut app, source, destination, [moved, _]) = two_panes(0);
     let main = cosmic::iced::window::Id::RESERVED;
     app.core.set_main_window_id(Some(main));
@@ -252,15 +255,15 @@ fn coming_back_to_the_window_restarts_the_notice() {
     );
     let edge = transfer_edge(&app, moved.id, source, destination, uuid::Uuid::new_v4());
     drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
-    let shown = app.pane_follow.as_ref().unwrap().deadline();
+    assert_eq!(app.notices.next_expiry(), None, "nobody could read it yet");
 
-    std::thread::sleep(std::time::Duration::from_millis(5));
     drop(
         app.update(Message::RefreshUi(crate::app::refresh_ui::Action::Focused(
             main, true,
         ))),
     );
-    assert!(app.pane_follow.as_ref().unwrap().deadline() > shown);
+    let left = app.notices.next_expiry().unwrap() - std::time::Instant::now();
+    assert!(left > crate::app::NOTICE_SUCCESS_LIFETIME, "{left:?}");
 }
 
 /// Asks the registry to move `card`, and gives back the operation it asks

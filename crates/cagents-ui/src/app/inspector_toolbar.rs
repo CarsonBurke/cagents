@@ -234,6 +234,7 @@ impl Cagents {
             Action::NewTerminal(_) => self.add_terminal(directory),
             Action::OpenInEditor { .. } if crate::device::is_remote() => {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     device_ui::EXTERNAL_EDITORS_ARE_LOCAL,
                 ));
                 Task::none()

@@ -57,7 +57,6 @@ unicase = "2.9"
 unicode-casefold.workspace = true
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
-unicode-width.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 

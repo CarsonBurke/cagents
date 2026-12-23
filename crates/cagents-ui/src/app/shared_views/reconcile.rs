@@ -819,9 +819,12 @@ impl Cagents {
                             self.shared_views.quarantined.insert(alias);
                             if !fenced_before.contains(&alias) {
                                 let pane = self.alias_name(alias);
-                                self.status = Some(TransientNotice::warning(format!(
-                                    "{pane} is open twice, and both panes have unsent text. cagents kept the older one as a copy: copy what you need from it, then close it."
-                                )));
+                                self.status = Some(TransientNotice::warning(
+                                    Raised::Background,
+                                    format!(
+                                        "{pane} is open twice, and both panes have unsent text. cagents kept the older one as a copy: copy what you need from it, then close it."
+                                    ),
+                                ));
                             }
                         }
                         AliasResolution::Block => {
@@ -833,9 +836,12 @@ impl Cagents {
                                 self.shared_views.blocked.insert(scope);
                             }
                             let pane = self.alias_name(alias);
-                            self.status = Some(TransientNotice::warning(format!(
-                                "{pane} has a new identity in the shared workspace. Finish or discard its unsent work there, and the rest of its view opens."
-                            )));
+                            self.status = Some(TransientNotice::warning(
+                                Raised::Background,
+                                format!(
+                                    "{pane} was replaced in another window, and holds back the panes beside it. Send or discard what you wrote there, and they open."
+                                ),
+                            ));
                         }
                     }
                 }
