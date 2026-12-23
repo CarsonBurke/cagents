@@ -11,6 +11,7 @@ fn request(kind: RequestKind, title: &str, description: &str) -> Request {
         description: description.into(),
         fields: Vec::new(),
         actions: Vec::new(),
+        subject: None,
     }
 }
 
@@ -278,6 +279,35 @@ fn a_codex_approval_reads_as_its_command_not_its_reason() {
         "\nRequested root: (not supplied)",
     );
     assert_eq!(summary(&files).as_deref(), Some("File change approval"));
+    let patch = request(
+        RequestKind::Approval,
+        "File change approval",
+        "Fix the total\n/work/shop/src/invoice.rs\n/work/shop/src/tax.rs\n\n```diff\n/work/shop/src/invoice.rs\n@@ -1 +1 @@\n-old\n+new\n```",
+    );
+    assert_eq!(
+        summary(&patch).as_deref(),
+        Some("Edit src/invoice.rs (+1 more)")
+    );
+    // A reason that looks like a path isn't one of the files, and a file's
+    // name may hold spaces.
+    let one_word = request(
+        RequestKind::Approval,
+        "File change approval",
+        "Cleanup.\n/work/shop/src/old invoice.rs\n\n```diff\n-old\n```",
+    );
+    assert_eq!(
+        summary(&one_word).as_deref(),
+        Some("Edit src/old invoice.rs")
+    );
+    let child_patch = request(
+        RequestKind::Approval,
+        "Child agent \u{b7} File change approval",
+        "/work/shop/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
+    );
+    assert_eq!(
+        summary(&child_patch).as_deref(),
+        Some("Child agent \u{b7} Edit a.rs")
+    );
     let permissions = request(
         RequestKind::Approval,
         "Additional permissions",
@@ -500,4 +530,32 @@ fn an_approval_reads_as_its_provider_states_it_not_as_its_text() {
         read(&stated("Bash", script, true)),
         "Bash: /work/shop/run.sh"
     );
+}
+
+#[test]
+fn one_tap_never_answers_what_its_card_cannot_show() {
+    let mut asked = request(
+        RequestKind::Approval,
+        "Command approval",
+        "ls\nWorking directory: /work/shop",
+    );
+    let mut reading = stated("Run", ApprovalTarget::Command("ls".into()), true);
+    reading.answers.insert("allow".into(), PlainAnswer::Allow);
+    reading.answers.insert("deny".into(), PlainAnswer::Refuse);
+    asked.actions = ["allow", "deny"]
+        .map(|id| crate::chat::Choice {
+            id: id.into(),
+            label: id.into(),
+            description: String::new(),
+        })
+        .to_vec();
+    let mut offered = |unshown: &str| {
+        asked.subject = Some(Box::new(crate::chat::Subject {
+            unshown: unshown.into(),
+            ..crate::chat::Subject::default()
+        }));
+        asked.summary(None, Some(&reading)).unwrap().quick.len()
+    };
+    assert_eq!(offered(""), 2);
+    assert_eq!(offered("Something is missing."), 0);
 }

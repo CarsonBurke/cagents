@@ -816,8 +816,8 @@ Its `holder` is the [session that holds it](#who-holds-a-card): `id`, `provider`
 `by_subagent` where only its subagents did the work, and `moved_on`. Its
 `state` is `working`, `waiting` for the user, `background` while something it
 started still runs, `scheduled` when it goes on by itself later, `idle`,
-`limited`, `exited` when only the agent is gone, `closed` when its tab is too,
-or `unknown`. Its `sent_back` says what became of its pull request's
+`limited`, `exited` when its agent has ended, `closed` when you closed it, its tab
+or its channel, or `unknown`. Its `sent_back` says what became of its pull request's
 [problems](#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
 when nothing more happens without you.
 `--fields` names the fields of each card to keep and prints only the cards,
@@ -1450,7 +1450,8 @@ project you open, still off until you turn it on.
 They never race you. You can answer a prompt at any time, and if you answer
 first, the automation's answer is dropped. A prompt has no time limit: when many
 arrive at once, they wait their turn. One is left for you when the automation
-can't tell what you'd want, and when it was already waiting as you turned the
+can't tell what you'd want, when it asks about more than a run can read, such as
+a very large patch, and when it was already waiting as you turned the
 automation on. When a run fails, or is ended because it made no progress for six
 minutes, its prompts wait a minute and are then tried one at a time in a new
 conversation, taking turns with new prompts. While runs keep failing, as in an

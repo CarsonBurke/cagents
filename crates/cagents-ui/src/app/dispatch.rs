@@ -2398,8 +2398,12 @@ impl Cagents {
             Message::BrowserAgent(action) => self.update_browser_agent(action),
             Message::ClipboardReadFailed => {
                 self.status = Some(
-                    TransientNotice::error(Raised::Asked, iced::runtime::clipboard::ReadError.to_string())
-                        .with_key(NoticeKey::ClipboardRead),
+                    TransientNotice::error(
+                        Raised::Asked,
+                        "Couldn't read the clipboard. Copy it again, then paste.",
+                    )
+                    .with_details(iced::runtime::clipboard::ReadError.to_string())
+                    .with_key(NoticeKey::ClipboardRead),
                 );
                 Task::none()
             }

@@ -34,6 +34,8 @@ mod raised;
 pub(crate) use raised::Raised;
 pub(crate) use raised::closed_beneath_front;
 pub use raised::dismissing_backdrop;
+mod more_below;
+pub use more_below::{more_below, more_below_until_read};
 mod list_navigation;
 pub use list_navigation::{
     ListScroll, ScrollYCell, UniformRows, report_scroll_when, reveal_list_selection,

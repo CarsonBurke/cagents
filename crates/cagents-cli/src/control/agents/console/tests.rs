@@ -203,6 +203,7 @@ fn console_requests_read_as_questions_with_the_ids_to_answer_them() {
             choices_only: false,
         }],
         actions: vec![choice("submit", "Submit"), choice("deny", "deny")],
+        subject: None,
     };
     assert_eq!(
         console_request(&request),
@@ -509,6 +510,7 @@ fn printed_answer_template_accepts_values_for_every_field() {
             label: "Submit".into(),
             description: String::new(),
         }],
+        subject: None,
     };
     let rendered = console_request(&request);
     let command = rendered

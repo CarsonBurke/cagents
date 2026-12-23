@@ -627,7 +627,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// agent on a conversation in its provider's history, and
 /// `agent_execution::Operation::Submitted` with its reply, which reads what an
 /// idempotency key started; see `SAVED_CONVERSATIONS`.
-pub const PROTOCOL_VERSION: u16 = 325;
+/// Version 326 appends `subject` to `chat::Request`, which states what an
+/// approval asks in parts, and `chat::Command::RevisePlan`; see
+/// `REQUEST_SUBJECTS`.
+pub const PROTOCOL_VERSION: u16 = 326;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -694,8 +697,8 @@ pub use peer_encoding::{
     NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE,
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
     PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STEERS, READER_STOP_ATTRIBUTION,
-    RESUMED_PANE_MOVES, SAVED_CONVERSATIONS, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
-    TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS,
+    REQUEST_SUBJECTS, RESUMED_PANE_MOVES, SAVED_CONVERSATIONS, SCHEDULES, SEND_QUEUED_NOW,
+    SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_SCHEDULED_RUNS,
     UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
     WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
     before_acp_reasoning_observations, before_agent_names, before_background_work,
@@ -704,10 +707,10 @@ pub use peer_encoding::{
     before_file_opens, before_history_extents, before_image_refusal, before_image_steers,
     before_kept_schedules, before_owned_schedules, before_plan_turn, before_project_order,
     before_provider_parking, before_pull_request_reads, before_queue_holds,
-    before_reader_stop_attribution, before_resumed_pane_moves, before_schedules,
-    before_send_queued_now, before_side_questions, before_terminal_minimum_contrast,
-    before_terminal_scheduled_runs, before_work_descriptions, before_worktree_head_comparison,
-    decoding_before, decoding_from, encoding_before, encoding_for,
+    before_reader_stop_attribution, before_request_subjects, before_resumed_pane_moves,
+    before_schedules, before_send_queued_now, before_side_questions,
+    before_terminal_minimum_contrast, before_terminal_scheduled_runs, before_work_descriptions,
+    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
 };
 
 fn terminal_minimum_contrast_wire<'de, D: serde::Deserializer<'de>>(

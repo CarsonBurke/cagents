@@ -15,6 +15,7 @@ fn request(id: &str, title: &str) -> chat::Request {
             label: "Allow".into(),
             description: String::new(),
         }],
+        subject: None,
     }
 }
 
@@ -464,6 +465,43 @@ fn a_turn_decides_a_bounded_number_and_leaves_the_rest_for_the_next() {
         3,
         "the rest wait for the next turn"
     );
+}
+
+#[test]
+fn a_turn_takes_no_more_than_it_can_read_and_a_long_prompt_goes_alone() {
+    let session = TerminalId::new();
+    let mut ledger = Ledger::default();
+    let sized = |id: &str, bytes: usize| {
+        let mut request = request(id, "x");
+        request.description = "+".repeat(bytes);
+        (session, request)
+    };
+    ledger.observe(
+        to_a([
+            sized("r1", MAX_DETAILS_BYTES * 2),
+            sized("r2", MAX_DETAILS_BYTES / 2),
+            sized("r3", MAX_DETAILS_BYTES / 2),
+            sized("r4", 1),
+        ]),
+        none(),
+        0,
+    );
+    let ids = |turn: &Turn| -> Vec<String> {
+        turn.prompts
+            .iter()
+            .map(|(_, key, _)| key.1.clone())
+            .collect()
+    };
+    let mut turns = Vec::new();
+    for _ in 0..3 {
+        let turn = start(&mut ledger, A);
+        turns.push(ids(&turn));
+        ledger.end_turn(A);
+        for (_, key, expected) in &turn.prompts {
+            assert!(ledger.settle(key, expected, 0));
+        }
+    }
+    assert_eq!(turns, [vec!["r1"], vec!["r2", "r3"], vec!["r4"]]);
 }
 
 #[test]

@@ -718,6 +718,20 @@ update it sent.
 Each request has a `kind` (`approval`, `question` or `consent`), a `title` and
 `description`, its `fields` and its `actions`.
 
+An approval's `description` says all it asks in one text, with the command or
+the patch as a fenced block. A computer that can tell the rest of it apart also
+sends `parts`, each plain text:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | Why, in the agent's own words. |
+| `files` | The path of each file it would change, in the patch's order. |
+| `notes` | What else would happen that the command or the patch doesn't show, a sentence each. |
+| `details` | Facts with a `label` and a `value` of one line or more, such as where a command runs. |
+| `unshown` | What of the request can't be shown, as a sentence. Show it with the request. |
+| `main` | The action that allows the least. Draw no other as the main answer, and none when this is absent. |
+| `refuses` | The action that refuses this request and nothing more. |
+
 A field with `choices` takes one of them, or several when `multiple` is set.
 With `typed_answers`, a field whose `choices_only` is false also takes an
 answer the person types: one value in place of a choice, or one more value

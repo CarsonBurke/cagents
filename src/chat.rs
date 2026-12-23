@@ -37,6 +37,7 @@ pub mod schedule;
 pub mod sent;
 pub(crate) mod shell;
 pub mod step_title;
+pub mod subject;
 pub mod tool_title;
 pub mod turn_outcome;
 pub mod unfinished;
@@ -48,6 +49,7 @@ pub use request_summary::{
     redact_credentials,
 };
 pub use schedule::{Schedule, ScheduledJob, Wakeup};
+pub use subject::{Detail, Subject};
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
 pub const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -104,12 +106,17 @@ pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 // option IDs and names are assigned by the provider.
 pub const ACP_ALLOW_ONCE_DESCRIPTION: &str = "Allow this time";
 pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
+/// How the description starts of an option an ACP agent keeps past its
+/// request, whichever way it answers.
+pub const ACP_LASTING_DESCRIPTION: &str = "Remembered after this request";
 
 /// How a label starts for an answer that keeps a rule past its request. What
 /// the rule covers follows, in words of the provider's choosing, so what such
 /// an answer does is read from its start and never from the rest.
-pub const ALLOW_AND_REMEMBER: &str = "Allow and remember";
-pub const DENY_AND_REMEMBER: &str = "Deny and remember";
+pub const ALLOW_AND_REMEMBER: &str = "Always allow";
+pub const DENY_AND_REMEMBER: &str = "Always deny";
+/// How a label ends for an answer that lasts until its conversation closes.
+pub const FOR_THIS_CHAT: &str = " in this chat";
 
 /// Whether `choice` is a decision Codex offers with terms, so it does more
 /// than answer its request. Codex's decisions are numbered, and only one with
@@ -2097,6 +2104,25 @@ pub struct TextCopySources {
 }
 
 impl Command {
+    /// The pending request this answers, whichever way it does.
+    pub fn answered_request(&self) -> Option<&str> {
+        match self {
+            Self::Answer { request_id, .. } | Self::RevisePlan { request_id, .. } => {
+                Some(request_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether files go to the provider with this command.
+    pub fn carries_attachments(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { attachments, .. } | Self::RevisePlan { attachments, .. }
+                if !attachments.is_empty()
+        )
+    }
+
     /// Whether the message this carries is answered by the provider's own
     /// reply to it, rather than once it is written: one Oh My Pi is sent, or
     /// one Codex is given for its running turn or its queue. Without that
@@ -2131,6 +2157,7 @@ impl Command {
             Self::ResumeAfterLogin { .. }
             | Self::Prompt { .. }
             | Self::Answer { .. }
+            | Self::RevisePlan { .. }
             | Self::Compact
             | Self::Slash { .. }
             | Self::StartQueued { .. }
@@ -2179,6 +2206,7 @@ impl Command {
             Self::ResumeAfterLogin { .. }
             | Self::Prompt { .. }
             | Self::Answer { .. }
+            | Self::RevisePlan { .. }
             | Self::Compact
             | Self::Slash { .. }
             | Self::StartQueued { .. }
@@ -2212,6 +2240,9 @@ impl Command {
 /// The refusal of a schedule command by a provider cagents keeps no
 /// schedule for.
 pub const SCHEDULE_UNOWNED: &str = "cagents keeps no schedule for this conversation";
+
+/// The refusal of a plan's changes by a conversation with no such plan.
+pub const NO_PLAN: &str = "There is no plan here waiting to be changed";
 
 /// What the sender of a message calls one send of it, the same each time it
 /// asks: asked again under the same key, the actor reports what became of the
@@ -2333,6 +2364,14 @@ pub enum Command {
     /// soon as the conversation can take it, late. The daemon carries it
     /// out; a client sends it only for what its schedule says was missed.
     RunMissed(schedule::Stop),
+    /// Declines the plan `request_id` proposes with what the person wants
+    /// changed, and hands over the files that go with it. One command, so a
+    /// plan is never declined with half of what was said about it.
+    RevisePlan {
+        request_id: String,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
 }
 
 /// A question asked beside a conversation, the way Claude Code's `/btw` asks
@@ -3554,6 +3593,7 @@ impl Request {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Request {
     /// Old JSON snapshots remain conservative; postcard peers use a matched version.
     #[serde(default)]
@@ -3564,6 +3604,46 @@ pub struct Request {
     pub fields: Vec<Field>,
     /// Explicit provider decisions; no implicit approval or permissive default.
     pub actions: Vec<Choice>,
+    /// What an approval asks to do, in parts. `None` for a request that asks
+    /// for no action, and from a source that doesn't say.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_request_subjects"
+    )]
+    pub subject: Option<Box<Subject>>,
+}
+
+impl Request {
+    /// Whether this is the request someone read as `read`. A client from
+    /// before subjects read it without one, and its description, which is
+    /// compared, says the same.
+    pub fn reads_as(&self, read: &Self) -> bool {
+        self == read
+            || read.subject.is_none()
+                && *read
+                    == Self {
+                        subject: None,
+                        ..self.clone()
+                    }
+    }
+}
+
+/// Omit the subject from a client before the protocol that added it. The
+/// description it is sent says the same.
+impl Serialize for Request {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// A request from a source before subjects has none.
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::REQUEST_SUBJECTS) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveModel {
