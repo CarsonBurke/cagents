@@ -6,7 +6,7 @@ use crate::terminal_ipc::named::{
     AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
+    CandidateRevision, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
@@ -484,28 +484,6 @@ fn dispatch(
             let page =
                 candidates.list_filtered(host, request.filter, request.before, request.limit)?;
             reply::<CandidateList>(frame, proof, page, Vec::new())
-        }
-        Some(CandidateSteward::CAPABILITY) => {
-            let mut request = payload::<CandidateSteward>(frame)?;
-            if request.authority.presenter().is_none()
-                && let Some(presenter) = host.client_standing().presenter(client_id)
-            {
-                request.authority.presented_by(presenter);
-            }
-            let candidates = match &request.request {
-                crate::candidates::StewardRequest::Status { .. }
-                | crate::candidates::StewardRequest::History { .. } => {
-                    candidate_reader(host, client_id)?
-                }
-                crate::candidates::StewardRequest::Queue { .. }
-                | crate::candidates::StewardRequest::Cancel { .. }
-                | crate::candidates::StewardRequest::Retry { .. }
-                | crate::candidates::StewardRequest::ApplyToBacklog { .. } => {
-                    candidate_writer(host, client_id, &request.authority)?
-                }
-            };
-            let response = candidates.process_steward(host, request.authority, request.request)?;
-            reply::<CandidateSteward>(frame, proof, CandidateStewardReply(response), Vec::new())
         }
         Some(CandidateItems::CAPABILITY) => {
             use crate::candidates::items::ItemRequest;

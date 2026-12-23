@@ -416,26 +416,6 @@ impl Operation for CandidateList {
     type Reply = crate::candidates::ListRowsPage;
 }
 
-/// Manages and inspects the daemon-owned candidate steward queue (JSON-encoded
-/// so new steward fields and outcomes stay wire-compatible). Mutations require
-/// user authority (`actor.require_user()`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CandidateSteward {
-    pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
-    pub request: crate::candidates::StewardRequest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CandidateStewardReply(
-    #[serde(with = "automation_reply_json")] pub crate::candidates::StewardResponse,
-);
-
-impl Operation for CandidateSteward {
-    const CAPABILITY: Capability = Capability::CandidateSteward;
-    type Reply = CandidateStewardReply;
-}
-
 /// Reads and keeps what the person did with items of the Work board: the
 /// comments they left and their last look. JSON, so a field added later is
 /// left out by a peer that doesn't know it.
@@ -1589,112 +1569,6 @@ mod tests {
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", request), ("response", response)] {
-            let mut bytes = Vec::new();
-            write_frame(&mut bytes, &envelope.wire()).unwrap();
-            frames.insert(name.into(), hex(&bytes).into());
-        }
-        let current = serde_json::Value::Object(frames);
-        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
-            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
-            std::fs::write(&path, &text).unwrap();
-            println!("{}\n{text}", path.display());
-            return;
-        }
-        let recorded: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(current, recorded);
-    }
-
-    #[test]
-    fn candidate_steward_frames_match_the_recording() {
-        use crate::{
-            agent_execution::Authority,
-            candidates::{
-                StewardAttempt, StewardMode, StewardQueueItem, StewardRequest, StewardResponse,
-                StewardStatus, StewardWaitReason,
-            },
-        };
-
-        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
-        // changes shape afterwards.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/wire-formats/capabilities/candidate.steward.v1.json");
-        let proof = HostSessionProof {
-            host_session_id: "session".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        };
-        let feature = CandidateSteward::CAPABILITY;
-        let candidate = uuid::Uuid::from_u128(1);
-        let attempt = uuid::Uuid::from_u128(2);
-        let automation = uuid::Uuid::from_u128(3);
-        let request = CandidateSteward {
-            authority: Authority::default(),
-            request: StewardRequest::Queue {
-                candidate,
-                mode: StewardMode::Merge,
-                attempt,
-                automation,
-            },
-        };
-        let reply = CandidateStewardReply(StewardResponse::Status(vec![StewardQueueItem {
-            attempt: StewardAttempt {
-                queue_order: 11,
-                attempt,
-                candidate,
-                mode: StewardMode::Merge,
-                automation: Some(automation),
-                automation_revision: Some(2),
-                checkout_path: "/repo/.worktrees/feat".into(),
-                checkout_identity: Some(crate::automations::DirectoryIdentity {
-                    device: 7,
-                    inode: 99,
-                }),
-                branch: "feat".into(),
-                base_branch: "refs/heads/main".into(),
-                reviewed_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                reviewed_base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                status: StewardStatus::Queued,
-                firing_id: None,
-                agent_id: None,
-                run_id: None,
-                decision: None,
-                evidence: None,
-                created_ms: 1_000,
-                updated_ms: 1_000,
-            },
-            candidate_title: "Carry delegated work".into(),
-            automation_name: Some("Candidate steward".into()),
-            wait_reason: Some(StewardWaitReason::AheadInQueue { position: 1 }),
-        }]));
-
-        let framed = NamedEnvelope::new(
-            crate::terminal_ipc::AUTOMATION_STEWARD,
-            1,
-            proof.clone(),
-            feature,
-            &request,
-        )
-        .unwrap();
-        let response = NamedEnvelope::new(
-            crate::terminal_ipc::AUTOMATION_STEWARD,
-            1,
-            proof,
-            feature,
-            &reply,
-        )
-        .unwrap();
-        assert_eq!(
-            framed.decode_payload::<CandidateSteward>().unwrap(),
-            request
-        );
-        assert_eq!(
-            response.decode_payload::<CandidateStewardReply>().unwrap(),
-            reply
-        );
-        let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
-        for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             frames.insert(name.into(), hex(&bytes).into());

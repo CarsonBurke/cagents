@@ -57,237 +57,19 @@ pub struct Author {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     Open,
+    /// Queued for an agent to steward, which nothing does any more. A store
+    /// opens such a candidate again, so only an older daemon still says this.
     Queued { mode: StewardMode, attempt: Uuid },
     Promoted { pull_request: String },
     Discarded,
 }
 
+/// What a candidate was queued for before the steward queue was removed. Its
+/// history still says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StewardMode {
     Soft,
     Merge,
-}
-
-impl StewardMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Soft => "soft",
-            Self::Merge => "merge",
-        }
-    }
-
-    pub fn from_str_name(value: &str) -> Option<Self> {
-        match value {
-            "soft" => Some(Self::Soft),
-            "merge" => Some(Self::Merge),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Soft => "Soft",
-            Self::Merge => "Merge",
-        }
-    }
-}
-
-/// Durable lifecycle state of one stewarding attempt in `candidate_steward_attempts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StewardStatus {
-    /// Queued without a bound automation (e.g. legacy backlog); requires explicit
-    /// user approval (`StewardRequest::ApplyToBacklog`) before the daemon claims it.
-    PendingBacklog,
-    /// Bound to an automation revision and waiting its turn in FIFO queue order.
-    Queued,
-    /// The daemon is claiming or reconciling a firing in the workspace registry.
-    Claiming,
-    /// Linked to an active automation firing/run.
-    Running,
-    /// Stopped because a pre-dispatch recheck or post-turn verification requires
-    /// a person's decision (surfaced in Attention).
-    NeedsDecision,
-    /// Verified outcome completed cleanly.
-    Succeeded,
-    /// Execution failed without recovery; the person can retry as a new attempt.
-    Failed,
-    /// Cancelled by the person; any late result for this attempt is fenced out.
-    Cancelled,
-}
-
-impl StewardStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PendingBacklog => "pending_backlog",
-            Self::Queued => "queued",
-            Self::Claiming => "claiming",
-            Self::Running => "running",
-            Self::NeedsDecision => "needs_decision",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn from_str_name(value: &str) -> Option<Self> {
-        match value {
-            "pending_backlog" => Some(Self::PendingBacklog),
-            "queued" => Some(Self::Queued),
-            "claiming" => Some(Self::Claiming),
-            "running" => Some(Self::Running),
-            "needs_decision" => Some(Self::NeedsDecision),
-            "succeeded" => Some(Self::Succeeded),
-            "failed" => Some(Self::Failed),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
-    }
-
-    pub fn is_active(self) -> bool {
-        matches!(self, Self::Queued | Self::Claiming | Self::Running)
-    }
-
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
-    }
-}
-
-/// Structured reason an attempt requires a person's decision rather than
-/// continuing automatically.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StewardDecisionReason {
-    CheckoutReplaced,
-    CheckoutMissing,
-    BranchChanged,
-    HeadMoved,
-    WorkChangedDuringStewardship,
-    DirtyWorktree,
-    NotMergedIntoBase,
-    AutomationChanged,
-    AutomationDisabled,
-    AutomationBlocked,
-    AutomationRemoved,
-    RunFailed,
-    RunCancelled,
-    RunInterrupted,
-    ReceiptRetired,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StewardDecision {
-    pub reason: StewardDecisionReason,
-    pub detail: String,
-    pub observed_commit: Option<String>,
-}
-
-/// Supporting Git and run evidence recorded for a steward attempt outcome.
-/// A completed agent turn alone never proves a merge; these fields capture what
-/// the daemon independently verified in Git and the automation registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StewardEvidence {
-    pub starting_commit: String,
-    pub resulting_commit: Option<String>,
-    pub commits_added: u64,
-    pub diff_stat: Option<DiffStat>,
-    pub dirty_tree: bool,
-    pub merged_into_base: bool,
-    pub verified_commit: Option<String>,
-    pub firing_id: Option<Uuid>,
-    pub agent_id: Option<AgentId>,
-    pub run_id: Option<Uuid>,
-    pub summary: Option<String>,
-}
-
-/// One durable stewarding attempt stored alongside its `StewardingQueued` event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StewardAttempt {
-    /// Equals `events.sequence` of the `StewardingQueued` event inserted in the
-    /// same transaction, defining strict FIFO order across restarts.
-    pub queue_order: i64,
-    pub attempt: Uuid,
-    pub candidate: CandidateId,
-    pub mode: StewardMode,
-    pub automation: Option<Uuid>,
-    pub automation_revision: Option<u64>,
-    pub checkout_path: PathBuf,
-    pub checkout_identity: Option<crate::automations::DirectoryIdentity>,
-    pub branch: String,
-    pub base_branch: String,
-    pub reviewed_commit: String,
-    pub reviewed_base: String,
-    pub status: StewardStatus,
-    pub firing_id: Option<Uuid>,
-    pub agent_id: Option<AgentId>,
-    pub run_id: Option<Uuid>,
-    pub decision: Option<StewardDecision>,
-    pub evidence: Option<StewardEvidence>,
-    pub created_ms: u64,
-    pub updated_ms: u64,
-}
-
-/// Why a queued steward attempt is currently waiting or stopped.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StewardWaitReason {
-    Running,
-    AheadInQueue { position: usize },
-    AutomationBusy,
-    AutomationDisabled,
-    AutomationBlocked,
-    NeedsBacklogConsent,
-    NeedsDecision,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StewardQueueItem {
-    pub attempt: StewardAttempt,
-    pub candidate_title: String,
-    pub automation_name: Option<String>,
-    pub wait_reason: Option<StewardWaitReason>,
-}
-
-/// Requests sent over the capability-gated `candidate.steward.v1` JSON RPC.
-/// All mutations require user authority (`actor.require_user()`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StewardRequest {
-    Queue {
-        candidate: CandidateId,
-        mode: StewardMode,
-        attempt: Uuid,
-        automation: Uuid,
-    },
-    Cancel {
-        candidate: CandidateId,
-        attempt: Uuid,
-    },
-    Retry {
-        candidate: CandidateId,
-        previous_attempt: Uuid,
-        new_attempt: Uuid,
-        automation: Option<Uuid>,
-    },
-    ApplyToBacklog {
-        automation: Uuid,
-        candidates: Vec<CandidateId>,
-    },
-    Status {
-        project: Option<PathBuf>,
-    },
-    History {
-        candidate: CandidateId,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StewardResponse {
-    Attempt(Box<StewardAttempt>),
-    Applied(Vec<StewardAttempt>),
-    Status(Vec<StewardQueueItem>),
-    History(Vec<StewardAttempt>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +309,9 @@ pub enum Request {
         /// The update time the client actually displayed.
         through_ms: u64,
     },
+    /// Retired with the steward queue and refused with
+    /// [`crate::terminal_ipc::RETIRED_STEWARD_QUEUE`], as is the next. They hold
+    /// their positions so later requests keep their tags.
     Queue {
         id: CandidateId,
         mode: StewardMode,
