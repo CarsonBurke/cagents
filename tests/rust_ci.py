@@ -385,14 +385,17 @@ class Awaiting(unittest.TestCase):
                 job = next(looks)
                 if isinstance(job, str):
                     return subprocess.CompletedProcess(command, 1, f"HTTP/2.0 403 Forbidden\r\n{job}\r\n\r\n{{}}", "refused")
-                listed = [{"name": f"Rust {lane}", "run_attempt": 2, "html_url": "https://job", "conclusion": "x",
+                listed = [{"name": f"Rust {lane}", "run_attempt": 2, "html_url": "https://job", "conclusion": "success",
                            **job}] if job else [{"name": "Rust cli"}]
                 return subprocess.CompletedProcess(command, 0, f"HTTP/2.0 200 OK\r\n\r\n{json.dumps({'jobs': listed})}", "")
-            if files is None or len(asked) - len(jobs) <= lost:
+            if files is None:
                 return subprocess.CompletedProcess(command, 1, "", "no artifact")
+            folder = Path(command[command.index("-D") + 1])
+            folder.mkdir(exist_ok=True)
             for name, text in files.items():
-                Path(command[command.index("-D") + 1], name).write_text(text)
-            return subprocess.CompletedProcess(command, 0, "", "")
+                with open(folder / name, "x") as file:  # As gh does, which refuses one that is there.
+                    file.write(text)
+            return subprocess.CompletedProcess(command, int(len(asked) - len(jobs) <= lost), "", "cut off")
 
         with mock.patch.object(ci.subprocess, "run", gh), mock.patch.object(ci.time, "sleep") as slept, \
                 mock.patch.object(ci.time, "time", lambda: 1_800_000_000), \
@@ -424,9 +427,13 @@ class Awaiting(unittest.TestCase):
         self.assertIn("rust-ci: skipped a::b: skipped: no tool\n", shown)
         self.assertEqual(self.follow({"status": "completed"}, lost=2, files={"verdict.json": json.dumps(passed)})[1], 0)
         for files in (None, {}, {"verdict.json": "{"}, {"verdict.json": json.dumps({**passed, "sha": "b" * 40})},
-                      {"verdict.json": json.dumps({**passed, "lane": "host"})}):
+                      {"verdict.json": json.dumps({**passed, "lane": "host"})}, {"verdict.json": "[]"},
+                      *({"verdict.json": json.dumps({key: value for key, value in passed.items() if key != name})}
+                        for name in passed), {"verdict.json": json.dumps({**passed, "skipped_tests": [1]})}):
             with self.subTest(files=files):
                 self.assertEqual(self.follow({"status": "completed"}, files=files)[1], ci.UNJUDGED)
+        failed = {"status": "completed", "conclusion": "failure"}
+        self.assertEqual(self.follow(failed, files={"verdict.json": json.dumps(passed)})[1], ci.UNJUDGED)
         for unread in ("etag: x", {}):
             with self.subTest(unread=unread):
                 self.assertEqual(self.follow(*[unread] * ci.UNREAD)[1], 2)

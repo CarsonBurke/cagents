@@ -405,32 +405,34 @@ def follow(ask, run_id, lane, sha):
                 break
         time.sleep(max(POLL, again - time.time()))
     with tempfile.TemporaryDirectory(prefix="rust-ci-", dir="/var/tmp") as directory:
-        out, why = Path(directory), "no verdict.json"
         for tries in range(DOWNLOADS):
             if tries:
                 time.sleep(max(POLL, again - time.time()))
+            out, why, again = Path(directory, str(tries)), "", 0  # gh overwrites nothing an earlier try left.
             try:
-                ask.github("run", "download", str(run_id), "-R", REPOSITORY, "-D", directory, "-n",
+                ask.github("run", "download", str(run_id), "-R", REPOSITORY, "-D", str(out), "-n",
                            f"rust-{lane}-{job['run_attempt']}")
                 break
             except Unread as error:
                 why, again = str(error), error.retry_at
         try:
+            # The tested commit's own script wrote it, which may not be this one.
             found = json.loads((out / "verdict.json").read_text())
-        except (FileNotFoundError, ValueError):
-            print(f"rust-ci: {job['html_url']} ended ({job['conclusion']}) without a verdict: {why}")
+            sha_found, lane_found, result, step = (found[name] for name in ("sha", "lane", "result", "step"))
+            skipped = [f"rust-ci: skipped {test['test']}: {test['says']}" for test in found["skipped_tests"]]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"rust-ci: {job['html_url']} ended ({job['conclusion']}) without a verdict to read: "
+                  f"{why or repr(error)}")
             return UNJUDGED
-        step = "build" if found["step"] == "build" else "test"
+        step = "build" if step == "build" else "test"
         sys.stdout.write(read(out / f"{step}.log"))
-        for skipped in found["skipped_tests"]:
-            print(f"rust-ci: skipped {skipped['test']}: {skipped['says']}")
-        print(f"rust-ci: {lane} {found['result']} at {found['sha']}: {job['html_url']}")
-        if (found["sha"], found["lane"]) != (sha, lane):
+        print(*skipped, f"rust-ci: {lane} {result} at {sha_found}: {job['html_url']}", sep="\n")
+        if (sha_found, lane_found) != (sha, lane):
             print(f"rust-ci: that is not {lane} at {sha}")
             return UNJUDGED
-        if found["result"] == "passed":
-            return 0
-        return (ended(out, step) or UNJUDGED) if found["result"] == "failed" else UNJUDGED
+        if result == "passed":
+            return 0 if job["conclusion"] == "success" else UNJUDGED
+        return (ended(out, step) or UNJUDGED) if result == "failed" else UNJUDGED
 
 
 def lane_command(root, lane, *options):
