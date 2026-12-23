@@ -282,6 +282,40 @@ fn a_finished_sign_in_settles_the_next_disagreement_and_a_closed_one_does_not() 
     }
 }
 
+/// A conversation asks its provider again once for each sign-in, so a
+/// reading that only finds the account as it was is not another.
+#[test]
+fn only_a_reading_after_a_sign_in_counts_as_one() {
+    let mut app = context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 516);
+    let read = |app: &mut Cagents, status| {
+        let reading = app.account_ui.reading_for_test(&id, status);
+        drop(app.update(Message::AccountUi(reading)));
+        let confirmed = app.account_login_confirmed(&id);
+        (confirmed.readings, confirmed.sign_ins)
+    };
+    assert_eq!(read(&mut app, UsageStatus::Ok), (1, 1));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (2, 1));
+    assert_eq!(read(&mut app, UsageStatus::NeedsLogin), (2, 1));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (3, 2));
+
+    // Signed in again here while the account still read as signed in.
+    let home = app
+        .account_ui
+        .account(&id)
+        .unwrap()
+        .account
+        .resolved_home()
+        .unwrap();
+    let _ = app.open_login(&id, Provider::Claude, false, Ok("/tools/claude".into()));
+    let card = app.sign_in_card(Provider::Claude, &home).unwrap();
+    app.cards
+        .insert(card, CardRuntime::Failed("fixture failure".into()));
+    app.refresh_login_watch(&id, now_ms());
+    assert_eq!(read(&mut app, UsageStatus::Ok), (4, 3));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (5, 3));
+}
+
 #[test]
 fn failed_relogin_has_one_final_verification_grace() {
     let mut app = context_inspector_test_app(false);

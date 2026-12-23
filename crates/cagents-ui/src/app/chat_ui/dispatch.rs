@@ -2620,6 +2620,15 @@ impl Cagents {
                 if pending.stops_scheduled() && result.is_err() {
                     runtime.schedule_stops.clear();
                 }
+                // Nobody asked for this check. One refused, as when another
+                // window's had already mended the conversation, says nothing.
+                if result.is_err() && runtime.automatic_check_refused(id) {
+                    return Task::batch([
+                        self.next_chat_command(target),
+                        self.dispatch_queued(target),
+                        self.resume_history_navigation(target),
+                    ]);
+                }
                 let provider = runtime.session.launch.provider;
                 if pending.prompt_source.is_some() {
                     runtime.refresh_session();
@@ -4203,7 +4212,8 @@ impl Cagents {
                 // without an outcome: a draft written since is the reader's,
                 // and a turn begun since has made the question moot.
                 if !runtime.composer_is_untouched()
-                    || runtime.finished_outcome() != view::TurnOutcome::Unknown
+                    || (runtime.finished_outcome() != view::TurnOutcome::Unknown
+                        && runtime.unanswered() != Some(unanswered::Unanswered::Unfinished))
                 {
                     return Task::none();
                 }
@@ -4215,6 +4225,7 @@ impl Cagents {
                 // the composer to send.
                 return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
             }
+            Action::SendUnanswered(target) => return self.send_unanswered_again(target),
             Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
