@@ -203,6 +203,18 @@ impl std::fmt::Display for TerminalCommandRefusal {
 
 impl std::error::Error for TerminalCommandRefusal {}
 
+/// What became of input that waits for the daemon's answer, as from
+/// [`HostedTerminalHandle::key_once`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputOutcome {
+    /// The daemon took it.
+    Taken,
+    /// The daemon didn't, for this reason.
+    Refused(String),
+    /// The connection it was meant for was gone before it was sent.
+    Unsent,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputRejectionReason {
     Refused(TerminalCommandRefusal),
@@ -857,6 +869,12 @@ enum ClientCommand {
     Paste(String, PasteOrigin),
     Key(KeyInput),
     Mouse(MouseInput),
+    /// Input for the connection that was up at `at`, and none after it.
+    Once {
+        input: Box<ClientCommand>,
+        at: Instant,
+        outcome: Sender<InputOutcome>,
+    },
     Focus(bool),
     Resize(TerminalSize),
     Scroll(TerminalScroll),
@@ -892,6 +910,7 @@ impl ClientCommand {
             Self::Paste(..) => "paste into terminal",
             Self::Key(_) => "send terminal key",
             Self::Mouse(_) => "send terminal mouse input",
+            Self::Once { input, .. } => input.operation(),
             Self::Focus(_) => "set terminal focus",
             Self::Resize(_) => "resize terminal",
             Self::Scroll(_) => "scroll terminal",
@@ -910,7 +929,10 @@ impl ClientCommand {
     }
 
     fn belongs_to_connection(&self, connected_at: Instant) -> bool {
-        !matches!(self, Self::AcknowledgeConversation(read_at) if *read_at < connected_at)
+        !matches!(
+            self,
+            Self::AcknowledgeConversation(at) | Self::Once { at, .. } if *at < connected_at
+        )
     }
 
     fn into_request(self, terminal_id: TerminalId) -> ClientRequest {
@@ -923,6 +945,7 @@ impl ClientCommand {
             },
             Self::Key(input) => ClientRequest::Key { terminal_id, input },
             Self::Mouse(input) => ClientRequest::Mouse { terminal_id, input },
+            Self::Once { input, .. } => input.into_request(terminal_id),
             Self::Focus(focused) => ClientRequest::Focus {
                 terminal_id,
                 focused,
@@ -1409,6 +1432,37 @@ impl HostedTerminalHandle {
         self.try_command(ClientCommand::Key(key))
     }
 
+    /// Presses `key`, and says what became of it. A window sends what was
+    /// typed while its connection was lost on the next one; this doesn't, since
+    /// the terminal may show something else by then. The channel closes without
+    /// an outcome when the connection is lost with the input on its way, which
+    /// the terminal may or may not have got.
+    pub fn key_once(&self, key: KeyInput) -> Result<Receiver<InputOutcome>, TerminalSendError> {
+        self.once(ClientCommand::Key(key))
+    }
+
+    /// Pastes `text` as [`Self::key_once`] presses a key.
+    pub fn paste_once(
+        &self,
+        text: String,
+        origin: PasteOrigin,
+    ) -> Result<Receiver<InputOutcome>, TerminalSendError> {
+        if text.len() > MAX_INPUT_BYTES {
+            return Err(TerminalSendError::PasteTooLarge(text.len()));
+        }
+        self.once(ClientCommand::Paste(text, origin))
+    }
+
+    fn once(&self, input: ClientCommand) -> Result<Receiver<InputOutcome>, TerminalSendError> {
+        let (outcome, receipt) = crossbeam_channel::bounded(1);
+        self.try_command(ClientCommand::Once {
+            input: Box::new(input),
+            at: Instant::now(),
+            outcome,
+        })?;
+        Ok(receipt)
+    }
+
     pub fn mouse(&self, mouse: MouseInput) -> Result<(), TerminalSendError> {
         self.try_command(ClientCommand::Mouse(mouse))
     }
@@ -1642,6 +1696,7 @@ enum PendingRequest {
     // QueueFull for these commands proves no PTY input was admitted. Keep the
     // type of the original request, rather than classifying an operation label.
     Input(&'static str),
+    Once(&'static str, Sender<InputOutcome>),
     ClearScrollback(&'static str),
     CopySelection(uuid::Uuid),
     Hibernate,
@@ -2768,6 +2823,9 @@ fn serve_connection(
                 return ConnectionEnd::Stop;
             }
             if !command.belongs_to_connection(connected_at) {
+                if let ClientCommand::Once { outcome, .. } = command {
+                    let _ = outcome.try_send(InputOutcome::Unsent);
+                }
                 continue;
             }
             let operation = command.operation();
@@ -2776,6 +2834,9 @@ fn serve_connection(
                 | ClientCommand::Paste(..)
                 | ClientCommand::Key(_)
                 | ClientCommand::Mouse(_) => PendingRequest::Input(operation),
+                ClientCommand::Once { outcome, .. } => {
+                    PendingRequest::Once(operation, outcome.clone())
+                }
                 ClientCommand::ClearScrollback => PendingRequest::ClearScrollback(operation),
                 ClientCommand::CopySelection { request, .. } => {
                     PendingRequest::CopySelection(*request)
@@ -3035,6 +3096,9 @@ fn serve_connection(
                     | (PendingRequest::Command(_), ServerResponse::Accepted)
                     | (PendingRequest::CopySelection(_), ServerResponse::Accepted)
                     | (PendingRequest::Input(_), ServerResponse::Accepted) => {}
+                    (PendingRequest::Once(_, outcome), ServerResponse::Accepted) => {
+                        let _ = outcome.try_send(InputOutcome::Taken);
+                    }
                     (PendingRequest::ClearScrollback(_), ServerResponse::Accepted) => {
                         published.publish_scrollback_clear(Ok(()));
                     }
@@ -3057,6 +3121,7 @@ fn serve_connection(
                     (
                         PendingRequest::Command(operation)
                         | PendingRequest::Input(operation)
+                        | PendingRequest::Once(operation, _)
                         | PendingRequest::ClearScrollback(operation),
                         unexpected,
                     ) => {
@@ -3165,6 +3230,17 @@ fn serve_connection(
                         );
                         continue;
                     }
+                    (Some(PendingRequest::Once(_, outcome)), Some(refusal)) => {
+                        let _ = outcome.try_send(InputOutcome::Refused(refusal.to_string()));
+                        continue;
+                    }
+                    // Who typed it hears why, and the attachment stays.
+                    (Some(PendingRequest::Once(_, outcome)), None)
+                        if !error.retryable && error.code != ProtocolErrorCode::ProofMismatch =>
+                    {
+                        let _ = outcome.try_send(InputOutcome::Refused(error.message));
+                        continue;
+                    }
                     (Some(PendingRequest::ClearScrollback(_)), Some(refusal)) => {
                         published.publish_scrollback_clear(Err(refusal));
                         continue;
@@ -3200,6 +3276,7 @@ fn serve_connection(
                     Some(
                         PendingRequest::Command(operation)
                         | PendingRequest::Input(operation)
+                        | PendingRequest::Once(operation, _)
                         | PendingRequest::ClearScrollback(operation),
                     ) => operation,
                     None => return ConnectionEnd::Retry,

@@ -298,6 +298,86 @@ fn correlated_input_queue_full_keeps_attachment_and_never_replays_input() {
 }
 
 #[test]
+fn input_given_once_says_what_became_of_it_and_never_reaches_a_later_connection() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    let key = KeyInput {
+        action: KeyAction::Press,
+        key: TerminalKey::Enter,
+        modifiers: KeyModifiers::default(),
+        text: None,
+        unshifted_codepoint: None,
+    };
+    let outcome = |receipt: Receiver<InputOutcome>| receipt.recv_timeout(Duration::from_secs(2));
+
+    let taken = mock.handle.key_once(key.clone()).unwrap();
+    let request = mock.request();
+    assert!(matches!(&request.request, ClientRequest::Key { input, .. } if *input == key));
+    assert!(taken.is_empty());
+    mock.response(request.request_id, ServerResponse::Accepted);
+    assert_eq!(outcome(taken), Ok(InputOutcome::Taken));
+
+    // Only who typed it hears why it wasn't, and the attachment stays.
+    for (code, retryable) in [
+        (ProtocolErrorCode::QueueFull, true),
+        (ProtocolErrorCode::PermissionDenied, false),
+    ] {
+        let refused = mock
+            .handle
+            .paste_once("typed".into(), PasteOrigin::Clipboard)
+            .unwrap();
+        let request = mock.request();
+        assert!(matches!(&request.request, ClientRequest::Paste { text, .. } if text == "typed"));
+        mock.refuse(Some(request.request_id), code, retryable);
+        assert!(matches!(outcome(refused), Ok(InputOutcome::Refused(_))));
+        assert!(mock.handle.events().is_empty());
+        assert_eq!(mock.handle.proof(), Some(mock.proof.clone()));
+        mock.no_reconnect();
+    }
+
+    let on_its_way = mock.handle.key_once(key.clone()).unwrap();
+    mock.request();
+    let before_it_was_lost = Instant::now();
+    mock.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(outcome(on_its_way).is_err());
+
+    // What a window types meanwhile waits for the next connection, and this
+    // doesn't.
+    let (outcome_of_late, late) = crossbeam_channel::bounded(1);
+    mock.handle
+        .try_command(ClientCommand::Once {
+            input: Box::new(ClientCommand::Key(key)),
+            at: before_it_was_lost,
+            outcome: outcome_of_late,
+        })
+        .unwrap();
+    mock.handle.input(b"kept".to_vec()).unwrap();
+    let mut next = accept_connection(&mock.listener);
+    let connect: ClientEnvelope = read_frame(&mut next).unwrap().unwrap();
+    mock.stream = next;
+    let proof = mock.proof.clone();
+    mock.response(
+        connect.request_id,
+        ServerResponse::Connected {
+            proof,
+            resumed: Vec::new(),
+        },
+    );
+    loop {
+        match mock.request().request {
+            ClientRequest::Attach { .. } | ClientRequest::SetVisibility { .. } => {}
+            ClientRequest::Input { bytes, .. } => {
+                assert_eq!(bytes, b"kept");
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(outcome(late), Ok(InputOutcome::Unsent));
+    mock.stop();
+}
+
+#[test]
 fn clear_scrollback_refusals_and_acceptance_are_correlated_without_detaching() {
     let mut mock = MockHost::begin(false);
     mock.attach();

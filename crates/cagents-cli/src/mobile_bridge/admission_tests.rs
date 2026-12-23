@@ -194,6 +194,21 @@ fn a_phone_is_served_what_the_person_allowed_until_the_daemon_ends_it() {
     assert_eq!(phone.hangs_up(), Ok(()));
 }
 
+/// It would take what the phone types however the person changed their mind.
+#[test]
+fn a_daemon_that_does_not_check_typing_offers_none() {
+    let phone = Phone::connects(named());
+    let offer = Capabilities::only(access::Request::CAPABILITY);
+    let mut lease = connected(&phone.listener, offer);
+    answer(&mut lease, Ok(access::Reply::Connected(Allowed::asked())));
+    let _control = connected(&phone.listener, offer);
+    let api::ServerLine::Welcome(welcome) = phone.told() else {
+        panic!("expected a welcome");
+    };
+    assert_eq!(welcome.withheld, [api::Feature::TerminalInput]);
+    assert_eq!(phone.hangs_up(), Ok(()));
+}
+
 #[test]
 fn a_daemon_that_keeps_no_record_serves_a_line_as_it_did_but_never_a_named_phone() {
     let phone = Phone::connects(Claim::Unnamed(Allowed::follow()));

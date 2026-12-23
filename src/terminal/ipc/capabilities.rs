@@ -57,6 +57,9 @@ pub enum Capability {
     WorktreeDeletion,
     CandidateItems,
     PhoneAccess,
+    /// Claims nothing to send. A daemon with it refuses what a phone types
+    /// unless the person lets that phone type, whichever connection it is on.
+    PhoneTyping,
 }
 
 impl Capability {
@@ -105,9 +108,10 @@ impl Capability {
         Self::WorktreeDeletion,
         Self::CandidateItems,
         Self::PhoneAccess,
+        Self::PhoneTyping,
     ];
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
@@ -153,6 +157,7 @@ impl Capability {
             Self::WorktreeDeletion => "worktree.deletion.v1",
             Self::CandidateItems => "candidate.items.v1",
             Self::PhoneAccess => "mobile.phone_access.v1",
+            Self::PhoneTyping => "mobile.phone_typing.v1",
         }
     }
 

@@ -10,10 +10,10 @@ use crate::{
         HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalId,
         TerminalSession,
     },
-    terminal::{TerminalEvent, TerminalHandle, TerminalSpawnOptions},
+    terminal::{PasteOrigin, TerminalEvent, TerminalHandle, TerminalSpawnOptions},
     terminal_ipc::TerminalCloseResult,
 };
-use cagents_terminal_client::HostedTerminalHandle;
+use cagents_terminal_client::{HostedTerminalHandle, InputOutcome};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -1051,18 +1051,21 @@ fn serve_bridges(host: SharedHost, socket: &Path) {
     });
 }
 
-/// Types `text` until the daemon refuses it. What is on its way as the
-/// connection ends is lost without an answer.
+/// Types `text` until the daemon refuses it. What is typed as the connection
+/// ends gets no answer, and none of it may be taken.
 fn type_until_refused(handle: &HostedTerminalHandle, text: &str) {
-    let events = handle.events();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        handle.input(text.as_bytes().to_vec()).unwrap();
-        let answered = Instant::now() + Duration::from_millis(500);
-        while let Ok(event) = events.recv_deadline(answered) {
-            if matches!(event, TerminalEvent::InputRejected { .. }) {
+        let outcome = handle
+            .paste_once(text.into(), PasteOrigin::Clipboard)
+            .unwrap();
+        match outcome.recv_deadline(deadline) {
+            Ok(InputOutcome::Refused(why)) => {
+                assert!(why.contains("isn't allowed to type"), "{why}");
                 return;
             }
+            Ok(InputOutcome::Taken) => panic!("the daemon took {text:?}"),
+            Ok(InputOutcome::Unsent) | Err(_) => {}
         }
     }
     panic!("nothing refused the input");
@@ -1122,7 +1125,13 @@ fn a_phone_types_into_a_terminal_only_while_the_person_allows_it() {
     keys.add_phone(&key, "Phone", &named).unwrap();
     allow(Allowed::asked());
     let handle = follow(Claim::Phone(phone.clone()));
-    handle.input(b"ALLOWED\n".to_vec()).unwrap();
+    let taken = handle
+        .paste_once("ALLOWED\n".into(), PasteOrigin::Clipboard)
+        .unwrap();
+    assert_eq!(
+        taken.recv_timeout(Duration::from_secs(5)),
+        Ok(InputOutcome::Taken)
+    );
     wait_until("the phone's input", || typed() == "ALLOWED\n");
 
     // And takes it back with the terminal open. The terminal's connection

@@ -307,7 +307,7 @@ The error `message` is written for the person and can be shown as is. The
 | `not_allowed` | The daemon refused the action. |
 | `unavailable` | The daemon couldn't do it now; it may work later. |
 | `internal` | Something failed on the computer. |
-| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. `request.answer` and the [Starting work](#starting-work) changes report it; those can be repeated as they were. |
+| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. `request.answer` and the [Starting work](#starting-work) changes report it; those can be repeated as they were. So does [typing into a terminal](#typing-into-a-terminal), which can't. |
 
 An `error` without an `id` answers a line that couldn't be read as a request.
 
@@ -912,10 +912,16 @@ type. When they change what the phone may do, the daemon closes its terminals
 too, and what was on its way is refused.
 
 Input goes only to the watched terminal, only after its first screen, and only
-while the agent it was opened for runs there: once the agent leaves, the shell
-beneath takes nothing from a phone, and the request fails with `not_watching`.
-An `ok` says the terminal was given the input, not what the program made of it;
-the next screens show that.
+while the computer sees the agent it was opened for running there. After the
+agent leaves, a request fails with `not_watching`. Something typed in the moment
+the agent exits can still reach the shell beneath it, as at the desktop.
+
+An `ok` says the terminal took the input, not what the program made of it; the
+next screens show that. Each input waits for the one before it, and a computer
+that has too many waiting refuses more with `unavailable`. Input is only for the
+connection it was typed on: what the terminal didn't take before the connection
+was lost isn't sent again. If it was lost with an input on its way, the request
+fails with `outcome_unknown`; look at the terminal before typing it again.
 
 - `terminal.key` presses one key: `enter`, `escape`, `tab`, `backspace`,
   `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `page_up`,
@@ -923,17 +929,19 @@ the next screens show that.
   and `shift` hold those keys with it, so `{"character":"c"}` with `ctrl` is
   Ctrl+C. A control character by itself is refused.
 - `terminal.paste` pastes `text`, up to 1 MiB of UTF-8, as the desktop does.
-  With `submit`, Enter follows it, unless the paste is refused. A program that
+  With `submit`, Enter follows it once the terminal took it. Line ends at the end
+  of the text are left out, since only `submit` enters it. A program that
   doesn't mark pastes would enter each line on its own, so text of several lines
   is refused there with `bad_request`; Claude Code and Codex mark them.
 - While the agent waits and the screen shows a numbered list of answers with a
   pointer at one, `terminal_screen` has a `prompt`: its `id` and `choices`,
   each with its `number` and `label`. `terminal.choose` answers it by that `id`
-  and `number`. It is refused with `bad_request` once the terminal asks
-  something else, even with the same answers, so a late tap never approves what
-  the person hasn't read. The question itself is in the screen's `lines`: show
-  them with the answers. A `waiting` screen without a `prompt` asks in a way the
-  computer doesn't recognise; its keys still work.
+  and `number`. The `id` covers everything on screen down to the last answer. The
+  answer is refused with `bad_request` once any of that differs, so a late tap
+  doesn't approve another question that offers the same answers. The question
+  itself is in the screen's `lines`: show them with the answers. A `waiting`
+  screen without a `prompt` asks in a way the computer doesn't recognise; its
+  keys still work.
 
 ```json
 {"type":"event","event":"terminal_screen","data":{"session":"0b5f…","activity":"waiting","columns":80,"rows":4,"lines":[" Do you want to proceed?"," ❯ 1. Yes","   2. No",""],"prompt":{"id":"5e0f3a9c1d7b2846","choices":[{"number":1,"label":"Yes"},{"number":2,"label":"No"}]}}}

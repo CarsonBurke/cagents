@@ -53,7 +53,10 @@ use cagents::{
     control::{ControlClient, ControlError},
     mobile::access::{self, Ability, Allowed, Claim},
     model::TerminalId,
-    terminal::{KeyModifiers, ipc::MobileWatch},
+    terminal::{
+        KeyModifiers,
+        ipc::{MobileWatch, capabilities::Capability},
+    },
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -147,7 +150,13 @@ fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>
         claim: claim.clone(),
     };
     match (lease.phone_access(request).map_err(lost)?, claim) {
-        (Some(access::Reply::Connected(allowed)), _) => Ok((allowed.into(), Some(lease))),
+        (Some(access::Reply::Connected(allowed)), _) => {
+            let mut scope = Scope::from(allowed);
+            // The bridge's own check isn't enough: the daemon has to refuse
+            // what a phone types once the person takes that back.
+            scope.operate &= lease.supports(Capability::PhoneTyping);
+            Ok((scope, Some(lease)))
+        }
         (None, Claim::Unnamed(allowed)) => Ok((allowed.into(), None)),
         (None, Claim::Phone(_)) => Err(Unserved::Lost(
             "The computer's cagents is still running an older version. Restart it there.".into(),

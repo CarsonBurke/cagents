@@ -14,8 +14,9 @@ use cagents::{
         CellSnapshot, CellStyle, CellText, RowSnapshot,
         ipc::{
             ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES,
-            PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor,
-            TerminalSnapshot, TerminalVisibility, WireTerminalEvent,
+            PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage,
+            ServerResponse, TerminalDescriptor, TerminalSnapshot, TerminalVisibility,
+            WireTerminalEvent,
             capabilities::Capabilities,
             named::{Frame, NamedEnvelope, Operation as _},
             read_frame, write_frame,
@@ -491,11 +492,26 @@ fn another_question_with_the_same_answers_is_another_prompt() {
     let first = id(PERMISSION);
     let other = changed("   cargo test", "   rm -rf target");
     assert_ne!(prompt(&other, 60).unwrap().id, first);
-    // The pointer moved on the desktop, and what is above the question
-    // scrolled: it asks the same.
+    // Nor can what it asks about be told from what is above it by a rule.
+    let edit = |line: &str| {
+        let rule = "╌".repeat(40);
+        id(&[
+            " Edit file",
+            " src/totals.rs",
+            &rule,
+            line,
+            &rule,
+            " Do you want to make this edit to totals.rs?",
+            " ❯ 1. Yes",
+            "   2. No",
+        ])
+    };
+    assert_ne!(edit(" 12 +    round(total)"), edit(" 12 +    total"));
+    // The pointer moved on the desktop, and what is below the answers
+    // changed: it asks the same.
     let mut moved = changed(" ❯ 1.", "   1.");
     moved[11] = " ❯ 3. No".into();
-    moved[0] = "● Something else".into();
+    *moved.last_mut().unwrap() = " Esc to cancel".into();
     assert_eq!(prompt(&moved, 60).unwrap().id, first);
 }
 
@@ -526,6 +542,12 @@ fn keys_name_what_a_keyboard_would_press() {
     // An escape sequence can't be spelled a key at a time.
     assert!(Input::key(api::TerminalKey::Character('\u{1b}'), none).is_err());
     assert!(Input::paste(String::new(), true).is_err());
+    assert!(Input::paste("\r\n".into(), false).is_err());
+    let line = Input::Paste {
+        text: "run it".into(),
+        submit: false,
+    };
+    assert_eq!(Input::paste("run it\n".into(), false).unwrap(), line);
     assert!(Input::paste("x".repeat(MAX_INPUT_BYTES + 1), false).is_err());
 }
 
@@ -543,126 +565,209 @@ fn refusal(line: api::ServerLine) -> (Option<u64>, api::ErrorCode) {
     }
 }
 
+/// A phone watching a terminal that shows `rows`, and the daemon it types to.
+struct Watched {
+    _directory: tempfile::TempDir,
+    watch: Watch,
+    lines: Lines,
+    daemon: FakeDaemon,
+    session: TerminalId,
+    screen: api::TerminalScreen,
+}
+
+impl Watched {
+    fn showing(rows: &[&str], state: ActivityState) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = cagents::descriptor::bind(&socket).unwrap();
+        let session = TerminalId::new();
+        let proof = proof();
+        let (outbox, lines) = Outbox::new();
+        let watch = Watch::start(1, session, socket, proof.clone(), claim(), outbox).unwrap();
+        let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
+        lookup.reply(request, listed_terminal(session));
+        let mut daemon = accept_watch(&listener, proof, session, state);
+        daemon.send(
+            None,
+            ServerMessage::Redraw {
+                terminal_id: session,
+                generation: 1,
+            },
+        );
+        let read = daemon.receive();
+        let mut shown = frame(1, rows);
+        shown.columns = 60;
+        daemon.reply(
+            read.request_id,
+            ServerResponse::Snapshot {
+                terminal_id: session,
+                snapshot: Some(TerminalSnapshot::full(&shown)),
+            },
+        );
+        assert_eq!(ok_id(next_line(&lines)), 1);
+        let screen = next_screen(&lines);
+        let ack = daemon.receive();
+        assert!(matches!(
+            ack.request,
+            ClientRequest::AcknowledgeRedraw { .. }
+        ));
+        daemon.reply(ack.request_id, ServerResponse::Accepted);
+        Self {
+            _directory: directory,
+            watch,
+            lines,
+            daemon,
+            session,
+            screen,
+        }
+    }
+
+    /// The daemon takes a press of `expected` and its release.
+    fn takes_key(&mut self, expected: TerminalKey) {
+        for action in [KeyAction::Press, KeyAction::Release] {
+            let sent = self.daemon.receive();
+            assert!(
+                matches!(&sent.request, ClientRequest::Key { terminal_id, input }
+                    if *terminal_id == self.session
+                        && input.action == action
+                        && input.key == expected),
+                "{:?}",
+                sent.request
+            );
+            self.daemon.reply(sent.request_id, ServerResponse::Accepted);
+        }
+    }
+
+    /// The daemon is given `expected` to paste, as the request this returns.
+    fn is_given(&mut self, expected: &str) -> u64 {
+        let sent = self.daemon.receive();
+        assert!(
+            matches!(&sent.request, ClientRequest::Paste { terminal_id, text, .. }
+                if *terminal_id == self.session && text == expected),
+            "{:?}",
+            sent.request
+        );
+        sent.request_id
+    }
+
+    fn refusal(&self) -> (Option<u64>, api::ErrorCode) {
+        refusal(next_line(&self.lines))
+    }
+}
+
+fn escape() -> Input {
+    Input::key(api::TerminalKey::Escape, KeyModifiers::default()).unwrap()
+}
+
 #[test]
 fn types_into_the_watched_terminal_and_answers_only_the_question_it_shows() {
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("daemon.sock");
-    let listener = cagents::descriptor::bind(&socket).unwrap();
-    let session = TerminalId::new();
-    let proof = proof();
-    let (outbox, lines) = Outbox::new();
-    let watch = Watch::start(1, session, socket, proof.clone(), claim(), outbox).unwrap();
-    let (mut lookup, request) = accept_directory_lookup(&listener, &proof);
-    lookup.reply(request, listed_terminal(session));
-    let mut daemon = accept_watch(&listener, proof, session, ActivityState::Approval);
-    daemon.send(
-        None,
-        ServerMessage::Redraw {
-            terminal_id: session,
-            generation: 1,
-        },
-    );
-    let read = daemon.receive();
-    let mut shown = frame(1, PERMISSION);
-    shown.columns = 60;
-    daemon.reply(
-        read.request_id,
-        ServerResponse::Snapshot {
-            terminal_id: session,
-            snapshot: Some(TerminalSnapshot::full(&shown)),
-        },
-    );
-    assert_eq!(ok_id(next_line(&lines)), 1);
-    let question = next_screen(&lines).prompt.expect("a question");
-    let ack = daemon.receive();
-    assert!(matches!(
-        ack.request,
-        ClientRequest::AcknowledgeRedraw { .. }
-    ));
-    daemon.reply(ack.request_id, ServerResponse::Accepted);
+    let mut phone = Watched::showing(PERMISSION, ActivityState::Approval);
+    let question = phone.screen.prompt.take().expect("a question");
 
-    let mut key = |expected: TerminalKey| {
-        for action in [KeyAction::Press, KeyAction::Release] {
-            let sent = daemon.receive();
-            match sent.request {
-                ClientRequest::Key { terminal_id, input } => {
-                    assert_eq!(terminal_id, session);
-                    assert_eq!((input.action, input.key), (action, expected));
-                }
-                other => panic!("{other:?}"),
-            }
-            daemon.reply(sent.request_id, ServerResponse::Accepted);
-        }
-    };
     // An answer to a question that isn't on screen presses nothing.
     let choose = |prompt: &str, number| Input::Choose {
         prompt: prompt.into(),
         number,
     };
-    watch.input(2, choose("0011223344556677", 1));
-    assert_eq!(
-        refusal(next_line(&lines)),
-        (Some(2), api::ErrorCode::BadRequest)
-    );
-    watch.input(3, choose(&question.id, 4));
-    assert_eq!(
-        refusal(next_line(&lines)),
-        (Some(3), api::ErrorCode::BadRequest)
-    );
-    watch.input(4, choose(&question.id, 3));
-    assert_eq!(ok_id(next_line(&lines)), 4);
-    key(TerminalKey::Character('3'));
+    phone.watch.input(2, choose("0011223344556677", 1));
+    assert_eq!(phone.refusal(), (Some(2), api::ErrorCode::BadRequest));
+    phone.watch.input(3, choose(&question.id, 4));
+    assert_eq!(phone.refusal(), (Some(3), api::ErrorCode::BadRequest));
+    phone.watch.input(4, choose(&question.id, 3));
+    phone.takes_key(TerminalKey::Character('3'));
+    assert_eq!(ok_id(next_line(&phone.lines)), 4);
 
     // This terminal didn't ask for pastes to be marked, so each line of one
     // would be entered on its own.
-    watch.input(5, Input::paste("one\ntwo".into(), true).unwrap());
-    assert_eq!(
-        refusal(next_line(&lines)),
-        (Some(5), api::ErrorCode::BadRequest)
-    );
-    watch.input(6, Input::paste("run it".into(), true).unwrap());
-    assert_eq!(ok_id(next_line(&lines)), 6);
-    let pasted = daemon.receive();
-    assert!(
-        matches!(&pasted.request, ClientRequest::Paste { terminal_id, text, .. }
-            if *terminal_id == session && text == "run it"),
-        "{:?}",
-        pasted.request
-    );
-    daemon.reply(pasted.request_id, ServerResponse::Accepted);
-    let mut key = |expected: TerminalKey| {
-        let sent = daemon.receive();
-        assert!(
-            matches!(&sent.request, ClientRequest::Key { input, .. }
-                if input.action == KeyAction::Press && input.key == expected),
-            "{:?}",
-            sent.request
-        );
-        daemon.reply(sent.request_id, ServerResponse::Accepted);
-    };
-    key(TerminalKey::Enter);
+    let paste = |text: &str| Input::paste(text.into(), true).unwrap();
+    phone.watch.input(5, paste("one\ntwo"));
+    assert_eq!(phone.refusal(), (Some(5), api::ErrorCode::BadRequest));
 
     // Once the agent leaves, what it leaves behind takes nothing.
-    daemon.send(
+    phone.daemon.send(
         None,
         ServerMessage::Event {
-            terminal_id: session,
+            terminal_id: phone.session,
             sequence: 3,
             event: WireTerminalEvent::AgentActivityChanged { activity: None },
         },
     );
     assert!(matches!(
-        next_line(&lines),
+        next_line(&phone.lines),
         api::ServerLine::Event(api::Event::TerminalEnded(_))
     ));
-    watch.input(
-        7,
-        Input::key(api::TerminalKey::Enter, KeyModifiers::default()).unwrap(),
+    phone.watch.input(6, escape());
+    assert_eq!(phone.refusal(), (Some(6), api::ErrorCode::NotWatching));
+}
+
+#[test]
+fn what_is_typed_is_taken_only_once_the_daemon_says_so() {
+    let mut phone = Watched::showing(&["❯"], ActivityState::Idle);
+    let paste = |text: &str| Input::paste(text.into(), true).unwrap();
+
+    // Enter follows only a text the terminal took.
+    phone.watch.input(2, paste("not taken"));
+    let given = phone.is_given("not taken");
+    let refused = ProtocolError::new(
+        ProtocolErrorCode::PermissionDenied,
+        "This phone isn't allowed to type.",
+        false,
     );
+    phone
+        .daemon
+        .send(Some(given), ServerMessage::Error(refused));
+    let api::ServerLine::Error { id, error } = next_line(&phone.lines) else {
+        panic!("expected a refusal");
+    };
+    assert_eq!((id, error.code), (Some(2), api::ErrorCode::Unavailable));
+    assert!(error.message.contains("isn't allowed to type"));
+
+    // What is typed next waits for the text and its Enter.
+    phone.watch.input(3, paste("run it"));
+    phone.watch.input(4, escape());
+    let given = phone.is_given("run it");
+    phone.daemon.reply(given, ServerResponse::Accepted);
+    phone.takes_key(TerminalKey::Enter);
+    assert_eq!(ok_id(next_line(&phone.lines)), 3);
+    phone.takes_key(TerminalKey::Escape);
+    assert_eq!(ok_id(next_line(&phone.lines)), 4);
+}
+
+#[test]
+fn typing_a_lost_connection_leaves_unanswered_is_unknown_and_the_rest_not_typed() {
+    let mut phone = Watched::showing(&["❯"], ActivityState::Idle);
+    phone
+        .watch
+        .input(2, Input::paste("run it".into(), true).unwrap());
+    phone.is_given("run it");
+
+    // The daemon says nothing for so long that no more may wait behind it.
+    let waiting = 3..3 + MAX_INPUTS as u64;
+    for id in waiting.clone() {
+        phone.watch.input(id, escape());
+    }
+    phone.watch.input(waiting.end, escape());
     assert_eq!(
-        refusal(next_line(&lines)),
-        (Some(7), api::ErrorCode::NotWatching)
+        phone.refusal(),
+        (Some(waiting.end), api::ErrorCode::Unavailable)
     );
+
+    let Watched { daemon, lines, .. } = &phone;
+    daemon.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(
+        refusal(next_line(lines)),
+        (Some(2), api::ErrorCode::OutcomeUnknown)
+    );
+    for id in waiting {
+        assert_eq!(
+            refusal(next_line(lines)),
+            (Some(id), api::ErrorCode::NotWatching)
+        );
+    }
+    assert!(matches!(
+        next_line(lines),
+        api::ServerLine::Event(api::Event::TerminalEnded(_))
+    ));
 }
 
 #[test]

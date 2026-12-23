@@ -13,10 +13,10 @@ use std::{
 };
 
 use cagents_mobile_api as api;
-use cagents_terminal_client::HostedTerminalHandle;
+use cagents_terminal_client::{HostedTerminalHandle, InputOutcome};
 use crossbeam_channel::{
-    Receiver, RecvTimeoutError, Sender, TryRecvError, after, at, bounded, never, select_biased,
-    unbounded,
+    Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError, TrySendError, after, at, bounded,
+    never, select_biased,
 };
 use sha2::{Digest, Sha256};
 use unicode_width::UnicodeWidthStr;
@@ -50,6 +50,9 @@ const ACKNOWLEDGEMENT_INTERVAL: Duration = Duration::from_millis(100);
 /// followed again, so the phone should hear only that the bridge did.
 const BRIDGE_ENDS: Duration = Duration::from_secs(1);
 
+/// How many inputs may wait for the terminal to take the one before them.
+const MAX_INPUTS: usize = 64;
+
 pub(super) struct Watch {
     pub session: TerminalId,
     // Dropping the sender wakes the watch even when the terminal is quiet.
@@ -74,9 +77,7 @@ impl Watch {
         outbox: Outbox,
     ) -> std::io::Result<Self> {
         let (stop, stopped) = bounded(0);
-        // The phone's own request loop reads one line at a time, and the
-        // daemon's client holds the bound on what waits to be typed.
-        let (inputs, typed) = unbounded();
+        let (inputs, typed) = bounded(MAX_INPUTS);
         let lookup = WatchSocket::default();
         let worker_lookup = lookup.clone();
         let publisher = Publisher {
@@ -146,12 +147,14 @@ impl Watch {
 
     /// Types `input` for the phone's request `id`, which this answers.
     pub fn input(&self, id: u64, input: Input) {
-        // A watch that has ended drops what it is sent, which answers it.
-        let _ = self.inputs.send(Typed {
-            id: Some(id),
-            input: Some(input),
-            outbox: self.publisher.outbox.clone(),
-        });
+        let answer = Answer::new(id, self.publisher.outbox.clone());
+        match self.inputs.try_send(Typed { input, answer }) {
+            // A watch that has ended drops what it is sent, which answers it.
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(typed)) => typed.answer.refuse(unavailable(
+                "The terminal hasn't taken what you typed before this yet. Try again.",
+            )),
+        }
     }
 }
 
@@ -207,7 +210,10 @@ impl Input {
         Ok(Self::Key(named(key, modifiers)))
     }
 
-    pub fn paste(text: String, submit: bool) -> Result<Self, api::Error> {
+    pub fn paste(mut text: String, submit: bool) -> Result<Self, api::Error> {
+        // A program that doesn't mark pastes enters the line these end, which
+        // is `submit`'s to ask for.
+        text.truncate(text.trim_end_matches(['\n', '\r']).len());
         if text.is_empty() {
             return Err(super::bad_request("There is nothing to paste."));
         }
@@ -219,28 +225,26 @@ impl Input {
         Ok(Self::Paste { text, submit })
     }
 
-    /// Hands it to `terminal`, whose agent is doing `activity` on `frame`.
-    fn send(
+    /// Gives it to `terminal`, whose agent is doing `activity` on `frame`.
+    fn give(
         self,
         terminal: &HostedTerminalHandle,
         frame: &RenderSnapshot,
         activity: api::Activity,
-    ) -> Result<(), api::Error> {
-        match self {
-            Self::Key(key) => press(terminal, key),
+    ) -> Result<Given, api::Error> {
+        let (outcome, then) = match self {
+            Self::Key(key) => (press(terminal, key)?, None),
             Self::Paste { text, submit } => {
-                if !frame.scroll.bracketed_paste && text.trim_end().contains(['\n', '\r']) {
+                if !frame.scroll.bracketed_paste && text.contains(['\n', '\r']) {
                     return Err(super::bad_request(
                         "This program enters each line on its own. Send one line at a time.",
                     ));
                 }
-                terminal
-                    .paste(text, PasteOrigin::Clipboard)
+                let outcome = terminal
+                    .paste_once(text, PasteOrigin::Clipboard)
                     .map_err(refused)?;
-                if submit {
-                    press(terminal, named(TerminalKey::Enter, KeyModifiers::default()))?;
-                }
-                Ok(())
+                let enter = named(TerminalKey::Enter, KeyModifiers::default());
+                (outcome, submit.then_some(enter))
             }
             Self::Choose {
                 prompt: asked,
@@ -259,9 +263,13 @@ impl Input {
                     .find(|choice| choice.number == number)
                     .and_then(|choice| char::from_digit(choice.number.into(), 10))
                     .ok_or_else(|| super::bad_request("The terminal doesn't offer that answer."))?;
-                press(terminal, character(digit, KeyModifiers::default()))
+                (
+                    press(terminal, character(digit, KeyModifiers::default()))?,
+                    None,
+                )
             }
-        }
+        };
+        Ok(Given { outcome, then })
     }
 }
 
@@ -295,55 +303,166 @@ fn character(character: char, mut modifiers: KeyModifiers) -> KeyInput {
 }
 
 /// Presses `key` and lets it go at once. Only a program that asked to hear of
-/// releases gets the second.
-fn press(terminal: &HostedTerminalHandle, key: KeyInput) -> Result<(), api::Error> {
+/// releases gets the second, which nobody waits for.
+fn press(
+    terminal: &HostedTerminalHandle,
+    key: KeyInput,
+) -> Result<Receiver<InputOutcome>, api::Error> {
     let release = KeyInput {
         action: KeyAction::Release,
         text: None,
         ..key.clone()
     };
-    terminal.key(key).map_err(refused)?;
-    let _ = terminal.key(release);
-    Ok(())
+    let outcome = terminal.key_once(key).map_err(refused)?;
+    let _ = terminal.key_once(release);
+    Ok(outcome)
 }
 
 fn refused(error: TerminalSendError) -> api::Error {
     match error {
         TerminalSendError::Closed => not_watching(),
-        error => unavailable(format!("The terminal didn't take that: {error}")),
+        error => not_taken(error),
     }
 }
 
-/// An [`Input`] on its way to the terminal. It answers its request once,
-/// refusing it if it is dropped on the way.
-struct Typed {
-    id: Option<u64>,
-    input: Option<Input>,
-    outbox: Outbox,
+fn not_taken(why: impl std::fmt::Display) -> api::Error {
+    unavailable(format!("The terminal didn't take that: {why}"))
 }
 
-impl Typed {
-    fn deliver(
-        mut self,
-        terminal: &HostedTerminalHandle,
-        frame: &RenderSnapshot,
-        activity: api::Activity,
-    ) {
-        let (Some(id), Some(input)) = (self.id.take(), self.input.take()) else {
-            return;
-        };
-        match input.send(terminal, frame, activity) {
-            Ok(()) => self.outbox.ok(id),
-            Err(error) => self.outbox.error(Some(id), error),
+/// An [`Input`] on its way to the terminal.
+struct Typed {
+    input: Input,
+    answer: Answer,
+}
+
+/// Answers the phone's request for an [`Input`] once, refusing it if it is
+/// dropped on the way.
+struct Answer {
+    id: Option<u64>,
+    outbox: Outbox,
+    /// What to say when it is dropped.
+    dropped: fn() -> api::Error,
+}
+
+impl Answer {
+    fn new(id: u64, outbox: Outbox) -> Self {
+        Self {
+            id: Some(id),
+            outbox,
+            dropped: not_watching,
+        }
+    }
+
+    fn ok(mut self) {
+        if let Some(id) = self.id.take() {
+            self.outbox.ok(id);
+        }
+    }
+
+    fn refuse(mut self, error: api::Error) {
+        if let Some(id) = self.id.take() {
+            self.outbox.error(Some(id), error);
         }
     }
 }
 
-impl Drop for Typed {
+impl Drop for Answer {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            self.outbox.error(Some(id), not_watching());
+            self.outbox.error(Some(id), (self.dropped)());
         }
+    }
+}
+
+/// What the daemon was given of an [`Input`].
+struct Given {
+    outcome: Receiver<InputOutcome>,
+    /// What to press once it took the text.
+    then: Option<KeyInput>,
+}
+
+/// The [`Input`] the daemon is taking. The next one waits for it, so that they
+/// arrive in order and nothing comes between a text and its Enter.
+struct Typing {
+    answer: Answer,
+    given: Given,
+    /// The daemon took the text, and [`Given::then`] is up.
+    pasted: bool,
+}
+
+impl Typing {
+    fn new(mut answer: Answer, given: Given) -> Self {
+        answer.dropped = unknown;
+        Self {
+            answer,
+            given,
+            pasted: false,
+        }
+    }
+
+    /// What is left to do now that the daemon said `outcome`, or the
+    /// connection was lost before it did. Answers the phone if that is nothing.
+    fn settle(mut self, outcome: Result<InputOutcome, RecvError>) -> Option<Self> {
+        let error = match outcome {
+            Ok(InputOutcome::Taken) if self.given.then.is_some() => {
+                self.pasted = true;
+                self.given.outcome = never();
+                return Some(self);
+            }
+            Ok(InputOutcome::Taken) => {
+                self.answer.ok();
+                return None;
+            }
+            Ok(InputOutcome::Refused(why)) => not_taken(why),
+            Ok(InputOutcome::Unsent) => {
+                unavailable("The connection to the terminal was lost before this reached it.")
+            }
+            Err(RecvError) => unknown(),
+        };
+        self.fail(error);
+        None
+    }
+
+    /// Presses what follows the text, if the daemon took it.
+    fn go_on(mut self, terminal: &HostedTerminalHandle) -> Option<Self> {
+        if !self.pasted {
+            return Some(self);
+        }
+        let Some(key) = self.given.then.take() else {
+            return Some(self);
+        };
+        match press(terminal, key) {
+            Ok(outcome) => {
+                self.given.outcome = outcome;
+                Some(self)
+            }
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
+    }
+
+    fn fail(self, mut error: api::Error) {
+        if self.pasted {
+            error.message = format!(
+                "The text is in the terminal, but it may not be entered. {}",
+                error.message
+            );
+        }
+        self.answer.refuse(error);
+    }
+}
+
+/// The watch ended before the daemon said what became of an input it was
+/// given.
+fn unknown() -> api::Error {
+    api::Error {
+        open_url: None,
+        code: api::ErrorCode::OutcomeUnknown,
+        message: "The connection to the terminal was lost as this was typed. Look at the terminal \
+                  before you type it again."
+            .into(),
     }
 }
 
@@ -501,8 +620,15 @@ fn follow(
     let mut previous = None;
     let mut last_generation = None;
     let mut acknowledgement = Acknowledgement::default();
+    let mut typing: Option<Typing> = None;
+    let (nothing_given, no_more) = (never(), never());
     loop {
         let mut input = None;
+        let mut outcome = None;
+        let (given, next) = match &typing {
+            Some(typing) => (&typing.given.outcome, &no_more),
+            None => (&nothing_given, &typed),
+        };
         select_biased! {
             recv(stopped) -> _ => return None,
             recv(deadline) -> _ => return Some(unavailable("The computer did not open the terminal in time.")),
@@ -515,7 +641,11 @@ fn follow(
             // The watch holds the sender for as long as it isn't stopped.
             // What the checks below say of the terminal applies to it too:
             // each return and `continue` drops it, which refuses it.
-            recv(typed) -> next => input = next.ok(),
+            recv(next) -> next => input = next.ok(),
+            recv(given) -> said => outcome = Some(said),
+        }
+        if let Some(outcome) = outcome {
+            typing = typing.and_then(|typing| typing.settle(outcome));
         }
 
         // The renderer also wakes for semantic events. Drain those so the
@@ -565,9 +695,13 @@ fn follow(
         };
         let activity = translate::activity(activity.state);
         // The phone has seen this agent's screen, so what it types is for it.
-        if let Some(input) = input.filter(|_| previous.is_some()) {
-            input.deliver(&handle, &frame, activity);
+        if let Some(Typed { input, answer }) = input.filter(|_| previous.is_some()) {
+            match input.give(&handle, &frame, activity) {
+                Ok(given) => typing = Some(Typing::new(answer, given)),
+                Err(error) => answer.refuse(error),
+            }
         }
+        typing = typing.and_then(|typing| typing.go_on(&handle));
         let last_output_at = handle
             .activity()
             .and_then(|output| output.last_output_at_unix_ms.try_into().ok());
@@ -714,11 +848,9 @@ fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
     let mut pointed = false;
     // The columns left beside a label whose words may go on in the next row.
     let mut room = None;
-    // The rows without their box and pointer, and where in them the part of
-    // the screen the list is in starts and the list ends.
+    // The rows without their box and pointer, and where in them the list ends.
     let mut texts: Vec<&str> = Vec::with_capacity(lines.len());
-    let mut section = 0;
-    let mut asked = 0..0;
+    let mut end = 0;
     for line in lines {
         let line = line.trim_end();
         let (content, limit) = match line.strip_suffix('│') {
@@ -733,7 +865,6 @@ fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
         };
         texts.push(text);
         if is_rule(line) {
-            section = texts.len();
             room = None;
             continue;
         }
@@ -741,12 +872,11 @@ fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
             if number == 1 {
                 found.clear();
                 pointed = false;
-                asked.start = section;
             }
             if number == found.len() + 1 {
                 pointed |= pointer;
                 found.push(label.to_owned());
-                asked.end = texts.len();
+                end = texts.len();
                 room = Some(left);
                 continue;
             }
@@ -758,7 +888,7 @@ fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
             (Some(room), Some(word), Some(label)) if room <= word + WRAP_MARGIN => {
                 label.push(' ');
                 label.push_str(text);
-                asked.end = texts.len();
+                end = texts.len();
                 Some(left)
             }
             _ => None,
@@ -767,10 +897,12 @@ fn prompt(lines: &[String], columns: u16) -> Option<api::TerminalPrompt> {
     if !pointed || !(2..=MAX_CHOICES).contains(&found.len()) {
         return None;
     }
-    // What it asks about is above its answers, so the same answers to another
-    // question differ here, and moving the pointer makes no difference.
+    // What it asks about is above its answers, such as a change to a file or
+    // the lines of a command, and rules can divide that. So it is all that
+    // shows above them: an answer is refused rather than given to another
+    // question. Moving the pointer makes no difference.
     let mut question = Sha256::new();
-    for text in &texts[asked] {
+    for text in &texts[..end] {
         question.update(text);
         question.update("\n");
     }
