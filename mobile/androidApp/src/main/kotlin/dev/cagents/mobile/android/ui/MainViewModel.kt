@@ -8,17 +8,16 @@ import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
+import dev.cagents.mobile.android.data.KeptMoves
 import dev.cagents.mobile.android.data.PreferencesSetStore
-import dev.cagents.mobile.android.data.PreferencesStartStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
 import dev.cagents.mobile.android.data.SettledRequests
-import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.data.SeenNotices
+import dev.cagents.mobile.android.ComputerLink
+import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.push.PushRegistrar
-import dev.cagents.mobile.android.ssh.PhoneKey
-import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
@@ -28,7 +27,9 @@ import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.DefaultChoice
 import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
@@ -41,11 +42,11 @@ import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.answerFailure
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.unknownOpHint
+import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Feature
@@ -60,6 +61,7 @@ import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.Work
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -76,6 +78,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,22 +88,34 @@ import kotlinx.coroutines.withContext
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 
-data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwareBacked: Boolean)
-
-class MainViewModel(app: Application) : AndroidViewModel(app) {
+/** What the screens show and do of one computer, [on]'s, and never another. */
+class MainViewModel(app: Application, private val on: ComputerLink) : AndroidViewModel(app) {
     private val graph = app.graph
-    private val controller = graph.controller
+    private val controller = on.controller
+
+    /** Which computer it is; see [ConnectionSettings.computerId]. */
+    val id: String get() = on.id
 
     val remote: StateFlow<RemoteState> = controller.state
 
     /** Notifications: whether the computer offers them, and their state. */
-    val push: PushRegistrar = graph.push
-    val settings: StateFlow<ConnectionSettings> = graph.settings.settings
+    val push: PushRegistrar = on.push
+    val settings: StateFlow<ConnectionSettings> = on.settings
+
+    /** What to call the computer, told apart from any other of the same name. */
+    val name: StateFlow<String> = graph.settings.computers.map { it.names[id] }.filterNotNull().distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, graph.settings.computers.value.names[id] ?: on.name)
+
+    /** [name] while the phone has other computers too, for screens to say which this is; null when there is no other to mistake it for. */
+    val among: StateFlow<String?> = combine(name, graph.settings.computers) { name, computers -> name.takeIf { computers.all.size > 1 } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, name.value.takeIf { graph.settings.computers.value.all.size > 1 })
 
     /** [tree], the problems the person cleared in Attention, which its marks leave out, and what each agent is doing. */
     internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>, val states: AgentStates)
@@ -131,9 +146,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private val _moved = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val keptMoves = KeptMoves(PreferencesTextStore(app.getSharedPreferences("moves", android.content.Context.MODE_PRIVATE)))
+    private val _moved = MutableStateFlow(keptMoves.of(settings.value.computer).moved)
 
-    /** Sessions that went on under another id while the app ran, oldest first: from the old one to the new. */
+    /** Sessions that went on under another id, also before the app last ended, oldest first: from the old one to the new. */
     internal val moved: StateFlow<Map<String, String>> = _moved.asStateFlow()
 
     /** What writes the draft of each conversation open now, by session. */
@@ -146,7 +162,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     internal val unconfirmed = UnconfirmedMessages(
         graph.sends,
         graph.drafts,
-    ) { _messages.trySend(it) }
+    ) { _messages.trySend(ShortMessage(it)) }
 
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
@@ -156,14 +172,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Follows sessions to their new ids, each with the draft written to it. */
     private suspend fun followMoves() {
-        val moves = SessionMoves()
         var computer = remote.value.computerChanges
+        var moves = SessionMoves(keptMoves.of(settings.value.computer))
+        // A screen shown again after the app restarted may still be of the old one.
+        fun known() {
+            _moved.value = moves.kept.moved
+            _moved.value.forEach { (from, to) -> outgoing.moved(from, to) }
+        }
+        known()
         remote.map { it.sessions to it.computerChanges }.distinctUntilChanged().collect { (sessions, changes) ->
             if (changes != computer) {
                 computer = changes
-                moves.clear()
-                _moved.value = emptyMap()
+                moves = SessionMoves(keptMoves.of(settings.value.computer))
+                known()
             }
+            val before = moves.kept
             val gone = moves.follow(sessions ?: return@collect)
             gone.forEach { (from, to) ->
                 // What was typed a moment ago goes along.
@@ -172,8 +195,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 outgoing.moved(from, to)
                 unconfirmed.moved(from, to)
             }
-            // One that is back under an earlier id is there, so following never leads round in a circle.
-            if (gone.isNotEmpty()) _moved.update { it - gone.values.toSet() + gone }
+            if (moves.kept != before) keptMoves.keep(settings.value.computer, moves.kept)
+            _moved.value = moves.kept.moved
         }
     }
 
@@ -202,6 +225,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val inbox: StateFlow<AttentionInbox> = attention
         .map { it.inbox }
         .stateIn(viewModelScope, SharingStarted.Eagerly, attention.value.inbox)
+
+    /**
+     * Whether the computer can't be reached for now, as Attention sorts it:
+     * once that has gone on for a moment, so a short drop moves nothing.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val away: Flow<Boolean> = remote
+        .map { it.connection.failing }
+        .distinctUntilChanged()
+        .transformLatest { failing ->
+            if (failing) delay(AWAY_AFTER)
+            emit(failing)
+        }
+
+    /** What Attention and the list of computers say of it. */
+    internal val standing: StateFlow<Standing> by lazy {
+        val working = remote.map { state -> state.sessions.orEmpty().count { it.activity == Activity.Working && !it.exited } }.distinctUntilChanged()
+        combine(name, link, away, attention, combine(working, attentionUnseen, ::Pair)) { name, link, away, attention, (working, unseen) ->
+            Standing(id, name, link, away, attention, working, unseen)
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, Standing(id, name.value, link.value, false, attention.value, 0, false))
+    }
 
     /** The projects and channels collapsed in Projects. */
     val collapsed: StateFlow<Set<String>> = collapsedGroups.collapsed
@@ -276,16 +320,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .awaitAll()
                 .mapNotNull { it?.ifEmpty { null } }
             if (failures.isEmpty()) {
-                if (unsure > 0) _messages.send("The answer was lost. What wasn’t cleared shows here once the computer is back.")
+                if (unsure > 0) _messages.send(ShortMessage("The answer was lost. What wasn’t cleared shows here once the computer is back."))
                 return@launch
             }
             val why = failures.first()
-            _messages.send(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why")
+            _messages.send(ShortMessage(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why"))
         }
     }
 
     init {
-        viewModelScope.launch { followMoves() }
         // However the computer changes, by hand or by pairing, its own
         // groups and Attention show once its sessions do.
         remote
@@ -301,6 +344,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 unconfirmed.load(computer)
             }
             .launchIn(viewModelScope)
+        // After those, as what moved meanwhile takes its messages along.
+        viewModelScope.launch { followMoves() }
         // Asked on each connection, until none is left that the computer can say of.
         remote
             .map { it.live && it.supports(Feature.MessageKeys) }
@@ -329,170 +374,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, Link(remote.value))
 
-    /** A conversation the app's own notification asked for, until it is shown. */
-    val requestedConversation: StateFlow<String?> = graph.conversationLinks.requested
-
-    /** It shows, in place of whatever was open over the lists: it is what the person wants now. */
-    fun conversationOpened(session: String) {
-        endDeciding()
-        graph.conversationLinks.opened(session)
-    }
-
-    /** The session whose request is open over the Attention list, with its computer's ID. */
-    private val decidingOn = MutableStateFlow<Pair<String, String>?>(null)
-
-    /**
-     * The session whose request is open over the Attention list, to answer
-     * it there. Kept here since the app lock takes the screen away while a
-     * notification can still open something else.
-     */
-    val deciding: StateFlow<String?> = combine(decidingOn, settings) { on, settings ->
-        // Another computer's session means nothing here.
-        on?.takeIf { it.first == settings.computerId }?.second
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-    fun decide(session: String) {
-        decidingOn.value = settings.value.computerId to session
-    }
-
-    fun endDeciding() {
-        decidingOn.value = null
-    }
-
-    private val _phoneKey = MutableStateFlow<Result<PhoneKeyInfo>?>(null)
-    val phoneKey: StateFlow<Result<PhoneKeyInfo>?> = _phoneKey.asStateFlow()
-
-    private val _phoneKeyBusy = MutableStateFlow(false)
-    /** Whether the phone's key is being loaded again or made anew. */
-    val phoneKeyBusy: StateFlow<Boolean> = _phoneKeyBusy.asStateFlow()
-
-    private val _newPhoneKeys = Channel<Unit>(Channel.CONFLATED)
-    /** Each time the person made a new key, to show it to them. */
-    val newPhoneKeys: Flow<Unit> = _newPhoneKeys.receiveAsFlow()
-
     /** The fingerprint trusted at each of the configured computer's addresses that has one, in their order. */
     val pinnedFingerprints: StateFlow<Map<String, String>> = combine(settings, graph.hostKeys.revision) { settings, _ ->
         settings.hosts.mapNotNull { host -> graph.hostKeys.pinned(settings.hostKeyId(host))?.let { host to it } }.toMap()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
-    private val _manualSetup = MutableStateFlow(false)
-    /** Whether Settings shows the fields for setting up a computer by hand, rather than leading with pairing. */
-    val manualSetup: StateFlow<Boolean> = _manualSetup.asStateFlow()
-
-    fun showManualSetup(show: Boolean = true) {
-        _manualSetup.value = show
+    /** Shows [message] briefly, as for a control the computer can't serve yet, with a way to open the web page at [link]. */
+    fun tell(message: String, link: String? = null) {
+        _messages.trySend(ShortMessage(message, link))
     }
 
-    /**
-     * Pairing codes other apps opened this one with, by offer, until a
-     * pairing screen takes them. Kept here rather than in the screen's
-     * route, which is saved with the activity, so a code's one-time key is
-     * never written out.
-     */
-    private val offeredLinks = mutableMapOf<Long, String>()
-
-    private val _pairingOffer = MutableStateFlow<Long?>(null)
-    /** The newest pairing code offered, to open a pairing screen for. */
-    val pairingOffer: StateFlow<Long?> = _pairingOffer.asStateFlow()
-
-    fun openPairingLink(link: String) {
-        // Random, so no offer matches a pairing screen restored from before
-        // the process was restarted.
-        val offer = Random.nextLong(1, Long.MAX_VALUE)
-        offeredLinks[offer] = link
-        _pairingOffer.value = offer
-    }
-
-    /** The pairing code for [offer], once; null after that, or after the process was restarted. */
-    fun takePairingLink(offer: Long): String? {
-        if (_pairingOffer.value == offer) _pairingOffer.value = null
-        return offeredLinks.remove(offer)
-    }
-
-    /** Shows [message] briefly, as for a control the computer can't serve yet. */
-    fun tell(message: String) {
-        _messages.trySend(message)
-    }
-
-    private val _messages = Channel<String>(Channel.BUFFERED)
+    private val _messages = Channel<ShortMessage>(Channel.BUFFERED)
     /** Short messages for a snackbar, such as why an action failed. */
     val messages = _messages.receiveAsFlow()
 
-    init {
-        reloadPhoneKey()
-    }
-
-    /** Loads the phone's key again, such as after a failure that may have passed. */
-    fun reloadPhoneKey() = changePhoneKey { PhoneKey.reload(getApplication()) }
-
-    /** Loads the phone's key again if it failed, since the failure may have passed. */
-    fun recheckPhoneKey() {
-        if (_phoneKey.value?.isFailure == true) reloadPhoneKey()
-    }
-
-    /**
-     * Makes a new key in place of one that fails to load. Computers that
-     * trusted the old key must be told of the new one.
-     */
-    fun makeNewPhoneKey() = changePhoneKey { PhoneKey.replace(getApplication()) }
-
-    /** Unless the key is already changing, runs [change] off the main thread and shows the key it leaves. */
-    private fun changePhoneKey(change: () -> Replacement) {
-        if (_phoneKeyBusy.value) return
-        _phoneKeyBusy.value = true
-        viewModelScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) { runCatching(change) }
-                val failedBefore = _phoneKey.value?.isFailure == true
-                _phoneKey.value = result.map { PhoneKeyInfo(it.key.openSsh, it.key.fingerprint, it.key.hardwareBacked) }
-                val replacement = result.getOrNull() ?: return@launch
-                if (replacement.made) {
-                    _messages.trySend("Made a new key. Pair again with your computer, or add the new key there.")
-                    _newPhoneKeys.trySend(Unit)
-                    graph.exportPublicKeyForDevelopment()
-                }
-                // A connection held up for want of a usable key tries again with this one.
-                if (failedBefore && settings.value.isComplete) controller.retryNow()
-            } finally {
-                _phoneKeyBusy.value = false
-            }
-        }
-    }
-
-    fun saveSettings(new: ConnectionSettings) {
-        val old = graph.settings.settings.value
-        graph.settings.update { computers ->
-            computers.saving(new, known = computers.current).also { saved ->
-                val now = saved.current!!
-                graph.hostKeys.carry(now.hosts.associate { old.copy(port = now.port).hostKeyId(it) to now.hostKeyId(it) })
-                // A key trusted for another computer once at an address new to this one doesn't vouch for it.
-                graph.hostKeys.forget(now.strangers(besides = old.hostKeyIds, graph.hostKeys::typedKey))
-            }
-        }
-        val now = graph.settings.settings.value
-        // Another account's drafts go. Whether another address is another computer shows when it answers.
-        if (old.isComplete && !old.sameComputer(now)) {
-            graph.drafts.clear()
-            graph.sends.forgetAll(old.computer)
-        }
-        val changed = old.reach != now.reach
-        // Closing the old connection may wait on the network.
-        viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = changed) }
-    }
+    /** How many messages to its agents this phone keeps that weren't sent. */
+    suspend fun unsent(): Int = graph.drafts.count(settings.value.computer)
 
     fun trustHostKey(failure: ConnectFailure.UnknownHostKey) {
         val before = settings.value
-        graph.settings.update { it.trusting(before.key, failure.keyType, failure.fingerprint) }
-        val settings = settings.value
-        graph.hostKeys.pin(listOf(settings.hostKeyId(failure.host.ifEmpty { settings.host })), failure.fingerprint, failure.keyType)
-        if (settings.sameComputer(before)) {
-            controller.retryNow()
-        } else {
-            // Another computer answers there now: nothing written for the old one goes to it.
-            graph.drafts.clear()
-            graph.sends.forgetAll(before.computer)
-            viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = true) }
+        val twin = graph.settings.computers.value.twin(before, failure.keyType, failure.fingerprint)
+        if (twin != null && before.hostKeys.isNotEmpty()) {
+            dismissHostKey(failure.fingerprint)
+            tell("That is ${graph.settings.computers.value.names[twin.computerId]}, which this phone already has. Nothing was changed.")
+            return
         }
+        graph.computers.update { computers ->
+            computers.trusting(before.key, failure.keyType, failure.fingerprint).also { now ->
+                // Before anything can connect to it.
+                val trusted = twin?.let { now.byKey(it.key) } ?: now.byKey(before.key) ?: now.all.first { it !in computers.all }
+                graph.hostKeys.pin(listOf(trusted.hostKeyId(failure.host.ifEmpty { before.host })), failure.fingerprint, failure.keyType)
+            }
+        }
+        // Known by another key, it is another computer now, which connects by itself.
+        if (graph.computers.byKey(before.key) != null) controller.retryNow()
     }
 
     /**
@@ -518,6 +433,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun retryNow() = controller.retryNow()
+
+    /** Changes as other apps' words and files are put in a message; see [takeShared]. */
+    internal val sharedGiven: StateFlow<Any> = graph.sharedIn.given
+
+    /** What another app shared for the message to [session], once. */
+    internal fun takeShared(session: String): List<Shared> = graph.sharedIn.take(id, session)
+
+    /** [shared] didn't get into the message to [session], and waits for it to show again. */
+    internal fun keepShared(session: String, shared: Shared) = graph.sharedIn.give(shared, id, session)
+
+    /** The New chat sheet, or null for a chat, that shows what another app shared, as it opens. */
+    internal val sharedOpened: SharedFlow<String?> = graph.sharedIn.opened
 
     /** How many screens show each conversation: the same one can be open from Projects and from Attention. */
     private val openScreens = mutableMapOf<String, Int>()
@@ -620,6 +547,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * ended. Its files go to the computer first, which [progress] follows; see
      * [RemoteController.sendFiles]. One that may have been sent before goes
      * again only once the person chose that, under [again], its key then.
+     * [held] is whether that is still what is written there.
      */
     internal fun send(
         computer: String,
@@ -628,6 +556,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         mode: SendMode,
         again: String?,
         progress: (Float?) -> Unit,
+        held: () -> Boolean,
         done: (Sending) -> Unit,
     ) = viewModelScope.launch {
         var key: String? = null
@@ -638,7 +567,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 is Before.Doubt -> return@launch done(Sending.Doubted(before.key))
             }
             val text = draft.text.trim()
-            val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Conversation"
+            val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Chat"
             val sent = unconfirmed.begin(computer, now(session), chat, draft)
             key = sent
             val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(sent, service) }
@@ -655,14 +584,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val maybe = key?.let { unconfirmed.mayHaveArrived(it, e) } ?: false
             // Put away, the person is told once they are back; see [UnsentMessageDialog].
             val looking = graph.inForeground
-            key?.let { if (maybe) unconfirmed.lost(it, told = looking) else unconfirmed.ended(it) }
+            // The chat's own note says it where that shows.
+            val noted = looking && unconfirmed.noteIn == now(session) && held()
+            key?.let { if (maybe) unconfirmed.lost(it, told = looking, noted) else unconfirmed.ended(it) }
             done(Sending.Failed)
             when {
-                maybe && !looking -> {}
-                maybe -> _messages.send("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again.")
+                maybe && (!looking || noted) -> {}
+                maybe -> _messages.send(ShortMessage("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."))
                 draft.files.isNotEmpty() && e is RequestFailed && wentTo(session) != null ->
-                    _messages.send("The chat moved while your files were on their way, so your message wasn’t sent. Send it again.")
-                else -> _messages.send(explain(e))
+                    _messages.send(ShortMessage("The chat moved while your files were on their way, so your message wasn’t sent. Send it again."))
+                else -> _messages.send(ShortMessage(explain(e)))
             }
             return@launch
         }
@@ -773,7 +704,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _messages.send(answerFailure(e, computer()))
+                _messages.send(ShortMessage(answerFailure(e, computer())))
             } finally {
                 _answering.update { it - key }
             }
@@ -782,7 +713,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The New chat sheets' runs, kept across rotation; what their starts hold also outlives the app. */
     private val newWork = NewWorkRuns(
-        StartsUnderWay(PreferencesStartStore(app.getSharedPreferences("starts", android.content.Context.MODE_PRIVATE))),
+        graph.starts,
     ) { target, kept, finished, keep ->
         NewWorkRun(
             sheet = target.sheet,
@@ -889,8 +820,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         get() {
             val changes = remote.value.computerChanges
             return accounts?.takeIf { it.first == changes }?.second
-                ?: AccountsReading(viewModelScope, controller::readAccounts).also { accounts = changes to it }
+                ?: AccountsReading(viewModelScope, controller::setDefaultAccount, controller::readAccounts).also { accounts = changes to it }
         }
+
+    /** Has new agents start as [choice] says. */
+    internal fun chooseDefault(choice: DefaultChoice) {
+        val reading = accountsReading
+        act(explain = { e ->
+            if (mayHaveBeenDone(e)) "The answer was lost, so the default account may have changed. Look at which one it is before you choose again." else explain(e)
+        }) { reading.choose(choice) }
+    }
 
     /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */
     internal fun limitWaits(session: String): LimitWaits = LimitWaits(
@@ -965,7 +904,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun goOnFailure(e: Exception): String =
         if (mayHaveBeenDone(e)) "The answer was lost, so it may have started. Try again to find out; it won't start twice." else explain(e)
 
-    private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
+    private fun computer(): String = name.value
 
     private fun optionsFailure(e: Exception): String = when {
         e is RequestFailed && e.code == ErrorCode.UnknownOp -> unknownOpHint(computer())
@@ -993,7 +932,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             onSuccess()
         } else {
             onFailure()
-            _messages.send(failure)
+            _messages.send(ShortMessage(failure))
         }
     }
 
@@ -1049,6 +988,18 @@ internal data class Answering(val session: String, val token: String) {
         }
     }
 }
+
+/** Whether the last try to reach the computer failed, or it has stopped answering. */
+private val ConnectionState.failing: Boolean get() = when (this) {
+    is ConnectionState.Connecting -> lastFailure != null
+    is ConnectionState.Retrying, is ConnectionState.NeedsAction, ConnectionState.Unresponsive -> true
+    // The phone is what is offline, but so nothing it asked can be answered.
+    ConnectionState.Offline -> true
+    ConnectionState.Connected -> false
+}
+
+/** How long a computer fails to answer before Attention sets it apart. */
+private val AWAY_AFTER = 3.seconds
 
 /** How long a started agent waits to be listed before its channel stops showing it as starting. */
 private val STARTING_WAIT = 30.seconds

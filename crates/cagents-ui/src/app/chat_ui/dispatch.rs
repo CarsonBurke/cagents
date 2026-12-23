@@ -837,6 +837,9 @@ impl Cagents {
                     ))
                     .map(cosmic::Action::App);
                 }
+                if !crate::interaction::pointer_pressed_last() {
+                    return self.enter_chat_picker(target);
+                }
             }
             Action::ScopePicker(target, kind, open) => {
                 return self.open_scope_picker(target, kind, open);
@@ -877,6 +880,7 @@ impl Cagents {
             }
             Action::DispatchQueued(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.usage_rechecking = false;
                     if let Some(queued) = runtime.queued.as_mut() {
                         queued.rechecking = false;
                     }
@@ -1879,24 +1883,34 @@ impl Cagents {
                 if !open {
                     return Task::none();
                 }
+                // Escape pressed twice stops no turn.
+                runtime.rest_composer_keys();
                 return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
             }
             Action::PermissionPicker(target, open) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.close_footer_menus();
-                    runtime.picker_keyboard = false;
-                    runtime.picker_opener = None;
-                    runtime.permission_picker = open;
-                    if open {
-                        runtime.model_picker = None;
-                        runtime.close_account_picker();
-                        runtime.close_scope_picker();
-                        runtime.permissions_form.page = permissions::Page::Blocked;
-                        if runtime.reads_permission_settings() {
-                            return self.chat_send(target, Command::RefreshPermissions, false);
-                        }
-                    }
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                runtime.close_footer_menus();
+                runtime.picker_keyboard = false;
+                runtime.picker_opener = None;
+                runtime.permission_picker = open;
+                if !open {
+                    return Task::none();
                 }
+                runtime.model_picker = None;
+                runtime.close_account_picker();
+                runtime.close_scope_picker();
+                runtime.permissions_form.page = permissions::Page::Blocked;
+                let refresh = if runtime.reads_permission_settings() {
+                    self.chat_send(target, Command::RefreshPermissions, false)
+                } else {
+                    Task::none()
+                };
+                if crate::interaction::pointer_pressed_last() {
+                    return refresh;
+                }
+                return Task::batch([refresh, self.enter_chat_picker(target)]);
             }
             Action::PermissionPage(target, page) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -1989,26 +2003,7 @@ impl Cagents {
                 return self.find_whole(target, epoch, ask, found);
             }
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
-            Action::FindAvailable => {
-                let targets: Vec<_> = self
-                    .cards
-                    .values()
-                    .filter_map(|card| match card {
-                        CardRuntime::Chat(runtime)
-                            if runtime.visible.load(Ordering::Relaxed)
-                                && runtime.find.is_some() =>
-                        {
-                            Some(runtime.target)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                return Task::batch(
-                    targets
-                        .into_iter()
-                        .map(|target| self.resume_current_find(target, true)),
-                );
-            }
+            Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
             }
@@ -2037,9 +2032,7 @@ impl Cagents {
                 };
                 return Task::batch([copy, self.resume_current_find(target, true)]);
             }
-            Action::FindResume(target, intent, geometry_changed) => {
-                return self.resume_find_navigation(target, intent, geometry_changed);
-            }
+            Action::FindResume(target, intent) => return self.resume_due(target, intent),
             Action::FindExpired(target, intent) => self.expire_find_navigation(target, intent),
             Action::FindIndexed(target, intent, epoch, attempt, hit) => {
                 return self.find_indexed(target, intent, epoch, attempt, hit);
@@ -2240,6 +2233,9 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
+                if runtime.send_now_skips_usage() {
+                    return self.send_queue_before_usage(target);
+                }
                 if runtime.followups_wait_for_reader() {
                     runtime.release_followups(runtime.snapshot.turn_generation);
                     // What the provider holds has waited longer: the turn it
@@ -2470,6 +2466,9 @@ impl Cagents {
                     self.dismiss_chat_picker();
                 }
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    if !open && (runtime.composer_actions || runtime.branch_picker) {
+                        runtime.rest_composer_keys();
+                    }
                     runtime.composer_actions = open;
                     runtime.branch_picker = false;
                     if open {
@@ -2607,18 +2606,32 @@ impl Cagents {
                         runtime.changes.close();
                     }
                 }
-                if open {
-                    if self
-                        .chat_runtime(target)
-                        .is_some_and(Runtime::can_send_after_idle_resume)
-                    {
-                        return self.wake_parked_chat(
-                            target,
-                            IdleResumeAction::Command(Command::ListBranches),
-                        );
-                    }
-                    return self.chat_send(target, Command::ListBranches, false);
+                // Each side of the chooser takes away the control that led to
+                // it. The keyboard goes to the way back, which a second Enter
+                // may press unharmed, and from there to Fork again.
+                let focus = if crate::interaction::pointer_pressed_last() {
+                    Task::none()
+                } else {
+                    let control = if open {
+                        FORK_BACK_CONTROL
+                    } else {
+                        ComposerRow::Fork.id()
+                    };
+                    iced::widget::operation::focus(card_control_id(target.card, control))
+                        .map(cosmic::Action::App)
+                };
+                if !open {
+                    return focus;
                 }
+                let listing = if self
+                    .chat_runtime(target)
+                    .is_some_and(Runtime::can_send_after_idle_resume)
+                {
+                    self.wake_parked_chat(target, IdleResumeAction::Command(Command::ListBranches))
+                } else {
+                    self.chat_send(target, Command::ListBranches, false)
+                };
+                return Task::batch([listing, focus]);
             }
             Action::ScheduleShown(target, shown) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -3485,7 +3498,13 @@ impl Cagents {
                         let removed_find = runtime.find_unfolded_rows.contains(&choice)
                             && runtime.find_unfolded_rows.edit().remove(&choice);
                         if !removed_find && !runtime.row_unfolded.edit().remove(&choice) {
-                            runtime.row_unfolded.edit().insert(choice);
+                            let unfolded = runtime.row_unfolded.edit();
+                            if prompt::is_quote_part(&choice.1) {
+                                unfolded.retain(|(row, part)| {
+                                    row != &choice.0 || !prompt::is_quote_part(part)
+                                });
+                            }
+                            unfolded.insert(choice);
                         }
                         runtime.note_disclosure_item(&item);
                         if step_part_toggled {
@@ -3517,6 +3536,17 @@ impl Cagents {
                         runtime.unfolded.edit()
                     };
                     if !unfolded.remove(&key) {
+                        // A message shows one of its quotes at a time.
+                        if let Some(row) = key
+                            .rsplit_once('#')
+                            .and_then(|(row, part)| prompt::is_quote_part(part).then_some(row))
+                        {
+                            unfolded.retain(|open| {
+                                open.rsplit_once('#').is_none_or(|(other, part)| {
+                                    other != row || !prompt::is_quote_part(part)
+                                })
+                            });
+                        }
                         unfolded.insert(key);
                     }
                     runtime.note_disclosure_item(&item);
@@ -3983,10 +4013,10 @@ impl Cagents {
                     runtime.composer.toggle_quote(index);
                 }
             }
-            Action::ToggleLocalQuotes(target, source) => {
+            Action::ToggleLocalQuote(target, source, index) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.open_local_prompt =
-                        (runtime.open_local_prompt != Some(source)).then_some(source);
+                    let quote = Some((source, index));
+                    runtime.open_local_quote = quote.filter(|_| runtime.open_local_quote != quote);
                 }
             }
             Action::ComposerCopied(target) => {
@@ -4311,6 +4341,7 @@ impl Cagents {
             Action::RequestsSettled(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.request_cards.settled();
+                    runtime.composer_rested();
                 }
             }
             Action::RequestFile(target, serial, file, event) => {

@@ -5,11 +5,13 @@
 #   scripts/mobile-pair-fixture start CAGENTS_BIN_DIR [--host ADDRESS]... [--port PORT]
 #                                     [--host-key ed25519|ecdsa|rsa] [--certificate]
 #                                     [--evidence-task TASK] [--without-features]
-#                                     [--without-start-work] [--limit SECONDS]
+#                                     [--without-start-work] [--limit SECONDS] [--name NAME]
 #   scripts/mobile-pair-fixture code              # prints a new pairing code, writes code.png
 #   scripts/mobile-pair-fixture requests          # the phone's request, once it has asked
 #   scripts/mobile-pair-fixture allow | decline   # answer it, as the desktop's popover does
 #   scripts/mobile-pair-fixture authorize 'ssh-ed25519 AAAA...'  # a phone set up by hand
+#   scripts/mobile-pair-fixture cli ARGS...       # this computer's cagents, such as to start agents
+#   scripts/mobile-pair-fixture pause | resume    # take the computer off the network, and back
 #   scripts/mobile-pair-fixture stop              # stop sshd and remove everything
 #
 # start runs sshd as you, listening only on loopback on the first free port
@@ -53,6 +55,14 @@
 # if it knows the flag. --without-start-work plays a phone allowed before the
 # desktop asked about starting work: the bridge withholds `start_work` and
 # refuses its requests.
+#
+# Several computers for one phone: give each its own CAGENTS_PAIR_FIXTURE
+# directory and --name, what its pairing code calls it. Without
+# --evidence-task, a fixture has a daemon, projects and the offline Claude of
+# its own under its HOME; `cli` runs its cagents there, as in
+#   cli agent spawn --provider claude --model haiku --surface chat \
+#       --repository "$CAGENTS_PAIR_FIXTURE/home/project" --prompt 'Plan it.'
+# pause ends its connections and refuses new ones, as when it sleeps.
 #
 # --host-key picks the host key's type, ed25519 by default; pairing codes
 # need ed25519, but a computer set up by hand may have any. --certificate
@@ -98,8 +108,19 @@ allow_phone() {
     if [ -n "${evidence_task:-}" ]; then
         "${evidence_tool:?}" --task "$evidence_task" cli "${allow[@]}"
     else
-        env HOME="$base/home" XDG_RUNTIME_DIR="$base/run" "$bin/cagents" "${allow[@]}"
+        own_cli "${allow[@]}"
     fi
+}
+
+# What the fixture's own cagents runs with: its HOME, and the offline
+# providers before any installed on this machine.
+own_environment() {
+    printf 'HOME=%s/home XDG_RUNTIME_DIR=%s/run CLAUDE_CONFIG_DIR=%s/home/.claude PATH=%s/bin:/usr/local/bin:/usr/bin' "$base" "$base" "$base" "$base"
+}
+own_cli() {
+    local environment
+    read -ra environment <<<"$(own_environment)"
+    env "${environment[@]}" "$bin/cagents" "$@"
 }
 
 # What an authorized phone's key runs: the bridge, with a HOME and runtime
@@ -109,7 +130,7 @@ bridge_command() {
     if [ -n "${evidence_task:-}" ]; then
         printf '%s --task %s cli daemon bridge --mobile%s' "${evidence_tool:?}" "$evidence_task" "$(bridge_scope "$1")"
     else
-        printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile%s' "$base" "$base" "$bin" "$(bridge_scope "$1")"
+        printf 'env %s %s/cagents daemon bridge --mobile%s' "$(own_environment)" "$bin" "$(bridge_scope "$1")"
     fi
     if [ "${without_features:-false}" = true ]; then
         printf ' | /usr/bin/python3 -I -u %s/without-features.py' "$base"
@@ -173,6 +194,7 @@ start)
     without_features=false
     without_start_work=false
     limit=7200
+    name=$(hostname -s)
     while [ $# -gt 0 ]; do
         case $1 in
             --host) hosts+=("$2"); shift 2 ;;
@@ -185,6 +207,7 @@ start)
                 shift 2
                 ;;
             --port) port=$2; shift 2 ;;
+            --name) name=$2; shift 2 ;;
             --host-key)
                 case $2 in ed25519 | ecdsa | rsa) key_type=$2 ;; *) die "--host-key is ed25519, ecdsa or rsa" ;; esac
                 shift 2
@@ -223,6 +246,20 @@ for port in range(2244, 2264):
     [ ! -e "$base" ] || die "$base exists; stop it first, or set CAGENTS_PAIR_FIXTURE"
     mkdir -m 700 "$base"
     mkdir -m 700 "$base/home" "$base/run"
+    if [ -z "$evidence_task" ]; then
+        # The offline Claude runs only under a marked fixture home.
+        fixtures=$(cd "$(dirname "$0")/../tests/fixtures" && pwd)
+        : >"$base/.cagents-fixture-root"
+        mkdir -p "$base/bin/lib" "$base/home/.claude" "$base/home/project"
+        install -m 644 "$fixtures/lib/fixture-home.sh" "$fixtures/lib/palette.sh" "$base/bin/lib/"
+        install -m 755 "$fixtures/chat-composer-claude.sh" "$base/bin/claude"
+        (
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            git init --quiet --initial-branch=main "$base/home/project"
+            git -C "$base/home/project" -c user.name=Fixture -c user.email=fixture@example.invalid \
+                commit --quiet --allow-empty --message 'Fixture project'
+        )
+    fi
     ssh-keygen -q -t "$key_type" -N '' -C fixture-host -f "$base/host_key" <<<y >/dev/null
     : >"$base/authorized_keys"
     chmod 600 "$base/authorized_keys"
@@ -246,6 +283,7 @@ EOF
     {
         printf 'bin=%q\n' "$bin"
         printf 'port=%q\n' "$port"
+        printf 'name=%q\n' "$name"
         printf 'key_type=%q\n' "$key_type"
         printf 'hosts=(%s)\n' "$(printf '%q ' "${hosts[@]}")"
         printf 'evidence_task=%q\n' "$evidence_task"
@@ -308,7 +346,7 @@ code)
     # shellcheck source=/dev/null
     source "$state"
     [ "${key_type:-ed25519}" = ed25519 ] || die "a pairing code names an Ed25519 host key; start with --host-key ed25519"
-    /usr/bin/python3 -I - "$base" "$bin" "$port" "$USER" "$(hostname -s)" "${hosts[@]}" <<'PY'
+    /usr/bin/python3 -I - "$base" "$bin" "$port" "$USER" "$name" "${hosts[@]}" <<'PY'
 import base64, os, subprocess, sys, time, urllib.parse
 base, bin_dir, port, user, name, *hosts = sys.argv[1:]
 work = os.path.join(base, "one-time")
@@ -446,10 +484,36 @@ authorize)
     pair_phone "$key" phone-by-hand
     echo "authorized $key"
     ;;
+cli)
+    [ -e "$state" ] || die "start it first"
+    # shellcheck source=/dev/null
+    source "$state"
+    if [ -n "$evidence_task" ]; then
+        exec "$evidence_tool" --task "$evidence_task" cli "$@"
+    fi
+    own_cli "$@"
+    ;;
+pause)
+    [ -e "$state" ] || die "start it first"
+    # Read by the watchdog, which otherwise takes a fixture without its sshd for one that ended.
+    : >"$base/paused"
+    pid=$(cat "$base/sshd.pid")
+    # Its connections first: each is a child with the phone's bridge under it.
+    for child in $(pgrep -P "$pid"); do pkill -P "$child" 2>/dev/null || true; kill "$child" 2>/dev/null || true; done
+    if runs "$pid" "$base/sshd_config"; then kill "$pid"; fi
+    echo "paused"
+    ;;
+resume)
+    [ -e "$base/paused" ] || die "it isn't paused"
+    "$(command -v sshd || echo /usr/sbin/sshd)" -f "$base/sshd_config" -E "$base/sshd.log"
+    for _ in $(seq 50); do [ -s "$base/sshd.pid" ] && break; sleep 0.1; done
+    [ -s "$base/sshd.pid" ] || die "sshd didn't start; see $base/sshd.log"
+    rm -f "$base/paused"
+    echo "resumed"
+    ;;
 watch)
     # The watchdog `start` leaves behind; see the comment at the top.
     deadline=$((SECONDS + 10#$1))
-    sshd_pid=$(cat "$base/sshd.pid")
     # shellcheck source=/dev/null
     . "$state"
     while :; do
@@ -457,6 +521,7 @@ watch)
         # A fixture started again at this path has a watchdog of its own.
         [ "$(cat "$base/watchdog.pid" 2>/dev/null)" = $$ ] || [ ! -e "$state" ] || exit 0
         reason=
+        sshd_pid=$(cat "$base/sshd.pid" 2>/dev/null) || sshd_pid=
         if [ ! -e "$state" ]; then
             # Removed by hand rather than stopped: end what it left running.
             echo "mobile-pair-fixture: $base was removed; ending its processes" >&2
@@ -464,7 +529,7 @@ watch)
             exit 0
         elif [ $SECONDS -ge $deadline ]; then
             reason="reached its $1 second limit"
-        elif ! runs "$sshd_pid" "$base/sshd_config"; then
+        elif [ ! -e "$base/paused" ] && ! runs "$sshd_pid" "$base/sshd_config"; then
             reason="its sshd exited"
         elif [ -n "${evidence_task:-}" ] && [ ! -d "$evidence_task" ]; then
             reason="its evidence task $evidence_task is gone"

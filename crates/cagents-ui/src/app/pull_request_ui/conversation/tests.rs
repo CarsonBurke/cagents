@@ -1386,6 +1386,25 @@ fn a_rows_button_says_where_it_opens_the_pull_request() {
     assert_eq!(open_label(7, false), "Open #7 in browser");
 }
 
+/// Only an open pull request that is no draft has a merge to offer.
+#[test]
+fn a_row_offers_to_merge_only_what_is_ready_for_review() {
+    let mut ready = row(9, Relation::Created);
+    assert!(offers_merging(&ready));
+    ready.pull_request.as_mut().unwrap().head_oid = "c".repeat(40);
+    let asked = asked_to_merge(&ready);
+    assert_eq!(asked.pull_request, key_of(&ready));
+    assert_eq!(asked.shown, Some("c".repeat(40)), "the commit it lists");
+    ready.pull_request.as_mut().unwrap().draft = true;
+    assert!(!offers_merging(&ready));
+    let mut merged = row(9, Relation::Created);
+    merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+    assert!(!offers_merging(&merged));
+    let mut unread = row(9, Relation::Created);
+    unread.pull_request = None;
+    assert!(!offers_merging(&unread));
+}
+
 /// A row's menu opens its pull request and copies it each way, then
 /// shows, copies and opens its worktree; it offers only what the row
 /// has.
@@ -1422,11 +1441,15 @@ fn a_rows_menu_offers_what_the_row_has() {
         worktree: Some(&checked_out),
     };
     let entries = menu_entries(card, work, true, true, false, None, None);
-    let expected: Vec<&str> = ["Review pull request", "Open in browser"]
-        .into_iter()
-        .chain(COPIES)
-        .chain(["—", "Show changes", "Copy path", "Show in file manager"])
-        .collect();
+    let expected: Vec<&str> = [
+        "Review pull request",
+        "Merge pull request",
+        "Open in browser",
+    ]
+    .into_iter()
+    .chain(COPIES)
+    .chain(["—", "Show changes", "Copy path", "Show in file manager"])
+    .collect();
     assert_eq!(labels(&entries), expected, "its branch is copied with it");
     let action = |label: &str| {
         entries
@@ -1466,11 +1489,15 @@ fn a_rows_menu_offers_what_the_row_has() {
 
     // Out of Projects' reach, its worktree has no changes to show here.
     let unlisted = menu_entries(card, work, false, true, false, None, None);
-    let expected: Vec<&str> = ["Review pull request", "Open in browser"]
-        .into_iter()
-        .chain(COPIES)
-        .chain(["—", "Copy path", "Show in file manager"])
-        .collect();
+    let expected: Vec<&str> = [
+        "Review pull request",
+        "Merge pull request",
+        "Open in browser",
+    ]
+    .into_iter()
+    .chain(COPIES)
+    .chain(["—", "Copy path", "Show in file manager"])
+    .collect();
     assert_eq!(labels(&unlisted), expected);
 
     // Not reviewable here, with no worktree: only its link, and its
@@ -1479,7 +1506,10 @@ fn a_rows_menu_offers_what_the_row_has() {
         row: &pull_request,
         worktree: None,
     };
-    let expected: Vec<&str> = ["Open in browser"].into_iter().chain(COPIES).collect();
+    let expected: Vec<&str> = ["Merge pull request", "Open in browser"]
+        .into_iter()
+        .chain(COPIES)
+        .collect();
     assert_eq!(
         labels(&menu_entries(
             card, elsewhere, false, false, true, None, None

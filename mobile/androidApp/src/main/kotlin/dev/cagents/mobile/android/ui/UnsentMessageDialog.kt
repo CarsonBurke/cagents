@@ -9,7 +9,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -25,25 +27,44 @@ import kotlinx.coroutines.delay
 /**
  * Says, once the app is open again, that a message it was closed on wasn't
  * sent, or may not have been: which chat's, its words and what went with it.
- * Its draft stays in the chat unless the person discards it.
+ * Its draft stays in the chat unless the person discards it. One at a time,
+ * whichever of [computers] it was for.
  */
 @Composable
-internal fun UnsentMessageDialog(vm: MainViewModel, onOpen: (String) -> Unit) {
+internal fun UnsentMessageDialog(computers: List<MainViewModel>, onOpen: (MainViewModel, String) -> Unit) {
+    val due = computers.mapNotNull { vm -> key(vm.id) { dueToTell(vm)?.let { vm to it } } }
+    // Another computer's, due meanwhile, doesn't take the place of the one being read.
+    var reading by remember { mutableStateOf<String?>(null) }
+    val next = due.firstOrNull { (_, unsent) -> unsent.message.key == reading } ?: due.firstOrNull()
+    SideEffect { reading = next?.second?.message?.key }
+    next?.let { (vm, unsent) -> key(unsent.message.key) { Telling(vm, unsent, onOpen) } }
+}
+
+/** The next message of [vm]'s computer to tell the person of; null while the computer may be about to say that it arrived after all. */
+@Composable
+private fun dueToTell(vm: MainViewModel): Unconfirmed? {
     val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
-    val unsent = left.firstOrNull { it.untold } ?: return
-    // The computer may be about to say that it arrived after all.
-    var waited by remember(unsent.message.key) { mutableStateOf(false) }
+    val unsent = left.firstOrNull { it.untold }
+    var waited by remember(unsent?.message?.key) { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(unsent.message.key, lifecycle) {
+    LaunchedEffect(unsent?.message?.key, lifecycle) {
         // Anew on coming back to the app, which has yet to connect.
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            waited = false
-            delay(UnconfirmedMessages.ANSWER_WAIT)
-            waited = true
+        if (unsent != null) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                waited = false
+                delay(UnconfirmedMessages.ANSWER_WAIT)
+                waited = true
+            }
         }
     }
-    if (unsent.askable && !waited) return
+    return unsent?.takeIf { waited || !it.askable }
+}
+
+@Composable
+private fun Telling(vm: MainViewModel, unsent: Unconfirmed, onOpen: (MainViewModel, String) -> Unit) {
+    val among by vm.among.collectAsStateWithLifecycle()
     val message = unsent.message
+    val chat = "“${message.chat}”" + among?.let { " on $it" }.orEmpty()
     // Not if it was changed since, or let go with its computer's drafts.
     val inChat by produceState<Boolean?>(null, message) { value = vm.unconfirmed.inChat(message) }
     val kept = inChat ?: return
@@ -54,11 +75,11 @@ internal fun UnsentMessageDialog(vm: MainViewModel, onOpen: (String) -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
                     if (unsent.maybeSent) {
-                        "Your computer didn’t confirm your message to “${message.chat}”. Check the chat before sending it again."
+                        "${among ?: "Your computer"} didn’t confirm your message to “${message.chat}”. Check the chat before sending it again."
                     } else if (kept) {
-                        "Your message to “${message.chat}” wasn’t sent. It is still in the chat, ready to send again."
+                        "Your message to $chat wasn’t sent. It is still in the chat, ready to send again."
                     } else {
-                        "Your message to “${message.chat}” wasn’t sent, and is no longer in the chat."
+                        "Your message to $chat wasn’t sent, and is no longer in the chat."
                     },
                 )
                 if (message.text.isNotBlank()) {
@@ -79,7 +100,7 @@ internal fun UnsentMessageDialog(vm: MainViewModel, onOpen: (String) -> Unit) {
             TextButton(
                 onClick = {
                     vm.unconfirmed.told(message.key)
-                    onOpen(message.session)
+                    onOpen(vm, message.session)
                 },
             ) { Text("Open chat") }
         },

@@ -31,7 +31,7 @@ static RECORD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A review that asks for changes, which nothing settled since.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Objection {
     /// GitHub's ID of the review.
     pub review: String,

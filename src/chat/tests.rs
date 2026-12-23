@@ -125,11 +125,18 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     assert!(CONTINUE_AFTER_UPDATE.contains(CARRY_ON));
     assert!(CONTINUE_ON_ACCOUNT.contains(CARRY_ON));
     assert!(super::CONTINUE_PAST_LIMIT.contains(CARRY_ON));
-    assert!(matches!(
-        internal_prompt(&item(super::CONTINUE_PAST_LIMIT)),
-        Some(ItemContent::Delivery { summary, .. })
-            if summary == super::CONTINUED_PAST_LIMIT_NOTICE
-    ));
+    // A provider's own queue has messages refused after the stop.
+    let asked_before = super::CONTINUE_PAST_LIMIT
+        .strip_suffix(super::ANSWER_THOSE_ABOVE)
+        .unwrap();
+    assert!(CONTINUE_ON_ACCOUNT.ends_with(super::ANSWER_THOSE_ABOVE));
+    for asked in [super::CONTINUE_PAST_LIMIT, asked_before] {
+        assert!(matches!(
+            internal_prompt(&item(asked)),
+            Some(ItemContent::Delivery { summary, .. })
+                if summary == super::CONTINUED_PAST_LIMIT_NOTICE
+        ));
+    }
     assert!(super::CONTINUE_AFTER_CUT.contains(CARRY_ON));
     assert!(matches!(
         internal_prompt(&item(super::CONTINUE_AFTER_CUT)),

@@ -38,7 +38,7 @@ class DraftKeeperTest {
     }
 
     private fun TestScope.drafts() =
-        Drafts(DraftStore(dir), this, current = { computer }, writer = StandardTestDispatcher(testScheduler))
+        Drafts(DraftStore(dir), this, known = { it == computer }, writer = StandardTestDispatcher(testScheduler))
 
     private fun TestScope.screen(drafts: Drafts, on: String = DESK) = DraftKeeper(drafts, on, S, this, listening = backgroundScope)
 
@@ -139,7 +139,7 @@ class DraftKeeperTest {
     }
 
     @Test
-    fun aScreenStillOpenForTheLastComputerWritesNothingBack() = runTest {
+    fun aScreenStillOpenForARemovedComputerWritesNothingBack() = runTest {
         val drafts = drafts()
         val screen = screen(drafts)
         screen.restore()
@@ -147,7 +147,7 @@ class DraftKeeperTest {
         advanceUntilIdle()
 
         computer = LAPTOP
-        drafts.clear()
+        drafts.forgetAll(DESK)
         screen.edited(Draft("for the desk, more"))
         screen.keep(Draft("for the desk, still more"))
         advanceUntilIdle()

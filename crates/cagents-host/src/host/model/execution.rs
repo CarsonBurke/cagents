@@ -16,7 +16,7 @@ use crate::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
         ResultSummary, Run, State, Submit, Update,
     },
-    model::{AgentId, ChannelId, RunId, TerminalId},
+    model::{AgentId, CardKind, ChannelId, RunId, TerminalId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2973,11 +2973,15 @@ impl Registry {
         Ok(agent)
     }
 
+    /// Records the console that was made for the agent `id`, whose provider is
+    /// `expected`. With `in_pane`, its pane shows the console where it shows
+    /// that conversation, as [`Self::unbind_agent_console`] left it.
     pub(crate) fn bind_agent_console(
         &mut self,
         id: AgentId,
         expected: &HostedSession,
         console: crate::model::TerminalSession,
+        in_pane: bool,
     ) -> Result<Agent, String> {
         let tx = self
             .db
@@ -2992,10 +2996,63 @@ impl Registry {
             return Err("The provider session changed before its console was attached".into());
         }
         require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        if in_pane {
+            super::views::switch_agent_pane(
+                &tx,
+                id,
+                |shown| {
+                    matches!((shown, expected), (CardKind::Chat(shown), HostedSession::Chat(bound))
+                        if crate::agent_execution::same_chat_process(shown, bound))
+                },
+                CardKind::Terminal(console.clone()),
+            )?;
+        }
         agent.console = Some(console);
         Self::save_agent_console(&tx, &agent)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(agent)
+    }
+
+    /// Drops `console`, which its caller has proved ended, from the agent `id`
+    /// that runs in `session`. A pane that showed it shows that conversation,
+    /// in the same transaction, so that it never names a console the agent
+    /// hasn't. Returns whether one did.
+    pub(in crate::host) fn unbind_agent_console(
+        &mut self,
+        id: AgentId,
+        session: &crate::chat::Session,
+        console: &crate::model::TerminalSession,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut agent = read_agent(&tx, id)?;
+        if !is_live_agent(&tx, id)?
+            || agent.console.as_ref() != Some(console)
+            || crate::agent_execution::console_agent(&console.launch) != Some(id)
+            || !matches!(&agent.session, Some(HostedSession::Chat(bound))
+                if crate::agent_execution::same_chat_process(bound, session))
+        {
+            return Err("The agent changed before its ended console was put away".into());
+        }
+        let shown = super::views::switch_agent_pane(
+            &tx,
+            id,
+            // A window may have saved how it ended, so not by its proof.
+            |shown| {
+                matches!(shown, CardKind::Terminal(shown) if shown.id == console.id
+                    && crate::agent_execution::console_agent(&shown.launch) == Some(id))
+            },
+            CardKind::Chat(crate::chat::Session {
+                terminal: None,
+                ..session.clone()
+            }),
+        )?;
+        agent.console = None;
+        Self::save_agent_console(&tx, &agent)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(shown)
     }
 
     /// Publish the CLI view of a live managed chat. Both continue to address
@@ -3777,6 +3834,39 @@ impl Registry {
     /// needs no teardown; its saved conversation is all that remains.
     pub(crate) fn agent_process_ended(&self, id: AgentId) -> Result<bool, String> {
         process_ended(&self.db, id)
+    }
+
+    /// Forget the recorded stop of an open agent whose conversation runs in
+    /// `session` again, under the ID and proof it had. The caller has proved
+    /// that it does. False where no stop was recorded.
+    pub(in crate::host) fn agent_process_runs_again(
+        &mut self,
+        id: AgentId,
+        session: &crate::chat::Session,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let agent = read_agent(&tx, id)?;
+        if !process_ended(&tx, id)?
+            || !matches!(&agent.session, Some(HostedSession::Chat(bound))
+                if crate::agent_execution::same_chat_process(bound, session))
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
+            [id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     /// Whether the agent's process still has work to settle. See [`unsettled`].

@@ -1,5 +1,5 @@
 use super::*;
-use crate::interaction::{RowKind, RowMark, focus_row};
+use crate::interaction::{Passing, RowKind, RowMark, focus_row, passing_control};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -125,6 +125,7 @@ pub fn worktree_sidebar_with_body<'a, M: 'a>(
         view,
         FileMenus::of(model).file_management,
     );
+    let tab = selected_tab_id(source, view, navigation);
     let navigation = panel_navigation(
         source,
         modal_open,
@@ -141,11 +142,15 @@ pub fn worktree_sidebar_with_body<'a, M: 'a>(
     let map_navigation = map.clone();
     let map_notices = map.clone();
     let pane = widget::column::with_children(vec![
-        widget::container(worktree_panel_chrome(
-            header.map(move |action| map_header(action)),
-            navigation.map(|navigation| navigation.map(move |action| map_navigation(action))),
-            notices.map(move |action| map_notices(action)),
-            Some(body),
+        widget::container(crate::interaction::retain_row_focus(
+            worktree_panel_chrome(
+                header.map(move |action| map_header(action)),
+                navigation.map(|navigation| navigation.map(move |action| map_navigation(action))),
+                notices.map(move |action| map_notices(action)),
+                Some(body),
+            ),
+            !modal_open,
+            tab,
         ))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -746,33 +751,57 @@ fn discard_undo_offer<'a>(
         ),
         paths => format!("Discarded {} files.", paths.len()),
     };
+    // Each offer has controls of its own, though they share their IDs, so the
+    // keyboard doesn't go on to the offer behind this one.
+    let about = mark_hash(&undo.recovery);
     widget::row::with_children(vec![
         design::caption(said)
             .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
             .width(Length::Fill)
             .into(),
-        crate::ui_controls::button::secondary("Undo")
-            .compact()
-            .name("Undo discard")
-            .id(discard_undo_id(scope, key))
-            .on_press_maybe(
-                (!source.busy())
-                    .then(|| SidebarAction::UndoDiscard { key: key.clone() })
-                    .and_then(|action| gated(action, modal_open)),
-            )
-            .into(),
-        icon_action(
-            Icon::Close,
-            "Dismiss",
-            gated(
-                SidebarAction::DismissDiscardUndo { key: key.clone() },
-                modal_open,
+        passing_control(
+            crate::ui_controls::button::secondary("Undo")
+                .compact()
+                .name("Undo discard")
+                .id(discard_undo_id(scope, key))
+                .focus_stop(!modal_open)
+                .on_press_maybe(
+                    (!source.busy())
+                        .then(|| SidebarAction::UndoDiscard { key: key.clone() })
+                        .and_then(|action| gated(action, modal_open)),
+                ),
+            Passing {
+                about,
+                scope: mark_hash(key),
+                wanted: undo
+                    .paths
+                    .first()
+                    .map(|path| restored_rows(key, path))
+                    .unwrap_or_default(),
+            },
+        ),
+        passing_control(
+            icon_action(
+                Icon::Close,
+                "Dismiss",
+                gated(
+                    SidebarAction::DismissDiscardUndo {
+                        key: key.clone(),
+                        recovery: undo.recovery.clone(),
+                    },
+                    modal_open,
+                ),
+                scope.id(
+                    &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
+                    "panel.discard-undo.dismiss",
+                    key.worktree_id,
+                ),
             ),
-            scope.id(
-                &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
-                "panel.discard-undo.dismiss",
-                key.worktree_id,
-            ),
+            Passing {
+                about,
+                scope: mark_hash(key),
+                wanted: Vec::new(),
+            },
         ),
     ])
     .spacing(space::XS)
@@ -813,7 +842,7 @@ fn running_mutation<'a>(
             .align_y(Alignment::Center)
             .push(design::caption(label).width(Length::Fill))
             .push_maybe(cancellable.then(|| {
-                crate::ui_controls::button::secondary("Cancel")
+                let cancel = crate::ui_controls::button::secondary("Cancel")
                     .compact()
                     .name(match kind {
                         MutationKind::Push => "Cancel the push",
@@ -823,10 +852,19 @@ fn running_mutation<'a>(
                         _ => "Cancel the Git operation",
                     })
                     .id(scope.entity("panel.mutation.cancel", key.worktree_id))
+                    .focus_stop(!modal_open)
                     .on_press_maybe(gated(
                         SidebarAction::CancelMutation { key: key.clone() },
                         modal_open || cancelling,
-                    ))
+                    ));
+                passing_control(
+                    cancel,
+                    Passing {
+                        about: mark_hash(key),
+                        scope: mark_hash(key),
+                        wanted: Vec::new(),
+                    },
+                )
             }))
             .into(),
     )
@@ -1066,7 +1104,7 @@ fn source_control_panel<'a>(
         PanelScope::Standalone,
     );
     let notices = parts.notices.into();
-    match parts.content {
+    let panel = match parts.content {
         PanelContent::None => worktree_panel_chrome(header, tabs, notices, None),
         PanelContent::Files(files) => {
             worktree_panel_chrome(header, tabs, notices, Some(files.scrolled(&source.key)))
@@ -1079,20 +1117,17 @@ fn source_control_panel<'a>(
             // they fade into the pane there rather than being cut at either
             // edge.
             Some(crate::interaction::keyboard_list(
-                crate::interaction::retain_row_focus(
-                    crate::interaction::overflow_fade_y(
-                        widget::scrollable(
-                            widget::container(body)
-                                .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
-                                .width(Length::Fill),
-                        )
-                        .direction(sidebar_scroll_direction())
-                        .class(cosmic::style::iced::Scrollable::Minimal)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                        design::base,
-                    ),
-                    !modal_open,
+                crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::container(body)
+                            .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
+                            .width(Length::Fill),
+                    )
+                    .direction(sidebar_scroll_direction())
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                    design::base,
                 ),
                 !modal_open,
             )),
@@ -1103,7 +1138,13 @@ fn source_control_panel<'a>(
                     .into()
             }),
         ),
-    }
+    };
+    // Around the notices too, whose controls hand the keyboard to the rows.
+    crate::interaction::retain_row_focus(
+        panel,
+        !modal_open,
+        selected_tab_id(source, view, navigation),
+    )
 }
 
 /// A source-control section of the context inspector's floating card, in
@@ -1404,6 +1445,21 @@ fn git_view_tabs<'a>(
             ),
         })
         .collect()
+}
+
+/// The tab of [`panel_navigation`] that is open.
+fn selected_tab_id(
+    source: &SourceControlModel,
+    view: PanelView,
+    navigation: PanelNavigation,
+) -> Option<Id> {
+    match (navigation, view) {
+        (PanelNavigation::GitViews, PanelView::Git(tab)) => {
+            Some(source.chrome.changes_tab_id(tab).clone())
+        }
+        (PanelNavigation::Panels, view) => Some(source.chrome.panel_tab_id(view.panel()).clone()),
+        (PanelNavigation::GitViews | PanelNavigation::None, _) => None,
+    }
 }
 
 /// The pane's one row of navigation, or `None` where there is nothing to
@@ -1852,12 +1908,18 @@ fn files_section_parts<'a>(
 }
 
 /// A Files row's Git status: the mark and color Changes gives the file, or for
-/// a folder a dot in the color of what it holds. Changes tells an added file
+/// a folder a dot in the color of what it holds. A folder that holds a conflict
+/// has the conflict's letter instead: it is what has to be found, and a dot
+/// tells it apart by color alone. Changes tells an added file
 /// from an untracked one by the section it is in, which the tree lacks, so
 /// here the added one has its letter.
-fn tree_git_mark<'a>(status: TreeGitStatus, directory: bool) -> Element<'a, SidebarAction> {
+pub(super) fn tree_git_mark<'a>(
+    status: TreeGitStatus,
+    directory: bool,
+) -> Element<'a, SidebarAction> {
     let tone = status.tone();
-    let mark: Element<'a, SidebarAction> = if directory {
+    let dot = directory && status != TreeGitStatus::Conflicted;
+    let mark: Element<'a, SidebarAction> = if dot {
         widget::container(widget::Space::new())
             .width(FOLDER_MARK_SIZE)
             .height(FOLDER_MARK_SIZE)
@@ -3008,6 +3070,30 @@ pub(super) fn change_row_mark(
     }
 }
 
+/// The rows that may list a discarded file at `path` once it is back, the most
+/// likely first, and then the folders around it, which may be collapsed.
+fn restored_rows(key: &ActiveWorktreeKey, path: &RepoPath) -> Vec<RowMark> {
+    let mut rows: Vec<RowMark> = [
+        PanelSection::Unstaged,
+        PanelSection::Untracked,
+        PanelSection::Conflicts,
+        PanelSection::Staged,
+    ]
+    .map(|section| change_row_mark(key, section, RowKind::Item, path))
+    .into();
+    rows.extend(
+        path.as_path()
+            .ancestors()
+            .skip(1)
+            .filter_map(|folder| RepoPath::parse(folder).ok())
+            .flat_map(|folder| {
+                [PanelSection::Unstaged, PanelSection::Untracked]
+                    .map(|section| change_row_mark(key, section, RowKind::Folder, &folder))
+            }),
+    );
+    rows
+}
+
 fn mark_hash(value: impl std::hash::Hash) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
@@ -3211,17 +3297,17 @@ pub fn resolve_group_command(
     if group.is_empty() {
         return None;
     }
-    let selection = || group.rows().iter().map(ChangeRow::selection).collect();
     // Git would refuse to stage or unstage some of those already clicked a
-    // second time, and the rest with them.
+    // second time, and the rest with them. A discard would lose the work
+    // the person had just asked to stage, or what they unstaged and can't
+    // see in this group yet.
+    let discards = *command == ChangeGroupCommand::Discard;
     let unclicked = || {
+        let clicked =
+            |area, row: &ChangeRow| source.pending_index_change(area, &row.entry.path).is_some();
         let rows = group.rows().iter();
         let selection: Vec<_> = rows
-            .filter(|row| {
-                source
-                    .pending_index_change(*area, &row.entry.path)
-                    .is_none()
-            })
+            .filter(|row| !clicked(*area, row) && !(discards && clicked(ChangeArea::Staged, row)))
             .map(ChangeRow::selection)
             .collect();
         (!selection.is_empty()).then_some(selection)
@@ -3242,7 +3328,7 @@ pub fn resolve_group_command(
         {
             Some(SidebarAction::RequestDiscard {
                 key: key.clone(),
-                request: discard_request(key, *area, selection(), group),
+                request: discard_request(key, *area, unclicked()?),
             })
         }
         _ => None,
@@ -3317,7 +3403,12 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     request: single_discard_request(key, area, row),
                 },
-                modal_open || source.busy(),
+                // Work being unstaged comes back to this row, unseen as yet.
+                modal_open
+                    || source.busy()
+                    || source
+                        .pending_index_change(ChangeArea::Staged, &row.entry.path)
+                        .is_some(),
             ),
             key: Some(DISCARD_KEY),
             id: scope.id(&chrome.discard_id, "panel.change.discard", &suffix),
@@ -3326,12 +3417,11 @@ fn row_commands_scoped<'a>(
     commands
 }
 
-/// An unconfirmed discard for a whole group's visible rows.
+/// An unconfirmed discard of a group's rows in `selection`.
 fn discard_request(
     key: &ActiveWorktreeKey,
     area: ChangeArea,
     selection: Vec<PathSelection>,
-    _group: &ChangeGroup,
 ) -> DiscardRequest {
     match area {
         // Untracked paths exist nowhere but the worktree, so discarding them

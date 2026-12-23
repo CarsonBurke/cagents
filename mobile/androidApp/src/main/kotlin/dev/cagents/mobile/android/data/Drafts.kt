@@ -55,7 +55,7 @@ data class Draft(
  */
 class DraftStore(
     private val dir: File,
-    private val limit: Int = 20,
+    private val limit: Int = 50,
     private val maxAge: Duration = 30.days,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
@@ -142,12 +142,18 @@ class DraftStore(
         if (load(computer, session) == sent) forget(keyFor(computer, session))
     }
 
-    /** Forgets every draft, such as when the phone is set up for another computer. */
+    /** Forgets every draft for [computer], as once it is removed from the phone. */
     @Synchronized
-    fun clear() {
-        dir.listFiles()?.forEach { it.delete() }
-        photos.clear()
-    }
+    fun forgetAll(computer: String) = of(computer).forEach { forget(it) }
+
+    /** How many drafts are kept for [computer]. */
+    @Synchronized
+    fun count(computer: String): Int = of(computer).size
+
+    /** The keys of the drafts kept for [computer]. */
+    private fun of(computer: String): List<String> = dir.listFiles().orEmpty().filter { it.name.endsWith(TEXT) }
+        .filter { file -> runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrNull()?.computer == computer }
+        .map { it.name.removeSuffix(TEXT) }
 
     /**
      * Copies [input], a file called [name], for a draft to keep, without
@@ -307,14 +313,14 @@ data class Delivery(val computer: String, val session: String, val sent: Draft)
 /**
  * [DraftStore] for the app: reads and writes off the main thread, one at a
  * time in the order they were asked for, on [scope], so leaving a screen
- * doesn't cancel its last write. Only drafts for the [current] computer are
- * written, so a screen still open for the last one can't bring its drafts
- * back after [clear]. A write that fails is [failed], not thrown.
+ * doesn't cancel its last write. Only drafts for a computer that is still
+ * [known] are written, so a screen open for one just removed can't bring its
+ * drafts back after [forgetAll]. A write that fails is [failed], not thrown.
  */
 class Drafts(
     private val store: DraftStore,
     private val scope: CoroutineScope,
-    private val current: () -> String,
+    private val known: (computer: String) -> Boolean,
     private val writer: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
     private val failed: (Throwable) -> Unit = {},
 ) {
@@ -345,7 +351,7 @@ class Drafts(
     /** Forgets the draft for [session] if it is still [sent]: one written since is kept. */
     fun delivered(computer: String, session: String, sent: Draft) {
         // Also where it went on while the message was on its way.
-        for (id in generateSequence(session) { moved[it] }) {
+        for (id in generateSequence(session) { moved[computer to it] }) {
             write(computer) { forget(computer, id, sent) }
             delivered.tryEmit(Delivery(computer, id, sent))
         }
@@ -359,8 +365,8 @@ class Drafts(
     fun move(computer: String, from: String, to: String) {
         if (from == to) return
         // The newer way holds, and never leads round in a circle.
-        moved -= to
-        moved[from] = to
+        moved -= computer to to
+        moved[computer to from] = to
         write(computer) {
             val draft = load(computer, from)
             if (draft != null && draft.sentAs == null && load(computer, to) == null) {
@@ -370,17 +376,21 @@ class Drafts(
         }
     }
 
-    /** Where each draft moved from went, by session; used from the main thread. */
-    private val moved = HashMap<String, String>()
+    /** Where each draft moved from went, by computer and session; used from the main thread. */
+    private val moved = HashMap<Pair<String, String>, String>()
 
-    fun clear() = write(null) { clear() }
+    /** Forgets every draft for [computer], which the phone no longer knows. */
+    fun forgetAll(computer: String) = write(null) { forgetAll(computer) }
+
+    /** How many messages to [computer]'s agents aren't sent. */
+    suspend fun count(computer: String): Int = withContext(writer) { runCatching { store.count(computer) }.onFailure(failed).getOrDefault(0) }
 
     /** Waits until everything asked for so far is written. */
     suspend fun written() = withContext(writer) {}
 
     private fun write(computer: String?, change: DraftStore.() -> Unit) {
         scope.launch(writer) {
-            if (computer != null && computer != current()) return@launch
+            if (computer != null && !known(computer)) return@launch
             runCatching { store.change() }.onFailure(failed)
         }
     }

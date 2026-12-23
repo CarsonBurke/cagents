@@ -82,7 +82,6 @@ import dev.cagents.mobile.client.FoundChannel
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.protocol.Activity
@@ -107,6 +106,7 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProjectsScreen(
+    app: AppViewModel,
     vm: MainViewModel,
     snackbar: SnackbarHostState,
     /** The place open beside the list, by its [ChannelPlace] key. */
@@ -115,48 +115,41 @@ fun ProjectsScreen(
     onOpen: (place: String, tab: String?) -> Unit,
     /** Opens a session on its tab, wherever it is. */
     onOpenSession: (session: String) -> Unit,
+    /** Opens a channel a chat was just started in, on whichever computer that is. */
+    onOpenStarted: (computer: String, place: String) -> Unit,
     /** Whether to start typing in the search. */
     searchAsked: Boolean,
     onSearching: () -> Unit,
     /** Shows the conversations the computer keeps, open or not. */
     onHistory: () -> Unit,
     onSettings: () -> Unit,
+    /** Changes which computer shows; null with only one. */
+    onChooseComputer: (() -> Unit)?,
 ) {
     val agents by vm.agents.collectAsStateWithLifecycle()
     val collapsed by vm.collapsed.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
+    val computer by vm.name.collectAsStateWithLifecycle()
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     val list = rememberLazyListState()
+    val inFull by remember { derivedStateOf { list.atTop || list.endIsClear } }
     val finding = rememberSaveable(saver = Finding.Saver) { Finding() }
     var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
-    // One chosen on another computer isn't gone on with on this one.
-    var chosenOn by rememberSaveable { mutableStateOf(settings.computer) }
-    LaunchedEffect(settings.computer) {
-        if (chosenOn != settings.computer) {
-            chosenOn = settings.computer
-            chosen = null
-        }
-    }
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val frame by vm.link.collectAsStateWithLifecycle()
     DestinationScaffold(
-        "Projects", vm, snackbar, onSettings,
-        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat && finding.words.isEmpty() },
+        "Projects", vm, snackbar, onSettings, onChooseComputer,
+        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn(), computer = vm.id) }).takeIf { frame.canStartChat && finding.words.isEmpty() },
+        newChatInFull = { inFull },
         actions = { link ->
-            if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Resume conversation") }
+            if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Resume chat") }
         },
     ) { link, padding ->
         // Before the list's early returns: a start under way stays in view if the projects go.
         newWork?.let { target ->
-            NewWorkSheet(
-                vm,
-                target,
-                // The channel shows the agent starting, and opens on its tab once it is listed.
-                onStarted = { onOpen(ChannelPlace.channelKey(it.channel), null) },
-                onDismiss = { newWork = null },
-            )
+            // The channel shows the agent starting, and opens on its tab once it is listed.
+            NewChatSheet(app, target, onChange = { newWork = it }, onStarted = onOpenStarted, onDismiss = { newWork = null })
         }
         val shown = agents ?: return@DestinationScaffold
         val tree = shown.tree
@@ -171,7 +164,6 @@ fun ProjectsScreen(
         }
         // Only the projects the computer named can take a new channel.
         val startable = if (link.startWork) link.projects.orEmpty().mapTo(HashSet()) { it.id } else emptySet()
-        val computer = computerName(settings.name, link.host, settings.host).ifBlank { "the computer" }
         val words = finding.words
         val state = finding.state
         val found = remember(shown, words, state) { FoundAgents.of(tree, words, state, shown.states) }
@@ -225,7 +217,7 @@ fun ProjectsScreen(
                     item(key = "update", contentType = "notice") {
                         Notice(
                             "Channels and worktrees show here once cagents on $computer is updated. " +
-                                "Until then sessions are listed by project.",
+                                "Until then chats and terminals are listed by project.",
                         )
                     }
                 }
@@ -242,7 +234,7 @@ fun ProjectsScreen(
                             list,
                             headerKey,
                             onToggle = if (finding.active) null else ({ vm.toggleCollapsed(projectKey) }),
-                            onNew = if (project.id in startable) ({ newWork = NewWorkTarget.of(project.id) }) else null,
+                            onNew = if (project.id in startable) ({ newWork = NewWorkTarget.of(project.id, computer = vm.id) }) else null,
                             modifier = Modifier.animateItem(),
                         )
                     }
@@ -279,7 +271,7 @@ fun ProjectsScreen(
                     if (found.isEmpty) item(key = "none-open", contentType = "note") { FindNote("Nothing open matches “$words”.") }
                     stickyHeader(key = "saved", contentType = PROJECT) {
                         Column {
-                            ProjectHeader("Saved conversations", open = null, RowMark.None, list, "saved", onToggle = null)
+                            ProjectHeader("Saved chats", open = null, RowMark.None, list, "saved", onToggle = null)
                             // In a place of its own, so the rows don't move as each search starts and ends.
                             Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).heightIn(min = 4.dp)) {
                                 if (results.searching || results.reading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -312,7 +304,7 @@ private fun NothingFound(words: String, state: AgentState?, computer: String, wi
         if (state == null) "Nothing matches “$words”" else "No agents under “${agentStateLabel(state)}”$matching",
         when {
             words.isEmpty() -> "They show here as soon as there are any."
-            withSaved -> "Searched the projects open on $computer and their saved conversations."
+            withSaved -> "Searched the projects open on $computer and their saved chats."
             else -> "Searched the projects open on $computer."
         },
         action = { TextButton(onClick = onClear) { Text("Show everything") } },
@@ -405,7 +397,7 @@ private fun members(sessions: List<Session>): String {
 private fun LazyListScope.sessionRows(rows: Rows, entry: SessionEntry) {
     val place = ChannelPlace.sessionKey(entry.session.id)
     sessionRow(rows, place, entry.session)
-    entry.agents.forEach { sessionRow(rows, place, it, within = "agent started by the session above") }
+    entry.agents.forEach { sessionRow(rows, place, it, within = "agent started by the chat above") }
 }
 
 /** A session's row, which opens [place] on it; a level deeper when it is [within] the row above, as that says for TalkBack. */
@@ -493,7 +485,7 @@ private fun ProjectHeader(
                     .semantics(mergeDescendants = true) {
                         contentDescription = listOfNotNull(
                             title,
-                            live?.let { if (it == 1) "1 session running" else "$it sessions running" },
+                            live?.let { if (it == 1) "1 chat or terminal running" else "$it chats and terminals running" },
                             shown?.let(::rowStateLabel),
                         ).joinToString(", ")
                         heading()

@@ -2714,13 +2714,6 @@ impl Handle {
         (now < until).then_some(until)
     }
 
-    /// As if `session` had already waited [`PERSON_FIRST`] for its window.
-    #[cfg(test)]
-    pub(super) fn yielded_long_ago(&self, session: TerminalId) {
-        let mut yielding = self.0.yielding.lock().unwrap();
-        *yielding.get_mut(&session).expect("it yields") -= PERSON_FIRST.as_millis() as u64;
-    }
-
     /// The messages the prompt that gives `message` to its conversation
     /// carries: every one deliverable to its recipient, oldest first, up to
     /// the size of one prompt. An agent cagents hosts takes messages as runs,

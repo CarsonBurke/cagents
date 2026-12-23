@@ -989,6 +989,7 @@ impl Runtime {
         self.row_copy_feedback(item)
             .map(|feedback| (&feedback.key, feedback.refusal.as_deref()))
             .hash(hasher);
+        self.open_quote(item).hash(hasher);
         cached
             .map(|cached| {
                 (
@@ -1769,6 +1770,8 @@ impl Runtime {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if self.followups_wait_for_usage(&self.snapshot) {
+                    QueueTiming::WithUsage
                 } else {
                     QueueTiming::NextTurn
                 },
@@ -1939,7 +1942,7 @@ impl Runtime {
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
-                Some(QueueTiming::AfterUpdate | QueueTiming::Held) => {
+                Some(QueueTiming::AfterUpdate | QueueTiming::WithUsage | QueueTiming::Held) => {
                     send_now != Some(chat::SendNow::Declined)
                 }
                 _ => {
@@ -2160,9 +2163,8 @@ impl Runtime {
             .and(local.presentation.prepared.as_ref());
         let logical =
             selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
-        let open = self.local_prompt_open(local);
         let body: Element<'static, Message> = if let Some(prepared) = prepared {
-            let text = prepared.shown(open);
+            let text = prepared.words();
             let mut settings =
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
             settings.style.font = iced::Font::default();
@@ -2199,13 +2201,16 @@ impl Runtime {
         let quotes = prepared.map_or(&[][..], |prepared| prepared.quotes.as_slice());
         if !quotes.is_empty() {
             rows.push(sent_quotes(
+                self.target.card,
+                &format!("local-{}", local.source.id),
                 quotes,
-                open,
-                &Action::ToggleLocalQuotes(self.target, local.source.id),
+                self.open_local_quote
+                    .and_then(|(source, index)| (source == local.source.id).then_some(index)),
+                |index| Action::ToggleLocalQuote(self.target, local.source.id, index),
             ));
         }
         if !local.text().trim().is_empty()
-            && !prepared.is_some_and(|prepared| prepared.only_quotes(open))
+            && !prepared.is_some_and(|prepared| prepared.only_quotes(false))
         {
             rows.push(user_bubble(body, false, false));
         }
@@ -2327,13 +2332,6 @@ impl Runtime {
             .into()
     }
 
-    /// Whether `local` is shown whole, which it is unless it quotes lines.
-    pub(super) fn local_prompt_open(&self, local: &super::super::prompt::LocalPrompt) -> bool {
-        let quotes = local.presentation.prepared.as_ref();
-        self.open_local_prompt == Some(local.source.id)
-            || quotes.is_none_or(|prepared| prepared.quotes.is_empty())
-    }
-
     /// A user message's shown text, before its prepared form is ready: the
     /// text, whether it is an attachment, and whether it folds.
     pub(super) fn prompt_text(&self, item: &chat::Item) -> (String, bool, bool) {
@@ -2385,8 +2383,8 @@ impl Runtime {
         let long = prepared.map_or(pending_long, |prompt| prompt.long);
         let expanded = self.row_expanded(item);
         let quotes = prepared.map_or(&[][..], |prompt| prompt.quotes.as_slice());
-        // Opened by a chip, a message of a few words has no other row to
-        // fold it with.
+        // Opened by a search that found something in its quotes, a message of
+        // a few words has no other row to fold it with.
         let long = long || (expanded && !quotes.is_empty());
         let wordless = prepared.is_some_and(|prompt| prompt.only_quotes(expanded));
         let logical =
@@ -2499,11 +2497,20 @@ impl Runtime {
         } else {
             Some(user_bubble(body, attachment, long))
         };
-        let toggle = Action::Toggle(self.target, self.row_target(item));
         let quotes = (!quotes.is_empty()).then(|| {
-            widget::container(sent_quotes(quotes, expanded, &toggle))
-                .max_width(PROMPT_MEASURE)
-                .into()
+            sent_quotes(
+                self.target.card,
+                &item.id,
+                quotes,
+                self.open_quote(item),
+                |index| {
+                    Action::Unfold(
+                        self.target,
+                        self.row_target(item),
+                        prompt::quote_part(index),
+                    )
+                },
+            )
         });
         let message = match (quotes, message) {
             (None, Some(message)) => message,

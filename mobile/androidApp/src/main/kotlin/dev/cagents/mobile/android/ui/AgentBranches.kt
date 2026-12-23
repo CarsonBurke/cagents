@@ -150,7 +150,8 @@ internal fun SessionRow(
     val waiting = session.waiting
     val name = sessionName(session)
     val context = LocalContext.current
-    val problem = remember(session, context, now) { problemText(session, localClock(context, now)) }
+    val ahead = LocalClockAhead.current
+    val problem = remember(session, context, now, ahead) { problemText(session, localClock(context, now + ahead)) }
     val failure = problem?.takeIf { !waiting && session.activity != Activity.Working }
     val provider = name.besideIt(session.providerLabel)
     val detail = listOfNotNull(

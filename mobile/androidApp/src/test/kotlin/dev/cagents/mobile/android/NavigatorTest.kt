@@ -8,6 +8,7 @@ import dev.cagents.mobile.android.ui.AttentionRoute
 import dev.cagents.mobile.android.ui.ChannelRoute
 import dev.cagents.mobile.android.ui.ConversationRoute
 import dev.cagents.mobile.android.ui.Destination
+import dev.cagents.mobile.android.ui.HistoryRoute
 import dev.cagents.mobile.android.ui.Navigator
 import dev.cagents.mobile.android.ui.PairingRoute
 import dev.cagents.mobile.android.ui.ReturnFocus
@@ -29,8 +30,8 @@ class NavigatorTest {
     fun backLeavesAConversationThenReturnsToAgentsFromAnotherDestination() {
         val nav = navigator()
         nav.select(Destination.Attention)
-        nav.openConversation("s1")
-        assertEquals(ConversationRoute("s1", Destination.Attention), nav.top)
+        nav.openConversation(DESK, "s1")
+        assertEquals(ConversationRoute(DESK, "s1", Destination.Attention), nav.top)
         assertEquals(listOf(Destination.Projects, Destination.Attention), nav.shown)
 
         nav.back()
@@ -43,10 +44,10 @@ class NavigatorTest {
     @Test
     fun eachDestinationKeepsItsPlaceAndReselectingGoesToItsTop() {
         val nav = navigator()
-        nav.openConversation("s1")
+        nav.openConversation(DESK, "s1")
         nav.select(Destination.Work)
         nav.select(Destination.Projects)
-        assertEquals(ConversationRoute("s1"), nav.top)
+        assertEquals(ConversationRoute(DESK, "s1"), nav.top)
         nav.select(Destination.Projects)
         assertEquals(ProjectsRoute, nav.top)
     }
@@ -54,14 +55,14 @@ class NavigatorTest {
     @Test
     fun aSessionThatGoesOnUnderAnotherIdStaysOpen() {
         val nav = navigator()
-        nav.openConversation("s1")
+        nav.openConversation(DESK, "s1")
         nav.select(Destination.Attention)
-        nav.openChannel("channel/c", "s1")
-        nav.showTab(Destination.Attention, "channel/c", "s1")
+        nav.openChannel(DESK, "channel/c", "s1")
+        nav.showTab(Destination.Attention, DESK, "channel/c", "s1")
         nav.select(Destination.Work)
-        nav.openChannel("session/s1", "s1")
-        nav.follow("s1", "s2")
-        assertEquals(ConversationRoute("s2"), nav.stacks.getValue(Destination.Projects).last())
+        nav.openChannel(DESK, "session/s1", "s1")
+        nav.follow(DESK, "s1", "s2")
+        assertEquals(ConversationRoute(DESK, "s2"), nav.stacks.getValue(Destination.Projects).last())
         val channel = nav.stacks.getValue(Destination.Attention).last() as ChannelRoute
         assertEquals(listOf<String?>("channel/c", "s2", "s2"), listOf(channel.place, channel.tab, channel.marked))
         assertEquals("session/s2", (nav.top as ChannelRoute).place)
@@ -70,10 +71,10 @@ class NavigatorTest {
     @Test
     fun openingAnotherConversationReplacesTheOneBesideTheList() {
         val nav = navigator()
-        nav.openConversation("s1")
-        nav.openConversation("s2")
-        nav.openConversation("s2")
-        assertEquals(listOf<NavKey>(ProjectsRoute, ConversationRoute("s2")), nav.stacks.getValue(Destination.Projects).toList())
+        nav.openConversation(DESK, "s1")
+        nav.openConversation(DESK, "s2")
+        nav.openConversation(DESK, "s2")
+        assertEquals(listOf<NavKey>(ProjectsRoute, ConversationRoute(DESK, "s2")), nav.stacks.getValue(Destination.Projects).toList())
     }
 
     @Test
@@ -103,7 +104,7 @@ class NavigatorTest {
         val nav = navigator()
         val returning = ReturnFocus()
         nav.select(Destination.Attention)
-        nav.openConversation("s1")
+        nav.openConversation(DESK, "s1")
 
         assertTrue(nav.escape(returning))
         assertEquals(AttentionRoute, nav.top)
@@ -134,30 +135,30 @@ class NavigatorTest {
     @Test
     fun openingAChannelReplacesWhatIsBesideTheListAndAnotherTabKeepsItsPlace() {
         val nav = navigator()
-        nav.openConversation("s1")
-        nav.openChannel("channel/fix")
-        nav.openChannel("channel/fix")
-        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute("channel/fix")), nav.stacks.getValue(Destination.Projects).toList())
-        nav.openChannel("channel/fix", tab = "s2")
-        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute("channel/fix", "s2", ask = 1)), nav.stacks.getValue(Destination.Projects).toList())
+        nav.openConversation(DESK, "s1")
+        nav.openChannel(DESK, "channel/fix")
+        nav.openChannel(DESK, "channel/fix")
+        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute(DESK, "channel/fix")), nav.stacks.getValue(Destination.Projects).toList())
+        nav.openChannel(DESK, "channel/fix", tab = "s2")
+        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute(DESK, "channel/fix", "s2", ask = 1)), nav.stacks.getValue(Destination.Projects).toList())
         // Asking for the same tab again, as after swiping off it, is a new ask.
-        nav.openChannel("channel/fix", tab = "s2")
-        assertEquals(ChannelRoute("channel/fix", "s2", ask = 2), nav.top)
+        nav.openChannel(DESK, "channel/fix", tab = "s2")
+        assertEquals(ChannelRoute(DESK, "channel/fix", "s2", ask = 2), nav.top)
         // The channel's own row keeps the tab showing.
-        nav.openChannel("channel/fix")
-        assertEquals(ChannelRoute("channel/fix", "s2", ask = 2), nav.top)
-        nav.openChannel("channel/other", tab = "s4")
-        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute("channel/other", "s4")), nav.stacks.getValue(Destination.Projects).toList())
+        nav.openChannel(DESK, "channel/fix")
+        assertEquals(ChannelRoute(DESK, "channel/fix", "s2", ask = 2), nav.top)
+        nav.openChannel(DESK, "channel/other", tab = "s4")
+        assertEquals(listOf<NavKey>(ProjectsRoute, ChannelRoute(DESK, "channel/other", "s4")), nav.stacks.getValue(Destination.Projects).toList())
         nav.select(Destination.Attention)
-        nav.openChannel("session/s3", tab = "s3")
-        assertEquals(ChannelRoute("session/s3", "s3", Destination.Attention), nav.top)
+        nav.openChannel(DESK, "session/s3", tab = "s3")
+        assertEquals(ChannelRoute(DESK, "session/s3", "s3", Destination.Attention), nav.top)
     }
 
     @Test
     fun escapeClosesAChannelAndNamesItsRow() {
         val nav = navigator()
         val returning = ReturnFocus()
-        nav.openChannel("channel/fix", tab = "s1")
+        nav.openChannel(DESK, "channel/fix", tab = "s1")
         assertTrue(nav.escape(returning))
         assertEquals(ProjectsRoute, nav.top)
         assertEquals("channel/fix", returning.row)
@@ -168,15 +169,15 @@ class NavigatorTest {
         val nav = navigator()
         val returning = ReturnFocus()
         nav.select(Destination.Attention)
-        nav.openSession("s1", place = "channel/fix")
-        assertEquals(ChannelRoute("channel/fix", "s1", Destination.Attention), nav.top)
+        nav.openSession(DESK, "s1", place = "channel/fix")
+        assertEquals(ChannelRoute(DESK, "channel/fix", "s1", Destination.Attention), nav.top)
         // Attention lists sessions, so Esc focuses the session's card.
         assertTrue(nav.escape(returning))
         assertEquals(AttentionRoute, nav.top)
         assertEquals("s1", returning.row)
         // Unlisted, as before the computer's list arrives, it opens alone.
-        nav.openSession("s2", place = null)
-        assertEquals(ConversationRoute("s2", Destination.Attention), nav.top)
+        nav.openSession(DESK, "s2", place = null)
+        assertEquals(ConversationRoute(DESK, "s2", Destination.Attention), nav.top)
         nav.back()
         assertEquals(AttentionRoute, nav.top)
         assertEquals(Destination.Attention, nav.destination)
@@ -187,27 +188,27 @@ class NavigatorTest {
         val nav = navigator()
         val returning = ReturnFocus()
         nav.select(Destination.Attention)
-        nav.openChannel("channel/fix", tab = "s1")
-        nav.showTab(Destination.Attention, "channel/fix", "s2")
-        val shown = ChannelRoute("channel/fix", "s1", Destination.Attention, shown = "s2")
+        nav.openChannel(DESK, "channel/fix", tab = "s1")
+        nav.showTab(Destination.Attention, DESK, "channel/fix", "s2")
+        val shown = ChannelRoute(DESK, "channel/fix", "s1", Destination.Attention, shown = "s2")
         assertEquals(shown, nav.top)
         assertEquals("s2", shown.marked)
         // Asking for the first tab again after swiping off it is a new ask,
         // and the list marks the tab asked for until the screen moves.
-        nav.openChannel("channel/fix", tab = "s1")
+        nav.openChannel(DESK, "channel/fix", tab = "s1")
         val asked = shown.copy(ask = 1, shown = null)
         assertEquals(asked, nav.top)
         assertEquals("s1", asked.marked)
         // A place no longer open is left alone.
-        nav.showTab(Destination.Attention, "channel/gone", "s3")
+        nav.showTab(Destination.Attention, DESK, "channel/gone", "s3")
         assertEquals(asked, nav.top)
         // Esc returns to the card that opened it, which Attention still lists.
         assertTrue(nav.escape(returning))
         assertEquals("s1", returning.row)
         // Work lists every session, so Esc returns to the tab showing.
         nav.select(Destination.Work)
-        nav.openSession("s1", place = "channel/fix")
-        nav.showTab(Destination.Work, "channel/fix", "s2")
+        nav.openSession(DESK, "s1", place = "channel/fix")
+        nav.showTab(Destination.Work, DESK, "channel/fix", "s2")
         assertTrue(nav.escape(returning))
         assertEquals("s2", returning.row)
     }
@@ -216,30 +217,76 @@ class NavigatorTest {
     fun aWorkItemReplacesAnotherAndAnAgentOnItOpensOverIt() {
         val nav = navigator()
         nav.select(Destination.Work)
-        nav.openWork("a")
-        nav.openWork("b")
-        assertEquals(WorkItemRoute("b"), nav.top)
+        nav.openWork(DESK, "a")
+        nav.openWork(DESK, "b")
+        assertEquals(WorkItemRoute(DESK, "b"), nav.top)
         assertEquals(2, nav.stacks.getValue(Destination.Work).size)
-        nav.openChannel("channel/c", "s1")
+        nav.openChannel(DESK, "channel/c", "s1")
         nav.back()
-        assertEquals(WorkItemRoute("b"), nav.top)
+        assertEquals(WorkItemRoute(DESK, "b"), nav.top)
     }
 
     @Test
     fun aConversationAndWhatItChangedLeadToEachOtherWithoutPilingUp() {
         val nav = navigator()
-        nav.openChannel("channel/c", "s1")
-        nav.openWork("a")
-        assertEquals(WorkItemRoute("a", Destination.Projects), nav.top)
-        nav.openChannel("channel/c", "s2")
+        nav.openChannel(DESK, "channel/c", "s1")
+        nav.openWork(DESK, "a")
+        assertEquals(WorkItemRoute(DESK, "a", Destination.Projects), nav.top)
+        nav.openChannel(DESK, "channel/c", "s2")
         val channel = nav.top as ChannelRoute
         assertEquals("s2", channel.tab)
         assertEquals(2, nav.stacks.getValue(Destination.Projects).size)
 
-        nav.openWork("a")
+        nav.openWork(DESK, "a")
         val focus = ReturnFocus()
         assertTrue(nav.escape(focus))
         assertEquals("a", focus.row)
         assertEquals(channel, nav.top)
+    }
+
+    /** IDs are each computer's own: two can have the same session, channel and branch. */
+    @Test
+    fun theSameIdsOnAnotherComputerAreAnotherScreen() {
+        val nav = navigator()
+        nav.select(Destination.Attention)
+        nav.openChannel(DESK, "channel/c", "s1")
+        nav.openChannel(LAPTOP, "channel/c", "s1")
+        assertEquals(ChannelRoute(LAPTOP, "channel/c", "s1", Destination.Attention), nav.top)
+        nav.showTab(Destination.Attention, DESK, "channel/c", "s2")
+        assertNull((nav.top as ChannelRoute).shown)
+        nav.follow(DESK, "s1", "s9")
+        assertEquals("s1", (nav.top as ChannelRoute).tab)
+        nav.follow(LAPTOP, "s1", "s9")
+        assertEquals("s9", (nav.top as ChannelRoute).tab)
+        nav.openConversation(LAPTOP, "s1")
+        nav.openConversation(DESK, "s1")
+        assertEquals(ConversationRoute(DESK, "s1", Destination.Attention), nav.top)
+        nav.openWork(LAPTOP, "a")
+        nav.openWork(DESK, "a")
+        assertEquals(WorkItemRoute(DESK, "a", Destination.Attention), nav.top)
+    }
+
+    @Test
+    fun showingAnotherComputerClosesWhatProjectsAndWorkHadOpenOfTheFirst() {
+        val nav = navigator()
+        nav.push(HistoryRoute(DESK))
+        nav.openConversation(DESK, "s1")
+        nav.select(Destination.Work)
+        nav.openWork(DESK, "a")
+        nav.select(Destination.Attention)
+        nav.openConversation(DESK, "s1")
+        nav.keepTo(LAPTOP, setOf(DESK, LAPTOP))
+        assertEquals(listOf<NavKey>(ProjectsRoute, HistoryRoute(LAPTOP)), nav.stacks.getValue(Destination.Projects).toList())
+        assertEquals(1, nav.stacks.getValue(Destination.Work).size)
+        // Attention is every computer's.
+        assertEquals(ConversationRoute(DESK, "s1", Destination.Attention), nav.top)
+        // Removed, nothing of it stays.
+        nav.keepTo(LAPTOP, setOf(LAPTOP))
+        assertEquals(AttentionRoute, nav.top)
+    }
+
+    private companion object {
+        const val DESK = "desk"
+        const val LAPTOP = "laptop"
     }
 }

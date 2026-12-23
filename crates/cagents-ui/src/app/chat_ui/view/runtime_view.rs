@@ -977,9 +977,9 @@ impl Runtime {
     /// those the provider holds, where it can take them early, and not on
     /// their way back to the composer. Messages this app still holds, such
     /// as follow-ups for a provider without a queue, cannot go early, unless
-    /// the turn was stopped and they wait for the reader.
+    /// no turn runs and they wait for the reader, or for usage.
     pub(in crate::app::chat_ui) fn send_now_count(&self) -> usize {
-        let held = if self.followups_wait_for_reader() {
+        let held = if self.followups_wait_for_reader() || self.send_now_skips_usage() {
             self.followups
                 .iter()
                 .filter(|followup| !self.followup_sending(followup.id))
@@ -1002,11 +1002,22 @@ impl Runtime {
             .count()
     }
 
+    /// Whether all that is queued is held here until the conversation's
+    /// account has usage, which Send now doesn't wait for.
+    pub(in crate::app::chat_ui) fn send_now_skips_usage(&self) -> bool {
+        !self.update_holds
+            && !self.followups_wait_for_reader()
+            && self.snapshot.queued_messages.is_empty()
+            && self.reported_account_limit()
+            && self.followups_wait_for_usage(&self.snapshot)
+    }
+
     /// Whether what is queued waits for the reader, as a stop or a refusal
     /// leaves it: no turn is running to send it when it ends.
     pub(in crate::app::chat_ui) fn queue_held(&self) -> bool {
         (self.snapshot.capabilities.queue_holds || self.followups_wait_for_reader())
             && !self.snapshot.busy
+            && !self.send_now_skips_usage()
             && self.send_now_count() > 0
     }
 
@@ -1016,7 +1027,9 @@ impl Runtime {
     /// has.
     pub(in crate::app::chat_ui) fn can_send_now(&self) -> bool {
         self.send_now_offered()
-            && (self.snapshot.send_now_askable() || self.followups_wait_for_reader())
+            && (self.snapshot.send_now_askable()
+                || self.followups_wait_for_reader()
+                || self.send_now_skips_usage())
     }
 
     /// Whether the conversation can take what is queued at all: it is
@@ -1081,6 +1094,7 @@ impl Runtime {
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
+            _ if self.followups_wait_for_usage(&self.snapshot) => queued("waiting for usage"),
             // Everything listed has gone to the agent, which has yet to read it.
             _ if self
                 .snapshot
@@ -1185,6 +1199,12 @@ impl Runtime {
         // a working turn.
         let tooltip: Cow<'_, str> = if transitioning {
             "Wait for the chat to finish changing before sending queued messages.".into()
+        } else if self.send_now_skips_usage() {
+            format!(
+                "Send {it} now instead of waiting for usage, on another account if this chat \
+                 can use one."
+            )
+            .into()
         } else if held {
             let these = if one { "this one goes" } else { "these go" };
             format!(
@@ -1794,7 +1814,7 @@ impl Runtime {
             if let Some(local) = self.local_prompt()
                 && let Some(prepared) = &local.presentation.prepared
             {
-                let text = prepared.shown(self.local_prompt_open(local));
+                let text = prepared.words();
                 builder.indexed("queued-prompt", &[2], text.plain(), text.plain_prefixes());
             }
         }
@@ -2040,6 +2060,7 @@ impl Runtime {
         self.row_copy_feedback(item)
             .map(|feedback| (&feedback.key, feedback.refusal.as_deref()))
             .hash(&mut revision);
+        self.open_quote(item).hash(&mut revision);
         if let Some(coordinated) = cached.coordination.as_deref() {
             let mut unfolded: Vec<_> = self.row_unfolded_parts(item).collect();
             unfolded.sort_unstable();
@@ -3381,15 +3402,17 @@ impl Runtime {
                         ))));
                     }
                     // An Enter or Escape pressed twice on a card is no
-                    // message to send and no turn to stop.
-                    if (matches!(completion_key(&press), Some(CompletionKey::Dismiss))
-                        || submit_chord(
-                            &press,
-                            Some(PromptMode::Send),
-                            Some(PromptMode::Send),
-                            enter_sends,
-                        )
-                        .is_some())
+                    // message to send, line to break or turn to stop.
+                    if (matches!(
+                        completion_key(&press),
+                        Some(CompletionKey::Dismiss | CompletionKey::Confirm)
+                    ) || submit_chord(
+                        &press,
+                        Some(PromptMode::Send),
+                        Some(PromptMode::Send),
+                        enter_sends,
+                    )
+                    .is_some())
                         && self.composer_keys_rest()
                     {
                         return Some(text_editor::Binding::Custom(action(
@@ -3705,6 +3728,7 @@ impl Runtime {
             ))
             .width(Length::Fill),
             menu,
+            card_control_id(target.card, "chat-composer"),
             action(Action::ComposerActions(target, false)),
         ));
         let usage = &snapshot.usage;

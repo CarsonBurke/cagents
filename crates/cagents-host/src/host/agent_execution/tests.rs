@@ -36,6 +36,14 @@ pub(in crate::host) fn isolated(name: &str) -> Option<tempfile::TempDir> {
     isolated_child(name, false, false)
 }
 
+/// The console CLI [`isolated_with_console_cli`] names, which prints nothing
+/// and stays until it is closed.
+pub(in crate::host) fn install_console(root: &Path) {
+    let cli = root.join("console/cagents");
+    std::fs::write(&cli, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 /// Give Linux census fixtures a real procfs containing only their own processes.
 /// Other platforms use the ordinary private fixture environment.
 pub(in crate::host) fn isolated_with_private_linux_proc(name: &str) -> Option<tempfile::TempDir> {
@@ -45,7 +53,7 @@ pub(in crate::host) fn isolated_with_private_linux_proc(name: &str) -> Option<te
 /// Also points the matched console CLI at `console/cagents` in the fixture
 /// root, which the test installs. Other fixtures keep the real lookup, which
 /// finds no CLI beside the test executable.
-fn isolated_with_console_cli(name: &str) -> Option<tempfile::TempDir> {
+pub(in crate::host) fn isolated_with_console_cli(name: &str) -> Option<tempfile::TempDir> {
     isolated_child(name, false, true)
 }
 
@@ -2473,7 +2481,12 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
             },
         };
         let agent = store
-            .bind_agent_console(agent.id, agent.session.as_ref().unwrap(), terminal.clone())
+            .bind_agent_console(
+                agent.id,
+                agent.session.as_ref().unwrap(),
+                terminal.clone(),
+                false,
+            )
             .unwrap();
         let scope = agent.placement.clone();
         let pane = crate::workspace_model::views::Pane {
@@ -2902,7 +2915,7 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
             },
         };
         let agent = store
-            .bind_agent_console(accepted.agent.id, &current, terminal.clone())
+            .bind_agent_console(accepted.agent.id, &current, terminal.clone(), false)
             .unwrap();
         let scope = agent.placement.clone();
         let pane = crate::workspace_model::views::Pane {
