@@ -304,6 +304,9 @@ enum ActorCommand {
     Interrupt {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
+        /// Someone asked for it, rather than the daemon for its own ends;
+        /// see [`super::protocol::Adapter::interrupt_by_owner`].
+        by_owner: bool,
     },
     InterruptTurn {
         generation: u64,

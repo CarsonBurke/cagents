@@ -2463,7 +2463,7 @@ impl Cagents {
                 self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
                 self.account_ui.table.add_menu = false;
-                Task::none()
+                self.account_menu_focus()
             }
             Action::OwnCodexConfig(own) => {
                 self.account_ui.table.own_codex_config = own;
@@ -2475,7 +2475,7 @@ impl Cagents {
                     self.account_ui.table.menu = None;
                     self.account_ui.table.provider_menu = None;
                 }
-                Task::none()
+                self.account_menu_focus()
             }
             Action::Sort(sort) => {
                 self.account_ui.table.sort = sort;
@@ -2499,7 +2499,7 @@ impl Cagents {
             Action::ProviderMenu(provider) => {
                 self.account_ui.table.close_popups();
                 self.account_ui.table.provider_menu = provider;
-                Task::none()
+                self.account_menu_focus()
             }
             Action::ChartRange(range) => {
                 if self.account_ui.table.range == range {
@@ -2509,6 +2509,15 @@ impl Cagents {
                 self.refresh_forecasts()
             }
         }
+    }
+
+    /// Puts the keyboard in the pane's open menu, when one was opened with it.
+    fn account_menu_focus(&self) -> Task<Message> {
+        let table = &self.account_ui.table;
+        if table.menu.is_none() && table.provider_menu.is_none() && !table.add_menu {
+            return Task::none();
+        }
+        crate::ui_controls::enter_popover(table::open_menu_id())
     }
 
     /// Whether the Accounts pane shows `provider`'s usage history above its

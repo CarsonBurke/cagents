@@ -119,7 +119,8 @@ window to a first finished piece of work.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
   Rows show matching pull requests and their CI status. See
-  [what needs you](#sidebar-marks) for how a row says what its agents are doing.
+  [which agents are working or waiting](#see-which-agents-are-working-or-waiting)
+  for how a row says what its agents are doing.
   The All and Attention views keep separate scroll
   positions.
 - Right-click project or worktree rows for their actions. Icon tooltips appear
@@ -393,9 +394,11 @@ The Source control and Files views:
   whether to discard its changes. The focus stays on that file while others come
   and go, and moves to the next one when it leaves the list, from **Unstaged** on
   to **Untracked**. At the end it moves to the one before, and once no file is
-  left to a heading. After a discard, **Undo** in the panel puts the files back,
-  except any changed since. It stays until you use it, dismiss it or close the
-  window.
+  left to a heading. `Enter` opens the file's comparison and moves the focus
+  into it; `Escape` there returns to the file's row, or, after stepping to
+  another file or staging this one, to the row of the file now up. After a
+  discard, **Undo** in the panel puts the files back, except any changed since.
+  It stays until you use it, dismiss it or close the window.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
@@ -1783,6 +1786,14 @@ says so. OMP has no way to remove a queued message, and an entry longer than
 the 16 KiB preview or holding input the composer cannot represent can be
 removed but not taken back.
 
+**Stop** also takes back everything waiting, so nothing you wrote before it
+starts work by itself: the messages return to the composer in the order you
+wrote them, above anything typed since, with their attachments. What you write
+after pressing it goes once the turn has stopped. When the turn is stopped from
+another window, your phone or the command line, the messages stay in the queue
+and read **Waiting for you**. **Send now** sends them, and so does the next
+message you send. A turn that ends by itself sends the queue as usual.
+
 ### Branches and child agents
 
 The branch control opens a separate Codex conversation, either from the whole
@@ -2138,7 +2149,9 @@ and path so the producer can supply a concrete supported image.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit. Escape in the composer interrupts active
-  work when no picker is open. `Ctrl+End` returns to the latest messages;
+  work when no picker is open. With Claude Code 2.1.323 or later, background
+  subagents keep running and can each be stopped on their own; an older one
+  ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the conversation's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
@@ -2265,7 +2278,7 @@ preserving the original line wrapping and column coordinates.
 
 ### See which agents are working or waiting
 
-- <a id="sidebar-marks"></a>A row's mark says the most pressing thing about the
+- A row's mark says the most pressing thing about the
   agents in it, and tabs, the workspace switcher and the narrow sidebar use the
   same marks:
   - A **filled yellow box**: an agent waits for you, with a question, an

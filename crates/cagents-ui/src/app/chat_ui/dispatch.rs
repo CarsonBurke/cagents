@@ -303,6 +303,49 @@ impl Cagents {
         subscriptions
     }
 
+    /// Takes back to the composer every waiting message that can come back,
+    /// or none where there is nothing new to: see
+    /// [`Runtime::begin_take_back_all`].
+    fn take_back_queue(&mut self, target: Target) -> Option<Task<Message>> {
+        let runtime = self.chat_runtime_mut(target)?;
+        let held = runtime.followups.len();
+        let (batch, provider) = runtime.begin_take_back_all()?;
+        if held != runtime.followups.len() {
+            let _ = runtime.present();
+        }
+        let mut tasks = Vec::with_capacity(provider.len());
+        // Each of the provider's goes the way a single take-back does: it
+        // returns only once the provider has let go of it, and one it has
+        // begun on stays the turn it became.
+        for (place, message) in provider {
+            let Some(runtime) = self.chat_runtime_mut(target) else {
+                break;
+            };
+            let id = message.id.clone();
+            let answered = runtime
+                .snapshot
+                .queue_removals
+                .iter()
+                .filter(|removal| removal.id == id)
+                .count();
+            let sent = runtime.next_command;
+            tasks.push(self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false));
+            if let Some(runtime) = self.chat_runtime_mut(target)
+                && runtime.next_command != sent
+                && let Some(pending) = runtime.commands.newest_mut()
+            {
+                pending.recall = Some(id);
+                runtime.recalling.push(Recall {
+                    message,
+                    answered,
+                    returns: true,
+                    batch: Some(BatchMember { batch, place }),
+                });
+            }
+        }
+        Some(Task::batch(tasks))
+    }
+
     /// Has each conversation whose pane changed device since it was last
     /// looked at read again what it read or refused under the other: a
     /// pane refused as elsewhere shows its images once it is found to be
@@ -1643,58 +1686,19 @@ impl Cagents {
                 }
             }
             Action::TakeBackAllQueued(target) => {
-                let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
-                };
-                let held = runtime.followups.len();
-                let Some((batch, provider)) = runtime.begin_take_back_all() else {
+                let Some(back) = self.take_back_queue(target) else {
                     // Nothing new can come back; a take-back of them all
                     // still coming back goes on as it was.
-                    let refusal = runtime.take_back_all_refusal();
-                    runtime.note_attempt(refusal);
+                    if let Some(runtime) = self.chat_runtime_mut(target) {
+                        let refusal = runtime.take_back_all_refusal();
+                        runtime.note_attempt(refusal);
+                    }
                     return Task::none();
                 };
-                if held != runtime.followups.len() {
-                    let _ = runtime.present();
-                }
-                let mut tasks = vec![
+                let focus =
                     iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
-                        .map(cosmic::Action::App),
-                ];
-                // Each of the provider's goes the way a single take-back
-                // does: it returns only once the provider has let go of it,
-                // and one it has begun on stays the turn it became.
-                for (place, message) in provider {
-                    let Some(runtime) = self.chat_runtime_mut(target) else {
-                        break;
-                    };
-                    let id = message.id.clone();
-                    let answered = runtime
-                        .snapshot
-                        .queue_removals
-                        .iter()
-                        .filter(|removal| removal.id == id)
-                        .count();
-                    let sent = runtime.next_command;
-                    tasks.push(self.chat_send(
-                        target,
-                        Command::RemoveQueued { id: id.clone() },
-                        false,
-                    ));
-                    if let Some(runtime) = self.chat_runtime_mut(target)
-                        && runtime.next_command != sent
-                        && let Some(pending) = runtime.commands.newest_mut()
-                    {
-                        pending.recall = Some(id);
-                        runtime.recalling.push(Recall {
-                            message,
-                            answered,
-                            returns: true,
-                            batch: Some(BatchMember { batch, place }),
-                        });
-                    }
-                }
-                return Task::batch(tasks);
+                        .map(cosmic::Action::App);
+                return Task::batch([focus, back]);
             }
             Action::ToggleQueue(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -2141,15 +2145,32 @@ impl Cagents {
                 // Before the turn has begun, Stop also takes back what was
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
-                runtime.withdraw_before_turn();
-                return self.chat_send(target, Command::Interrupt, false);
+                let turn = runtime.snapshot.turn_generation;
+                let before = runtime.withdraw_before_turn();
+                // What is held from here on was written after this Stop.
+                runtime.release_followups(turn.wrapping_add(u64::from(before)));
+                // Nothing written before it starts by itself, so the rest of
+                // the queue comes back too. The provider hears of the Stop
+                // first, and starts nothing it still holds.
+                let stop = self.chat_send(target, Command::Interrupt, false);
+                let back = self.take_back_queue(target).unwrap_or_else(Task::none);
+                return Task::batch([stop, back]);
             }
             Action::SendQueuedNow(target) => {
-                if !self
+                let Some(runtime) = self
                     .chat_runtime_mut(target)
-                    .is_some_and(|runtime| runtime.can_send_now())
-                {
+                    .filter(|runtime| runtime.can_send_now())
+                else {
                     return Task::none();
+                };
+                if runtime.followups_wait_for_reader() {
+                    runtime.release_followups(runtime.snapshot.turn_generation);
+                    // What the provider holds has waited longer: the turn it
+                    // starts sends these when it ends.
+                    if !runtime.snapshot.send_now_askable() {
+                        let sent = self.dispatch_queued(target);
+                        return Task::batch([sent, self.follow_sent_message(target)]);
+                    }
                 }
                 let Some(sent) = self.enqueue_chat_command(
                     target,
@@ -2645,6 +2666,11 @@ impl Cagents {
                 // scheduled, and Stop offered again.
                 if pending.stops_scheduled() && result.is_err() {
                     runtime.schedule_stops.clear();
+                }
+                // A Stop made here that came to nothing says nothing of how
+                // the turn ends: someone else may still stop it.
+                if result.is_err() && pending.stops_turn() {
+                    runtime.followups_go = None;
                 }
                 // Nobody asked for this check. One refused, as when another
                 // window's had already mended the conversation, says nothing.

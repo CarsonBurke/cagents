@@ -110,10 +110,11 @@ pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
     file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
-    folded_git_inspector_panel, folded_git_inspector_panel_for, git_confirmation_cancel_id,
-    git_confirmation_confirm_id, git_confirmation_dialog, git_inspector_panel,
-    git_inspector_panel_for, git_panel, new_entry_control_id, resolve_group_command,
-    worktree_sidebar, worktree_sidebar_with_body, worktree_sidebar_with_footer,
+    focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
+    git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
+    git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id,
+    resolve_group_command, worktree_sidebar, worktree_sidebar_with_body,
+    worktree_sidebar_with_footer,
 };
 #[cfg(test)]
 use worktree_panel::{
@@ -4475,6 +4476,7 @@ fn reveal_navigation_row<T: Send + 'static>(id: Id, focus: bool) -> cosmic::iced
         ) {
             match state.downcast_ref::<row_interaction::RevealInset>() {
                 Some(row_interaction::RevealInset::Enter(height)) => self.insets.push(*height),
+                Some(row_interaction::RevealInset::Pinned) => self.insets.push(0.0),
                 Some(row_interaction::RevealInset::Exit) => {
                     self.insets.pop();
                 }

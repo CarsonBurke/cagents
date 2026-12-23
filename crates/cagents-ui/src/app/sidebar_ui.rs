@@ -748,7 +748,11 @@ impl Cagents {
             }
             SidebarAction::ResizeFinished => self.save_settings_task(false),
             SidebarAction::OpenBranchFile { key, path, old_path, base_ref, head, merge_base } => {
-                self.open_branch_file(key, path, old_path, base_ref, head, merge_base)
+                let opener = self.panel_opener();
+                let opened = path.clone();
+                let open = self.open_branch_file(key, path, old_path, base_ref, head, merge_base);
+                self.note_review_opener(opener, &opened);
+                open
             }
             // Disclosing `Untracked` is what decides whether the
             // snapshot walks for untracked paths at all, so the read
@@ -775,7 +779,13 @@ impl Cagents {
                 }
                 Task::none()
             }
-            SidebarAction::OpenCommitFile { key, oid, path } => self.open_commit_file(key, oid, path),
+            SidebarAction::OpenCommitFile { key, oid, path } => {
+                let opener = self.panel_opener();
+                let opened = path.clone();
+                let open = self.open_commit_file(key, oid, path);
+                self.note_review_opener(opener, &opened);
+                open
+            }
             SidebarAction::ToggleDirectory { key, path } if self.source_control_model(&key).is_some_and(|source| source.files.iter().any(|row| row.path == path && row.ignored)) => {
                 if let Some(source) = self.source_control_model_mut(&key) {
                     source.retry_ignored_directory(&path);
@@ -852,7 +862,10 @@ impl Cagents {
                 // side to show, so it is opened against the working
                 // tree like any other unstaged change.
                 let opener = self.panel_opener();
-                self.open_working_change(key, path, area, opener)
+                let opened = path.clone();
+                let open = self.open_working_change(key, path, area, opener);
+                self.note_review_opener(opener, &opened);
+                open
             }
             SidebarAction::Stage { key, selection } => {
                 self.change_index(key, IndexChangeKind::Stage, selection)

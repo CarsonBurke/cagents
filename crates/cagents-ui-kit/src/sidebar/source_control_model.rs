@@ -482,6 +482,13 @@ pub struct ReviewPosition {
 }
 
 impl ReviewPosition {
+    /// The pane's file while the list holds it, or the one that took its
+    /// place; the last one once it has left the end.
+    pub fn current(&self) -> Option<&ReviewFile> {
+        let (Ok(index) | Err(index)) = self.at;
+        self.files.get(index).or_else(|| self.files.last())
+    }
+
     /// The file before or after this one. Neither end wraps around: the
     /// last file is where a review of the list ends.
     pub fn neighbor(&self, forward: bool) -> Option<&ReviewFile> {
