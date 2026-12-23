@@ -2941,9 +2941,11 @@ pub(in crate::app) fn prove_ended_release_gone(
 
 /// What a release whose terminal couldn't be proved gone comes to. One that
 /// may only prove it gone waits quietly while it still runs, as it is meant
-/// to, and any waits quietly while the daemon is away. One this window can never prove gone, as a session's own window,
-/// can't be made here at all. Anything else is a failure the window tells
-/// of as it keeps trying.
+/// to, and any waits quietly while the daemon is away or an agent runs on
+/// without the terminal: its pane is gone, and that agent is ended where it
+/// is listed. One this window can never prove gone, as a session's own
+/// window, can't be made here at all. Anything else is a failure the window
+/// tells of as it keeps trying.
 fn kept_release_outcome(
     kept: KeptPane,
     probe_only: bool,
@@ -2954,6 +2956,9 @@ fn kept_release_outcome(
     }
     if kept.reason == crate::close_proof::UNREACHABLE {
         return ReleaseOutcome::daemon_away(kept.reason);
+    }
+    if crate::close_proof::kept_for_held_agent(&kept) {
+        return ReleaseOutcome::still_active();
     }
     let still_runs = [
         crate::close_proof::STILL_HOSTED,
