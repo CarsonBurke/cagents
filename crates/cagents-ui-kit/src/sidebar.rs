@@ -4297,9 +4297,10 @@ pub enum SidebarAction {
     UndoDiscard {
         key: ActiveWorktreeKey,
     },
-    /// Stops offering to undo the latest discard in this worktree.
+    /// Stops offering to undo the discard `recovery` names.
     DismissDiscardUndo {
         key: ActiveWorktreeKey,
+        recovery: String,
     },
     /// Raises the confirmation for staging conflicted paths whose files still
     /// hold conflict markers. The application raises it when Git's stage was

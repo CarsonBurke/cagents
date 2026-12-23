@@ -751,8 +751,8 @@ fn discard_undo_offer<'a>(
         ),
         paths => format!("Discarded {} files.", paths.len()),
     };
-    // Each offer is a control of its own, so an Enter pressed twice doesn't
-    // answer the one behind it too.
+    // Each offer has controls of its own, though they share their IDs, so the
+    // keyboard doesn't go on to the offer behind this one.
     let about = mark_hash(&undo.recovery);
     widget::row::with_children(vec![
         design::caption(said)
@@ -772,6 +772,7 @@ fn discard_undo_offer<'a>(
                 ),
             Passing {
                 about,
+                scope: mark_hash(key),
                 wanted: undo
                     .paths
                     .first()
@@ -784,7 +785,10 @@ fn discard_undo_offer<'a>(
                 Icon::Close,
                 "Dismiss",
                 gated(
-                    SidebarAction::DismissDiscardUndo { key: key.clone() },
+                    SidebarAction::DismissDiscardUndo {
+                        key: key.clone(),
+                        recovery: undo.recovery.clone(),
+                    },
                     modal_open,
                 ),
                 scope.id(
@@ -795,6 +799,7 @@ fn discard_undo_offer<'a>(
             ),
             Passing {
                 about,
+                scope: mark_hash(key),
                 wanted: Vec::new(),
             },
         ),
@@ -855,7 +860,8 @@ fn running_mutation<'a>(
                 passing_control(
                     cancel,
                     Passing {
-                        about: 0,
+                        about: mark_hash(key),
+                        scope: mark_hash(key),
                         wanted: Vec::new(),
                     },
                 )

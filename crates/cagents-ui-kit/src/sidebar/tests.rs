@@ -7124,6 +7124,13 @@ impl PanelKeys {
         );
     }
 
+    fn withdraw_undo(&mut self, path: &str) {
+        self.state.apply(&SidebarAction::DismissDiscardUndo {
+            key: main_key(),
+            recovery: path.into(),
+        });
+    }
+
     /// The file in `area` whose row has the keyboard is `path`.
     fn assert_on(&mut self, source: &SourceControlModel, area: ChangeArea, path: &str) {
         let expected = change_row_mark(
@@ -7146,7 +7153,13 @@ fn undo_control() -> Id {
 #[test]
 fn undoing_a_discard_puts_the_keyboard_on_the_restored_file() {
     use cosmic::iced::keyboard::{Key, key::Named};
-    for (moves, ends_on) in [(false, "b.rs"), (true, "a.rs")] {
+    #[derive(Clone, Copy)]
+    enum Then {
+        Waits,
+        PressesAKey,
+        LeavesThePanel,
+    }
+    for then in [Then::Waits, Then::PressesAKey, Then::LeavesThePanel] {
         let mut source = changed_files(&[], &["a.rs", "c.rs"]);
         let mut panel = PanelKeys::new();
         panel.offer_undo("b.rs");
@@ -7159,17 +7172,24 @@ fn undoing_a_discard_puts_the_keyboard_on_the_restored_file() {
         source.set_mutation(Some(MutationKind::RestoreDiscarded));
         assert_eq!(panel.focused_id(&source), Some(undo_control()));
 
-        panel
-            .state
-            .apply(&SidebarAction::DismissDiscardUndo { key: main_key() });
+        panel.withdraw_undo("b.rs");
         source.set_mutation(None);
         panel.assert_on(&source, ChangeArea::Unstaged, "a.rs");
-        if moves {
-            // A key of the reader's own: they are on this row now.
-            panel.press(&source, Key::Character("x".into()));
+        match then {
+            Then::Waits => {}
+            Then::PressesAKey => drop(panel.press(&source, Key::Character("x".into()))),
+            Then::LeavesThePanel => {
+                use cosmic::iced::advanced::widget::operation::focusable;
+                let elsewhere = &mut focusable::focus::<()>(Id::new("elsewhere"));
+                panel.show(&source, Some(elsewhere), &[]);
+            }
         }
         let source = changed_files(&[], &["a.rs", "b.rs", "c.rs"]);
-        panel.assert_on(&source, ChangeArea::Unstaged, ends_on);
+        match then {
+            Then::Waits => panel.assert_on(&source, ChangeArea::Unstaged, "b.rs"),
+            Then::PressesAKey => panel.assert_on(&source, ChangeArea::Unstaged, "a.rs"),
+            Then::LeavesThePanel => assert_eq!(panel.focused_id(&source), None),
+        }
     }
 }
 
@@ -7199,9 +7219,7 @@ fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
     let mut panel = PanelKeys::new();
     panel.offer_undo("b.rs");
     panel.focus_control(&clean, &dismiss);
-    panel
-        .state
-        .apply(&SidebarAction::DismissDiscardUndo { key: main_key() });
+    panel.withdraw_undo("b.rs");
     assert_eq!(
         panel.focused_id(&clean).as_ref(),
         Some(clean.chrome.changes_tab_id(ChangesTab::Changes))
@@ -17331,7 +17349,15 @@ fn a_discard_offers_undo_until_its_files_are_back() {
     );
     assert!(said(&state, &source).contains(&"Discarded a.rs.".to_owned()));
 
-    state.apply(&SidebarAction::DismissDiscardUndo { key: key.clone() });
+    // One already gone, as a second press of the same key asks, takes no other
+    // with it.
+    let dismiss = |recovery: &str| SidebarAction::DismissDiscardUndo {
+        key: key.clone(),
+        recovery: recovery.into(),
+    };
+    state.apply(&dismiss("second"));
+    assert!(state.discard_undo(&key).is_some());
+    state.apply(&dismiss("first"));
     assert!(state.discard_undo(&key).is_none());
 }
 

@@ -56,6 +56,9 @@ pub(crate) struct Passing {
     /// What the control is about. Drawn again for something else, it is
     /// another control, though it has the same ID.
     pub(crate) about: u64,
+    /// What the rows are about that may take the keyboard, as
+    /// [`RowMark::scope`].
+    pub(crate) scope: u64,
     /// The rows to go to, the best first, which may be listed only a while
     /// after the control has gone. With none of them there, or none named, the
     /// row that had the keyboard before the control takes it.
@@ -503,15 +506,19 @@ fn first_listed(wanted: &[RowMark], rows: &[RowMark]) -> Option<RowMark> {
 
 /// Which of the rows in `now` takes the keyboard from a control that has gone,
 /// one that names `wanted`: one of those, the row that had it `last`, the
-/// first item, or failing that whatever the list begins with. Of `wanted`,
-/// only an item will do, as a folder may just not hold it yet.
+/// first item in `scope`, or failing that whatever the list begins with. Of
+/// `wanted`, only an item will do, as a folder may just not hold it yet.
 fn from_passing(
     wanted: &[RowMark],
+    scope: u64,
     last: Option<&(RowMark, Vec<RowMark>)>,
     now: &[RowMark],
 ) -> Option<RowMark> {
     let item = |mark: &&RowMark| mark.kind == RowKind::Item;
-    let own = || now.iter().filter(|mark| mark.control == 0);
+    let own = || {
+        now.iter()
+            .filter(|mark| mark.scope == scope && mark.control == 0)
+    };
     wanted
         .iter()
         .filter(item)
@@ -558,6 +565,10 @@ impl<Message> RetainRowFocus<'_, Message> {
             state.last = Some((held.at, std::mem::take(&mut state.rows)));
         }
         state.passing = walk.passing;
+        if !walk.taken {
+            // It has left for somewhere outside.
+            state.awaited = None;
+        }
         state.held = walk.focused.map(|(at, place)| Held {
             at,
             control: state
@@ -583,7 +594,12 @@ impl<Message> RetainRowFocus<'_, Message> {
         }
         let now = self.walk(tree, layout, renderer, None);
         let state = tree.state.downcast_mut::<State>();
-        if let Some(Passing { about, wanted }) = passing {
+        if let Some(Passing {
+            about,
+            scope,
+            wanted,
+        }) = passing
+        {
             let stays = match &now.passing {
                 Some(passing) => passing.about == about,
                 None => now.taken,
@@ -593,7 +609,7 @@ impl<Message> RetainRowFocus<'_, Message> {
                 self.note(tree, layout, renderer);
                 return false;
             }
-            let target = from_passing(&wanted, state.last.as_ref(), &now.rows);
+            let target = from_passing(&wanted, scope, state.last.as_ref(), &now.rows);
             if !wanted.is_empty() {
                 state.awaited = Some(Awaited {
                     wanted,
@@ -1007,17 +1023,30 @@ mod tests {
         let now = [STAGED, staged(1), UNSTAGED, unstaged(2), unstaged(3)];
         let wanted = [unstaged(3), folder(10)];
         let last = (unstaged(2), now.to_vec());
-        assert_eq!(from_passing(&wanted, Some(&last), &now), Some(unstaged(3)));
         assert_eq!(
-            from_passing(&[unstaged(9)], Some(&last), &now),
+            from_passing(&wanted, 1, Some(&last), &now),
+            Some(unstaged(3))
+        );
+        assert_eq!(
+            from_passing(&[unstaged(9)], 1, Some(&last), &now),
             Some(unstaged(2)),
             "it isn't listed"
         );
-        assert_eq!(from_passing(&[], None, &now), Some(staged(1)));
-        assert_eq!(from_passing(&[], None, &[UNSTAGED]), Some(UNSTAGED));
-        assert_eq!(from_passing(&[], None, &[]), None);
+        assert_eq!(from_passing(&[], 1, None, &now), Some(staged(1)));
         assert_eq!(
-            from_passing(&wanted, Some(&last), &[UNSTAGED, folder(10), unstaged(2)]),
+            from_passing(&[], 2, None, &now),
+            None,
+            "of another worktree"
+        );
+        assert_eq!(from_passing(&[], 1, None, &[UNSTAGED]), Some(UNSTAGED));
+        assert_eq!(from_passing(&[], 1, None, &[]), None);
+        assert_eq!(
+            from_passing(
+                &wanted,
+                1,
+                Some(&last),
+                &[UNSTAGED, folder(10), unstaged(2)]
+            ),
             Some(unstaged(2)),
             "the folder may not hold it yet"
         );
