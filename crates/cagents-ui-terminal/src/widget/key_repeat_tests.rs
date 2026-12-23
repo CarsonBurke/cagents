@@ -213,6 +213,91 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     assert_eq!(keys(&terminal.peer), []);
 }
 
+/// Typing lands at the bottom of the terminal, so it brings the view there
+/// from its history, unless the person turned that off. What types nothing
+/// leaves them where they were reading.
+#[test]
+fn typing_in_the_history_returns_to_the_bottom() {
+    use cagents::terminal::ipc::TerminalScroll;
+    use keyboard::{
+        Modifiers,
+        key::{Code, Named},
+    };
+    let plain = Modifiers::empty();
+    let x = keyboard::Key::Character("x".into());
+    let mut terminal = Mounted::new();
+    let scrolls = |terminal: &mut Mounted, event: Event| {
+        terminal.send(event);
+        terminal.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        ));
+        terminal
+            .peer
+            .fence()
+            .into_iter()
+            .filter_map(|request| match request {
+                ClientRequest::Scroll { scroll, .. } => Some(scroll),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let view_at = |terminal: &mut Mounted, offset| {
+        let mut snapshot = (*terminal.widget.handle.frame()).clone();
+        snapshot.scroll = ScrollSnapshot {
+            total: 100,
+            offset,
+            len: 20,
+            ..ScrollSnapshot::default()
+        };
+        terminal.widget.snapshot_override = Some(Arc::new(snapshot));
+    };
+    view_at(&mut terminal, 10);
+
+    let shift = keyboard::Key::Named(Named::Shift);
+    assert_eq!(
+        scrolls(&mut terminal, down(shift, Code::ShiftLeft, plain, false)),
+        []
+    );
+    assert_eq!(
+        scrolls(&mut terminal, down(x.clone(), Code::KeyX, plain, false)),
+        [TerminalScroll::Bottom]
+    );
+    assert_eq!(scrolls(&mut terminal, up(x.clone(), Code::KeyX)), []);
+    assert_eq!(
+        scrolls(
+            &mut terminal,
+            Event::InputMethod(input_method::Event::Commit("は".into()))
+        ),
+        [TerminalScroll::Bottom]
+    );
+    // A wheel notch the frame still owes was turned before the typing.
+    terminal.send(Event::Mouse(mouse::Event::WheelScrolled {
+        delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
+    }));
+    assert_eq!(
+        scrolls(&mut terminal, down(x.clone(), Code::KeyX, plain, false)),
+        [TerminalScroll::Bottom]
+    );
+    // The paging keys move through the history rather than type.
+    let page_up = keyboard::Key::Named(Named::PageUp);
+    assert_ne!(
+        scrolls(
+            &mut terminal,
+            down(page_up, Code::PageUp, Modifiers::SHIFT, false)
+        ),
+        [TerminalScroll::Bottom]
+    );
+
+    view_at(&mut terminal, 80);
+    assert_eq!(
+        scrolls(&mut terminal, down(x.clone(), Code::KeyX, plain, true)),
+        []
+    );
+    view_at(&mut terminal, 10);
+    terminal.widget.scroll_on_input = false;
+    assert_eq!(scrolls(&mut terminal, down(x, Code::KeyX, plain, true)), []);
+}
+
 #[test]
 fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
     use cagents::model::TerminalId;

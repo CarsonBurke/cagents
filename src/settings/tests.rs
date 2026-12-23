@@ -1092,6 +1092,7 @@ fn toml_round_trip_preserves_every_value() {
         terminal_padding: 12.0,
         terminal_scroll_size: 4,
         terminal_scroll_speed: 1.75,
+        terminal_scroll_on_input: false,
         terminal_takes_shell_shortcuts: false,
         terminal_cursor_style: TerminalCursorStyle::Beam,
         terminal_theme: crate::terminal::TerminalTheme::Light,
@@ -1124,11 +1125,13 @@ fn settings_without_interaction_preferences_keep_defaults_and_custom_width() {
     let table = old.as_table_mut().unwrap();
     table.remove("confirm_terminal_close");
     table.remove("focus_follows_mouse");
+    table.remove("terminal_scroll_on_input");
     table.remove("terminal_takes_shell_shortcuts");
     table.remove("relaunch_agents_on_upgrade");
     let decoded: AppSettings = old.try_into().unwrap();
     assert!(decoded.confirm_terminal_close);
     assert!(decoded.focus_follows_mouse);
+    assert!(decoded.terminal_scroll_on_input);
     assert!(decoded.terminal_takes_shell_shortcuts);
     assert!(decoded.relaunch_agents_on_upgrade);
     assert_eq!(decoded.default_column_fraction, 0.65);

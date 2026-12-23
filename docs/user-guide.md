@@ -1165,8 +1165,9 @@ automatically; invalid drafts show an error without replacing the last valid
 value. Appearance covers application themes and interface scaling. Terminal
 settings cover font family and size, line spacing, padding, cursor shape
 (a beam by default), scrollback, and color themes. A thin draggable scrollbar
-appears on the focused terminal when it has scrollback. The file format and
-every key are documented in [Configuration](configuration.md).
+appears on the focused terminal when it has scrollback. Typing while scrolled up
+returns to the newest line; **Scroll to the bottom when typing** turns that off.
+The file format and every key are documented in [Configuration](configuration.md).
 
 Press Ctrl+Shift+F in a terminal to search its output, including scrollback. Completed
 terminals keep read-only search, scrolling, selection and copying without keeping

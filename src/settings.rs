@@ -313,6 +313,10 @@ const fn default_terminal_takes_shell_shortcuts() -> bool {
     true
 }
 
+const fn default_terminal_scroll_on_input() -> bool {
+    true
+}
+
 const fn default_editor_auto_save() -> bool {
     true
 }
@@ -1013,6 +1017,10 @@ pub struct AppSettings {
     pub terminal_padding: f32,
     #[serde(default = "default_terminal_scroll_size")]
     pub terminal_scroll_size: usize,
+    /// Whether typing in a terminal scrolled up into its history brings it
+    /// back to the bottom, where the typing lands.
+    #[serde(default = "default_terminal_scroll_on_input")]
+    pub terminal_scroll_on_input: bool,
     /// Whether a focused terminal receives the default shortcuts that shells
     /// and terminal programs use too, such as Ctrl+W, rather than cagents.
     /// A shortcut the person bound themselves is always cagents'.
@@ -1374,6 +1382,7 @@ impl Default for AppSettings {
             terminal_line_height: default_terminal_line_height(),
             terminal_padding: default_terminal_padding(),
             terminal_scroll_size: default_terminal_scroll_size(),
+            terminal_scroll_on_input: default_terminal_scroll_on_input(),
             terminal_takes_shell_shortcuts: default_terminal_takes_shell_shortcuts(),
             terminal_cursor_style: TerminalCursorStyle::default(),
             terminal_theme: crate::terminal::TerminalTheme::default(),

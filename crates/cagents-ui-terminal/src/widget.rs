@@ -1623,6 +1623,7 @@ pub struct TerminalWidget<Message> {
     top_inset: f32,
     scroll_size: isize,
     scroll_speed: f32,
+    scroll_on_input: bool,
     cursor_style: TerminalCursorStyle,
     scale_factor: f32,
     model_focused: bool,
@@ -1679,6 +1680,7 @@ impl<Message> TerminalWidget<Message> {
             top_inset: 0.0,
             scroll_size: DEFAULT_ROWS_PER_WHEEL_NOTCH,
             scroll_speed: 1.0,
+            scroll_on_input: true,
             cursor_style: TerminalCursorStyle::default(),
             scale_factor: 1.0,
             model_focused: false,
@@ -1915,6 +1917,13 @@ impl<Message> TerminalWidget<Message> {
         self
     }
 
+    /// Whether typing while scrolled up into the history returns to the
+    /// bottom, where the typing lands.
+    pub fn scroll_on_input(mut self, scroll_on_input: bool) -> Self {
+        self.scroll_on_input = scroll_on_input;
+        self
+    }
+
     /// Sets the multiplier applied to wheel input.
     pub fn scroll_speed(mut self, scroll_speed: f32) -> Self {
         self.scroll_speed = if scroll_speed.is_finite() {
@@ -2023,6 +2032,23 @@ impl<Message> TerminalWidget<Message> {
         // The flush rides the frame requested here, so nothing owed is
         // stranded by deferring it.
         shell.request_redraw();
+    }
+
+    /// Returns a viewport scrolled up into the history to the bottom, after
+    /// something was typed into the terminal. It replaces a move the frame
+    /// still owes, which was asked for before the typing.
+    fn scroll_to_input(
+        &self,
+        state: &mut WidgetState,
+        scroll: ScrollSnapshot,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if self.scroll_on_input
+            && scroll.scrollable()
+            && (state.owed_scroll.is_some() || scroll.offset < scroll.max_offset())
+        {
+            self.defer_scroll(state, ViewportScroll::Bottom, shell);
+        }
     }
 
     fn apply_scroll(&self, scroll: ViewportScroll, shell: &mut Shell<'_, Message>) {
@@ -2856,13 +2882,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         state.image_keys.push(*physical_key);
                     }
                     match self.handle.reserve_input() {
-                        Ok(reservation) => shell.publish(callback(ClipboardPaste::Requested {
-                            input: reservation,
-                            key: Some(KeyInput {
-                                action: KeyAction::Tap,
-                                ..input
-                            }),
-                        })),
+                        Ok(reservation) => {
+                            shell.publish(callback(ClipboardPaste::Requested {
+                                input: reservation,
+                                key: Some(KeyInput {
+                                    action: KeyAction::Tap,
+                                    ..input
+                                }),
+                            }));
+                            self.scroll_to_input(state, snapshot.scroll, shell);
+                        }
                         Err(error) => {
                             self.publish_error(TerminalWidgetCommand::Paste, error, shell);
                         }
@@ -2877,8 +2906,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 {
                     shell.publish(callback(ClipboardPaste::Interrupted));
                 }
+                let typed = is_typing(&input);
                 match self.handle.key(input) {
                     Ok(()) => {
+                        if typed {
+                            self.scroll_to_input(state, snapshot.scroll, shell);
+                        }
                         // A hold whose release went elsewhere, as when the
                         // pane lost focus, ends when the child gets the key.
                         state.image_keys.retain(|held| held != physical_key);
@@ -3308,10 +3341,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // bytes a keyboard able to type this would have sent. It
                     // deliberately bypasses key encoding: composed text has no
                     // key of its own to encode.
-                    if !text.is_empty()
-                        && let Err(error) = self.handle.input(text.clone().into_bytes())
-                    {
-                        self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                    if !text.is_empty() {
+                        match self.handle.input(text.clone().into_bytes()) {
+                            Ok(()) => self.scroll_to_input(state, snapshot.scroll, shell),
+                            Err(error) => {
+                                self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                            }
+                        }
                     }
                     state.restart_blink();
                     shell.capture_event();
@@ -4040,6 +4076,16 @@ fn key_press(
         modifiers: after_own_event(map_iced_modifiers(modifiers), key, true),
         text: key_text(text, modified_key),
         unshifted_codepoint: character_from_key(key),
+    }
+}
+
+/// Whether a press types into the program or steers it, rather than only
+/// changing what other keys do or naming nothing the program is told of.
+fn is_typing(press: &KeyInput) -> bool {
+    match press.key {
+        TerminalKey::Unidentified => press.text.is_some(),
+        TerminalKey::PrintScreen => false,
+        key => !key.is_modifier(),
     }
 }
 

@@ -87,6 +87,7 @@ terminal_line_height = 1.286
 terminal_scroll_speed = 1.0
 terminal_padding = 8.0
 terminal_scroll_size = 2
+terminal_scroll_on_input = true
 terminal_takes_shell_shortcuts = true
 terminal_cursor_style = "beam"
 terminal_theme = "auto"
@@ -179,6 +180,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `terminal_scroll_speed` | float | `1.0` | `0.25` through `4.0`. Multiplies wheel and trackpad scrolling. Mouse wheel events sent to applications that track the mouse are not scaled |
 | `terminal_padding` | float | `8.0` | `0.0` through `24.0` logical pixels |
 | `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch. Trackpad scrolling stays proportional |
+| `terminal_scroll_on_input` | boolean | `true` | Whether typing in a terminal scrolled up into its history returns it to the newest line |
 | `terminal_takes_shell_shortcuts` | boolean | `true` | Whether a focused terminal, rather than cagents, gets the default shortcuts shells and terminal programs use too, such as `Ctrl+W` and `Alt+1`. See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `terminal_cursor_style` | string | `"beam"` | `"application"` uses the cursor shape the program requests. `"block"`, `"beam"`, and `"underline"` override that request |
 | `terminal_theme` | string or table | `"auto"` | `"auto"` follows the application theme: a named app theme such as `"dracula"` uses its own palette, and `"system"`, `"dark"` or `"light"` use the Dark or Light preset to match. Otherwise choose one of the 25 terminal presets (see [Terminal themes](#terminal-themes)). When **Custom** is selected, the file stores the palette here as a `[terminal_theme.custom]` table |

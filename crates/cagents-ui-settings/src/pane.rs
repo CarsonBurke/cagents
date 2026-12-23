@@ -1204,6 +1204,16 @@ fn settings_category_controls<'a>(
                         1.0,
                         "×",
                     ),
+                    settings_widgets::toggle(
+                        "Scroll to the bottom when typing",
+                        "Typing in a terminal scrolled up into its history returns to the newest line.",
+                        draft.terminal_scroll_on_input,
+                        |enabled| Action::SettingsChanged {
+                            field: SettingsField::TerminalScrollOnInput,
+                            value: enabled.to_string(),
+                        },
+                    )
+                    .keywords("terminal_scroll_on_input keystroke scrollback history"),
                     terminal_theme_choice(&draft.terminal_theme, draft.has_custom_terminal_theme),
                     settings_choice(
                         "Minimum text contrast",
