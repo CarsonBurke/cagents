@@ -575,13 +575,16 @@ Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
 crediting an AI are left out; **Put back** adds them again. When something
 stands against it, choose **Merge anyway** as well. Commits that came after the
-page or row was read count as that too. The merge uses the way your repository
-offers first: a squash, a merge commit or a rebase.
+page or row was read count as that too. So does a change in the last ten minutes
+while GitHub lists no checks, because some may still start. After that, the
+question says "No checks". The merge uses the way your repository offers first: a
+squash, a merge commit or a rebase.
 
 The question reads the checks and reviews from GitHub as it opens, and again
 right before it merges. If they can't be read, it says so and merges nothing.
 When nothing stands against the merge, `Enter` merges and `Escape` cancels.
-Otherwise the keyboard starts on the way out.
+Otherwise, or when you pressed a key before GitHub answered, the keyboard starts
+on the way out.
 
 What you confirmed is what merges. If commits, a different base branch, a new
 failure or a new request for changes came in the meantime, nothing is merged and

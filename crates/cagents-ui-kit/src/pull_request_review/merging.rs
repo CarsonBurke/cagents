@@ -152,6 +152,7 @@ mod tests {
             methods: vec![MergeMethod::Squash],
             against,
             held,
+            without_checks: false,
         }
     }
 
