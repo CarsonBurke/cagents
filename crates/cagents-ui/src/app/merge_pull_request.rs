@@ -26,10 +26,35 @@ impl State {
     pub(super) fn is_open(&self) -> bool {
         self.dialog.is_some()
     }
+
+    /// Notes that the person presses keys while the question waits for its
+    /// answer, before anything acts on them. A key that is held says nothing
+    /// new, and the one that opened the question arrives here after it did.
+    pub(super) fn note_key(&mut self, event: &keyboard::Event) {
+        if let keyboard::Event::KeyPressed { repeat: false, .. } = event
+            && let Some(dialog) = &mut self.dialog
+            && dialog.doing == Doing::Asking
+            && dialog.opened.elapsed() > OPENING_KEY
+        {
+            dialog.typing = true;
+        }
+    }
 }
+
+/// How long after a question opened the key that opened it may arrive.
+const OPENING_KEY: Duration = Duration::from_millis(150);
+/// How long the merge shows as what Enter does before it does it: less than
+/// it takes to see that and press a key.
+const SEEN: Duration = Duration::from_millis(400);
 
 struct Dialog {
     key: PullRequestKey,
+    opened: Instant,
+    /// The person pressed a key while it waited for its answer. The next one
+    /// may be meant for the way out, so the keyboard stays there.
+    typing: bool,
+    /// When the keyboard was moved to the merge, unasked.
+    offered: Option<Instant>,
     /// The commit the person was looking at when they pressed Merge, or else
     /// the first one the question named.
     shown: Option<String>,
@@ -106,6 +131,9 @@ impl Dialog {
     fn new(asked: Asked, ticket: u64) -> Self {
         Self {
             key: asked.pull_request,
+            opened: Instant::now(),
+            typing: false,
+            offered: None,
             shown: asked.shown,
             ticket,
             doing: Doing::Asking,
@@ -179,6 +207,11 @@ impl Dialog {
         !self.second_look
             && self.confirmed().is_some()
             && (self.question.as_ref()).is_some_and(|question| question.standing.against.is_empty())
+    }
+
+    /// Whether the keyboard goes to the merge as it becomes ready.
+    fn opens_on_merging(&self) -> bool {
+        self.ready() && !self.typing
     }
 
     /// What pressing the button confirms, once there is nothing left to
@@ -414,7 +447,8 @@ impl Cagents {
         dialog.doing = Doing::Waiting;
         dialog.unclear = false;
         dialog.take(question);
-        let focus = if dialog.ready() {
+        let focus = if dialog.opens_on_merging() {
+            dialog.offered = Some(Instant::now());
             dialog_ui::Question::MergePullRequest
                 .focus_task_after(close_focus_id(), close_focus_id(), confirm_focus_id())
                 .map(cosmic::Action::App)
@@ -433,6 +467,11 @@ impl Cagents {
         let Some(dialog) = state.dialog.as_mut() else {
             return Task::none();
         };
+        // Pressed as the answer arrived, it was meant for what had the
+        // keyboard until then.
+        if (dialog.offered).is_some_and(|offered| offered.elapsed() < SEEN) {
+            return Task::none();
+        }
         let Some(confirmed) = dialog.confirmed() else {
             return Task::none();
         };
@@ -600,7 +639,7 @@ impl Cagents {
     pub(super) fn merge_pull_request_focus(&self) -> Option<widget::Id> {
         let dialog = self.merge_pull_request.dialog.as_ref()?;
         Some(dialog_ui::Question::MergePullRequest.initial_focus_if(
-            dialog.doing == Doing::Merging || dialog.ready(),
+            dialog.doing == Doing::Merging || dialog.opens_on_merging(),
             close_focus_id(),
             confirm_focus_id(),
         ))

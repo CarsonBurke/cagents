@@ -564,6 +564,7 @@ impl Cagents {
         captured: bool,
     ) -> (Task<Message>, Projection) {
         self.input_focus.held_key.note(&event);
+        self.merge_pull_request.note_key(&event);
         // The palette's search field marks the Enter it answers just before
         // that press arrives here; whatever answers the press spends the
         // mark, so no later Enter, such as a focused row's, inherits it.

@@ -64,7 +64,11 @@ fn answer_with(app: &mut Cagents, question: Question) {
     drop(answer(app, Ok(Reply::Question(Box::new(question)))));
 }
 
+/// Does `action`, once the person has had the time to see what it does.
 fn send(app: &mut Cagents, action: Action) {
+    if let Some(dialog) = &mut app.merge_pull_request.dialog {
+        dialog.offered = None;
+    }
     drop(app.update_merge_pull_request(action));
 }
 
@@ -133,6 +137,48 @@ fn a_ready_one_opens_on_merging_and_a_held_enter_answers_nothing() {
     assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
     // The key that pressed Merge on the page may still be down.
     assert!(!confirms(&typed(&app, confirm_focus_id(), enter(true))));
+    assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
+}
+
+/// The answer arrives when it likes. It takes the keyboard to the merge only
+/// from a person who pressed nothing since the question opened, and a key
+/// already on its way to Cancel by then merges nothing.
+#[test]
+fn an_enter_meant_for_the_way_out_never_merges() {
+    let open = || {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        drop(app.open_merge_question(asking()));
+        app
+    };
+    let press = |app: &mut Cagents, repeat| {
+        app.merge_pull_request.note_key(&enter(repeat));
+    };
+    let long_ago = Instant::now().checked_sub(OPENING_KEY * 2).unwrap();
+
+    // The Enter that opened it arrives after it, and may still be held.
+    let mut app = open();
+    press(&mut app, false);
+    dialog(&mut app).opened = long_ago;
+    press(&mut app, true);
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    // Too soon to be an answer to what the question now offers.
+    drop(app.update_merge_pull_request(Action::Confirm));
+    assert_eq!(dialog(&mut app).doing, Doing::Waiting);
+    send(&mut app, Action::Confirm);
+    assert_eq!(dialog(&mut app).doing, Doing::Merging);
+
+    // One pressed since keeps the keyboard where the person has it.
+    let mut app = open();
+    dialog(&mut app).opened = long_ago;
+    press(&mut app, false);
+    let arrives = answer_now(&mut app, question(Vec::new(), None));
+    assert_eq!(
+        crate::app::tests::focused_element(app.merge_pull_request_dialog().unwrap(), arrives),
+        None
+    );
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    // They may still go to the merge themselves.
     assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
 }
 

@@ -441,7 +441,7 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
     // Disconnection is shown as a dedicated stale notice beneath the status row
     // so it keeps full width and Try again without crowding the count.
     let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let health = crate::daemon_health::on_board();
+    let health = crate::daemon_health::State::default();
     let header_texts: Vec<String> = self::laid_out(state.header(false, &shortcuts, &health), 400.0)
         .into_iter()
         .map(|(text, _)| text)
@@ -2114,7 +2114,7 @@ fn board_frame_workload() {
             let mut stages = [Duration::ZERO; 2];
             for frame in 0..WARMUP + FRAMES {
                 let clock = Instant::now();
-                let health = crate::daemon_health::on_board();
+                let health = crate::daemon_health::State::default();
                 let mut ui = UserInterface::build(
                     state.view(false, &shortcuts, &health),
                     SCREEN,
@@ -2139,7 +2139,7 @@ fn board_frame_workload() {
             }
             let [build, draw] = stages.map(|stage| millis(stage) / FRAMES as f64);
 
-            let health = crate::daemon_health::on_board();
+            let health = crate::daemon_health::State::default();
             let view = state.view(false, &shortcuts, &health);
             let mut ui = UserInterface::build(view, SCREEN, cache, &mut renderer);
             let cursor = iced::mouse::Cursor::Available(pointer);
@@ -2243,7 +2243,7 @@ fn the_wheel_scrolls_the_lane_under_the_pointer_when_the_board_scrolls_sideways(
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     // Too narrow for every lane, so the board scrolls sideways.
-    let health = crate::daemon_health::on_board();
+    let health = crate::daemon_health::State::default();
     let mut ui = UserInterface::build(
         state.view(false, &shortcuts, &health),
         iced::Size::new(1000.0, 700.0),
