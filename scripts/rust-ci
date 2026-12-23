@@ -116,6 +116,9 @@ TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
 # before it runs any, and names to them in this variable.
 HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
+# Leaves a mark that a scope has started, and becomes the program that runs in it.
+# A shell would change the environment that Cargo gave the program.
+STARTING = "import os, sys; open(sys.argv[1], 'w').close(); os.execv(sys.argv[2], sys.argv[2:])"
 # How many test programs run at once, and what makes Cargo run them through `program`.
 PROGRAMS = 4
 # How many failed tests of a program run again alone. More are no accident of timing.
@@ -522,7 +525,7 @@ def side_by_side(command, log, environment):
             started = folder / f"{output.name}.started"
             started.unlink(missing_ok=True)
             with open(output, "wb") as copy:
-                status = subprocess.run([*USER_SCOPE, "sh", "-c", ': > "$0" && exec "$@"', started, *words], cwd=where,
+                status = subprocess.run([*USER_SCOPE, sys.executable, "-I", "-S", "-c", STARTING, started, *words], cwd=where,
                                         env=its_own, stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT).returncode
             if not started.exists():
                 raise Refused(f"{output.stem} could not be started: {read(output).strip()}")
@@ -532,7 +535,7 @@ def side_by_side(command, log, environment):
             noted, (words, where, its_own) = entry
             output, began = printed / f"{Path(words[0]).name}.log", time.monotonic()
             status = once(words, where, its_own, output)
-            noted.with_suffix(".log").symlink_to(output)
+            noted.with_suffix(".log").symlink_to(output.resolve())
             noted.with_suffix(".exit").write_text(f"{status}\n")
             print(f"{time.monotonic() - began:6.1f} s, status {status}: {output.stem}", flush=True)
             return status
