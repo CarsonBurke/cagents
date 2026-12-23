@@ -965,6 +965,56 @@ impl State {
         Some(page)
     }
 
+    /// Why the window can't go yet without losing what the person wrote on a
+    /// candidate: only this window has it.
+    pub fn draft_close_blocker(&self) -> Option<&'static str> {
+        if self.sending() {
+            Some("Wait for your feedback on a candidate to be sent.")
+        } else {
+            match self.unsent_candidates().count() {
+                0 => None,
+                1 => Some("Your feedback on a candidate isn’t sent. Send it or discard it."),
+                _ => Some(
+                    "Your feedback on several candidates isn’t sent. Send it or discard it all.",
+                ),
+            }
+        }
+    }
+
+    fn sending(&self) -> bool {
+        self.page.as_ref().is_some_and(Page::is_sending)
+            || self.unsent.values().any(page::Unsent::is_sending)
+    }
+
+    /// The candidates with feedback the person wrote and has not sent, the
+    /// one shown first.
+    pub fn unsent_candidates(&self) -> impl Iterator<Item = CandidateId> + '_ {
+        self.page
+            .as_ref()
+            .filter(|page| page.has_unsent())
+            .map(Page::id)
+            .into_iter()
+            .chain(self.unsent.keys().copied())
+    }
+
+    /// Whether unsent feedback can be dropped now: none is on its way.
+    pub fn can_discard_draft(&self) -> bool {
+        !self.sending() && self.unsent_candidates().next().is_some()
+    }
+
+    /// Drops the feedback written on every candidate and not sent, so the
+    /// window can close.
+    pub fn discard_draft_before_close(&mut self) -> bool {
+        if !self.can_discard_draft() {
+            return false;
+        }
+        self.unsent.clear();
+        if let Some(page) = &mut self.page {
+            page.discard_unsent();
+        }
+        true
+    }
+
     /// Takes the answer to feedback whose page was left. What was sent is no
     /// longer kept as unsent; what wasn't stays, to be sent again from the
     /// page, and the person hears that it didn't arrive.

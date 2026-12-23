@@ -1143,6 +1143,7 @@ impl Cagents {
         self.automation_ui
             .draft_close_blocker()
             .or_else(|| self.commands.pane.draft_close_blocker())
+            .or_else(|| self.feedback_close_blocker())
     }
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {

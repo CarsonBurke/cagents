@@ -1611,6 +1611,30 @@ impl Cagents {
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
+            Message::ReturnToFeedbackBeforeClose => {
+                if self.dialogs.transient_work_close.is_none()
+                    || self.feedback_close_blocker().is_none()
+                {
+                    return Task::none();
+                }
+                self.dialogs.transient_work_close = None;
+                self.return_to_feedback()
+            }
+            Message::DiscardFeedbackAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close else {
+                    return Task::none();
+                };
+                if self.feedback_close_blocker().is_none()
+                    || !self.candidates_ui.discard_draft_before_close()
+                {
+                    return Task::none();
+                }
+                self.dialogs.transient_work_close = None;
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
                     return Task::none();

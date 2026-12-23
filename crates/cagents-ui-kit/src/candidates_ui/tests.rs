@@ -1157,6 +1157,71 @@ fn feedback_written_and_not_sent_survives_leaving_the_page() {
     assert_eq!(page.composer_text().trim(), "");
 }
 
+#[test]
+fn unsent_feedback_holds_the_window_until_it_is_sent_or_discarded() {
+    let first = candidate(1, "First", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    assert_eq!(state.draft_close_blocker(), None);
+    write(&mut state, "Split this function");
+    assert!(state.draft_close_blocker().is_some());
+
+    // On its way it can't be taken back, on the page or away from it.
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    assert!(!state.discard_draft_before_close());
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    assert!(state.draft_close_blocker().is_some());
+    assert!(!state.discard_draft_before_close());
+
+    state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Err("the author stopped".into())),
+    ));
+    assert_eq!(state.unsent_candidates().collect::<Vec<_>>(), [first.id]);
+    let one = state.draft_close_blocker();
+
+    // Discarding takes what is on every candidate, and the question says so.
+    let second = candidate(2, "Second", 100);
+    state.open_page(second.id);
+    write(&mut state, "Rename this");
+    assert_eq!(
+        state.unsent_candidates().collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
+    assert_ne!(state.draft_close_blocker(), one);
+    assert!(state.discard_draft_before_close());
+    assert_eq!(state.draft_close_blocker(), None);
+    state.open_page(first.id);
+    assert_eq!(state.page().unwrap().composer_text().trim(), "");
+}
+
+/// A failed send whose words were then cleared holds nothing up once it is
+/// dismissed; words still there stay.
+#[test]
+fn a_failed_send_can_be_dismissed_on_its_page() {
+    let mut state = page_on(candidate(1, "First", 100), Vec::new());
+    write(&mut state, "Split this function");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    let visit = state.page_visit().expect("a page is open");
+    state.update(Action::Answer(
+        visit,
+        page::Action::Sent(outgoing.id, Err("the author stopped".into())),
+    ));
+    state.update(Action::Page(page::Action::DismissFailure));
+    assert_eq!(
+        state.page().unwrap().composer_text().trim(),
+        "Split this function"
+    );
+    assert!(state.draft_close_blocker().is_some());
+    for edit in [
+        text_editor::Action::SelectAll,
+        text_editor::Action::Edit(text_editor::Edit::Delete),
+    ] {
+        state.update(Action::Page(page::Action::Compose(edit)));
+    }
+    assert_eq!(state.draft_close_blocker(), None);
+}
+
 /// The daemon's word that it took `outgoing` and is delivering it.
 fn receipt(outgoing: &page::Outgoing) -> FeedbackReceipt {
     FeedbackReceipt {

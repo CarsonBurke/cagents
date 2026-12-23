@@ -939,6 +939,12 @@ impl Page {
                         .into(),
                 );
             }
+            row.push(
+                icon_button(Icon::Close, "Dismiss")
+                    .compact()
+                    .on_press_maybe(self.gated(context, Action::DismissFailure))
+                    .into(),
+            );
             rows.push(
                 widget::row::with_children(row)
                     .spacing(space::S)

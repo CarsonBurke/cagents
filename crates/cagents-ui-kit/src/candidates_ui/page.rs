@@ -232,6 +232,8 @@ pub enum Action {
     Unfold(usize, usize),
     Compose(text_editor::Action),
     FocusComposer,
+    /// Shows what the person wrote and has not sent, where they wrote it.
+    FocusUnsent,
     DestinationMenu(bool),
     Destination(Destination),
     Send,
@@ -239,6 +241,9 @@ pub enum Action {
     Retry,
     /// Retries a failed page or tab read.
     RetryRead,
+    /// Gives up on the feedback that failed. What it says stays where it was
+    /// written, to change or remove there.
+    DismissFailure,
     /// Sends the failed feedback to a new session instead of its stopped
     /// author.
     SendElsewhere,
@@ -773,6 +778,16 @@ impl Page {
                 effects.push(Effect::Focus(widget::Id::new(COMPOSER_ID)));
                 effects
             }
+            Action::FocusUnsent => {
+                if !self.commenting() && self.drafts.is_empty() {
+                    return self.update(Action::FocusComposer, local);
+                }
+                let mut effects = self.update(Action::Tab(PageTab::Files), local);
+                if self.editing.is_some() {
+                    effects.push(Effect::Focus(widget::Id::new(DRAFT_ID)));
+                }
+                effects
+            }
             Action::DestinationMenu(open) => {
                 self.menu = open.then_some(DESTINATION_CONTROL_ID);
                 Vec::new()
@@ -823,6 +838,10 @@ impl Page {
                     Vec::new()
                 }
             },
+            Action::DismissFailure => {
+                self.failed = None;
+                Vec::new()
+            }
             Action::RetryRead => {
                 let mut effects = if self.candidate.is_none() || self.read.error().is_some() {
                     self.refresh()
@@ -1376,6 +1395,34 @@ impl Page {
         self.sending
             .as_ref()
             .is_some_and(|outgoing| outgoing.id == id)
+    }
+
+    pub(super) fn is_sending(&self) -> bool {
+        self.sending.is_some()
+    }
+
+    /// Whether a line comment being written says anything yet.
+    fn commenting(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| !editing.content.text().trim().is_empty())
+    }
+
+    /// Whether the person wrote anything here that is not sent.
+    pub(super) fn has_unsent(&self) -> bool {
+        self.commenting()
+            || !self.drafts.is_empty()
+            || self.failed.is_some()
+            || !self.composer.text().trim().is_empty()
+    }
+
+    /// Drops what the person wrote and has not sent.
+    pub(super) fn discard_unsent(&mut self) {
+        self.composer = text_editor::Content::new();
+        self.drafts.clear();
+        self.editing = None;
+        self.failed = None;
+        self.relines();
     }
 
     /// Takes what the person wrote and has not sent, as the page is left.
