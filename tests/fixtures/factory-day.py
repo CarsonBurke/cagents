@@ -835,6 +835,8 @@ def main():
         day.morning()
         print(json.dumps(day.report(), indent=1))
     finally:
+        # A second one, as timeout(1) can send, doesn't cut the cleanup short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         day.stop()
         if not options.keep:
             shutil.rmtree(day.root)
