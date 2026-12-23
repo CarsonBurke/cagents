@@ -1945,6 +1945,9 @@ impl Cagents {
         if let Some(card) = successor {
             let _ = self.workspace.focus_without_scrolling(card);
         }
+        // A pane another window put in this strip comes with a tab, which the
+        // person may have closed here.
+        self.rehide_put_away();
         if let Some(card) = self.workspace.focused()
             && previous_focus != Some(card)
             && (withdrawn_automation.is_some()

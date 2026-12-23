@@ -20114,6 +20114,40 @@ fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<Cli
     handle
 }
 
+/// A chat that was resumed and then asks something is one that needs the
+/// person, as one that never stopped is.
+#[test]
+fn a_resumed_chat_that_asks_needs_attention() {
+    let (mut app, card, target) = parked_claude_chat();
+    assert!(!app.sidebar_state.card_attention(card).waits_on_user());
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Continue from here"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let live = finish_parked_resume(&mut app, card, true);
+
+    let mut asking = (*live.snapshot()).clone();
+    asking.generation += 1;
+    asking.busy = true;
+    asking.requests = vec![chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "deploy".into(),
+        title: "Deploy".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    }];
+    live.publish_snapshot_for_test(asking);
+    let resumed = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::Wake(resumed, Wake::Changed))));
+    assert!(app.sidebar_state.card_attention(card).waits_on_user());
+    assert!(
+        app.sidebar_state
+            .attention_cards()
+            .any(|listed| listed == card)
+    );
+}
+
 #[test]
 fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
     let (mut app, card, target) = parked_claude_chat();
