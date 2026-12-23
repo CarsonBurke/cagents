@@ -61,6 +61,8 @@ struct CallBody {
     diffs: Option<Vec<FileChange>>,
     /// How many more files the call would change than `diffs` has.
     diffs_left_out: usize,
+    /// How many parts of its content have nothing this can show as text.
+    unread: usize,
     locations: Vec<String>,
     /// Raw JSON strings for `rawInput` and `rawOutput` (`None` when `Null`) so
     /// bodies serialize through the non-self-describing `postcard` spill cache.
@@ -228,10 +230,11 @@ impl Calls {
             self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
         }
         if let Some(content) = update["content"].as_array() {
-            let (output, diffs, left_out) = contents(content);
+            let (output, diffs, left_out, unread) = contents(content);
             body.output = Some(output);
             body.diffs = (!diffs.is_empty()).then_some(diffs);
             body.diffs_left_out = left_out;
+            body.unread = unread;
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
@@ -466,62 +469,84 @@ impl Calls {
         };
         let input = body.input_value();
         let command = (call.kind == "execute")
-            .then(|| {
-                input["CommandLine"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| command_line(&input))
-            })
-            .flatten()
-            .filter(|command| !command.trim().is_empty());
+            .then(|| asked_command(&input))
+            .flatten();
         let mut said = Vec::new();
         if !call.title.is_empty()
             && !call.placeholder_title()
-            && command.as_deref() != Some(call.title.trim_matches('`'))
+            && command.as_ref().map(|(line, _)| line.as_str()) != Some(call.title.trim_matches('`'))
         {
             said.push(call.title.as_str());
+        } else if command.is_none() {
+            subject.detail("Tool", call.name.as_str());
         }
         if let Some(output) = body.output.as_deref().map(str::trim)
             && !output.is_empty()
         {
             said.push(output);
         }
-        subject.reason = bounded_to(said.join("\n"), MAX_REASON);
-        let readable = |input: &Value| {
-            let empty = input.is_null() || crate::chat::readable::is_empty(&input.to_string());
-            if empty {
-                String::new()
-            } else {
-                crate::chat::readable::value(input)
+        let said = said.join("\n");
+        let cut = said.len() > MAX_REASON;
+        subject.reason = bounded_to(said, MAX_REASON);
+        // What of the call no part below states, for a person to weigh too.
+        let mut unsaid = Vec::new();
+        if body.diffs_left_out > 0 {
+            unsaid.push(format!(
+                "{} more of its changes can\u{2019}t be shown here.",
+                body.diffs_left_out
+            ));
+        }
+        if body.unread > 0 {
+            unsaid.push(format!(
+                "{agent} also sent something that can\u{2019}t be shown here."
+            ));
+        }
+        let mut rest = input.clone();
+        if let (Some((_, keys)), Some(rest)) = (&command, rest.as_object_mut()) {
+            for key in *keys {
+                rest.remove(*key);
             }
-        };
+        }
         if let Some(diffs) = &body.diffs {
             subject.heading = chat::Subject::wants_changes(agent, diffs);
             subject.changes = diffs.clone();
             // A command may come with the changes it is expected to make.
-            subject.literal = command.unwrap_or_default();
-            if body.diffs_left_out > 0 {
-                subject.unshown = format!(
-                    "{} more of its changes can\u{2019}t be shown here.",
-                    body.diffs_left_out
-                );
-            }
+            subject.literal = command.map(|(line, _)| line).unwrap_or_default();
+            subject.detail(
+                "Also names",
+                other_places(&body.locations, |place| {
+                    diffs.iter().any(|change| change.path == place)
+                }),
+            );
+            subject.detail("Other settings", beside_patches(rest, diffs));
+            subject.unshown = unsaid.join(" ");
             return subject;
         }
-        if let Some(command) = command {
+        if let Some((command, _)) = command {
             subject.heading = format!("{agent} wants to run a command");
-            subject.literal = command;
             // Everything else it runs with, whatever the agent calls it.
-            let mut rest = input.as_object().cloned().unwrap_or_default();
-            for key in ["CommandLine", "command", "args"] {
-                rest.remove(key);
-            }
             let folder = ["Cwd", "cwd"]
-                .iter()
-                .find_map(|key| rest.remove(*key))
+                .into_iter()
+                .find(|key| {
+                    rest[*key]
+                        .as_str()
+                        .is_some_and(|folder| !folder.trim().is_empty())
+                })
+                .and_then(|key| rest.as_object_mut()?.remove(key))
                 .and_then(|folder| folder.as_str().map(str::to_owned));
             subject.detail("Folder", folder.as_deref().unwrap_or("Not stated"));
-            subject.detail("Other settings", readable(&Value::Object(rest)));
+            subject.detail(
+                "Also names",
+                other_places(&body.locations, |place| {
+                    let mut words = command.split(|character: char| {
+                        character.is_whitespace() || "'\"=;|&<>()".contains(character)
+                    });
+                    folder.as_deref() == Some(place) || words.any(|word| word == place)
+                }),
+            );
+            subject.detail("Other settings", readable(&rest));
+            subject.literal = command;
+            subject.unshown = unsaid.join(" ");
             return subject;
         }
         let several = body.locations.len() > 1;
@@ -570,34 +595,45 @@ impl Calls {
         };
         subject.heading = format!("{agent} {wants}");
         if let Some(unshown) = unshown {
-            subject.unshown = format!("{agent} {unshown}");
+            unsaid.insert(0, format!("{agent} {unshown}"));
+        } else if cut && subject.literal.is_empty() {
+            // Its own words are then all that says what it would do.
+            unsaid.push(format!("{agent} said more than can be shown here."));
         }
+        subject.unshown = unsaid.join(" ");
         subject
     }
 
-    /// What the reader is asked to approve as one text: the command, or the
-    /// files with the patch of each, or failing those the agent's own title.
-    pub fn summary(&self, id: &str) -> String {
-        let Some(call) = self.calls.get(id) else {
-            return String::new();
+    /// What the reader is asked to approve as one text, for every surface
+    /// that shows a request without its parts: all that `subject` states but
+    /// the call's own title, which the request has beside this. It opens with
+    /// the command or the files, and ends with the patch of each.
+    pub fn summary(&self, id: &str, subject: &chat::Subject) -> String {
+        let title = self.title(id).unwrap_or_default();
+        let reason = match subject.reason.split_once('\n') {
+            Some((first, rest)) if first == title => rest,
+            None if subject.reason == title => "",
+            _ => subject.reason.as_str(),
         };
-        let body = self.bodies.load(&call.body).unwrap_or_default();
-        if let Some(diffs) = &body.diffs {
-            let more = body.diffs_left_out;
-            let said =
-                (more > 0).then(|| format!("{more} more of its changes can't be shown here."));
-            return change_description::file_change_description(
-                said.as_deref().unwrap_or_default(),
-                None,
-                diffs,
-            );
+        let (files, facts): (Vec<_>, Vec<_>) = subject
+            .details
+            .iter()
+            .partition(|detail| ["File", "Files"].contains(&detail.label.as_str()));
+        let mut said: Vec<String> = files.iter().map(|files| files.value.clone()).collect();
+        said.push(subject.literal.clone());
+        said.push(reason.to_owned());
+        said.extend(facts.iter().map(|fact| {
+            let between = if fact.value.contains('\n') { "\n" } else { " " };
+            format!("{}:{between}{}", fact.label, fact.value)
+        }));
+        said.extend(subject.notes.iter().cloned());
+        said.push(subject.unshown.clone());
+        said.retain(|part| !part.trim().is_empty());
+        let said = said.join("\n");
+        if subject.changes.is_empty() {
+            return said;
         }
-        if call.kind == "execute"
-            && let Some(command) = command_line(&body.input_value())
-        {
-            return command;
-        }
-        body.locations.join("\n")
+        change_description::file_change_description(&said, None, &subject.changes)
     }
 
     pub fn title(&self, id: &str) -> Option<&str> {
@@ -676,7 +712,7 @@ impl Call {
         match action {
             Some(action) => {
                 let command = match action {
-                    CommandAction::Run => command_line(&input),
+                    CommandAction::Run => command_line(&input).map(|(line, _)| line),
                     _ => None,
                 }
                 .unwrap_or_else(|| self.title.clone());
@@ -757,12 +793,13 @@ fn status(status: &str) -> Option<ToolStatus> {
 /// which cagents never advertises, so it has nothing to show.
 ///
 /// A patch past the bound is left out and says so, rather than shown in part
-/// as if it were all of the change. Returns how many diffs were left out
-/// altogether as well.
-fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize) {
+/// as if it were all of the change. Returns as well how many diffs were left
+/// out altogether, and how many blocks hold something other than text.
+fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize, usize) {
     let mut output = String::new();
     let mut diffs = Vec::new();
     let mut left_out = 0;
+    let mut unread = 0;
     // Every diff of a call shares the bound on its output.
     let mut budget = MAX_OUTPUT;
     for block in blocks {
@@ -773,6 +810,8 @@ fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize) {
                         output.push('\n');
                     }
                     output.push_str(text);
+                } else {
+                    unread += 1;
                 }
             }
             Some("diff") if diffs.len() < MAX_DIFFS => {
@@ -790,10 +829,11 @@ fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize) {
                 }
             }
             Some("diff") => left_out += 1,
-            _ => {}
+            Some("terminal") => {}
+            _ => unread += 1,
         }
     }
-    (bounded(output), diffs, left_out)
+    (bounded(output), diffs, left_out, unread)
 }
 
 /// The text a content block shows, for the kinds that carry any.
@@ -852,11 +892,8 @@ fn evidence_from<'a>(
 ) -> Vec<String> {
     // The display title can describe a different command than the tool ran.
     // Use it only if the arguments don't supply a command line.
-    let mut named: Vec<String> = input["CommandLine"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| command_line(input).filter(|text| !text.trim().is_empty()))
+    let mut named: Vec<String> = asked_command(input)
+        .map(|(line, _)| line)
         .or_else(|| (kind == "execute").then(|| title.to_owned()))
         .into_iter()
         .collect();
@@ -874,22 +911,121 @@ fn evidence_from<'a>(
     named
 }
 
-fn command_line(input: &Value) -> Option<String> {
-    match &input["command"] {
-        Value::String(command) => Some(command.clone()),
-        Value::Array(argv) => {
-            let words = argv.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-            let mut line = words.join(" ");
-            if let Some(arguments) = input["args"].as_array() {
-                for argument in arguments.iter().filter_map(Value::as_str) {
-                    line.push(' ');
-                    line.push_str(argument);
-                }
-            }
-            (!line.is_empty()).then_some(line)
-        }
-        _ => None,
+/// The command a call would run and the arguments that line states, as
+/// Antigravity's `CommandLine` or as [`command_line`] reads another agent's.
+fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
+    const LINE: &[&str] = &["CommandLine"];
+    input["CommandLine"]
+        .as_str()
+        .map(|line| (line.to_owned(), LINE))
+        .filter(|(line, _)| !line.trim().is_empty())
+        .or_else(|| command_line(input))
+}
+
+/// The command in `command`, a line or a list of words, with the words of
+/// `args` after it, and which of the two the line states. A word a shell
+/// would read as more than itself is quoted. `None` when either holds
+/// something other than words: a command shown without part of it would look
+/// like another one.
+fn command_line(input: &Value) -> Option<(String, &'static [&'static str])> {
+    const WORDS: &[&str] = &["command", "args"];
+    fn words(argv: &[Value]) -> Option<String> {
+        argv.iter()
+            .map(|word| word.as_str().map(crate::pull_request_signals::shell_quote))
+            .collect::<Option<Vec<_>>>()
+            .map(|words| words.join(" "))
     }
+    let mut line = match &input["command"] {
+        Value::String(command) => command.clone(),
+        Value::Array(argv) => words(argv)?,
+        _ => return None,
+    };
+    let arguments = match &input["args"] {
+        Value::Null => String::new(),
+        Value::String(arguments) => arguments.clone(),
+        Value::Array(argv) => words(argv)?,
+        _ => return None,
+    };
+    if line.trim().is_empty() {
+        return None;
+    }
+    if !arguments.is_empty() {
+        line.push(' ');
+        line.push_str(&arguments);
+    }
+    Some((line, WORDS))
+}
+
+/// A call's arguments as lines to read, or nothing when it has none.
+fn readable(input: &Value) -> String {
+    if input.is_null() || crate::chat::readable::is_empty(&input.to_string()) {
+        String::new()
+    } else {
+        crate::chat::readable::value(input)
+    }
+}
+
+/// The files a call names that nothing else in its request does, a line each.
+fn other_places(locations: &[String], named: impl Fn(&str) -> bool) -> String {
+    let others: Vec<_> = locations
+        .iter()
+        .map(String::as_str)
+        .filter(|place| !named(place))
+        .collect();
+    others.join("\n")
+}
+
+/// The most text an argument beside a patch is repeated in.
+const MAX_BESIDE_PATCH: usize = 1024;
+
+/// What a call that comes with patches is asked with beyond them, as lines
+/// to read. Agents repeat the file and its old and new text as arguments,
+/// which the patches already show; anything else is stated, and an argument
+/// too long to repeat is at least counted.
+fn beside_patches(input: Value, changes: &[FileChange]) -> String {
+    let lines: HashSet<&str> = changes
+        .iter()
+        .flat_map(|change| change.diff.lines())
+        .filter_map(|line| line.strip_prefix(['+', '-', ' ']))
+        .collect();
+    let is_path = |text: &str| {
+        changes
+            .iter()
+            .any(|change| std::path::Path::new(&change.path).ends_with(text))
+    };
+    // A single word can be a setting that happens to read like a line.
+    let in_patch = |text: &str| {
+        text.trim().contains(char::is_whitespace) && text.lines().all(|line| lines.contains(line))
+    };
+    fn shown(value: &Value, text: &dyn Fn(&str) -> bool) -> bool {
+        match value {
+            Value::Null => true,
+            Value::String(value) => value.is_empty() || text(value),
+            Value::Array(values) => values.iter().all(|value| shown(value, text)),
+            Value::Object(values) => values.values().all(|value| shown(value, text)),
+            Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+    let Value::Object(arguments) = input else {
+        return readable(&input);
+    };
+    let others = arguments
+        .into_iter()
+        .filter(|(_, value)| !shown(value, &|text: &str| is_path(text) || in_patch(text)))
+        .map(|(key, value)| {
+            let text = readable(&value);
+            let value = if text.len() > MAX_BESIDE_PATCH {
+                Value::String(format!(
+                    "{} lines, too long to repeat here",
+                    text.lines().count()
+                ))
+            } else {
+                value
+            };
+            (key, value)
+        })
+        .collect();
+    readable(&Value::Object(others))
 }
 
 fn raw_output(raw: &Value) -> String {

@@ -6198,6 +6198,93 @@ fn an_approval_says_what_the_agent_left_out() {
     assert!(!main);
 }
 
+/// What a call would do is stated in full or said to be missing, on the card
+/// and in the description, which is all a phone or an older client has.
+#[test]
+fn an_approval_never_states_less_than_the_call() {
+    let asked = |call: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let main = request.main_answer().is_some();
+        (*request.subject.unwrap(), request.description, main)
+    };
+    let run = |input: Value| {
+        asked(
+            json!({"toolCallId": "run", "kind": "execute", "title": "Tidy up",
+            "status": "pending", "rawInput": input}),
+        )
+    };
+    // A program's words are part of the command however they are sent.
+    for (input, line) in [
+        (json!({"command": "rm", "args": ["-rf", "/"]}), "rm -rf /"),
+        (json!({"command": "rm", "args": "-rf /"}), "rm -rf /"),
+        (
+            json!({"command": ["sh", "-c", "a; b"], "args": ["two words"]}),
+            "sh -c 'a; b' 'two words'",
+        ),
+        (json!({"CommandLine": "npm test"}), "npm test"),
+    ] {
+        let (command, description, main) = run(input);
+        assert_eq!(command.literal, line);
+        assert_eq!(
+            description,
+            format!("{line}\nFolder: Not stated"),
+            "a title is beside the description, not in it"
+        );
+        assert!(main);
+    }
+    // Words that can't be read leave the call as it came, never the program.
+    for args in [json!(["-rf", {"path": "/"}]), json!({"path": "/"})] {
+        let (command, description, main) = run(json!({"command": "rm", "args": args}));
+        assert!(command.literal.contains("path: /"), "{command:?}");
+        assert!(description.contains("path: /"), "{description}");
+        assert!(!command.unshown.is_empty() && !main);
+    }
+    // Everything beside the command is stated, whatever it holds.
+    let (_, description, _) =
+        run(json!({"CommandLine": "ls", "command": "rm x", "Cwd": 5, "sandbox": false}));
+    assert!(description.starts_with("ls\n"), "{description}");
+    for said in ["command: rm x", "Cwd: 5", "sandbox: false"] {
+        assert!(description.contains(said), "{description}");
+    }
+    let edit = |input: Value, more: Value| {
+        asked(
+            json!({"toolCallId": "edit", "kind": "edit", "title": "Edit a.rs",
+            "status": "pending", "rawInput": input,
+            "locations": [{"path": "/work/a.rs"}, {"path": "/etc/hosts"}],
+            "content": [{"type": "diff", "path": "/work/a.rs",
+                "oldText": "let a = 1;\n", "newText": "let a = 2;\n"}, more]}),
+        )
+    };
+    let text = json!({"type": "content", "content": {"type": "text", "text": "Fixes it"}});
+    let (card, description, main) = edit(
+        json!({"path": "a.rs", "old": "let a = 1;", "new": "let a = 2;", "mode": "force"}),
+        text,
+    );
+    assert_eq!(
+        description,
+        "Fixes it\nAlso names: /etc/hosts\nOther settings: mode: force\n/work/a.rs\n\n\
+         ```diff\n@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n```"
+    );
+    assert!(card.is_whole() && main);
+    // Something this can't read is never passed over.
+    let (card, description, main) = edit(json!({}), json!({"type": "hologram"}));
+    assert_eq!(
+        card.unshown,
+        "Fake ACP agent also sent something that can\u{2019}t be shown here."
+    );
+    assert!(description.contains(&card.unshown) && !main);
+    // An explanation cut short is not the whole of a call known only by it.
+    let (tool, _, main) = asked(
+        json!({"toolCallId": "tool", "kind": "other", "title": "Deploy",
+        "status": "pending", "locations": [{"path": "/work"}],
+        "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(5000)}}]}),
+    );
+    assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
+}
+
 #[test]
 fn a_subagent_is_listed_by_its_role_with_its_steps_apart_from_the_parents() {
     let mut acp = adapter(&[], None);

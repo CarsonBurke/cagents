@@ -336,22 +336,16 @@ impl Acp {
             || self.profile.label.to_string(),
             |subagent| self.subagents.name(subagent).to_string(),
         );
-        let of_kind = |wanted: &str| {
-            options
-                .iter()
-                .find(|(_, _, kind)| kind == wanted)
-                .map(|(option, ..)| option.clone())
-        };
         let subject = chat::Subject {
-            allows: of_kind("allow_once"),
-            refuses: of_kind("reject_once"),
+            allows: narrowest(&options, "allow_once"),
+            refuses: narrowest(&options, "reject_once"),
             ..calls.subject(&call_id, &asker)
         };
         step.events.push(Event::Request(Request {
             kind: RequestKind::Approval,
             id: id.clone(),
             title,
-            description: calls.summary(&call_id),
+            description: calls.summary(&call_id, &subject),
             fields: Vec::new(),
             actions,
             subject: Some(Box::new(subject)),
@@ -1071,6 +1065,26 @@ impl Acp {
     }
 }
 
+/// The option of `kind` that answers this request and nothing more, out of
+/// each option's ID, name and kind. An agent may offer several of a kind,
+/// apart only by their names: then it is the one plainly named, since the
+/// others may cover more. One named as another kind of answer is none.
+fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String> {
+    const KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
+    let mut of_kind = options.iter().filter(|(_, _, of)| of == kind);
+    let named = |(_, name, _): &&(String, String, String)| option_label(name, kind).is_some();
+    let one = match of_kind.clone().find(named) {
+        Some(plain) => plain,
+        None => of_kind.next().filter(|_| of_kind.next().is_none())?,
+    };
+    let (id, name, _) = one;
+    let otherwise = !name.trim().is_empty()
+        && KINDS
+            .iter()
+            .any(|other| *other != kind && option_label(name, other).is_some());
+    (!otherwise).then(|| id.clone())
+}
+
 /// What an option is called when its own name says no more than its kind
 /// does. Agents name the same answer Allow, Approve or Yes, and Reject,
 /// Decline or No; it reads the same whoever asks. A name that says more,
@@ -1148,5 +1162,28 @@ mod option_tests {
         assert_eq!(option_label("Allow", "reject_once"), None);
         assert_eq!(option_label("Reject", "allow_once"), None);
         assert_eq!(option_label("Allow", "unknown"), None);
+    }
+
+    /// The narrowest yes is what the card leads with, so it is never one
+    /// whose name says no, or says that it lasts.
+    #[test]
+    fn an_answer_is_the_narrowest_only_when_its_name_agrees() {
+        let of = |options: &[(&str, &str, &str)]| {
+            let options: Vec<_> = options
+                .iter()
+                .map(|(id, name, kind)| (id.to_string(), name.to_string(), kind.to_string()))
+                .collect();
+            narrowest(&options, "allow_once")
+        };
+        assert_eq!(of(&[("a", "Allow", "allow_once")]).as_deref(), Some("a"));
+        assert_eq!(of(&[("a", "Run it", "allow_once")]).as_deref(), Some("a"));
+        for contrary in ["Reject", "Always allow", "Never"] {
+            assert_eq!(of(&[("a", contrary, "allow_once")]), None, "{contrary}");
+        }
+        // Of several, the plainly named one; of several others, none.
+        let wide = ("wide", "Yes, and allow all edits", "allow_once");
+        let plain = ("plain", "Yes", "allow_once");
+        assert_eq!(of(&[wide, plain]).as_deref(), Some("plain"));
+        assert_eq!(of(&[wide, ("b", "Yes, in /tmp", "allow_once")]), None);
     }
 }
