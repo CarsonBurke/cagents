@@ -68,6 +68,21 @@ fn a_footer_picker_opened_with_a_click_leaves_the_keyboard_alone() {
     }
 }
 
+/// A pairing's popover doesn't open by itself over a picker the pointer
+/// opened, which holds no keyboard but is what the reader is choosing in.
+#[test]
+fn a_popover_that_would_open_itself_waits_for_a_picker_the_pointer_opened() {
+    let (mut app, card) = draft(Provider::Codex);
+    app.settings.show_status_bar = true;
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.click(&card_control_id(card, PERMISSION_PICKER_CONTROL));
+    assert!(!app.chat_picker_owns_keyboard());
+    assert!(app.chat_picker_is_open());
+    assert!(!app.open_chrome_popup_by_itself(crate::app::chrome_ui::Popup::Phone));
+    assert!(app.dismiss_chat_picker());
+    assert!(app.open_chrome_popup_by_itself(crate::app::chrome_ui::Popup::Phone));
+}
+
 /// A row that answers and closes the `+` menu returns the keyboard to the
 /// message being written, though the row itself has gone.
 #[test]
