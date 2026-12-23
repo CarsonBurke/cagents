@@ -36,7 +36,7 @@ use crate::{
         routing::{Hold, Selected},
     },
     agent::Provider,
-    agent_execution::{Lineage, directory::UsageLimit},
+    agent_execution::{HostedSession, Lineage, directory::UsageLimit},
     chat::{self, Command, runtime},
     host::{
         chat::Availability,
@@ -2051,6 +2051,42 @@ pub(in crate::host) fn mode_chosen(
         });
     if let Err(error) = waiting {
         tracing::warn!(%chat, %error, "mail that waits for a permission mode goes out later");
+    }
+}
+
+/// Owes the conversation of `agent`, opened again by a daemon that never saw
+/// the process it was in, the permission mode a person chose for it there. The
+/// new process has the one the agent was started with.
+pub(super) fn owe_chosen_mode(
+    host: &SharedHost,
+    agent: &crate::agent_execution::Agent,
+) -> Result<(), String> {
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        return Ok(());
+    };
+    let Some(mode) = with_registry(host, |registry| registry.agent_chosen_mode(agent.id))? else {
+        return Ok(());
+    };
+    let conversation =
+        conversation(host, session.id).map_or_else(|| conversation_of(session), |(id, _)| id);
+    // What they choose from here on comes after this.
+    let _held = host
+        .services()
+        .owed_modes()
+        .hold(&conversation, CONFIRM)
+        .ok_or(SETTINGS_ON_THE_WAY)?;
+    owed_modes::owe(host, &conversation, Some(&mode))
+}
+
+/// The computer ends this daemon and the agents with it, as when it shuts
+/// down. Their runs go on once a daemon serves again.
+pub(in crate::host) fn cut_off_at_exit(host: &SharedHost) {
+    match with_registry(host, |registry| registry.cut_off_agent_runs(now())) {
+        Ok(0) => {}
+        Ok(runs) => tracing::info!(runs, "agents at work go on when cagents next runs"),
+        Err(error) => {
+            tracing::warn!(%error, "agents at work will not go on by themselves");
+        }
     }
 }
 
