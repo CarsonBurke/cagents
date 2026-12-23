@@ -901,11 +901,12 @@ api() {
                 # each with the seeded pull request that takes it. Like GitHub,
                 # it lists one that has merged too.
                 check_seed
-                found_issues=$(seeded_issues "$owner/$name")
                 ! "$include" || headers '200 OK' graphql
-                seeded "$owner/$name" | jq -c --argjson issues "$found_issues" \
-                    --argjson from "${cursor:-0}" '
-                    . as $seeds
+                # Both on standard input: hundreds of issues are longer than
+                # one argument may be.
+                { seeded "$owner/$name"; seeded_issues "$owner/$name"; } |
+                    jq -cs --argjson from "${cursor:-0}" '
+                    . as [$seeds, $issues]
                     | ($issues | map(select(.state == "OPEN"))) as $open
                     | {data: {repository: {issues: {
                         nodes: ($open[$from:$from + 100] | map(.fixtureTakenBy as $taken
