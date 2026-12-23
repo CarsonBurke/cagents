@@ -139,10 +139,11 @@ JOBS = (
                        "tests/fixtures/codex-permission-review.py", "tests/fixtures/codex-terminal.js",
                        "tests/fixtures/codex-usage-resets.py", "tests/fixtures/fixture-codex.sh",
                        "tests/fixtures/fixture-gh.sh", "tests/fixtures/fixture-ssh.sh",
-                       "tests/fixtures/fixture-xdg-open.sh", "tests/fixtures/notification-server.py",
-                       "tests/fixtures/usage-reset-fixture.py"),
+                       "tests/fixtures/fixture-xdg-open.sh", "tests/fixtures/neutral-host-name.c",
+                       "tests/fixtures/notification-server.py", "tests/fixtures/usage-reset-fixture.py"),
               syntax=(("bash", "scripts/native-evidence"), ("bash", "scripts/native-evidence-remote"),
                       ("bash", "scripts/git-ancestry.sh"))),
+        Suite("evidence batch", "tests/evidence_batch.py", sources=("scripts/evidence-batch",)),
         # The few of its tests that need the repository's own manifests, which many changes edit.
         Suite("native evidence runner", "tests/native_evidence_runner.py",
               sources=(*CARGO_GATE, "tests/native_evidence.py", "scripts/native-evidence", "scripts/git-ancestry.sh",
