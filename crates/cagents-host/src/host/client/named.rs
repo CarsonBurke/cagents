@@ -13,9 +13,9 @@ use crate::terminal_ipc::named::{
     MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
     PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
     RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact,
-    UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply, WorkShow, WorkShowReply,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    RoutingUsage, SessionListing, SessionListingV2, StartAgent, StartAgentReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
+    WorkHoldersReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -195,6 +195,7 @@ fn dispatch(
         }
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
+        Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(ChatAutomations::CAPABILITY) => automations::for_chat(host, client_id, frame, proof),
         Some(SessionListing::CAPABILITY) => agents::list_sessions(host, client_id, frame, proof),
         Some(SessionListingV2::CAPABILITY) => {

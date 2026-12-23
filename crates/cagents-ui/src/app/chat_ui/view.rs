@@ -1,8 +1,10 @@
 use super::coordination::Coordinated;
+use super::make_default::DefaultFooter;
 use super::*;
 use iced_accessibility::accesskit::Live;
 
 mod composer_view;
+mod default_footer;
 mod model_picker;
 mod new_chat_row;
 mod request_plan;
@@ -12,8 +14,10 @@ mod schedule;
 mod transcript_memo;
 mod turn_view;
 use composer_view::send_changes_control;
-pub(super) use model_picker::MODEL_LIST;
 use model_picker::*;
+pub(super) use model_picker::{
+    MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
+};
 pub(super) use request_plan::pinned_plan;
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface};
@@ -3343,6 +3347,7 @@ impl Cagents {
                     !self.workspace_inputs_blocked(),
                     accounts,
                     offers,
+                    self.default_footer(runtime),
                     self.chat_reset_controls(
                         runtime.session.launch.provider,
                         &runtime.session.launch.recipe,

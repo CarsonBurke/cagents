@@ -659,6 +659,7 @@ fn newest_user_message(snapshot: &Snapshot) -> Option<(&str, &str)> {
 
 /// What a command the provider accepted changed, shown until the
 /// conversation shows it too.
+#[allow(clippy::large_enum_variant)] // Only a few exist at a time.
 enum Effect {
     Outgoing(Outgoing),
     Choice(Choice),

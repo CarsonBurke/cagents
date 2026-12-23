@@ -85,7 +85,12 @@ pub enum Request {
 /// A remembered mode can enter the launch only if the device checked it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftPermissionResolution {
+    /// The mode the draft starts in: the remembered one, or the nearest
+    /// stricter one where policy forbids it. `None` when there is none and
+    /// the person has to choose.
     pub mode: Option<String>,
+    /// Whether the launch has to name `mode`. An older device leaves it
+    /// `false` for a `mode` that is the provider's own default instead.
     pub apply_remembered: bool,
 }
 

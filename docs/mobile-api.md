@@ -1047,8 +1047,25 @@ make, and can do nothing the person couldn't do there:
 | --- | --- |
 | `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and what the desktop's new conversation would start with, each when there is one: `default_permission_mode`, `model` (a model ID) and `reasoning` (an effort, such as `high`). With `start_choices`, also its `models`, `default_model`, `accounts` and `default_account`, below. Empty when no provider can start. |
 | `default_provider` | The provider the desktop would start on. |
+| `default_provider_replaced` | A sentence saying why `default_provider` isn't the one the person chose for new chats, such as that one being signed out. Show it until they choose a provider. Absent when nothing was replaced. |
 | `can_create_worktrees` | Whether `worktree.create` can make the project a worktree: it is a Git repository with a main checkout. |
 | `worktrees` | The names of the project's worktrees on the computer, which `channel.create` takes. |
+
+What the person chose for new chats can be gone: a model the provider no
+longer lists, or a permission mode policy now forbids. The provider then says
+what stands in for it, as a sentence to show until the person chooses for
+themselves:
+
+| Field | Meaning |
+| --- | --- |
+| `model_replaced` | Why there is no `model`, so that the agent runs on the provider's default. |
+| `permission_mode_replaced` | Why `default_permission_mode` isn't the mode chosen. It is the nearest stricter one the agent can start in, never a freer one. |
+| `must_choose_permission_mode` | `true` when nothing it can start in is known to be as strict. There is then no `default_permission_mode`: have the person choose one before they can send. The computer refuses a start that names none where the mode was set as their default, but can't tell where it was only the one used last. |
+
+A mode that lets the agent edit or run commands without asking is a
+`default_permission_mode` only where the person set it as their default for new
+chats. One they only used last on the computer is left out, with nothing said
+to stand in for it, and the agent then starts in the provider's own default.
 
 With the `start_choices` feature, a provider also says what the person can
 choose for the agent, as the desktop's new conversation offers it:
@@ -1063,9 +1080,10 @@ choose for the agent, as the desktop's new conversation offers it:
 
 Accounts can differ in the models they list and the modes policy allows them.
 An account whose choices aren't the provider's own has them in its `offer`,
-which has the same `permission_modes`, `default_permission_mode`, `models`,
-`default_model`, `model` and `reasoning`: use all of an `offer` in place of the
-provider's. An account without one takes what the provider says.
+which has the same `permission_modes`, `default_permission_mode`,
+`permission_mode_replaced`, `must_choose_permission_mode`, `models`,
+`default_model`, `model`, `reasoning` and `model_replaced`: use all of an
+`offer` in place of the provider's. An account without one takes what the provider says.
 
 Policy can differ between checkouts, so give the `worktree` the agent will
 work in, by its name in `worktrees`, to have the permission modes allowed
@@ -1117,8 +1135,12 @@ it runs on the account `work.options` describes. The checks below are made for
 the account it runs on.
 `permission_mode`, `model` and `reasoning` are what the phone showed the person, normally the
 provider's `default_permission_mode`, `model` and `reasoning`, or what the
-person chose instead; each one absent is the provider's own default, never
-what the computer remembers, so send what was shown. `permission_mode` must
+person chose instead. An absent `model` or `reasoning` is the provider's own
+default, never what the computer remembers, so send what was shown. An absent
+`permission_mode` is the default the person set for new chats, or the nearest
+stricter one. Where new chats start with what was used last instead, it is the
+provider's own default: the mode last used is only ever offered, as
+`default_permission_mode` and never a loose one, and never applied unseen. `permission_mode` must
 be one the provider offers, and a mode policy forbids is `not_allowed`.
 `model` must be one the provider lists or, while the computer doesn't know
 its list, the `model` `work.options` offered, and `reasoning` an effort that

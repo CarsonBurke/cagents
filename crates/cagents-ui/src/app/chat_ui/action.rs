@@ -614,6 +614,12 @@ pub enum Action {
     PermissionRetry(Target, String),
     PermissionDismiss(Target, String),
     PermissionPage(Target, permissions::Page),
+    /// Starts new chats with this one's choices, from the menu they were
+    /// made in.
+    MakeDefault(Target, DefaultPart),
+    UndoDefault(Target),
+    /// Opens Settings at what new chats start with.
+    OpenNewChatsSettings,
     PermissionRuleText(Target, String),
     PermissionBehavior(Target, chat::PermissionBehavior),
     PermissionEnvironmentText(Target, String),
@@ -1082,6 +1088,9 @@ impl Action {
             Self::PermissionRetry(..) => "PermissionRetry",
             Self::PermissionDismiss(..) => "PermissionDismiss",
             Self::PermissionPage(..) => "PermissionPage",
+            Self::MakeDefault(..) => "MakeDefault",
+            Self::UndoDefault(..) => "UndoDefault",
+            Self::OpenNewChatsSettings => "OpenNewChatsSettings",
             Self::PermissionRuleText(..) => "PermissionRuleText",
             Self::PermissionBehavior(..) => "PermissionBehavior",
             Self::PermissionEnvironmentText(..) => "PermissionEnvironmentText",
@@ -1327,6 +1336,8 @@ impl Action {
             | Self::PermissionRetry(target, _)
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
+            | Self::MakeDefault(target, _)
+            | Self::UndoDefault(target)
             | Self::PermissionRuleText(target, _)
             | Self::PermissionBehavior(target, _)
             | Self::PermissionEnvironmentText(target, _)

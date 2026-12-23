@@ -2311,13 +2311,13 @@ fn handles_are_lengthened_until_they_are_unique() {
 
 #[test]
 fn unknown_placement_is_visible_in_human_and_json_without_polluting_run_output() {
-    let output = with_placement_warning(
+    let output = with_warnings(
         CommandOutput {
             command: "agent.spawn",
             data: json!({}),
             human: "agent 1234 (claude) run 5678 Succeeded\n\nActual result".into(),
         },
-        Some("No unambiguous shared view"),
+        &["No unambiguous shared view".into()],
     );
     assert_eq!(
         output.data["warnings"],
@@ -2339,7 +2339,7 @@ fn a_new_agent_s_permission_mode_follows_the_receipt() {
         data: json!({"agent": {"spec": {"provider": provider, "permission_mode": mode}}}),
         human: "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait".into(),
     };
-    let human = |provider, mode| with_permission_mode(accepted(provider, mode)).human;
+    let human = |provider, mode| with_requested_settings(accepted(provider, mode)).human;
     let provider = |provider: cagents::agent::Provider| {
         serde_json::to_value(provider)
             .unwrap()
@@ -2362,6 +2362,55 @@ fn a_new_agent_s_permission_mode_follows_the_receipt() {
     );
     let run = read_run(&human(&codex, Some("never/danger-full-access"))).unwrap();
     assert_eq!(run.agent, "1a2b3c4d");
+
+    let mut chosen = accepted(&codex, Some("never/danger-full-access"));
+    chosen.data["agent"]["spec"]["model"] = json!("gpt-5.5");
+    assert!(
+        with_requested_settings(chosen)
+            .human
+            .contains("\nModel requested: gpt-5.5\nPermission mode requested: never")
+    );
+}
+
+#[test]
+fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
+    use cagents::agent::Provider;
+    let snapshot = |standing: serde_json::Value| {
+        let mut snapshot = json!({
+            "new_agents": {"start_with": "fixed", "harness": "claude"},
+            "installed": {},
+        });
+        snapshot
+            .as_object_mut()
+            .unwrap()
+            .extend(standing.as_object().unwrap().clone());
+        snapshot
+    };
+    assert_eq!(
+        chosen_harness(&snapshot(json!({}))).unwrap(),
+        (Provider::Claude, None)
+    );
+    let claude = serde_json::to_value(Provider::Claude).unwrap();
+    let (provider, said) = chosen_harness(&snapshot(json!({"signed_out": [claude]}))).unwrap();
+    assert_eq!(provider, Provider::Codex);
+    assert_eq!(
+        said.as_deref(),
+        Some("Claude Code is signed out, so this chat starts on Codex.")
+    );
+    // What was used last is no default the person set for their commands, and
+    // an older daemon doesn't say, so the provider has to be named.
+    let mut last_used = snapshot(json!({}));
+    last_used["new_agents"]["start_with"] = json!("last_used");
+    assert_eq!(
+        chosen_harness(&last_used).unwrap_err().message,
+        CHOOSE_PROVIDER
+    );
+    assert_eq!(
+        chosen_harness(&json!({"installed": {}}))
+            .unwrap_err()
+            .message,
+        CHOOSE_PROVIDER
+    );
 }
 
 #[test]
@@ -2377,9 +2426,9 @@ fn an_agent_placed_elsewhere_names_its_channel_after_the_receipt() {
         title: Some("casmi \"review\"".into()),
     };
     let output = with_placed_in(
-        with_placement_warning(
+        with_warnings(
             accepted("Accepted agent 1a2b3c4d run 5e6f7a8b"),
-            Some("The caller's view belongs to another project"),
+            &["The caller's view belongs to another project".into()],
         ),
         Some(placed.clone()),
     );

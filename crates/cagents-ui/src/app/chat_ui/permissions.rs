@@ -132,6 +132,7 @@ impl Runtime {
         enabled: bool,
         width: f32,
         prompt_answering: Option<crate::prompt_answering_ui::SessionReview>,
+        default_footer: Option<make_default::DefaultFooter>,
     ) -> Element<'a, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
@@ -372,6 +373,10 @@ impl Runtime {
                 widget::column::with_children(modes.collect::<Vec<_>>())
                     .spacing(design::POPOVER_ROW_GAP),
             ));
+            if let Some(footer) = default_footer {
+                content.push(design::horizontal_rule());
+                content.push(footer.view(target));
+            }
         }
         permissions_surface(content, width, target.card)
     }

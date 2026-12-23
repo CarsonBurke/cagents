@@ -1496,6 +1496,7 @@ impl Runtime {
                     .into(),
             ]
             .into_iter()
+            .chain(self.replacement_control())
             .chain(dismiss.then(|| {
                 small_icon(
                     Icon::Close,
@@ -1521,6 +1522,35 @@ impl Runtime {
                     [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
                     false,
                 ))
+                .into(),
+        )
+    }
+
+    /// What lets the person settle what the note shown says stands in for
+    /// their choices for new chats.
+    fn replacement_control(&self) -> Option<Element<'_, Message>> {
+        use crate::new_agents::{Replaced, Unavailable};
+        let target = self.target;
+        let (label, message) = match self.noted_replacement()? {
+            Replaced::Harness {
+                why: Unavailable::TurnedOff,
+                ..
+            } => ("Open Settings", action(Action::OpenNewChatsSettings)),
+            Replaced::Harness { .. } => (
+                "Open Accounts",
+                Message::AccountUi(crate::app::account_ui::Action::OpenPane),
+            ),
+            Replaced::Model { .. } => ("Change", action(Action::ModelPicker(target, true))),
+            Replaced::Permission { used, .. } => (
+                if used.is_some() { "Change" } else { "Choose" },
+                action(Action::PermissionPicker(target, true)),
+            ),
+        };
+        Some(
+            crate::ui_controls::button::quiet(label)
+                .compact()
+                .id(card_control_id(target.card, "chat-replacement"))
+                .on_press(message)
                 .into(),
         )
     }
