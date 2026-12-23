@@ -1893,15 +1893,15 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
     // The composer's picker chooses this conversation's account and
     // checks it, so its rows do not name the one new chats use.
-    let details: Vec<&str> = app.account_ui.choices(app.settings.account_usage_display).0
+    let offered: Vec<&str> = app.account_ui.choices(app.settings.account_usage_display).0
         [&Provider::Claude]
         .accounts
         .iter()
         .map(|choice| choice.detail.as_str())
         .collect();
     assert!(
-        details.iter().all(|detail| !detail.contains("new chats")),
-        "{details:?}"
+        offered.iter().all(|detail| !detail.contains("new chats")),
+        "{offered:?}"
     );
 
     // A default the reader chose is their choice, and Automatic is not.
