@@ -666,8 +666,13 @@ impl Cagents {
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
                 // A strip whose project's rows were still loading waits for them.
-                self.adopt_strip_cards();
-                handled!(task)
+                let followed = self.adopt_strip_cards_and_follow();
+                match task {
+                    std::ops::ControlFlow::Break(task) => {
+                        return Task::batch([task, followed]);
+                    }
+                    std::ops::ControlFlow::Continue(task) => Task::batch([task, followed]),
+                }
             }
             Message::PassiveWorktreeOwners(owners) => self.apply_passive_owners(*owners),
             Message::InitialWorktreeProtection { request, read } => {
@@ -1053,6 +1058,7 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::FocusStepped => return cosmic::Application::on_focus_step(self),
             Message::MovePaneToChannel { card, channel } => {
                 self.move_pane_to_channel(card, channel)
             }
@@ -1822,6 +1828,20 @@ impl Cagents {
                 generation,
                 event: WorkspaceViewportEvent::Reordered { card, before },
             } if generation == self.workspace_view_generation => self.reorder_pane(card, before),
+            Message::Viewport {
+                generation,
+                event: WorkspaceViewportEvent::KeyboardStepped { card, from, to },
+            } => {
+                if generation != self.workspace_view_generation || self.workspace_inputs_blocked() {
+                    return Task::none();
+                }
+                // Most Tabs stay in a pane already in view, which nothing
+                // derived reads.
+                match self.follow_keyboard(card, from..to) {
+                    Some(followed) => followed,
+                    None => return Task::none(),
+                }
+            }
             Message::Viewport { generation, event } => {
                 // Native callbacks already queued by an unmounted worktree
                 // must never mutate the newly selected strip.
@@ -2683,13 +2703,18 @@ impl Cagents {
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));
+                let answered = captured && is_enter_press(&event);
                 let (task, key_projection) = self.key_event(event, captured);
                 #[cfg(any(test, feature = "development"))]
                 if let Some(check) = check {
                     self.verify_key_filtered(check, &task, &key_projection);
                 }
                 projection = key_projection;
-                task
+                if answered {
+                    Task::batch([task, self.keep_keyboard()])
+                } else {
+                    task
+                }
             }
             #[cfg(feature = "latency-harness")]
             Message::LatencyRedraw { generation, at } => {
@@ -2927,6 +2952,7 @@ impl Cagents {
             }
             Message::SidebarSelection(action) => self.update_sidebar_selection(action),
             Message::CandidatesSelection(action) => self.update_candidates_selection(action),
+            Message::MergePullRequest(action) => self.update_merge_pull_request(action),
             Message::BranchUi(action) => self.update_branch_ui(action),
             Message::AccountUi(action) => {
                 let task = self.update_account_ui(action);

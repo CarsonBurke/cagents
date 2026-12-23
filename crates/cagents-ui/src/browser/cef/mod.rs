@@ -65,7 +65,8 @@ const HOST_GONE: &str = "The browser host stopped unexpectedly";
 const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 
 /// What a cancelled import reports when the host doesn't answer in time.
-const CANCEL_UNCONFIRMED: &str = "Import stopped. The browser didn't say how many cookies it had imported; those already imported remain.";
+const CANCEL_UNCONFIRMED: &str =
+    "The browser didn't say how many cookies it had imported. Those already imported remain.";
 
 /// An import the host is setting, and who waits for its answer.
 struct Import {

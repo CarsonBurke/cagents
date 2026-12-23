@@ -88,6 +88,16 @@ impl ControlClient {
         self.request_named(target)
     }
 
+    /// The channel every window puts the panes it holds outside any channel
+    /// into; see [`crate::terminal_ipc::named::CheckoutChannel`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn checkout_channel(
+        &mut self,
+        request: crate::terminal_ipc::named::CheckoutChannel,
+    ) -> Result<Option<crate::terminal_ipc::named::CheckoutChannelReply>, ControlError> {
+        self.request_named(request)
+    }
+
     /// Reads what stopped agents left unfinished, or settles it as the
     /// person; see [`crate::chat::unfinished`]. `Ok(None)` from a daemon that
     /// predates it.
@@ -345,6 +355,20 @@ impl ControlClient {
         let reply = self.request_named_until(
             crate::terminal_ipc::named::WorkSentBack { scope },
             Instant::now() + SENT_BACK_TIMEOUT,
+        )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// What merging a pull request would do, or the merge itself, for the
+    /// person; see [`crate::github::merging`]. `Ok(None)` from a daemon that
+    /// can't merge, which is sent nothing.
+    pub fn merge_pull_request(
+        &mut self,
+        request: cagents_repository::github::merging::Request,
+    ) -> Result<Option<cagents_repository::github::merging::Reply>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::MergePullRequest(request),
+            Instant::now() + cagents_repository::github::merging::DEADLINE,
         )?;
         Ok(reply.map(|reply| reply.0))
     }

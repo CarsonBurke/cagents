@@ -213,6 +213,7 @@ impl Fixture {
             read: Some(Read {
                 at_unix_ms: at(minute),
                 reader: 1,
+                checks_at_unix_ms: at(minute),
             }),
             others_read: BTreeMap::new(),
             validator: None,

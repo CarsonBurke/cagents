@@ -3460,6 +3460,7 @@ fn run_chat_command(
         id,
         command,
         delivery,
+        saw,
         ..
     } = dispatch;
     let handle = handle.map(|handle| (handle.place(), handle));
@@ -3477,7 +3478,10 @@ fn run_chat_command(
                     if let Some(saved) = saved {
                         saved.landed()?;
                     }
-                    handle.send_from(place, command, delivery)
+                    match saw {
+                        Some(seen) => handle.stop_from(place, seen),
+                        None => handle.send_from(place, command, delivery).map(|()| false),
+                    }
                 })
                 .await
                 .unwrap_or_else(|error| {
@@ -3498,8 +3502,11 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
+        } else if matches!(result, Ok(true)) {
+            Action::StopCameLate(target, id)
         } else {
-            Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
+            let result = result.map(|_| ()).map_err(|failure| failure.message);
+            Action::CommandFinished(target, id, result)
         };
         Message::ChatUi(action)
     })
@@ -4284,6 +4291,9 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// The turn on screen as the last Stop said what it was for, and whether
+    /// that Stop came late: see [`Self::name_seen_turn`].
+    pub(super) stop_named: Option<(u64, bool)>,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding
@@ -4737,6 +4747,8 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
+/// The way from the fork chooser back to the `+` menu.
+const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
@@ -5245,6 +5257,10 @@ mod peer_draft_tests;
 #[cfg(test)]
 #[path = "chat_ui/remembered_mode_tests.rs"]
 mod remembered_mode_tests;
+
+#[cfg(test)]
+#[path = "chat_ui/menu_keyboard_tests.rs"]
+mod menu_keyboard_tests;
 
 #[cfg(test)]
 #[path = "chat_ui/draft_images_tests.rs"]

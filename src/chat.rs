@@ -1137,6 +1137,28 @@ impl PromptSuggestion {
     }
 }
 
+/// A turn its provider said it started, and then that it ended.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedTurn {
+    /// Its [`Snapshot::turn_generation`].
+    pub turn: u64,
+    /// The last [`Snapshot::generation`] published before it ended. What was
+    /// on screen at or before it shows that turn or an earlier one.
+    pub generation: u64,
+}
+
+#[cfg(feature = "host")]
+impl EndedTurn {
+    /// Whether a Stop given at the publication `seen` was for a turn that is
+    /// over, while something later would be stopped by it: `current`, a turn
+    /// that has started since, or a prompt that waits to be given, where
+    /// `next_waiting` says that there is one.
+    pub fn stop_came_late(self, seen: u64, current: u64, next_waiting: bool) -> bool {
+        seen <= self.generation && (current > self.turn || (next_waiting && current == self.turn))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Snapshot {
@@ -1165,6 +1187,16 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub parent_turn_active: bool,
+    /// Whether the provider has confirmed that this generation started.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub turn_confirmed: bool,
+    /// The last confirmed turn known to have ended.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub ended_turn: Option<EndedTurn>,
     /// How the provider said the parent's last turn ended, until the next
     /// one starts. A conversation at rest says it in its `detail`, whatever
     /// the provider's own idle status reads; see [`TURN_OUTCOME_UNKNOWN`].

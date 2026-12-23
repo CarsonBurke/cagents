@@ -222,59 +222,69 @@ impl Cagents {
         {
             return self.handle_chat_ui(Action::DismissPicker(target, opener));
         }
-        let permission_controls = runtime.permission_controls(
-            !runtime.disconnected
-                && (!runtime.snapshot.exited || runtime.silently_parked())
-                && runtime.queued.is_none(),
-        );
-        let opening_accounts = matches!(action, Action::AccountPicker(_, true));
-        let mut focus = match &action {
-            Action::PermissionPicker(_, true) => runtime
-                .snapshot
-                .permission_mode
-                .as_ref()
-                .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}")))
-                .filter(|id| permission_controls.contains(id))
-                .or_else(|| permission_controls.first().cloned()),
-            _ => None,
-        };
         // The picker takes the place of a status bar popover.
         self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
         let keyboard = self.card_keyboard_focus(card);
         let task = self.handle_chat_ui(action);
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            if opening_accounts {
-                // Opening decided whether the list is long enough to search.
-                // Focusing a control it does not draw would blur the pane.
-                focus = runtime.account_picker.then(|| {
-                    card_control_id(
-                        card,
-                        if runtime.account_query.is_some() {
-                            ACCOUNT_SEARCH_CONTROL
-                        } else {
-                            "chat-account-choice-0"
-                        },
-                    )
-                });
-            }
             // A shortcut opens the picker from wherever the keyboard is in
             // the pane, usually its composer: Escape returns there.
             runtime.picker_opener = Some(keyboard);
-            runtime.picker_keyboard = focus.is_some();
-            runtime.picker_focus = focus
+        }
+        // Whatever ran the command, such as a click in the palette, it is
+        // for the keyboard to go on from.
+        Task::batch([task, self.enter_chat_picker(target)])
+    }
+
+    /// Puts the keyboard in the account or permission picker just opened: on
+    /// the account search, or the first account, or the permission mode in
+    /// use. The model picker's search takes it by itself.
+    pub(in crate::app) fn enter_chat_picker(&mut self, target: Target) -> Task<Message> {
+        let card = target.card;
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
+        };
+        let (index, control) = if runtime.account_picker {
+            // Focusing a control that is not drawn would blur the pane.
+            let first = if runtime.account_query.is_some() {
+                ACCOUNT_SEARCH_CONTROL
+            } else {
+                "chat-account-choice-0"
+            };
+            (0, card_control_id(card, first))
+        } else if runtime.permission_picker {
+            let controls = self.permission_picker_controls(runtime);
+            let current = runtime
+                .snapshot
+                .permission_mode
                 .as_ref()
-                .and_then(|id| permission_controls.iter().position(|control| control == id))
-                .filter(|_| command == GlobalShortcut::ChatPermissions)
+                .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}")))
+                .and_then(|mode| controls.iter().position(|control| *control == mode))
                 .unwrap_or(0);
+            let Some(control) = controls.into_iter().nth(current) else {
+                return Task::none();
+            };
+            (current, control)
+        } else {
+            return Task::none();
+        };
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.picker_keyboard = true;
+            runtime.picker_focus = index;
         }
-        match focus {
-            Some(id) => Task::batch([
-                task,
-                iced::widget::operation::focus(id).map(cosmic::Action::App),
-            ]),
-            None => task,
-        }
+        iced::widget::operation::focus(control).map(cosmic::Action::App)
+    }
+
+    /// What the keyboard walks through in `runtime`'s permission picker, as
+    /// it is drawn now.
+    fn permission_picker_controls(&self, runtime: &Runtime) -> Vec<widget::Id> {
+        runtime.permission_controls(
+            !self.chat_start_pending(runtime.target.card)
+                && !runtime.disconnected
+                && (!runtime.snapshot.exited || runtime.silently_parked())
+                && runtime.queued.is_none(),
+        )
     }
 
     pub(in crate::app) fn chat_picker_owns_keyboard(&self) -> bool {
@@ -344,12 +354,7 @@ impl Cagents {
                 )))
                 .collect()
         } else {
-            runtime.permission_controls(
-                !self.chat_start_pending(card)
-                    && !runtime.disconnected
-                    && (!runtime.snapshot.exited || runtime.silently_parked())
-                    && runtime.queued.is_none(),
-            )
+            self.permission_picker_controls(runtime)
         };
         if ring.is_empty() {
             return None;

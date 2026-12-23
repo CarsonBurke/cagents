@@ -9583,3 +9583,64 @@ fn usage_invalidation_survives_an_older_in_flight_reply_until_its_forced_success
     assert!(!state.probe.inventory_invalidated_for_test());
     assert_eq!(state.probe.inventory_observed_at(), Some(now + 2));
 }
+
+/// An item that closes its menu, and a rename that ends, return the keyboard
+/// to the control it came from (#9081).
+#[test]
+fn a_menu_that_closes_and_a_rename_that_ends_give_the_keyboard_back() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 22);
+    // Opening the pane asks the providers for their usage: nothing here does.
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+
+    let opener = table::provider_menu_id(Provider::Codex);
+    keyboard.focus(&opener);
+    keyboard.press(Named::Enter);
+    assert_eq!(
+        keyboard.app.account_ui.table.provider_menu,
+        Some(Provider::Codex)
+    );
+    let item = keyboard.focused();
+    assert!(item.is_some() && item.as_ref() != Some(&opener));
+    let (chosen, answered) = keyboard.deliver(Named::Enter);
+    assert!(matches!(
+        chosen.as_slice(),
+        [Message::SettingsChanged {
+            field: SettingsField::UseProvider(Provider::Codex),
+            ..
+        }]
+    ));
+    // As the item's own answer does, which saves the settings besides.
+    keyboard.app.account_ui.table.close_popups();
+    keyboard.update(answered);
+    assert_eq!(keyboard.focused(), Some(opener));
+
+    keyboard.update(Message::AccountUi(Action::Rename(account.clone())));
+    assert_eq!(keyboard.focused(), Some(table::rename_id()));
+    keyboard.update(Message::AccountUi(Action::RenameCancel));
+    assert_eq!(keyboard.focused(), Some(table::menu_id(&account)));
+}
+
+/// Giving up on an existing home returns the keyboard to Add account, whose
+/// menu opened the form (#9081).
+#[test]
+fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&table::add_id());
+    keyboard.press(Named::Enter);
+    assert!(keyboard.app.account_ui.table.add_menu);
+    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    assert_eq!(keyboard.focused(), Some(table::link_id()));
+    keyboard.update(Message::AccountUi(Action::LinkCancel));
+    assert!(keyboard.app.account_ui.table.link.is_none());
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}

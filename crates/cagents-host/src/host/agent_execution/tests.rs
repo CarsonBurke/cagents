@@ -4,6 +4,7 @@ mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod late_stop;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]

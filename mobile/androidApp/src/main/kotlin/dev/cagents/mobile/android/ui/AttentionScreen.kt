@@ -164,17 +164,24 @@ fun AttentionScreen(
             onClear = { vm, entry -> vm.clear(listOf(entry)) },
         )
     }
+    // As the merged list has them, so no card is in it twice while the two are a moment apart.
+    val away = merged.away.mapNotNull { one -> listed[one.id]?.copy(standing = one) }
+    // Of the ones that may still answer; the only computer's own page says how it stands.
+    val connecting = if (several) listed.values.filter { !it.standing.away && !it.standing.link.loaded } else emptyList()
+    val empty = merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && away.isEmpty() && connecting.isEmpty()
     val scroll = rememberLazyListState()
     // A card's answers are where the button is, so it gives them its words' room.
-    val inFull by remember { derivedStateOf { scroll.endIsClear } }
+    val clear by remember { derivedStateOf { scroll.endIsClear } }
+    // Emptied, there is no list, and its state stays as it last was.
+    val inFull = { empty || clear }
     val list = @Composable { padding: PaddingValues ->
-        AttentionList(scroll, merged, listed, several, selected, now, acts, onComputer, room = if (onNewChat != null) NewChatRoom else 16.dp, padding)
+        AttentionList(scroll, merged, away, connecting, empty, listed, selected, now, acts, onComputer, room = if (onNewChat != null) NewChatRoom else 16.dp, padding)
     }
     if (several) {
-        DestinationFrame("Attention", "On ${computers.size} computers", snackbar, onChooseComputer = null, onNewChat, { inFull }, content = list)
+        DestinationFrame("Attention", "On ${computers.size} computers", snackbar, onChooseComputer = null, onNewChat, inFull, content = list)
     } else {
         val vm = computers.firstOrNull() ?: return
-        DestinationScaffold("Attention", vm, snackbar, onSettings = { onComputer(vm.id) }, onNewChat = onNewChat, newChatInFull = { inFull }) { _, padding -> list(padding) }
+        DestinationScaffold("Attention", vm, snackbar, onSettings = { onComputer(vm.id) }, onNewChat = onNewChat, newChatInFull = inFull) { _, padding -> list(padding) }
     }
 }
 
@@ -182,8 +189,11 @@ fun AttentionScreen(
 private fun AttentionList(
     list: LazyListState,
     merged: MergedAttention,
+    /** The computers that can't be reached, and those not heard from yet. */
+    away: List<Listed>,
+    connecting: List<Listed>,
+    empty: Boolean,
     listed: Map<String, Listed>,
-    several: Boolean,
     selected: Selected?,
     now: Long,
     acts: CardActs,
@@ -192,11 +202,7 @@ private fun AttentionList(
     room: Dp,
     padding: PaddingValues,
 ) {
-    // As the merged list has them, so no card is in it twice while the two are a moment apart.
-    val away = merged.away.mapNotNull { one -> listed[one.id]?.copy(standing = one) }
-    // Of the ones that may still answer; the only computer's own page says how it stands.
-    val connecting = if (several) listed.values.filter { !it.standing.away && !it.standing.link.loaded } else emptyList()
-    if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && away.isEmpty() && connecting.isEmpty()) {
+    if (empty) {
         EmptyState(
             Icons.Outlined.DoneAll,
             "Nothing needs you",

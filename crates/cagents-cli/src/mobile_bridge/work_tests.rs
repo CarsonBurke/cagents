@@ -30,6 +30,7 @@ mod history;
 const ALL: super::super::Scope = super::super::Scope {
     start_work: true,
     publish: true,
+    merge: true,
 };
 
 fn proof() -> HostSessionProof {
@@ -1547,6 +1548,7 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
         Scope {
             start_work: false,
             publish: false,
+            merge: false,
         },
         control,
         outbox,

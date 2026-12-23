@@ -464,8 +464,10 @@ pub(super) fn update_workspace_viewport(
             workspace.take_widget_focus_request();
             (update, true)
         }
-        // Reordering also updates the durable order, so the application owns it.
-        WorkspaceViewportEvent::Reordered { .. } => (ViewportUpdate::unchanged(), false),
+        // Reordering also updates the durable order, and following the
+        // keyboard reads the pane, so the application owns both.
+        WorkspaceViewportEvent::Reordered { .. }
+        | WorkspaceViewportEvent::KeyboardStepped { .. } => (ViewportUpdate::unchanged(), false),
         WorkspaceViewportEvent::DragScrolled(offset) => (
             workspace.native_scroll(offset, workspace.viewport_width()),
             true,

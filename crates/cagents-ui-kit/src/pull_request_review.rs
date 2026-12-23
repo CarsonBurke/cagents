@@ -92,6 +92,7 @@ mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
+mod merging;
 pub mod request_ui;
 
 /// Indent per tree level, matching the sidebar's file tree.
@@ -188,6 +189,8 @@ pub struct Loaded {
     pub entries: Vec<DiffEntry>,
     /// A cheap unchanged refresh can leave the already loaded conversation intact.
     pub discussion_stamp: Option<String>,
+    /// Whether it can be merged and what stands against that, if GitHub said.
+    pub merging: Option<crate::github::merging::Standing>,
 }
 
 /// The state of the load that owns the file list.
@@ -338,6 +341,8 @@ pub enum Action {
     /// Shows the file a pull request's review was left on.
     ResumeReview(u64),
     Description(crate::github_markdown::Action),
+    /// Asks about merging the open pull request.
+    Merge(crate::github::merging::Asked),
     /// Opens every section of a description, or folds them.
     SetDescriptionsOpen(bool),
     SelectFile(RepoPath),
@@ -422,6 +427,8 @@ pub enum Effect {
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
+    /// Ask the person about merging it.
+    Merge(crate::github::merging::Asked),
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -793,6 +800,8 @@ pub struct State {
     /// out works this computer's worktrees, so the pane says where to do it
     /// instead of offering it.
     checkout_device: Option<String>,
+    /// Whether the shell merges pull requests, so the review offers it.
+    merges: bool,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
@@ -1081,6 +1090,7 @@ impl State {
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
             checkout_device: None,
+            merges: false,
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -1458,6 +1468,8 @@ pub struct AppliedRepositoryEffects {
     /// Whether descriptions are to be shown with their sections open, for
     /// shells that show and remember it (last wins).
     pub descriptions_open: Option<bool>,
+    /// The pull request the person asked to merge, if any (last wins).
+    pub merge: Option<crate::github::merging::Asked>,
 }
 
 impl State {
@@ -1482,6 +1494,7 @@ impl State {
             open_checkout: None,
             selection_changed: None,
             descriptions_open: None,
+            merge: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1514,6 +1527,7 @@ impl State {
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
+                Effect::Merge(asked) => applied.merge = Some(asked),
             }
         }
         applied
@@ -1874,6 +1888,10 @@ impl State {
             }
             Action::Description(action) => {
                 self.update_description(action);
+                ActionTask::none()
+            }
+            Action::Merge(asked) => {
+                self.effects.push(Effect::Merge(asked));
                 ActionTask::none()
             }
             Action::SetDescriptionsOpen(open) => {
@@ -2263,6 +2281,7 @@ impl State {
         let read = reader.map(|reader| crate::work::Read {
             at_unix_ms: read_at,
             reader,
+            checks_at_unix_ms: read_at,
         });
         let incoming: Vec<Arc<PullRequest>> =
             page.pull_requests.into_iter().map(Arc::new).collect();
@@ -2326,6 +2345,7 @@ impl State {
         let read = reader.map(|reader| crate::work::Read {
             at_unix_ms: read_at,
             reader,
+            checks_at_unix_ms: read_at,
         });
         let incoming: Vec<Arc<PullRequest>> =
             page.pull_requests.into_iter().map(Arc::new).collect();
@@ -3396,20 +3416,22 @@ impl State {
             && self.pending_count() == 0;
         if !unread {
             rows.push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::FadeText::caption(self.progress_label())
-                        .width(Length::Fill)
-                        .into(),
-                    self.review_control(modal_open),
-                ])
-                .spacing(space::M)
-                .align_y(Alignment::Center)
-                .padding(Padding {
-                    top: space::S,
-                    ..Padding::ZERO
-                })
-                .into(),
+                widget::row::with_capacity(3)
+                    .push(
+                        crate::ui_controls::FadeText::caption(self.progress_label())
+                            .width(Length::Fill),
+                    )
+                    .push_maybe(self.merge_control(modal_open))
+                    .push(self.review_control(modal_open))
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .padding(Padding {
+                        top: space::S,
+                        ..Padding::ZERO
+                    })
+                    .into(),
             );
+            rows.extend(self.merge_notes());
         }
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
             rows.push(confirmation);
@@ -4969,6 +4991,7 @@ fn load_review(
                 truncated: false,
             },
             next_file_cursor: page.next_cursor,
+            merging: initial.merging,
             ..previous.clone()
         });
     }
@@ -4983,7 +5006,7 @@ fn load_review(
             )
         })?;
     let mut attempts = 0;
-    let (pull_request, context, page, range, discussion_stamp) = loop {
+    let (pull_request, context, page, range, discussion_stamp, merging) = loop {
         let snapshot = match initial.take() {
             Some(snapshot) => snapshot,
             None => api
@@ -4992,6 +5015,7 @@ fn load_review(
         };
         let context = snapshot.context;
         let files = snapshot.files;
+        let merging = snapshot.merging;
         let discussion_stamp = snapshot.metadata.map(|metadata| metadata.updated_at);
         let pull_request = api.pull_request(&key, cancellation).map_err(read_failure)?;
         if !metadata_matches_context(&pull_request, &context) {
@@ -5022,7 +5046,16 @@ fn load_review(
             head: commit(&context.head_oid)?,
         };
         match git.fetch_pull_request_range(&target.worktree, &fetch, cancellation) {
-            Ok(range) => break (pull_request, context, files, range, discussion_stamp),
+            Ok(range) => {
+                break (
+                    pull_request,
+                    context,
+                    files,
+                    range,
+                    discussion_stamp,
+                    merging,
+                );
+            }
             Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
                 attempts += 1;
             }
@@ -5048,6 +5081,7 @@ fn load_review(
         range,
         entries,
         discussion_stamp,
+        merging,
     })
 }
 
@@ -5395,6 +5429,7 @@ pub mod test_support {
         let head = Oid::parse("a".repeat(40)).unwrap();
         Loaded {
             discussion_stamp: None,
+            merging: None,
             pull_request: pull_request(1),
             context: ReviewContext {
                 pull_request_id: "PR_1".into(),

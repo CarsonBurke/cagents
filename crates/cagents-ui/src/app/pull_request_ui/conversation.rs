@@ -1470,6 +1470,17 @@ fn work_row<'a>(
             .into(),
         );
     }
+    if let Some(row) = work.pull_request().filter(|row| offers_merging(row)) {
+        actions.push(
+            crate::ui_controls::icon_button(
+                Icon::MergedPullRequest,
+                format!("Merge #{}", row.number),
+            )
+            .dense()
+            .on_press(Action::Merge(asked_to_merge(row)))
+            .into(),
+        );
+    }
     if let Some((number, reviewing, browser)) = opens {
         if let Some(reviewing) = reviewing {
             actions.push(
@@ -1726,6 +1737,13 @@ fn menu_entries(
         if review && let Some(opening) = open(row, true) {
             entries.push(item("Review pull request", Icon::PullRequest, opening));
         }
+        if offers_merging(row) {
+            entries.push(item(
+                "Merge pull request",
+                Icon::MergedPullRequest,
+                Action::Merge(asked_to_merge(row)),
+            ));
+        }
         if let Ok(url) = Url::parse(&row.url()) {
             entries.push(item(
                 "Open in browser",
@@ -1805,6 +1823,26 @@ fn row_evidence_confirmed(row: &ConversationPullRequest, now: u64) -> bool {
     let state_holds = crate::ui_controls::Holds::at(now, conversation_read_at(row));
     let evidence_holds = crate::ui_controls::Holds::at(now, conversation_evidence_at(row));
     state_holds.shows(last_state) && evidence_holds.shows(last_state)
+}
+
+/// What pressing Merge on `row` asks for: the pull request as the row knows it.
+fn asked_to_merge(row: &ConversationPullRequest) -> crate::github::merging::Asked {
+    crate::github::merging::Asked {
+        pull_request: key_of(row),
+        shown: row
+            .pull_request
+            .as_ref()
+            .map(|pull_request| pull_request.head_oid.clone())
+            .filter(|head| !head.is_empty()),
+    }
+}
+
+/// Whether there is a merge to offer: of an open pull request that is no
+/// draft, as far as the row knows. What else holds it back is said once asked.
+fn offers_merging(row: &ConversationPullRequest) -> bool {
+    row.pull_request.as_ref().is_some_and(|pull_request| {
+        pull_request.state == crate::work::PullRequestState::Open && !pull_request.draft
+    })
 }
 
 /// Whether `row` can list its checks: only an open pull request's

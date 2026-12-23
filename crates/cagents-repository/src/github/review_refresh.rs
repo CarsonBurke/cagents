@@ -11,6 +11,10 @@ pub struct ReviewRefresh {
     /// carries none.
     #[serde(skip)]
     pub objections: Option<Vec<Objection>>,
+    /// Whether it can be merged, and what stands against that. `None` where
+    /// GitHub didn't say. Another computer's answer carries none.
+    #[serde(skip)]
+    pub merging: Option<merging::Standing>,
 }
 impl<E: ProcessExecutor> GitHubService<E> {
     pub(super) fn review_refresh_snapshot(
@@ -19,8 +23,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<ReviewRefresh, GitHubError> {
         key.validate()?;
-        let query = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$number){id number title body state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url reviewDecision viewerDidAuthor reviews(first:10,states:[PENDING]){nodes{id author{login} commit{oid} comments{totalCount}} pageInfo{hasNextPage endCursor}} files(first:100){nodes{path additions deletions changeType viewerViewedState} pageInfo{hasNextPage endCursor}} ...Reviewed}}}";
-        let query = format!("{query} {}", objections::FRAGMENT);
+        let query = "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){...MergesWith pullRequest(number:$number){id number title body state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url reviewDecision viewerDidAuthor reviews(first:10,states:[PENDING]){nodes{id author{login} commit{oid} comments{totalCount}} pageInfo{hasNextPage endCursor}} files(first:100){nodes{path additions deletions changeType viewerViewedState} pageInfo{hasNextPage endCursor}} ...Reviewed ...Mergeable}}}";
+        let query = format!("{query} {} {}", objections::FRAGMENT, merging::fragments());
         let data = self.graphql(
             &key.repository,
             &query,
@@ -64,7 +68,13 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let metadata: PullRequest = decode_value(pr)?;
         validate_pull_request(&metadata, &key.repository)?;
         super::record_discovered_pull_requests(&key.repository, [&metadata], cancellation);
+        let objections = self.standing_objections(key, pr, cancellation).ok();
         Ok(ReviewRefresh {
+            merging: merging::Standing::read(
+                &data["repository"],
+                &key.repository,
+                objections.as_deref(),
+            ),
             files: PullRequestFilePage {
                 files: connection.nodes,
                 next_cursor: cursor,
@@ -75,7 +85,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             },
             context,
             metadata: Some(metadata),
-            objections: self.standing_objections(key, pr, cancellation).ok(),
+            objections,
         })
     }
 }

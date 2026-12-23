@@ -208,7 +208,8 @@ Workspace, native chat, and review shortcuts are configurable; see
 
 ### Shortcuts by where you are
 
-The chat selection shortcuts apply to the focused native chat. Use Up/Down or
+The chat selection shortcuts apply to the focused native chat. Opened with one,
+or with Enter on its control, a picker takes the keyboard: use Up/Down or
 Tab/Shift+Tab to choose an account or permissions, Enter to select, and Escape
 to close. The model picker, and an account picker listing more than three
 accounts, open on a search field: type to filter and press Enter to select the
@@ -240,7 +241,10 @@ determine which models and permissions are available.
 ### Switch between panes
 
 - Hold the pane shortcuts to move repeatedly. Navigation scrolls only far
-  enough to reveal the target pane.
+  enough to reveal the target pane, and so does **Tab** or **Shift+Tab** into a
+  pane that is out of view.
+- A menu or dialog opened from the keyboard takes it, and gives it back to
+  where it was opened from when it closes.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
@@ -524,8 +528,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   discussion counts; the viewed progress stays visible above the list.
 - One pane serves each repository, and a restored pane reopens its pull request,
   at the file you left it on, once GitHub has been read.
-- Settings → Browser & links → **Open pull requests in** switches rows back to plain
-  links.
+- **Open pull request** in a worktree's menu opens that worktree's pull request
+  here.
+- Settings → Browser & links → **Open pull requests in** switches rows and that
+  menu back to plain links.
 
 The header names the pull request and holds its whole-PR controls; the title,
 author, and branches read in full beneath it, with the viewed progress beside
@@ -559,6 +565,42 @@ event, comment, and pending count. The app rechecks the repository, signed-in
 account, commit, and pending comment contents before sending. If a request's
 answer is lost, the pane asks you to check GitHub rather than silently posting
 it again. The same controls are available in ceditor's Pull requests panel.
+
+### Merge a pull request
+
+Press **Merge** on an open pull request's page, or on its Work row in the
+inspector. The page shows what stands against merging: a reviewer who asked for
+changes, and whether commits came since, and checks that failed or are still
+running. When GitHub hasn't said whether it can be merged, the page says that.
+
+Merging asks first. The question names the branch, the commit and everything
+that stands against it, and shows the commit message, which you can edit. Lines
+crediting an AI are left out; **Put back** adds them again. When something
+stands against it, choose **Merge anyway** as well. Commits that came after the
+page or row was read count as that too. The merge uses the way your repository
+offers first: a squash, a merge commit or a rebase.
+
+The question reads the checks and reviews from GitHub as it opens, and again
+right before it merges. If they can't be read, it says so and merges nothing.
+When nothing stands against the merge, `Enter` merges and `Escape` cancels.
+Otherwise the keyboard starts on the way out.
+
+What you confirmed is what merges. If commits, a different base branch, a new
+failure or a new request for changes came in the meantime, nothing is merged and
+the question shows how it stands now, with the message you typed. If GitHub's
+answer to the merge is lost, cagents says it may have merged and looks again
+before you can send another. A draft, a conflict, a branch rule that
+isn't met, or a repository your account can't merge in holds it back, and the
+question says what to do. Rules an administrator could pass over are left to
+GitHub.
+
+Only you can merge this way. cagents never merges by itself, and it refuses
+agents, whatever their permissions, on this computer and on linked ones.
+
+From your phone, open the pull request under **Work** and press **Merge…**. It
+asks the same question and follows the same rules. A phone you paired before it
+could merge has to be allowed first: press **Allow…** beside it in the phone
+menu.
 
 ### Work on a pull request's code
 
@@ -726,10 +768,10 @@ none, its source control comes into view. A row stays marked while a pane shows
 its work.
 
 Point at a pull request's row for its buttons: review its changes, from the first
-file you haven't viewed, open it on GitHub, or list its checks beneath the row,
-the ones most in need of attention first; choose a check to open its page. A
-row's menu copies a pull request's number, link, title or branch, and opens a
-worktree's folder.
+file you haven't viewed, [merge it](#merge-a-pull-request), open it on GitHub, or
+list its checks beneath the row, the ones most in need of attention first; choose
+a check to open its page. A row's menu copies a pull request's number, link,
+title or branch, and opens a worktree's folder.
 
 **Source control** shows the changes and files of one worktree and names its
 branch: the one the conversation runs in, when it made changes there, else the
@@ -2031,10 +2073,12 @@ removed but not taken back.
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. What you write
-after pressing it goes once the turn has stopped. When the turn is stopped from
-another window, your phone or the command line, the messages stay in the queue
-and read **Waiting for you**. **Send now** sends them, and so does the next
-message you send. A turn that ends by itself sends the queue as usual.
+after pressing it goes once the turn has stopped: the composer then says **Send
+once it has stopped**. When the turn is stopped from another window, your phone
+or the command line, the messages stay in the queue. They read **Waits for you
+after the stop** while it stops and **Waiting for you** once it has. **Send
+now** sends them then, and so does the next message you send, also one written
+while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 
