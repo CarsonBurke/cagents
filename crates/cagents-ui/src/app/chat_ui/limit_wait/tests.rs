@@ -1,7 +1,7 @@
 use super::{
     super::{
         test_support::{a11y_nodes, button_bounds, laid_out},
-        tests::{chat_runtime, limited_automatic_chat},
+        tests::{chat_runtime, limited_automatic_chat, live_chat},
     },
     *,
 };
@@ -277,6 +277,10 @@ fn a_reset_that_passed_is_not_shown_as_still_to_come() {
     stopped_by_limit(&mut app, target);
     let runtime = chat_runtime(&app, target.card);
     let incident = &runtime.failure_ui.incidents[0];
+    runtime.limit_ways.replace(Ways {
+        another_account: true,
+        ..Ways::default()
+    });
     let words = |now| runtime.limit_words(incident, &calendar(now));
     assert_eq!(
         words(NOW),
@@ -292,6 +296,37 @@ fn a_reset_that_passed_is_not_shown_as_still_to_come() {
             "Its reset time has passed. Send a message to try again."
         )
     );
+}
+
+/// Another account is suggested only to someone who has one.
+#[test]
+fn a_limit_on_the_only_account_suggests_no_other() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    stopped_by_limit(&mut app, target);
+    assert!(
+        app.limit_ways(chat_runtime(&app, target.card))
+            .another_account
+    );
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("only-account"));
+    let target = chat_runtime(&app, card).target;
+    stopped_by_limit(&mut app, target);
+    let ways = app.limit_ways(chat_runtime(&app, card));
+    assert_eq!(ways, Ways::default());
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.limit_ways.replace(ways);
+    for (named, advice) in [
+        (None, "Wait until it resets."),
+        (Some("Codex weekly limit reached"), "Try again later."),
+    ] {
+        if let Some(summary) = named {
+            runtime.failure_ui.incidents[0].summary = summary.into();
+        }
+        let incident = &runtime.failure_ui.incidents[0];
+        assert_eq!(runtime.limit_words(incident, &calendar(NOW)).1, advice);
+    }
 }
 
 /// The daemon not knowing the reset doesn't have the line deny what the

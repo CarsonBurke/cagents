@@ -47,6 +47,9 @@ impl Waits {
 pub(super) struct Ways {
     /// Whether the next message takes it to another account by itself.
     pub(super) next_message_moves: bool,
+    /// Whether the person has another account of its provider at all, on which
+    /// new work could start.
+    pub(super) another_account: bool,
     /// The accounts the person can continue it on.
     pub(super) offer: Option<continue_on::ContinueOn>,
 }
@@ -261,6 +264,14 @@ impl Runtime {
             Resets::Unknown if ways.offer.is_some() => {
                 "Continue on another account, or try again later."
             }
+            Resets::At(_) if !ways.another_account && model => {
+                "Choose another model, or wait until it resets."
+            }
+            Resets::Unknown if !ways.another_account && model => {
+                "Choose another model, or try again later."
+            }
+            Resets::At(_) if !ways.another_account => "Wait until it resets.",
+            Resets::Unknown if !ways.another_account => "Try again later.",
             Resets::At(_) if self.is_draft() => "Choose another account, or wait until it resets.",
             Resets::Unknown if self.is_draft() => "Choose another account, or try again later.",
             Resets::At(_) if model => {
