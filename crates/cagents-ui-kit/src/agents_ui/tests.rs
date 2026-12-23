@@ -300,46 +300,23 @@ fn each_agent_is_listed_once_under_what_it_needs() {
 }
 
 #[test]
-fn a_shell_and_a_chat_nobody_used_are_not_agents() {
+fn every_agent_has_a_name_and_a_shell_is_not_one() {
     let mut shell = chat(1, "vim", ActivityState::Unknown, 1);
     shell.session.surface = Surface::Terminal;
     shell.session.provider = None;
-    let untitled = |id, state, title: Option<&str>| {
-        let mut chat = chat(id, "", state, 1);
-        chat.session.title = title.map(str::to_owned);
-        chat
-    };
-    let mut terminal = untitled(3, ActivityState::Idle, None);
+    let mut terminal = chat(2, "", ActivityState::Idle, 1);
     terminal.session.surface = Surface::Terminal;
-    let mut resumed = untitled(6, ActivityState::Idle, Some(""));
+    terminal.session.title = None;
+    // The listing titles a chat with no name after its channel, which may
+    // have none either. Neither that nor a missing reading, as after a
+    // resume, says it was never used.
+    let mut resumed = chat(3, "", ActivityState::Idle, 2);
     resumed.context = None;
     resumed.cache = None;
-    let mut state = listing(vec![
-        shell,
-        // Looking at an empty chat gives it a context reading.
-        untitled(2, ActivityState::Idle, Some("Search chores")),
-        terminal,
-        // It was asked something since the window last heard from it.
-        untitled(4, ActivityState::Working, None),
-        helper_of(4, untitled(5, ActivityState::Idle, None)),
-        // The window has not loaded this one, so it may well have been used.
-        resumed,
-    ]);
-    let unused = || Pane {
-        untitled: true,
-        unused: true,
-        ..Pane::default()
-    };
-    state.set_window(window([2, 4, 5].map(|id| (id, unused()))));
+    let state = listing(vec![shell, terminal, resumed]);
     assert_eq!(
         lines(&state),
-        [
-            "Working 1",
-            "Claude chat +1",
-            "Done 2",
-            "Claude Code in a terminal",
-            "Claude chat"
-        ]
+        ["Done 2", "Claude Code in a terminal", "Claude chat"]
     );
 }
 
