@@ -363,7 +363,7 @@ impl<'a> RequestCard<'a> {
         index: usize,
         file: &'a chat::FileChange,
         drawn: &'a Drawn,
-        view: &FileView,
+        view: &'a FileView,
     ) -> Element<'a, Message> {
         let target = self.target;
         let path = |path: &str| spelled_out(&turn::shown_path(path, self.directory)).into_owned();
@@ -441,7 +441,6 @@ impl<'a> RequestCard<'a> {
                     sides: patch_view::Sides::Change,
                 },
                 move |change| event(FileEvent::Patch(change)),
-                patch_view::plain,
             ),
             Drawn::Text(text) => Some(step::code_surface(text, None, None, None, target)),
             Drawn::Nothing | Drawn::Unseen => None,

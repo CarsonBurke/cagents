@@ -13,8 +13,8 @@
 //! stopped. Any other starts an agent with the person's next message.
 
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, hash_map::Entry},
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -31,8 +31,8 @@ use cagents::{
     control::ControlClient,
     conversation_search::{Found, Hit, Place, Search},
     device_service,
-    model::{CardKind, ChannelId, ProjectKind, TerminalId},
-    workspace_model::{ModelProject, WorkspaceModel, views::Scope},
+    model::{CardKind, ProjectKind, TerminalId},
+    workspace_model::{self, ModelProject, WorkspaceModel, views::Scope},
 };
 
 use super::{
@@ -193,46 +193,109 @@ struct Open {
     /// It is a provider's own CLI in a terminal, which the phone can show
     /// while it runs but not start again.
     terminal: bool,
+    /// The name of the project it is open in, when the person closed that
+    /// one: the phone doesn't list it, and the daemon starts no second agent
+    /// on a conversation that is open.
+    closed_project: Option<String>,
 }
 
-/// The sessions panes and agents of the open projects have conversations
-/// open in, by provider and the provider's ID.
-fn open_sessions(model: &WorkspaceModel) -> HashMap<(Provider, String), Open> {
-    let project_open = |repository| !model.closed_projects.contains(repository);
-    let channel_open = |id: ChannelId| {
-        model
-            .channel(id)
-            .is_some_and(|channel| project_open(&channel.repository))
-    };
-    let panes = model
-        .views
+impl Open {
+    /// Why the phone can't go on with it, once its session has stopped.
+    fn unavailable(&self) -> Option<String> {
+        match &self.closed_project {
+            Some(project) => Some(format!(
+                "It's open in {project}, a project that is closed on the computer. Open {project} \
+                 there to go on with it."
+            )),
+            None => self.terminal.then(|| ENDED_TERMINAL.into()),
+        }
+    }
+}
+
+/// The project `scope` belongs to, unless its channel is gone.
+fn project_of<'a>(model: &'a WorkspaceModel, scope: &'a Scope) -> Option<&'a Path> {
+    match scope {
+        Scope::Channel(channel) => model.channel(*channel).map(|channel| &*channel.repository),
+        Scope::Worktree { repository, .. } => Some(repository),
+    }
+}
+
+/// The name of the project at `repository`, when the person closed it.
+fn closed_project(model: &WorkspaceModel, repository: &Path) -> Option<String> {
+    if !model
+        .closed_projects
         .iter()
-        .filter(|view| match &view.scope {
-            Scope::Channel(channel) => channel_open(*channel),
-            Scope::Worktree { repository, .. } => project_open(repository),
-        })
-        .flat_map(|view| &view.panes)
-        .map(|pane| pane.kind.clone());
+        .any(|closed| closed == repository)
+    {
+        return None;
+    }
+    // Closing a project can forget its name, which its folder gave it.
+    let named = model
+        .projects
+        .iter()
+        .find(|project| project.repository == repository)
+        .map(|project| project.name.clone());
+    Some(named.unwrap_or_else(|| {
+        let folder = workspace_model::primary_checkout(repository);
+        folder
+            .file_name()
+            .unwrap_or(folder.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }))
+}
+
+/// The sessions panes and agents have conversations open in, by provider and
+/// the provider's ID. One the phone can open comes before one in a closed
+/// project.
+fn open_sessions(model: &WorkspaceModel) -> HashMap<(Provider, String), Open> {
+    let panes = model.views.iter().flat_map(|view| {
+        let closed =
+            project_of(model, &view.scope).and_then(|project| closed_project(model, project));
+        view.panes
+            .iter()
+            .map(move |pane| (pane.kind.clone(), closed.clone()))
+    });
     let agents = model
         .agents
         .iter()
         .filter(|agent| !agent.closed)
         .filter_map(|agent| {
-            Some(match agent.session.clone()? {
+            let kind = match agent.session.clone()? {
                 HostedSession::Chat(session) => CardKind::Chat(session),
                 HostedSession::Terminal(session) => CardKind::Terminal(session),
-            })
+            };
+            // Closing a project takes its channels and panes with it, and
+            // leaves an agent only the project it was started for.
+            let project =
+                project_of(model, &agent.placement).unwrap_or(&agent.spec.target.repository);
+            Some((kind, closed_project(model, project)))
         });
     let mut open = HashMap::new();
-    for kind in panes.chain(agents) {
+    for (kind, closed_project) in panes.chain(agents) {
         let (session, terminal) = match &kind {
             CardKind::Chat(session) => (session.id, false),
             CardKind::Terminal(session) => (session.id, true),
             _ => continue,
         };
-        if let Some(conversation) = kind.conversation() {
-            open.entry(conversation)
-                .or_insert(Open { session, terminal });
+        let Some(conversation) = kind.conversation() else {
+            continue;
+        };
+        let found = Open {
+            session,
+            terminal,
+            closed_project,
+        };
+        match open.entry(conversation) {
+            Entry::Vacant(entry) => {
+                entry.insert(found);
+            }
+            Entry::Occupied(mut entry)
+                if entry.get().closed_project.is_some() && found.closed_project.is_none() =>
+            {
+                entry.insert(found);
+            }
+            Entry::Occupied(_) => {}
         }
     }
     open
@@ -310,7 +373,7 @@ fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::Save
         provider: translate::provider_id(hit.provider).into(),
         provider_label: hit.provider.label().into(),
         unavailable: match open {
-            Some(open) => open.terminal.then(|| ENDED_TERMINAL.into()),
+            Some(open) => open.unavailable(),
             None => unavailable(&hit),
         },
         title: hit.title,
@@ -323,7 +386,10 @@ fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::Save
         last_prompt: hit.last_prompt,
         last_reply: hit.last_reply,
         passage: hit.passage,
-        session: open.map(|open| open.session.to_string()),
+        // One in a closed project isn't the phone's to open.
+        session: open
+            .filter(|open| open.closed_project.is_none())
+            .map(|open| open.session.to_string()),
     }
 }
 
@@ -347,7 +413,7 @@ pub fn reopen(control: &mut ControlClient, session: TerminalId) -> Result<Done, 
     let model = work::read_model(control)?;
     let open = open_sessions(&model)
         .into_values()
-        .find(|open| open.session == session)
+        .find(|open| open.session == session && open.closed_project.is_none())
         .ok_or_else(|| {
             not_found("That conversation is no longer open on the computer; search for it again.")
         })?;
@@ -474,7 +540,11 @@ pub fn resume(control: &mut ControlClient, resume: Resume) -> Result<Done, api::
         .place
         .and_then(|place| checkouts.get(place))
         .ok_or_else(|| not_found("That conversation's project isn't open on this computer."))?;
-    if let Some(reason) = unavailable(&hit) {
+    let open_elsewhere = open_sessions(&model)
+        .remove(&(hit.provider, hit.conversation.clone()))
+        .filter(|open| open.closed_project.is_some())
+        .and_then(|open| open.unavailable());
+    if let Some(reason) = open_elsewhere.or_else(|| unavailable(&hit)) {
         return Err(bad_request(&reason));
     }
     let submit = Submit {

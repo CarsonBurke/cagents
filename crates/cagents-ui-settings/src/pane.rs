@@ -2196,7 +2196,8 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::OpenSettings
         | Action::OpenWorktrees
         | Action::OpenCandidates
-        | Action::NextDecision => "Navigation",
+        | Action::NextDecision
+        | Action::PreviousDecision => "Navigation",
         Action::ToggleTabFocus => "Editor",
         _ => "Panes",
     }

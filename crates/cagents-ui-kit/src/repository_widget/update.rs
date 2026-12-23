@@ -28,7 +28,17 @@ impl RepositoryRuntime {
             action,
             RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
         );
+        let over_diff = self.find_open && self.diff_text_visible();
         let task = self.update_inner(action);
+        if over_diff
+            && self.find_open
+            && self.editable_surface_visible()
+            && self.find_cache.as_ref() != self.wanted_find().as_ref()
+        {
+            // The search went on in the comparison. Back in the buffer it
+            // counts from the caret, which may just have been put on a line.
+            self.count_find_from_caret();
+        }
         let task = Task::batch([task, self.resume_deferred_open(save_finished)]);
         if let Some(active) = &self.find_replacement
             && !self.replacement_is_current(active)
@@ -40,6 +50,7 @@ impl RepositoryRuntime {
             self.find_task(card),
             self.reload_changed_document(card),
             self.sync_preview_find(card),
+            self.sync_diff_find(card),
         ])
     }
 
@@ -2141,9 +2152,10 @@ impl RepositoryRuntime {
                 // A new query knows nothing of where the last one had got
                 // to, so it starts at its own first occurrence.
                 self.find_index = 0;
-                // The preview is searched after the update; selecting in the
-                // hidden buffer would move a caret the reader cannot see.
-                if !self.preview_surface_visible() {
+                // The preview and a comparison are searched after the update;
+                // selecting in the hidden buffer would move a caret the
+                // reader cannot see.
+                if self.editable_surface_visible() {
                     self.select_find_match(0);
                 }
                 Task::none()
@@ -2160,16 +2172,16 @@ impl RepositoryRuntime {
                         self.find_options.whole_word = enabled
                     }
                 }
-                if !self.preview_surface_visible() {
+                if self.editable_surface_visible() {
                     self.select_find_match(0);
                 }
                 Task::none()
             }
-            // Replace and the selection scope belong to the buffer, and the
-            // preview hides both.
+            // Replace and the selection scope belong to the buffer, and are
+            // hidden over the preview and a comparison.
             RepositoryAction::ToggleReplace { .. }
             | RepositoryAction::FindSelectionChanged { .. }
-                if self.preview_surface_visible() =>
+                if !self.editable_surface_visible() =>
             {
                 Task::none()
             }
@@ -2229,6 +2241,9 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
+            RepositoryAction::DiffFindLoaded { ticket, result, .. } => {
+                self.finish_diff_find(ticket, result)
+            }
             RepositoryAction::FindLoaded { ticket, result, .. } => {
                 self.finish_find(ticket, result);
                 Task::none()
@@ -2243,7 +2258,9 @@ impl RepositoryRuntime {
                 Task::none()
             }
             // The preview has no source text to replace in.
-            RepositoryAction::ReplaceMatch { .. } if self.preview_surface_visible() => Task::none(),
+            RepositoryAction::ReplaceMatch { .. } if !self.editable_surface_visible() => {
+                Task::none()
+            }
             RepositoryAction::ReplaceMatch { card, all } => {
                 self.replace_find_matches(card, all, None)
             }

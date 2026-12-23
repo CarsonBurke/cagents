@@ -7539,7 +7539,8 @@ fn context_inspector_resize_persists_only_when_the_gesture_finishes() {
     let path = writable_settings(&mut app, directory.path());
 
     let card = app.workspace.focused().unwrap();
-    drop(app.workspace.resize_viewport(1600.0));
+    // Wide enough for the drag to set the widest an inspector gets.
+    drop(app.workspace.resize_viewport(2400.0));
     let _live_resize = app.update(Message::ContextInspector(InspectorAction::Resize {
         card,
         width: 384.0,

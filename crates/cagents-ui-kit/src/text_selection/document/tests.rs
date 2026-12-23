@@ -157,3 +157,14 @@ fn a_row_draws_its_part_of_the_selection() {
     assert!(page.covers(&(1..2)));
     assert!(!page.covers(&(0..1)));
 }
+
+/// A line keeps its beginning whenever the match fits beside it, and is
+/// otherwise scrolled no further than the match needs.
+#[test]
+fn a_match_scrolls_its_line_no_further_than_it_needs() {
+    assert_eq!(offset_showing(300.0, 350.0, 400.0), 0.0);
+    assert_eq!(offset_showing(500.0, 550.0, 400.0), 174.0);
+    // Wider than the column: it shows from where it begins.
+    assert_eq!(offset_showing(500.0, 1200.0, 400.0), 476.0);
+    assert_eq!(offset_showing(0.0, 1200.0, 400.0), 0.0);
+}
