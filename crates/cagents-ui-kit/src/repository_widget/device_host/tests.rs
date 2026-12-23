@@ -350,12 +350,15 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
     type_and_save(&mut runtime, card, false).await;
     assert_eq!(device.file("notes.md"), "!first\n");
     assert!(!runtime.is_dirty());
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the file is open");
+    };
     assert!(
-        runtime
-            .save_error()
+        document
+            .durability_warning()
             .is_some_and(|warning| warning.contains("its answer was lost")),
         "{:?}",
-        runtime.save_error()
+        document.durability_warning()
     );
 
     // Saved, with its answer lost, by a save the buffer didn't start.
