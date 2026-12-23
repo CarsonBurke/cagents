@@ -1545,18 +1545,15 @@ mod tests {
 
         for (focused, next) in [
             (None, approval_session),
-            (Some(term_card), question_session),
+            (Some(approval_card), question_session),
             (Some(question_card), plan_session),
-            (Some(plan_card), approval_session),
+            (Some(term_card), approval_session),
         ] {
             assert_eq!(next_chat(&app, focused), Some(next));
         }
-        assert_eq!(
-            queue.next_waiting(&app.cards_in_sidebar_order(), Some(approval_card)),
-            Some(Step::Agent(&term_card))
-        );
         // From a pane that waits for nothing, the next is the one below it,
-        // not the first of all.
+        // not the first of all. The terminal is last: each new chat opened
+        // beside the one before it.
         let idle = |title: &str| {
             app.durable
                 .cards
@@ -1569,10 +1566,12 @@ mod tests {
             next_chat(&app, Some(idle("idle-before-3"))),
             Some(approval_session)
         );
-        assert_eq!(
-            next_chat(&app, Some(idle("idle-after-0"))),
-            Some(approval_session)
-        );
+        for focused in [plan_card, idle("idle-after-0")] {
+            assert_eq!(
+                queue.next_waiting(&app.cards_in_sidebar_order(), Some(focused)),
+                Some(Step::Agent(&term_card))
+            );
+        }
     }
 
     #[test]
