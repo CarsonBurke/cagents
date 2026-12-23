@@ -245,6 +245,10 @@ pub enum Message {
     /// A field outside the strip kept the keyboard when the pointer entered
     /// this pane.
     HoverKeyboardHeldOutside(CardId),
+    /// The window answered Tab itself, moving the keyboard on from where a
+    /// click left it. The runtime reports every other Tab: see
+    /// [`cosmic::Application::on_focus_step`].
+    FocusStepped,
     AcknowledgeVisiblePane {
         card: CardId,
         epoch: u64,

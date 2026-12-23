@@ -13928,9 +13928,24 @@ pub(super) fn focused(app: &Cagents, task: Task<Message>) -> Option<widget::Id> 
 }
 
 pub(super) fn focused_element(
-    mut element: Element<'_, Message>,
+    element: Element<'_, Message>,
     task: Task<Message>,
 ) -> Option<widget::Id> {
+    run_over(element, task).0
+}
+
+/// The messages `task` sends once its widget operations have run over what
+/// `app` draws.
+fn messages_over(app: &Cagents, task: Task<Message>) -> Vec<Message> {
+    run_over(cosmic::Application::view(app), task).1
+}
+
+/// Who holds the keyboard in `element` once `task` has run over it, and the
+/// messages it sent.
+fn run_over(
+    mut element: Element<'_, Message>,
+    task: Task<Message>,
+) -> (Option<widget::Id>, Vec<Message>) {
     use cosmic::iced::advanced::layout;
     use cosmic::iced::advanced::widget::Tree;
     use cosmic::iced::advanced::widget::{Operation, operation};
@@ -13944,6 +13959,7 @@ pub(super) fn focused_element(
         &layout::Limits::new(Size::ZERO, Size::new(1600.0, 1200.0)),
     );
 
+    let mut messages = Vec::new();
     // An empty task is not an error here: it is precisely the answer a
     // jump that forgot to focus gives, and the assertion that reads this
     // says so far better than an unwrap would.
@@ -13953,8 +13969,13 @@ pub(super) fn focused_element(
             .build()
             .expect("executor");
         while let Some(action) = executor.block_on(stream.next()) {
-            let cosmic::iced::runtime::Action::Widget(mut operation) = action else {
-                continue;
+            let mut operation = match action {
+                cosmic::iced::runtime::Action::Widget(operation) => operation,
+                cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) => {
+                    messages.push(message);
+                    continue;
+                }
+                _ => continue,
             };
             loop {
                 element.as_widget_mut().operate(
@@ -13983,7 +14004,8 @@ pub(super) fn focused_element(
         .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
     let _ = probe.finish();
 
-    found.lock().expect("the probe survived").clone()
+    let focused = found.lock().expect("the probe survived").clone();
+    (focused, messages)
 }
 
 /// A jump that moves the caret must also hand the editor the keyboard.
@@ -17563,6 +17585,79 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
     assert_eq!(app.placement_anchor(), Some(ids[1]));
     drop(app.update(Message::FocusCard(ids[3])));
     assert_eq!(app.placement_anchor(), Some(ids[3]));
+}
+
+/// Tab into a pane brings it into view and makes it the pane shortcuts act
+/// on, leaving the keyboard on the control Tab reached. The keyboard moved
+/// by the app, as a hover handoff does, scrolls nothing.
+#[test]
+fn the_view_follows_tab_into_a_pane() {
+    let (mut app, ids) = four_terminals();
+    app.workspace.resize_viewport(700.0);
+    for id in &ids {
+        let _ = app
+            .workspace
+            .set_card_width(*id, crate::workspace::CardWidth::Fixed(500.0));
+    }
+    let shown = |app: &Cagents, id| {
+        let pane = app.workspace.geometry().card(id).unwrap();
+        let offset = app.workspace.camera().target();
+        pane.start >= offset - 0.5 && pane.end <= offset + 700.5
+    };
+    assert!(!shown(&app, ids[1]));
+
+    app.settings.focus_follows_mouse = true;
+    viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[1]));
+    assert!(!shown(&app, ids[1]), "the pointer scrolls nothing");
+    drop(app.update(Message::FocusCard(ids[0])));
+
+    let stepped = |card| WorkspaceViewportEvent::KeyboardStepped {
+        card,
+        from: 0.0,
+        to: 40.0,
+    };
+    viewport(&mut app, stepped(ids[1]));
+    assert_eq!(app.workspace.focused(), Some(ids[1]));
+    assert_eq!(app.durable.focused, Some(ids[1]));
+    assert_eq!(app.placement_anchor(), Some(ids[1]), "Tab chooses it");
+    assert!(shown(&app, ids[1]));
+    assert_eq!(app.workspace.take_widget_focus_request(), None);
+
+    // Queued by a strip no longer shown, it moves nothing.
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation + 1,
+        event: stepped(ids[2]),
+    }));
+    assert_eq!(app.workspace.focused(), Some(ids[1]));
+}
+
+/// Every Tab the runtime answers asks which pane it reached, and so does the
+/// one the window answers for it.
+#[test]
+fn a_tab_reports_the_pane_it_reached() {
+    let (mut app, _) = four_terminals();
+    drop(app.open_utility_card(CardKind::Settings));
+    let settings = app.utility_card(&CardKind::Settings).unwrap();
+    for by_window in [false, true] {
+        let step = if by_window {
+            app.update(Message::FocusStepped)
+        } else {
+            cosmic::Application::on_focus_step(&mut app)
+        };
+        let reached = iced::widget::operation::focus(app.card_keyboard_focus(settings))
+            .map(cosmic::Action::App);
+        let messages = messages_over(&app, reached.chain(step));
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Viewport {
+                    event: WorkspaceViewportEvent::KeyboardStepped { card, .. },
+                    ..
+                } if *card == settings
+            )),
+            "by_window={by_window}: {messages:?}"
+        );
+    }
 }
 
 /// Typing goes to a field outside the strip, such as sidebar search, when it

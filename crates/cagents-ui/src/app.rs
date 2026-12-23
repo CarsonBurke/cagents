@@ -1351,9 +1351,13 @@ impl Application for Cagents {
         Some(Message::WindowCloseRequested(id))
     }
 
-    /// Tab brings the control it reaches into view, whichever list holds it.
+    /// Tab brings the control it reaches into view, whichever list or pane
+    /// holds it.
     fn on_focus_step(&mut self) -> Task<Message> {
-        crate::interaction::reveal_focused()
+        Task::batch([
+            crate::interaction::reveal_focused(),
+            self.find_keyboard_pane(),
+        ])
     }
 
     /// The shell's own theme changed under us.
@@ -2462,9 +2466,10 @@ impl Application for Cagents {
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
-        let surface = crate::interaction::window_input(
+        let surface = crate::interaction::window_input_reporting_steps(
             crate::ui_trace::root(surface),
             self.core.keyboard_nav() && !self.modal_is_open(),
+            Message::FocusStepped,
         );
         #[cfg(feature = "latency-harness")]
         return latency_ui::instrument(

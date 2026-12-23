@@ -1260,6 +1260,69 @@ fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
     }
 }
 
+/// Which pane has the keyboard, and which part of the pane its control is,
+/// however deep in the pane that is. Outside the panes there is nothing to
+/// say.
+#[test]
+fn the_pane_with_the_keyboard_is_found_by_the_control_in_it() {
+    use cosmic::iced::advanced::widget::operation::Focusable;
+    use cosmic::iced::futures::{StreamExt, executor::block_on};
+
+    struct Focus(bool);
+    impl Focusable for Focus {
+        fn is_focused(&self) -> bool {
+            self.0
+        }
+        fn focus(&mut self) {}
+        fn unfocus(&mut self) {}
+    }
+
+    let panes = [CardId::new(), CardId::new()].map(|card| (card, card_widget_id(card)));
+    let across = |x: f32, width: f32| Rectangle {
+        x,
+        y: 0.0,
+        width,
+        height: 20.0,
+    };
+    // The control of `held`: the sidebar's, then one in each pane, the last
+    // reaching past its pane's edge.
+    let found = |held: usize| {
+        let mut stream =
+            cosmic::iced::runtime::task::into_stream(keyboard_pane(panes.to_vec())).unwrap();
+        let Some(cosmic::iced::runtime::Action::Widget(mut operation)) = block_on(stream.next())
+        else {
+            panic!("asks the widgets");
+        };
+        operation.focusable(None, across(0.0, 50.0), &mut Focus(held == 0));
+        for (index, (_, container)) in panes.iter().enumerate() {
+            let start = 100.0 + 500.0 * index as f32;
+            operation.container(Some(container), across(start, 500.0));
+            operation.traverse(&mut |operation| {
+                operation.container(None, across(start, 500.0));
+                operation.traverse(&mut |operation| {
+                    let control = across(start + 450.0 * index as f32, 100.0);
+                    operation.focusable(None, control, &mut Focus(held == index + 1));
+                });
+            });
+        }
+        let _ = operation.finish();
+        match block_on(stream.next()) {
+            Some(cosmic::iced::runtime::Action::Output(event)) => Some(event),
+            _ => None,
+        }
+    };
+    let stepped = |index: usize, from, to| {
+        Some(WorkspaceViewportEvent::KeyboardStepped {
+            card: panes[index].0,
+            from,
+            to,
+        })
+    };
+    assert_eq!(found(0), None);
+    assert_eq!(found(1), stepped(0, 0.0, 100.0));
+    assert_eq!(found(2), stepped(1, 450.0, 500.0));
+}
+
 #[derive(Default)]
 struct FocusedWidgets(Vec<widget::Id>);
 

@@ -1691,6 +1691,89 @@ fn a_drag_through_a_tiling_width_leaves_the_camera_where_it_was() {
     );
 }
 
+/// Tab into a pane that is cut off or out of view brings all of it in and
+/// gives it the focus. While all of it shows, the strip stays where the
+/// person left it.
+#[test]
+fn the_view_follows_the_keyboard_into_a_pane_that_is_not_whole_in_view() {
+    let mut workspace = workspace_with_widths(&[CardWidth::Fixed(500.0); 3], 800.0);
+    let [first, middle, last] = workspace.order().collect::<Vec<_>>()[..] else {
+        panic!("three panes");
+    };
+    let _ = workspace.take_widget_focus_request();
+    let whole = |workspace: &Workspace, id| {
+        let card = workspace.geometry().card(id).unwrap();
+        let offset = workspace.camera().target();
+        card.start >= offset - 0.5 && card.end <= offset + 800.5
+    };
+    assert!(!whole(&workspace, middle), "the middle pane is cut off");
+
+    workspace.follow_keyboard(middle, 0.0..40.0).unwrap();
+    assert_eq!(workspace.focused(), Some(middle));
+    assert!(whole(&workspace, middle));
+    assert_eq!(
+        workspace.take_widget_focus_request(),
+        None,
+        "the keyboard is already on the control Tab reached"
+    );
+    workspace.tick(Duration::from_secs(2));
+
+    // On through the pane, and on into the next, out of view until now.
+    let rest = workspace.camera().target();
+    workspace.follow_keyboard(middle, 460.0..500.0).unwrap();
+    assert_eq!(workspace.camera().target(), rest);
+    workspace.follow_keyboard(last, 0.0..40.0).unwrap();
+    assert!(whole(&workspace, last));
+    workspace.tick(Duration::from_secs(2));
+
+    // Scrolled half away by hand, the pane comes back with the next Tab in it.
+    let _ = workspace.native_scroll(500.0, 800.0);
+    assert!(!whole(&workspace, last));
+    workspace.follow_keyboard(last, 0.0..40.0).unwrap();
+    assert!(whole(&workspace, last));
+
+    let mut roomy = workspace_with_widths(&[CardWidth::Fixed(500.0); 3], 1_100.0);
+    let next = roomy.order().nth(1).unwrap();
+    let before = roomy.camera().target();
+    roomy.follow_keyboard(next, 0.0..40.0).unwrap();
+    assert_eq!(roomy.focused(), Some(next));
+    assert_eq!(roomy.camera().target(), before, "all of it already shows");
+
+    let gone = CardId::new();
+    assert_eq!(
+        workspace.follow_keyboard(gone, 0.0..40.0),
+        Err(WorkspaceError::UnknownCard(gone))
+    );
+    assert_ne!(workspace.focused(), Some(first));
+}
+
+/// A pane wider than the window can't show whole: Tab into it shows its
+/// leading edge, and Tab within it moves the strip only for a control that
+/// is out of view.
+#[test]
+fn the_view_follows_the_keyboard_across_a_pane_wider_than_the_window() {
+    let mut workspace =
+        workspace_with_widths(&[CardWidth::Fixed(500.0), CardWidth::Fixed(1_200.0)], 800.0);
+    let [narrow, wide] = workspace.order().collect::<Vec<_>>()[..] else {
+        panic!("two panes");
+    };
+    let start = workspace.geometry().card(wide).unwrap().start;
+    let mut follow = |id, control| {
+        workspace.follow_keyboard(id, control).unwrap();
+        let target = workspace.camera().target();
+        workspace.tick(Duration::from_secs(2));
+        target - start
+    };
+    assert_eq!(follow(wide, 0.0..100.0), 0.0, "its leading edge");
+    assert_eq!(follow(wide, 600.0..700.0), 0.0, "already in view");
+    assert_eq!(follow(wide, 1_000.0..1_100.0), 300.0);
+    assert_eq!(follow(wide, 400.0..500.0), 300.0, "still in view");
+    assert_eq!(follow(wide, 0.0..100.0), 0.0);
+    // Shift+Tab from after it arrives at its last control.
+    follow(narrow, 0.0..100.0);
+    assert_eq!(follow(wide, 1_100.0..1_200.0), 400.0);
+}
+
 /// The strip's work on the UI path at a long session's scale: 60 open
 /// panes of mixed widths in an 850px strip. Each figure is the mean cost
 /// of one call. Run it optimized:

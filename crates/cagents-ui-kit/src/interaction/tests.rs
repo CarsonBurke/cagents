@@ -315,6 +315,62 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
     assert_eq!(in_view(true, true, false, None, &[tab]), None);
 }
 
+/// The runtime never hears of a Tab the window answers itself, so the window
+/// reports that one, and only that one.
+#[test]
+fn a_tab_that_continues_from_an_opener_is_reported() {
+    use cosmic::iced::advanced::{clipboard, widget::Id};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, keyboard, mouse};
+
+    let opener = Id::new("opener");
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tab = || {
+        let control = |id: Id| {
+            cosmic::widget::button::custom(crate::design::caption("Control"))
+                .id(id)
+                .on_press("pressed")
+                .into()
+        };
+        let mut ui = UserInterface::build(
+            super::window_input_reporting_steps(
+                cosmic::widget::row::with_children(vec![
+                    control(opener.clone()),
+                    control(Id::new("next")),
+                ]),
+                true,
+                "stepped",
+            ),
+            Size::new(600.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let key = keyboard::Key::Named(keyboard::key::Named::Tab);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
+    };
+    super::continue_tab_from(opener.clone());
+    assert_eq!(tab(), ["stepped"]);
+    assert!(tab().is_empty(), "the runtime's own Tab");
+}
+
 #[test]
 fn latin_key_reads_latin_layouts_by_character_and_others_by_position() {
     use cosmic::iced::keyboard::{
