@@ -70,7 +70,7 @@ fn read(host: &SharedHost) -> Result<Places, String> {
                     Origin::Automation { id } => registry.automation(id).ok(),
                     _ => None,
                 };
-                Ok((holder, agent, automation.map(|automation| automation.name)))
+                Ok((holder, agent, automation.map(|automation| automation.definition.name)))
             })
             .collect::<Result<Vec<_>, String>>()?;
         (limits, problem, held)
