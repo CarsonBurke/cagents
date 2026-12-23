@@ -316,6 +316,17 @@ impl State {
         self.conversations.get(&card)
     }
 
+    /// The pull request whose row in `card`'s inspector shows the edited
+    /// worktree that is on `branch` at a path `at` accepts.
+    pub(super) fn pull_request_on(
+        &self,
+        card: CardId,
+        branch: &str,
+        at: impl Fn(&Path) -> bool,
+    ) -> Option<u64> {
+        self.conversation(card)?.pull_request_on(branch, at)
+    }
+
     /// Drops what was kept for `card`, a pane that is gone.
     pub(super) fn forget_card(&mut self, card: CardId) {
         self.conversations.remove(&card);
@@ -1254,7 +1265,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::work::Relation;
 
@@ -1289,7 +1300,7 @@ mod tests {
     }
 
     /// The panes of [`conversation_app`].
-    pub(super) struct Panes {
+    pub(in crate::app) struct Panes {
         pub conversation: TerminalId,
         pub chat: CardId,
         pub terminal: CardId,
@@ -1351,7 +1362,7 @@ mod tests {
     /// As [`conversation_app`], with Projects listing the panel fixture's
     /// `/repo/main` and `/repo/fix-sidebar`, and the conversation's list
     /// holding `rows` and `worktrees`.
-    pub(super) fn working_app(
+    pub(in crate::app) fn working_app(
         rows: &[(u64, Relation)],
         worktrees: Vec<crate::work::ConversationWorktree>,
     ) -> (Cagents, Panes) {
@@ -2458,7 +2469,7 @@ mod tests {
         assert!(builds() > before);
     }
 
-    pub(super) fn edited(
+    pub(in crate::app) fn edited(
         path: &str,
         pull_request: Option<u64>,
     ) -> crate::work::ConversationWorktree {

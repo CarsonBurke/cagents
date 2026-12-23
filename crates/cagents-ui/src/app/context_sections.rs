@@ -1508,8 +1508,7 @@ impl Cagents {
                 // leads, to outlast the branch in a narrow inspector.
                 let number = key.as_ref().and_then(|key| {
                     self.pull_request_inspector
-                        .conversation(card)?
-                        .pull_request_on(&branch, |path| {
+                        .pull_request_on(card, &branch, |path| {
                             self.sidebar_model.worktree_at(path).as_ref() == Some(key)
                         })
                 });
