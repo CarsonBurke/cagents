@@ -478,6 +478,13 @@ impl Limited {
     }
 
     fn assert_moved(&self) -> TerminalId {
+        // A subagent is seen to end a moment before the turn it held open is,
+        // and a look in between finds nothing to move.
+        eventually("the conversation moving", || {
+            self.scan_unless_moving();
+            let running = self.running();
+            !running.is_empty() && running.iter().all(|(id, _)| *id != self.chat.id)
+        });
         self.settled();
         let home = self.accounts.other.resolved_home().unwrap();
         let running = self.running();
@@ -1590,18 +1597,11 @@ fn a_conversation_on_its_way_is_never_closed_while_it_still_runs() {
     chat.choose_mode(chat.chat.id, "plan");
     let listed = chat.session(chat.chat.id);
     chat.run_out();
-    let courier = chat.continuations();
-    eventually("the next process being ready", || {
+    // Earlier, the first close can already end the move and the process it
+    // arrived in, and is then refused nothing.
+    eventually("the next process refusing its mode", || {
         chat.scan_unless_moving();
-        let successor = courier
-            .continuations()
-            .state()
-            .moving
-            .as_ref()
-            .and_then(|moving| moving.successor);
-        successor
-            .and_then(|successor| chat.host.chat_presentation().handle(successor))
-            .is_some_and(|handle| handle.is_ready())
+        chat.root.join("setting-refused").exists()
     });
     let mut refused = 0;
     eventually("the conversation closing", || {

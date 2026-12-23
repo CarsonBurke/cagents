@@ -233,6 +233,7 @@ while IFS= read -r frame; do
         case "$frame" in
           *"\"subtype\":\"$(cat "$CLAUDE_CONFIG_DIR/refuse-setting")\""*)
             printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not now"}}\n' "$id"
+            : > "$HOME/../setting-refused"
             continue
             ;;
         esac
