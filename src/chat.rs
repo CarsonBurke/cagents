@@ -28,7 +28,6 @@ pub mod plan;
 pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod readable;
 mod request_answer;
 mod request_summary;
