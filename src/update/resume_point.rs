@@ -238,6 +238,26 @@ impl ResumePoint {
         })
     }
 
+    /// Whether a stop of the conversation's last turn is one of the turn
+    /// this names. A turn is known here by its input, and Codex can run one
+    /// without any after it, as to compact. Claude's transcript doesn't name
+    /// its turns, so its stops are told apart where it is read.
+    #[cfg(feature = "host")]
+    pub(super) fn names_last_turn(&self, launch: &crate::chat::Launch) -> bool {
+        if self.provider != Provider::Codex {
+            return self.provider == launch.provider;
+        }
+        // A conversation begun in the window has no session at its launch.
+        let mut launch = launch.clone();
+        launch.session_id = Some(self.session.clone());
+        Self::saved(&launch).as_ref() == Some(self)
+    }
+
+    #[cfg(feature = "host")]
+    pub(super) fn into_turn(self) -> String {
+        self.turn
+    }
+
     fn codex_history_advanced(&self, file: &File, len: u64) -> Option<bool> {
         let mut advanced = None;
         let mut seen_later = false;
@@ -294,7 +314,13 @@ impl ResumePoint {
         }
         let row = serde_json::from_slice::<serde_json::Value>(line).ok()?;
         let payload = &row["payload"];
-        if row["type"] != "event_msg" || payload["type"] != "task_started" {
+        // A turn whose output fills the tail still says how it ended.
+        if row["type"] != "event_msg"
+            || !matches!(
+                payload["type"].as_str(),
+                Some("task_started" | "turn_aborted")
+            )
+        {
             return None;
         }
         let turn = payload["turn_id"].as_str()?;

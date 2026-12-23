@@ -365,6 +365,28 @@ fn start_finisher(
     Ok(approved)
 }
 
+/// What the worker of `job` recorded of the conversations before it let the
+/// replacement service start. Nothing where it recorded none.
+#[cfg(feature = "host")]
+pub(super) fn recorded_outcomes(
+    state: &Path,
+    job: &str,
+) -> Result<Vec<in_flight::Outcome>, UpdateError> {
+    let bytes = match read_private(&state.join(work_artifact(job)), JOB_STATE_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(UpdateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let work: ConversationWork<Vec<RecordedWork>> = serde_json::from_slice(&bytes)?;
+    Ok(work
+        .entries
+        .into_iter()
+        .map(|entry| entry.outcome)
+        .collect())
+}
+
 /// Called before restoration, with the authenticated inherited runtime and
 /// launch leases held. An ordinary restart has no authority to accept this job.
 #[cfg(feature = "host")]
