@@ -1193,8 +1193,16 @@ fn only_a_picked_account_or_a_projects_own_holds_a_conversation() {
     registry
         .link(provider, key, "/accounts/linked".into(), None, None, 1)
         .unwrap();
-    let hold = |registry: &Registry, account: &Account, recorded| {
-        registry.hold(Some(project), provider, Some(account), recorded)
+    let hold = |registry: &Registry, account: &Account, recorded| match registry.reach(
+        Some(project),
+        provider,
+        Some(account),
+        recorded,
+        None,
+    ) {
+        Reach::Anywhere => Hold::Preferred,
+        Reach::Stays => Hold::Pinned,
+        Reach::Only(_) => panic!("no project has an account"),
     };
 
     // What the launch recorded settles it, on any account.
@@ -1209,17 +1217,27 @@ fn only_a_picked_account_or_a_projects_own_holds_a_conversation() {
     registry.set_default(&linked);
     assert_eq!(hold(&registry, &linked, None), Hold::Preferred);
     assert_eq!(hold(&registry, &system, None), Hold::Pinned);
-    assert_eq!(registry.hold(None, provider, None, None), Hold::Pinned);
+    assert_eq!(registry.hold(provider, None, None), Hold::Pinned);
     assert_eq!(registry.fixed_account(project, provider, None), None);
     assert!(!registry.projects_choose(provider));
 
     registry.set_project_default(project, &linked);
     assert!(registry.projects_choose(provider));
     assert!(!registry.projects_choose(Provider::Claude));
-    assert_eq!(
-        hold(&registry, &linked, Some(Hold::Preferred)),
-        Hold::Pinned
-    );
+    // The project's account keeps those on it. One on another account can
+    // go there and nowhere else, unless someone picked its account.
+    let reach = |account: &Account, recorded| {
+        registry.reach(Some(project), provider, Some(account), recorded, None)
+    };
+    for recorded in [None, Some(Hold::Preferred), Some(Hold::Pinned)] {
+        assert_eq!(reach(&linked, recorded), Reach::Stays);
+    }
+    for recorded in [None, Some(Hold::Preferred)] {
+        let reach = reach(&system, recorded);
+        assert_eq!(reach, Reach::Only(linked.clone()));
+        assert!(reach.allows(&linked) && !reach.allows(&system));
+    }
+    assert_eq!(reach(&system, Some(Hold::Pinned)), Reach::Stays);
     assert_eq!(
         registry.fixed_account(project, provider, None),
         Some(linked.clone())
@@ -1227,8 +1245,14 @@ fn only_a_picked_account_or_a_projects_own_holds_a_conversation() {
     let elsewhere = Some(Path::new("/projects/other/.git"));
     for repository in [elsewhere, None] {
         assert_eq!(
-            registry.hold(repository, provider, Some(&linked), Some(Hold::Preferred)),
-            Hold::Preferred
+            registry.reach(
+                repository,
+                provider,
+                Some(&linked),
+                Some(Hold::Preferred),
+                None
+            ),
+            Reach::Anywhere
         );
     }
 }

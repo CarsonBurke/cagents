@@ -3400,6 +3400,7 @@ fn an_outcome_page_is_never_newer_than_the_identity_read_with_it() {
             },
         },
         confirmed_session: None,
+        turn: None,
     };
     // The helper confirms and journals the outcome right after answering
     // the first request of the read, whichever request that is.

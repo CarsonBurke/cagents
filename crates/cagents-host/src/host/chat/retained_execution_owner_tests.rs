@@ -496,6 +496,7 @@ fn answer_watermark_shared_commit_does_not_ack_a_failed_durable_write() {
                 },
             },
             confirmed_session: None,
+            turn: None,
         },
         false,
         Instant::now() + Duration::from_secs(1),
@@ -995,6 +996,7 @@ fn an_outcome_requires_the_conversation_it_followed_after_a_reset() {
                     },
                 },
                 confirmed_session: Some(followed.clone()),
+                turn: None,
             }];
         }
         // Observe the census at the instant the run settles.

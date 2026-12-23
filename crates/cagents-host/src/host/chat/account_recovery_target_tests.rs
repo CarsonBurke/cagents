@@ -37,6 +37,8 @@ enum Target {
     Picked,
     /// Available, but the source's account was chosen for its project.
     ProjectHeld,
+    /// Available, and chosen for the project of a source that started before.
+    ProjectChose,
 }
 
 #[test]
@@ -62,6 +64,11 @@ fn a_conversation_stays_on_the_account_picked_for_it() {
 #[test]
 fn a_conversation_stays_on_the_account_picked_for_its_project() {
     run(Target::ProjectHeld);
+}
+
+#[test]
+fn a_conversation_goes_to_the_account_chosen_for_its_project_since() {
+    run(Target::ProjectChose);
 }
 
 fn run(target: Target) {
@@ -358,7 +365,7 @@ done
                 })
                 .unwrap();
         }
-        Target::Owned => {
+        Target::Owned | Target::ProjectChose => {
             store
                 .register_pending(
                     &homes,
@@ -376,12 +383,20 @@ done
                 .unwrap()
                 .1
                 .unwrap();
+            if target == Target::ProjectChose {
+                store
+                    .update(|registry| registry.set_project_default(&cwd, &alternate))
+                    .unwrap();
+            }
         }
         Target::Available | Target::Picked => {}
     }
     let database = directory.path().join("model.sqlite3");
-    let agent = matches!(target, Target::Owned | Target::ProjectHeld)
-        .then(|| own(&host, &database, &source));
+    let agent = matches!(
+        target,
+        Target::Owned | Target::ProjectHeld | Target::ProjectChose
+    )
+    .then(|| own(&host, &database, &source));
     // This genuine system-home source never reads the damaged managed
     // registry. Both negative cases must reach replacement admission, rather
     // than accidentally passing via an earlier source-account refusal.
@@ -396,7 +411,10 @@ done
         Some(AutomaticSwitch::in_place(generation)),
         Default::default(),
     );
-    if matches!(target, Target::Available | Target::Owned) {
+    if matches!(
+        target,
+        Target::Available | Target::Owned | Target::ProjectChose
+    ) {
         let ServerResponse::ChatAttached { session, snapshot } = result.unwrap() else {
             panic!("expected confirmed replacement")
         };

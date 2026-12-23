@@ -592,7 +592,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     // together see each other's reservations. Even an explicit account is
     // reserved: its work counts against the account's other launches.
     let reservations = Arc::clone(host.account_reservations());
-    let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
+    let accounts = account_selection::AccountSelection::current(host).map_err(invalid)?;
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);
     let routed = accounts.select_scored(&selected).map_err(invalid)?;
@@ -629,7 +629,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         {
             return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
         }
-        let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
+        let installation = account_selection::AccountSelection::current(host).map_err(invalid)?;
         let mut routing = account_selection::Routing::lock(&reservations);
         let routed = installation
             .with_load(host, &mut routing)
@@ -1886,7 +1886,7 @@ fn dispatch(
             })?
     } else {
         let spec = &accepted.agent.spec;
-        let accounts = account_selection::AccountSelection::installation().map_err(before)?;
+        let accounts = account_selection::AccountSelection::current(host).map_err(before)?;
         let account = accounts.select(spec).map_err(before)?;
         let mut session = chat::fresh_session(
             spec.provider,
@@ -4519,12 +4519,6 @@ fn console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-            if !answers_grant(&handle, agent.spec.provider, &command) {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .claim_agent_interaction(id, None)?;
-            }
             let mode = match &command {
                 Command::SetPermissionMode { mode } => Some(mode.clone()),
                 _ => None,
@@ -4538,6 +4532,19 @@ fn console(
                 .as_ref()
                 .map(|mode| continuation::choosing_mode(host, terminal.id, mode))
                 .transpose()?;
+            // Refused above, it changes nothing about whose agent this is.
+            if !answers_grant(&handle, agent.spec.provider, &command) {
+                let claimed = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .claim_agent_interaction(id, None);
+                if let Err(error) = claimed {
+                    if let Some(choosing) = choosing {
+                        choosing.refused(host);
+                    }
+                    return Err(error.into());
+                }
+            }
             if let Err(error) = handle.try_command(command) {
                 if let (chat::runtime::Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);
