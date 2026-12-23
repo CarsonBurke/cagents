@@ -1619,7 +1619,7 @@ fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
     let (mut registry, linked) = two_claude_accounts(own.path(), work.path());
     let system = cagents::account::Account::system(Provider::Claude);
     registry.set_label(&system, Some("Personal".into()));
-    registry.set_default(&system);
+    registry.set_project_default(&computer.checkout.repository, &system);
     let mut accounts = claude_accounts(
         &registry,
         own.path(),
@@ -1647,6 +1647,7 @@ fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
         // A provider with one account has none to choose between.
         assert!(options.providers[1].accounts.is_empty());
         assert_eq!(options.providers[1].default_account, None);
+        assert_eq!(options.providers[1].preferred_account, None);
         options.providers.into_iter().next().unwrap()
     };
     let offered = claude(&computer);
@@ -1667,6 +1668,7 @@ fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
     );
     assert!(bypasses(&offered.offer));
     assert_eq!(offered.default_account, Some(system.id().to_string()));
+    assert_eq!(offered.preferred_account, None);
     let [personal, other] = offered.accounts.as_slice() else {
         panic!("{:?}", offered.accounts);
     };
@@ -1681,13 +1683,26 @@ fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
     assert_eq!((&own_offer.model, &own_offer.default_model), (&None, &None));
     assert!(!bypasses(own_offer));
 
-    // While automatic switching picks the account, none is the default.
-    let (switching, _) = two_claude_accounts(own.path(), work.path());
+    // The default for every project is where it starts, not where it stays,
+    // so it starts only in a mode the account it may go on to allows too.
+    let (mut switching, _) = two_claude_accounts(own.path(), work.path());
+    switching.set_default(&system);
+    accounts["registry"] = json!(switching);
+    computer.accounts = accounts.clone();
+    let offered = claude(&computer);
+    assert_eq!(offered.default_account, None);
+    assert_eq!(offered.preferred_account, Some(system.id().to_string()));
+    assert!(!bypasses(&offered.offer));
+    assert!(bypasses(offered.accounts[0].offer.as_ref().unwrap()));
+
+    // With no default, the computer compares the accounts.
+    switching.set_automatic(Provider::Claude);
     accounts["registry"] = json!(switching);
     computer.accounts = accounts.clone();
     let offered = claude(&computer);
     assert_eq!(offered.accounts.len(), 2);
     assert_eq!(offered.default_account, None);
+    assert_eq!(offered.preferred_account, None);
 
     // One whose folder is gone isn't offered, unless the project is set to it.
     work.close().unwrap();
@@ -1696,12 +1711,13 @@ fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
         .accounts(None)
         .into_iter()
         .find(|account| account.id() == linked);
-    registry.set_default(&settled.unwrap());
+    registry.set_project_default(&computer.checkout.repository, &settled.unwrap());
     accounts["registry"] = json!(registry);
     computer.accounts = accounts;
     let offered = claude(&computer);
     assert_eq!(offered.accounts.len(), 2);
     assert_eq!(offered.default_account, Some(linked.to_string()));
+    assert_eq!(offered.preferred_account, None);
 }
 
 #[test]

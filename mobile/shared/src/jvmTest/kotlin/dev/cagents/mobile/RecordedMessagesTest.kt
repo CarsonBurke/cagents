@@ -473,10 +473,11 @@ class RecordedMessagesTest {
     fun startingWorkOffersModelsAndAccounts() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start choices")).welcome.supports(Feature.StartChoices))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartChoices))
-        val codex = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with models and accounts")).start).providers.single()
+        val (codex, claude) = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with models and accounts")).start).providers
         assertEquals(ModelChoice("gpt-5.5", "GPT-5.5", listOf("low", "high"), "low"), codex.models[0])
         assertEquals("gpt-5.5", codex.defaultModel)
-        assertEquals("codex/system", codex.defaultAccount)
+        assertEquals("codex/system" to null, codex.defaultAccount to codex.preferredAccount)
+        assertEquals(null to "claude/system", claude.defaultAccount to claude.preferredAccount)
         val (personal, work) = codex.accounts
         assertEquals(StartAccount("codex/system", "Personal", "Pro", Allowance("Weekly", 57, 1700000000000)), personal)
         assertTrue(work.limited && work.signedOut)

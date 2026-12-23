@@ -1378,6 +1378,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             },
                             accounts: Vec::new(),
                             default_account: None,
+                            preferred_account: None,
                         },
                         StartProvider {
                             id: "omp".into(),
@@ -1392,6 +1393,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             },
                             accounts: Vec::new(),
                             default_account: None,
+                            preferred_account: None,
                         },
                     ],
                     default_provider: Some("claude".into()),
@@ -1546,6 +1548,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         },
                         accounts: Vec::new(),
                         default_account: None,
+                        preferred_account: None,
                     }],
                     default_provider: Some("codex".into()),
                     can_create_worktrees: true,
@@ -1646,6 +1649,27 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 },
                             ],
                             default_account: Some("codex/system".into()),
+                            preferred_account: None,
+                        }, StartProvider {
+                            id: "claude".into(),
+                            label: "Claude Code".into(),
+                            surfaces: vec![Surface::Chat],
+                            offer: StartOffer::default(),
+                            accounts: ["claude/system", "claude/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a47"]
+                                .into_iter()
+                                .zip(["Personal", "Work"])
+                                .map(|(id, label)| StartAccount {
+                                    id: id.into(),
+                                    label: label.into(),
+                                    plan: None,
+                                    allowance: None,
+                                    limited: false,
+                                    signed_out: false,
+                                    offer: None,
+                                })
+                                .collect(),
+                            default_account: None,
+                            preferred_account: Some("claude/system".into()),
                         }],
                         default_provider: Some("codex".into()),
                         can_create_worktrees: false,

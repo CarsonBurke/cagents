@@ -332,8 +332,10 @@ data class StartProvider(
     @SerialName("default_model") val defaultModel: String? = null,
     /** Its accounts on the computer, in the desktop's order; empty where there are fewer than two. */
     val accounts: List<StartAccount> = emptyList(),
-    /** The account a start that names none runs on; absent beside [accounts] when the computer picks one itself. */
+    /** The account a start that names none runs and stays on; absent beside [accounts] when the computer picks one itself. */
     @SerialName("default_account") val defaultAccount: String? = null,
+    /** The account the computer picks while it can take work; absent when it compares them. */
+    @SerialName("preferred_account") val preferredAccount: String? = null,
 ) {
     /** What it can start with when the start names no account. */
     val offer: StartOffer get() = StartOffer(permissionModes, defaultPermissionMode, models, defaultModel, model, reasoning)

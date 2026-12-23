@@ -959,11 +959,18 @@ pub struct StartProvider {
     /// from a server without [`Feature::StartChoices`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<StartAccount>,
-    /// The [`StartAccount::id`] an agent runs on when the start names none.
-    /// Absent beside `accounts` when the computer picks one as the agent
-    /// starts, and can move it to another between turns.
+    /// The [`StartAccount::id`] an agent runs on, and stays on, when the
+    /// start names none: the one the person chose for the project. Absent
+    /// beside `accounts` when the computer picks one as the agent starts,
+    /// and can move a Claude or Codex agent to another between turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_account: Option<String>,
+    /// Without `default_account`, the [`StartAccount::id`] the computer
+    /// picks for as long as that account can take work: the person's default
+    /// for the provider. Absent when they have none, and the computer
+    /// compares the accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_account: Option<String>,
 }
 
 /// What an agent can start with, and what the desktop would start it with.

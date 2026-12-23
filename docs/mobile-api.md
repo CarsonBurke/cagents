@@ -194,7 +194,7 @@ Decide by features, never by comparing `server_version`.
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
 | `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
-| `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts` and `default_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
+| `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts`, `default_account` and `preferred_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 
@@ -886,7 +886,8 @@ choose for the agent, as the desktop's new conversation offers it:
 | `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
 | `default_model` | The `id` in `models` of the one the provider uses when none is chosen. |
 | `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
-| `default_account` | The `id` in `accounts` of the one the agent runs on when `session.start` names none. Absent when the computer picks one as the agent starts, because it switches accounts automatically. |
+| `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
+| `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
 
 Accounts can differ in the models they list and the modes policy allows them.
 An account whose choices aren't the provider's own has them in its `offer`,
@@ -898,13 +899,10 @@ Policy can differ between checkouts, so give the `worktree` the agent will
 work in, by its name in `worktrees`, to have the permission modes allowed
 there; without it, they are those of the main checkout. It can differ
 between the provider's accounts too, so the modes are those allowed for the
-account the agent would run on, as the desktop's new conversation chooses
-it: the account chosen for the project, else the one chosen for every
-project. When the person leaves the choice to automatic switching, which
-picks the account as the agent starts, they are the modes every account it
-could pick allows. Ask for it each
-time the person starts something, since what is installed, turned off or
-allowed can change.
+account the agent would run on: the one chosen for the project, or, when the
+computer picks the account as the agent starts, those that every account it
+could pick allows. Ask for it each time the person starts something, since
+what is installed, turned off or allowed can change.
 
 `worktree.create` makes a worktree on a new `branch`, as the desktop's New
 worktree does, in the project's managed worktree folder (`.worktrees` in its

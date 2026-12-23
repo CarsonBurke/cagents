@@ -593,6 +593,18 @@ impl Accounts {
         )
     }
 
+    /// The account the daemon picks for `runs_as` while it can take work:
+    /// the person's default for `provider`, where they have one.
+    fn preferred(&self, provider: Provider, runs_as: &RunsAs) -> Option<AccountId> {
+        let (registry, _) = self.registry.as_ref()?;
+        match runs_as {
+            RunsAs::Switched(accounts) if !registry.automatic(provider) => {
+                accounts.first().map(Account::id)
+            }
+            _ => None,
+        }
+    }
+
     /// The models a new agent of `provider` running as `runs_as` can choose
     /// from.
     fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<&CatalogObservation> {
@@ -823,8 +835,11 @@ fn choosable_accounts(
 ) -> Vec<api::StartAccount> {
     let mut choosable = accounts.of_provider(provider);
     // The desktop leaves out an account whose folder is gone. The one the
-    // project is set to stays, as a start would still go to it.
-    let settled = runs_as.account();
+    // project is set to, or the person's default, stays, as a start would
+    // still go to it.
+    let settled = runs_as
+        .account()
+        .or_else(|| accounts.preferred(provider, runs_as));
     choosable.retain(|account| {
         settled.as_ref() == Some(&account.id())
             || account.resolved_home().is_some_and(|home| home.is_dir())
@@ -889,6 +904,10 @@ fn options(
                     surfaces: vec![api::Surface::Chat, api::Surface::Terminal],
                     default_account: runs_as
                         .account()
+                        .filter(|_| !choosable.is_empty())
+                        .map(|account| account.to_string()),
+                    preferred_account: accounts
+                        .preferred(provider, &runs_as)
                         .filter(|_| !choosable.is_empty())
                         .map(|account| account.to_string()),
                     accounts: choosable,

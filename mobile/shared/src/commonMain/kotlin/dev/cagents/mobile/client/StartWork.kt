@@ -561,7 +561,8 @@ data class StartChoices(
             is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main
             CheckoutChoice.New -> checkout.takeIf { options.canCreateWorktrees } ?: CheckoutChoice.Main
         }
-        return ResolvedStart(providers, kinds, kind, agent, mode, checkout, account, offer, pick.model, pick.reasoning)
+        val preferred = if (account == null) accounts.firstOrNull { it.id == agent?.preferredAccount } else null
+        return ResolvedStart(providers, kinds, kind, agent, mode, checkout, account, offer, pick.model, pick.reasoning, preferred)
     }
 }
 
@@ -583,6 +584,8 @@ data class ResolvedStart(
     /** Null for the provider's own default, as is [reasoning]. */
     val model: String? = null,
     val reasoning: String? = null,
+    /** While [account] is left to the computer, the one it picks for as long as that can take work. */
+    val preferredAccount: StartAccount? = null,
 ) {
     /** The row of [StartOffer.modelRows] that starts. */
     val modelRow: ModelRow get() = offer.modelRow(model)
@@ -635,6 +638,8 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
         offer = offer.copy(permissionModes = (offer.permissionModes + listOfNotNull(mode)).distinct()),
         model = agent.model,
         reasoning = agent.reasoning,
+        // It may have started on another since.
+        preferredAccount = null,
     )
 }
 
@@ -701,6 +706,33 @@ fun StartAccount.standing(now: Long): String? = listOfNotNull(
     },
     allowance?.resetsAt?.takeIf { it > now && (limited || allowance.leftPercent == 0) }?.let { "resets in ${shortSpan(it - now)}" },
 ).joinToString(" · ").ifEmpty { null }
+
+/** Whether [this] can take no work for now, so the computer picks another where it may. */
+private val StartAccount.out: Boolean get() = signedOut || limited
+
+/** What leaving the account to the computer is called: "Automatic (Personal)" while that says which it picks. */
+val ResolvedStart.automaticAccountLabel: String
+    get() = preferredAccount?.takeIf { !it.out }?.let { "Automatic (${it.label})" } ?: "Automatic"
+
+/** What leaving the account to the computer means now. */
+val ResolvedStart.automaticAccountDetail: String
+    get() = automaticAccountProblem ?: when {
+        provider?.id !in MovesAccounts -> "Stays on the account it starts on"
+        preferredAccount == null -> "Can switch accounts between turns"
+        else -> "Moves to another account if ${preferredAccount.label} runs out"
+    }
+
+/** Why the computer won't start on the account it prefers, and what it does instead; null while it will. */
+val ResolvedStart.automaticAccountProblem: String?
+    get() = preferredAccount?.takeIf { it.out }?.let { preferred ->
+        val why = "${preferred.label} ${if (preferred.signedOut) "is signed out" else "has run out"}"
+        // The computer leaves it only for one it has read to have usage left.
+        val another = provider?.accounts.orEmpty().any { !it.out && it.allowance != null }
+        if (another) "$why, so another account starts it" else "$why, and no other account is known to have usage left"
+    }
+
+/** The providers whose conversations the computer can move to another account. */
+private val MovesAccounts = setOf("claude", "codex")
 
 /** How long until something, to the unit that matters: "4 min", "3 h", "2 d". */
 private fun shortSpan(ms: Long): String {

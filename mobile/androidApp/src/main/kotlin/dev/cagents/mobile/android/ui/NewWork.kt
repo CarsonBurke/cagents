@@ -103,6 +103,9 @@ import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.choice
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.automaticAccountDetail
+import dev.cagents.mobile.client.automaticAccountLabel
+import dev.cagents.mobile.client.automaticAccountProblem
 import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.kinds
@@ -971,7 +974,7 @@ internal fun AgentControls(shown: ResolvedStart, computer: String, enabled: Bool
                 Control("Effort", effort, choosesModel && enabled, text = "Effort: $effort") { pick(Picking.Effort) }
             }
             if (provider.accounts.isNotEmpty() || shown.account != null) {
-                Control("Account", shown.account?.label ?: AUTOMATIC, enabled, mark = { ControlIcon(Icons.Outlined.AccountCircle) }) { pick(Picking.Account) }
+                Control("Account", shown.account?.label ?: shown.automaticAccountLabel, enabled, mark = { ControlIcon(Icons.Outlined.AccountCircle) }) { pick(Picking.Account) }
             }
             if (shown.offer.permissionModes.isNotEmpty()) {
                 Control(
@@ -984,6 +987,7 @@ internal fun AgentControls(shown: ResolvedStart, computer: String, enabled: Bool
     shown.account?.takeIf { it.signedOut || it.limited }?.let { account ->
         Hint("${account.label}: ${account.standing(rememberNow()).orEmpty()}")
     }
+    shown.automaticAccountProblem?.let { Hint("$it.") }
     if (provider != null && !choosesModel) Hint("Update cagents on ${computer.ifBlank { "the computer" }} to choose the model and account from here.")
 }
 
@@ -1027,9 +1031,6 @@ private fun ProjectPicker(projects: List<Project>, chosen: String?, onChoose: (S
         PickerSearch("Search projects", "No project matches that."), onBack, modifier,
     )
 }
-
-/** What an account is called while the computer picks it. */
-private const val AUTOMATIC = "Automatic"
 
 private fun checkoutTitle(checkout: CheckoutChoice): String = when (checkout) {
     CheckoutChoice.Main -> "Main checkout"
@@ -1089,8 +1090,9 @@ internal fun StartPicker(
         )
         Picking.Account -> {
             val now = rememberNow()
+            val unnamed = choices.copy(account = null).resolve(options)
             // Where the computer keeps to one account, that account is listed as the one chosen.
-            val automatic = PickerOption("automatic", AUTOMATIC, "Can switch accounts between turns", shown.account == null) {
+            val automatic = PickerOption("automatic", unnamed.automaticAccountLabel, unnamed.automaticAccountDetail, shown.account == null) {
                 onChoose(choices.copy(account = null))
             }.takeIf { provider?.defaultAccount == null }
             PickerPage(
