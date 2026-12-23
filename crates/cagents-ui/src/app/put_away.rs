@@ -437,7 +437,7 @@ impl Cagents {
     }
 
     fn close_put_away_list(&mut self) {
-        if self.chrome_ui.popup == Some(chrome_ui::Popup::PutAway) {
+        if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::PutAway) {
             self.chrome_ui.close();
         }
     }
@@ -571,7 +571,7 @@ impl Cagents {
         Some(self.chrome_popover(
             chrome_ui::Popup::PutAway,
             control,
-            self.chrome_ui.popup == Some(chrome_ui::Popup::PutAway) && enabled,
+            self.chrome_ui.open_popup() == Some(chrome_ui::Popup::PutAway) && enabled,
         ))
     }
 

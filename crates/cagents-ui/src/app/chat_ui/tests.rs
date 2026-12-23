@@ -16793,7 +16793,7 @@ fn fixture_handle_continuing(
 }
 
 /// A conversation that started, optionally with a provider-confirmed id.
-pub(super) fn live_chat(app: &mut Cagents, session_id: Option<&str>) -> CardId {
+pub(in crate::app) fn live_chat(app: &mut Cagents, session_id: Option<&str>) -> CardId {
     live_chat_for_provider(app, Provider::Codex, session_id)
 }
 pub(in crate::app) fn live_chat_for_provider(
