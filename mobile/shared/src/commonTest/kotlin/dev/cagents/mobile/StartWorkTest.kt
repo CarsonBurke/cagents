@@ -468,7 +468,7 @@ class StartWorkTest {
     fun theModelShownIsTheModelSentEvenOnARetry() = runTest {
         val (controller, connection) = connected("start_work")
         val starter = WorkStarter(controller, newId)
-        val codex = StartProvider("codex", "Codex", listOf(Surface.Chat), listOf(PermissionMode("workspaceWrite")), "workspaceWrite", "gpt-5.5", "high")
+        val codex = StartProvider("codex", "Codex", listOf(Surface.Chat), listOf(PermissionMode("workspaceWrite")), "workspaceWrite", model = "gpt-5.5", reasoning = "high")
         val shown = StartChoices().resolve(WorkOptions(listOf(codex)))
         assertEquals("gpt-5.5 · High", modelLabel(shown))
         val request = assertNotNull(shown.request(PROJECT, "c1", "", "", "Fix the invoice totals."))
