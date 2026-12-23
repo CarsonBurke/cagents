@@ -76,7 +76,7 @@ fn resume_all_starts_what_was_long_out_of_usage_but_nothing_to_look_at_first() {
     let said = texts(&mut app.update_resume_banner(), BANNER);
     for heading in [
         "The update stopped work in 1 conversation",
-        "1 conversation ran out of usage over a day ago",
+        "1 conversation has had its usage back for over a day",
         "Look at 1 conversation before you start it again",
     ] {
         assert!(said.iter().any(|text| text == heading), "{said:?}");
@@ -137,6 +137,24 @@ fn a_conversation_an_update_stopped_too_is_listed_once() {
     assert_eq!(offered, [overdue]);
     assert_eq!(chats(app.overdue_here()), []);
     assert_eq!(chats(app.unsure_here()), [unsure]);
+
+    drop(app.update_update_resume(Action::ResumeAll));
+    assert_eq!(chats(app.overdue_here()), [], "one press resumes it");
+    assert!(app.update_resume.waits.asking.is_empty());
+    assert_eq!(chats(app.unsure_here()), [unsure]);
+}
+
+#[test]
+fn dismissing_a_conversation_an_update_stopped_too_takes_one_press() {
+    let (mut app, _, [overdue]) = app_with(["overdue"]);
+    stopped_by_an_update(&mut app, &[overdue]);
+    app.limit_waits_told(vec![wait(overdue, LimitWaitState::Overdue)]);
+    drop(app.update_update_resume(Action::Dismiss));
+    assert_eq!(
+        app.update_resume.waits.asking,
+        [(overdue, LimitWaitChange::Stop)]
+    );
+    assert!(buttons(&app).is_empty());
 }
 
 #[test]

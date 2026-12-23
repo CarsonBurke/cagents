@@ -41,6 +41,12 @@ impl Waits {
         self.resting = waits.into_iter().filter(rests).collect();
     }
 
+    /// `chat` was resumed by the update's offer, so it no longer rests. The
+    /// daemon says so too, once it has the message.
+    pub(super) fn settled(&mut self, chat: TerminalId) {
+        self.resting.retain(|wait| wait.chat != chat);
+    }
+
     /// Whether `chat` may have been asked to go on already.
     pub(super) fn unsure(&self, chat: TerminalId) -> bool {
         self.resting
@@ -142,7 +148,7 @@ impl Cagents {
     }
 
     /// Those at `state` that this window holds a tab for.
-    fn resting_here(&self, state: LimitWaitState) -> impl Iterator<Item = &LimitWaitView> {
+    pub(super) fn resting_here(&self, state: LimitWaitState) -> impl Iterator<Item = &LimitWaitView> {
         let waits = &self.update_resume.waits;
         waits.resting.iter().filter(move |wait| {
             wait.state == state
@@ -156,9 +162,10 @@ impl Cagents {
     /// Those to start from here, without any the update's offer has.
     pub(super) fn overdue_here(&self) -> impl Iterator<Item = &LimitWaitView> {
         self.resting_here(LimitWaitState::Overdue).filter(|wait| {
-            !self
-                .offered_here()
-                .any(|outcome| outcome.work.id == wait.chat)
+            !self.update_resume.taking.contains(&wait.chat)
+                && !self
+                    .offered_here()
+                    .any(|outcome| outcome.work.id == wait.chat)
         })
     }
 

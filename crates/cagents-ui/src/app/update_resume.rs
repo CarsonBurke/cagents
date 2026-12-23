@@ -390,8 +390,12 @@ impl Cagents {
                 // Only what this window showed: another window's conversations
                 // stay on offer there.
                 let ids: Vec<_> = self.offered_here().map(|outcome| outcome.work.id).collect();
-                // These stay stopped, as their own notices then say.
-                let overdue = self.overdue_here().map(|wait| wait.chat).collect();
+                // These stay stopped, as their own notices then say, also
+                // where the update's offer listed them.
+                let overdue = self
+                    .resting_here(LimitWaitState::Overdue)
+                    .map(|wait| wait.chat)
+                    .collect();
                 for id in &ids {
                     self.update_resume.handle(*id);
                 }
@@ -623,6 +627,7 @@ impl Cagents {
                 continue;
             }
             if !first.contains(&resume.id) {
+                self.update_resume.waits.settled(resume.id);
                 elsewhere.push(resume.label);
                 continue;
             }
@@ -632,6 +637,7 @@ impl Cagents {
             match sent {
                 Some(task) => {
                     self.update_resume.handle(resume.id);
+                    self.update_resume.waits.settled(resume.id);
                     tasks.push(task);
                 }
                 None => refused.push(resume),
@@ -848,8 +854,8 @@ impl Cagents {
         if !overdue.is_empty() {
             rows.push(header(
                 match overdue.len() {
-                    1 => "1 conversation ran out of usage over a day ago".to_owned(),
-                    count => format!("{count} conversations ran out of usage over a day ago"),
+                    1 => "1 conversation has had its usage back for over a day".to_owned(),
+                    count => format!("{count} conversations have had their usage back for over a day"),
                 },
                 "After that long, cagents doesn’t continue by itself. Resume asks for the work to be finished.",
                 buttons,
