@@ -347,16 +347,24 @@ for name in ("first-0a1b", "long_one-0a1b", "long_one_more-0a1b"):
                            cwd=here + "/in", env={{**os.environ, "CARGO_BIN_EXE_my-tool": "x"}}).returncode or ended
 sys.exit(ended)
 """
+        # Not a shell script: dash, which is `sh` on Ubuntu, drops a variable with a hyphen in its name.
+        tells = f"""#!{sys.executable}
+import os, sys
+for name in ("CARGO_BIN_EXE_my-tool", {ci.RUNNER!r}):
+    if name in os.environ:
+        print(name + "=" + os.environ[name])
+open(sys.argv[0] + ".ran", "a").write(sys.argv[1] + " ran\\n")
+print("said by", os.path.basename(sys.argv[0]))
+"""
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, \
                 mock.patch.object(sys, "stdout", mock.Mock(buffer=io.BytesIO())) as shown:
             home = Path(home)
             (home / "in").mkdir()
             waits = "for _ in $(seq 100); do [ -e ../%s ] && break; sleep 0.1; done; [ -e ../%s ] || exit 9; "
             # The longest and the first each end only once the other has started.
-            for name, does in (("cargo", None), ("first-0a1b", ": > ../first; " + waits % (("long",) * 2)),
-                               ("long_one-0a1b", ": > ../long; " + waits % (("first",) * 2)),
-                               ("long_one_more-0a1b", f"env | grep -e ^CARGO_BIN -e ^{ci.RUNNER}; ")):
-                (home / name).write_text(cargo if does is None else f'#!/bin/sh\n{does}echo "$1 ran" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
+            for name, does in (("cargo", cargo), ("long_one_more-0a1b", tells), ("first-0a1b", ": > ../first; " + waits % (("long",) * 2)),
+                               ("long_one-0a1b", ": > ../long; " + waits % (("first",) * 2))):
+                (home / name).write_text(does if does.startswith("#!") else f'#!/bin/sh\n{does}echo "$1 ran" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
                 (home / name).chmod(0o755)
             self.assertEqual(ci.run_in_two([str(home / "cargo")], home, dict(os.environ), "long_one"), 0)
             for name in ("first", "long_one", "long_one_more"):
