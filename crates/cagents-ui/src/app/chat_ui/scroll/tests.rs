@@ -690,25 +690,32 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
         &viewport,
     );
     assert!(draws.borrow().is_empty());
+    // It asks for one more frame, to say it is loading, and then for none.
     let mut messages = vec![];
-    let mut shell = Shell::new(&mut messages);
-    pending.as_widget_mut().update(
-        &mut tree,
-        &Event::Window(iced::window::Event::RedrawRequested(
-            iced::time::Instant::now(),
-        )),
-        Layout::new(&node),
-        mouse::Cursor::Unavailable,
-        &renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut shell,
-        &viewport,
-    );
-    assert!(
-        !shell.is_layout_invalid(),
-        "source-pending alone cannot spin native layouts"
-    );
-    assert_eq!(shell.redraw_request(), iced::window::RedrawRequest::Wait);
+    let opened = iced::time::Instant::now();
+    let due = opened + LOADING_LABEL_DELAY;
+    for (now, next) in [
+        (opened, iced::window::RedrawRequest::At(due)),
+        (due, iced::window::RedrawRequest::Wait),
+        (opened, iced::window::RedrawRequest::At(due)),
+    ] {
+        let mut shell = Shell::new(&mut messages);
+        pending.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        assert!(
+            !shell.is_layout_invalid(),
+            "source-pending alone cannot spin native layouts"
+        );
+        assert_eq!(shell.redraw_request(), next);
+    }
     operated(
         &mut pending,
         &mut tree,
@@ -5216,4 +5223,52 @@ fn transcript_anchor_shift_preserves_in_flight_wheel_animation() {
     );
     assert!(!landed.2);
     assert!((landed.0.unwrap() - 740.0).abs() < 1e-3);
+}
+
+/// Scrolling onto a message still being prepared forgets the rows it left,
+/// and must not hide the conversation as if it had never been read.
+#[test]
+fn moving_while_a_message_is_prepared_keeps_the_conversation_on_screen() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let memory = Memory::default();
+    let make = |pending| {
+        let ids = ["first", "middle", "last"];
+        Observed {
+            items: ids.iter().map(|id| (item_id(id), *id)).collect(),
+            memory: memory.clone(),
+            pending,
+            ..Observed::new(target)
+        }
+        .view(widget::column::with_children(ids.map(|id| {
+            item(id, widget::Space::new().height(500).width(Length::Fill))
+        })))
+    };
+    let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
+    assert!(memory.unread(None));
+    let mut element = make(false);
+    let mut tree = Tree::new(&element);
+    drop(
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits),
+    );
+    assert!(!memory.unread(None));
+
+    let mut element = make(true);
+    tree.diff(element.as_widget_mut());
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(700.0));
+    assert!(memory.0.borrow().contexts[0].rows.is_empty());
+    drop(
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits),
+    );
+    assert!(!tree.state.downcast_ref::<ReaderState>().revealing);
 }
