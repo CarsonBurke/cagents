@@ -2890,19 +2890,21 @@ impl Cagents {
                         // sent without it, they would arrive out of order.
                         // Held follow-ups were written after it too, or are
                         // what it carried.
-                        match pending.take_unsent() {
-                            Some(changes) if pending.request.is_some() => {
-                                runtime.return_plan_changes(changes);
+                        match (pending.take_unsent(), &pending.request) {
+                            (Some(changes), Some(plan)) => {
+                                runtime.return_plan_changes(plan, changes);
                                 runtime.prepare_local_prompt();
                             }
-                            Some(outgoing) => {
+                            (Some(outgoing), None) => {
                                 let mut messages = vec![outgoing];
                                 messages.extend(runtime.commands.withdraw_messages());
                                 runtime.take_back_lined_up(messages);
                                 runtime.prepare_local_prompt();
                             }
-                            None if !pending.followups.is_empty() => runtime.restore_followups(),
-                            None => {}
+                            (None, _) if !pending.followups.is_empty() => {
+                                runtime.restore_followups();
+                            }
+                            (None, _) => {}
                         }
                         runtime.note(error.clone());
                         runtime.fork_requested = false;

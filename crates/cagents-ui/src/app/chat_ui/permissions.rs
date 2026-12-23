@@ -109,10 +109,11 @@ impl Runtime {
                 .iter()
                 .filter(|request| request.kind == chat::RequestKind::Approval)
             {
+                let card = self.request_cards.get(&request.id);
                 controls.extend(
                     view::ordered_answers(request)
                         .into_iter()
-                        .map(|choice| view::answer_control_id(self.target, request, choice)),
+                        .map(|choice| view::answer_control_id(self.target, card, choice)),
                 );
             }
             for denial in self.snapshot.permission_denials.iter().rev() {

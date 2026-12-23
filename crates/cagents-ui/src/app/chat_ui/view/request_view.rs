@@ -125,9 +125,9 @@ impl<'a> RequestCard<'a> {
                 } else {
                     card
                 };
-                iced::widget::keyed::Column::with_children([(kept.serial, card.into())])
-                    .width(Length::Fill)
-                    .into()
+                let mut key = [0; 32];
+                key[..8].copy_from_slice(&kept.serial.to_le_bytes());
+                crate::interaction::keyed_list_rows(vec![(key, card.into())])
             }
             None => card.into(),
         }
@@ -165,10 +165,7 @@ impl<'a> RequestCard<'a> {
                         .expect("a request is a wait"),
                     design::ROW_ICON_SIZE,
                 ),
-                design::heading(title)
-                    .live(live)
-                    .width(Length::Fill)
-                    .into(),
+                design::heading(title).live(live).width(Length::Fill).into(),
             ])
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
@@ -319,9 +316,7 @@ impl<'a> RequestCard<'a> {
         view: &FileView,
     ) -> Element<'a, Message> {
         let target = self.target;
-        let path = |path: &str| {
-            spelled_out(&turn::shown_path(path, self.directory)).into_owned()
-        };
+        let path = |path: &str| spelled_out(&turn::shown_path(path, self.directory)).into_owned();
         let mut head = vec![
             design::body(path(&file.path))
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
@@ -674,7 +669,7 @@ impl<'a> RequestCard<'a> {
                 // the popup copy receives its keyboard-navigation ID.
                 let control: Element<'a, Message> = match self.surface {
                     RequestSurface::Permissions => control
-                        .id(answer_control_id(self.target, request, choice))
+                        .id(answer_control_id(self.target, self.card, choice))
                         .into(),
                     RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => {
                         control.into()
@@ -696,9 +691,11 @@ impl<'a> RequestCard<'a> {
         {
             controls.push(
                 crate::ui_controls::button::quiet("Deny with a note")
-                    .on_press_maybe(self.available.then(|| {
-                        action(Action::DenialNote(self.target, request.id.clone(), true))
-                    }))
+                    .on_press_maybe(
+                        self.available.then(|| {
+                            action(Action::DenialNote(self.target, request.id.clone(), true))
+                        }),
+                    )
                     .into(),
             );
         }
@@ -744,8 +741,7 @@ impl Runtime {
             RequestSurface::Transcript
         };
         let ceiling = request_ceiling(pane_height);
-        let width =
-            content_width.min(crate::app::layout::READING_COLUMN) - 2.0 * step::GAP_M;
+        let width = content_width.min(crate::app::layout::READING_COLUMN) - 2.0 * step::GAP_M;
         let mut decides = false;
         let mut cards: Vec<Element<'a, Message>> = requests
             .iter()
@@ -887,5 +883,384 @@ pub(super) fn prompt_answering_view<'a>(
                 .into()
         }
         None => row.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_ui::request_card::Cards;
+    use crate::app::chat_ui::test_support::{
+        TextsAndProse, a11y_nodes, button_bounds, centre, click, laid_out, operated,
+    };
+    use crate::settings::SyntaxTheme;
+    use iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+    const PANE: iced::Size = iced::Size::new(600.0, 2000.0);
+
+    fn choice(id: &str, label: &str, terms: &str) -> chat::Choice {
+        chat::Choice {
+            id: id.into(),
+            label: label.into(),
+            description: terms.into(),
+        }
+    }
+
+    fn edit(path: &str, lines: usize) -> chat::FileChange {
+        chat::FileChange {
+            path: path.into(),
+            kind: chat::ChangeKind::Updated,
+            diff: format!("@@ -0,0 +1,{lines} @@\n{}", "+line\n".repeat(lines)),
+            lines: chat::LineOrigin::File,
+            patch_too_large: false,
+        }
+    }
+
+    fn too_large(path: &str) -> chat::FileChange {
+        chat::FileChange {
+            diff: String::new(),
+            patch_too_large: true,
+            ..edit(path, 1)
+        }
+    }
+
+    fn asks(changes: Vec<chat::FileChange>) -> chat::Request {
+        chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: "ask".into(),
+            title: "File change approval".into(),
+            description: "What an older version shows".into(),
+            fields: Vec::new(),
+            actions: vec![choice("yes", "Allow once", ""), choice("no", "Deny", "")],
+            subject: Some(Box::new(chat::Subject {
+                heading: "Codex wants to edit a file".into(),
+                changes,
+                allows: Some("yes".into()),
+                refuses: Some("no".into()),
+                ..chat::Subject::default()
+            })),
+        }
+    }
+
+    fn plan(lines: usize) -> chat::Request {
+        chat::Request {
+            kind: chat::RequestKind::Plan,
+            title: "Claude proposed a plan".into(),
+            description: "A paragraph of the plan.\n\n".repeat(lines),
+            actions: vec![
+                choice(
+                    "approve:acceptEdits",
+                    "Approve and accept edits automatically",
+                    "",
+                ),
+                choice(
+                    "approve:default",
+                    "Approve",
+                    "Keeps the permission setting from before the plan.",
+                ),
+                choice("deny", "Keep planning", ""),
+            ],
+            subject: Some(Box::new(chat::Subject {
+                allows: Some("approve:default".into()),
+                refuses: Some("deny".into()),
+                ..chat::Subject::default()
+            })),
+            ..asks(Vec::new())
+        }
+    }
+
+    fn target() -> Target {
+        Target {
+            card: CardId::new(),
+            generation: 1,
+        }
+    }
+
+    fn cards(request: &chat::Request) -> Cards {
+        let mut cards = Cards::default();
+        cards.follow(std::slice::from_ref(request), SyntaxTheme::default());
+        cards.read_for_test();
+        cards
+    }
+
+    fn on<'a>(cards: &'a Cards, answers: &'a Answers) -> RequestCard<'a> {
+        let card = cards.get("ask").unwrap();
+        RequestCard {
+            card: Some(card),
+            ceiling: 480.0,
+            ..RequestCard::new(
+                target(),
+                AnswerContext::fixture(TerminalId::new()),
+                &card.request,
+                answers,
+            )
+        }
+    }
+
+    /// Everything a card says, and the names of its buttons in the order a
+    /// keyboard reaches them.
+    fn read(card: RequestCard<'_>) -> (Vec<String>, Vec<String>) {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = card.view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, PANE);
+        let said = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            TextsAndProse::default(),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let buttons = a11y_nodes(&nodes)
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect();
+        (said.0, buttons)
+    }
+
+    #[test]
+    fn allowing_is_the_main_answer_only_while_all_of_it_is_on_the_card() {
+        let answers = Answers::new();
+        let whole = asks(vec![edit("/work/src/a.rs", 3)]);
+        let mut unread = Cards::default();
+        unread.follow(std::slice::from_ref(&whole), SyntaxTheme::default());
+        assert!(on(&unread, &answers).main_answer().is_none());
+        assert!(
+            read(on(&unread, &answers))
+                .0
+                .contains(&"Reading the change…".into())
+        );
+
+        let whole = cards(&whole);
+        assert_eq!(on(&whole, &answers).main_answer().unwrap().id, "yes");
+        let (said, buttons) = read(on(&whole, &answers));
+        assert!(
+            !said.iter().any(|text| text.contains("haven’t seen")),
+            "{said:?}"
+        );
+        // The parts are the request; its description isn't said again.
+        assert!(
+            !said.contains(&"What an older version shows".into()),
+            "{said:?}"
+        );
+        assert_eq!(buttons, ["Allow once", "Deny"]);
+
+        let partly = cards(&asks(vec![edit("a.rs", 3), too_large("b.rs")]));
+        assert!(on(&partly, &answers).main_answer().is_none());
+        let (said, buttons) = read(on(&partly, &answers));
+        assert!(said.contains(&"Too large to show here.".into()), "{said:?}");
+        assert!(
+            said.contains(
+                &"Some of these changes can’t be shown here. You haven’t seen all of them.".into()
+            ),
+            "{said:?}"
+        );
+        assert_eq!(buttons, ["Allow once", "Deny"], "nowhere else shows it");
+    }
+
+    #[test]
+    fn a_change_too_large_for_the_card_warns_until_it_is_opened() {
+        let answers = Answers::new();
+        let mut request = asks(vec![too_large("a.rs")]);
+        request.subject.as_mut().unwrap().whole = Some("/state/change.diff".into());
+        let mut cards = cards(&request);
+        let warning = "Too large to show here. You haven’t seen this change.".to_owned();
+        let (said, buttons) = read(on(&cards, &answers));
+        assert!(said.contains(&warning), "{said:?}");
+        assert_eq!(buttons, ["Open the change", "Allow once", "Deny"]);
+
+        cards.note_opened(std::path::Path::new("/state/another.diff"));
+        assert!(read(on(&cards, &answers)).0.contains(&warning));
+        cards.note_opened(std::path::Path::new("/state/change.diff"));
+        let (said, buttons) = read(on(&cards, &answers));
+        assert!(!said.contains(&warning), "{said:?}");
+        assert_eq!(buttons, ["Open again", "Allow once", "Deny"]);
+        // The card itself still doesn't show it.
+        assert!(on(&cards, &answers).main_answer().is_none());
+    }
+
+    #[test]
+    fn a_line_under_the_answers_says_only_what_its_button_does_not() {
+        let answers = Answers::new();
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.actions = vec![
+            choice("yes", "Allow once", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+            choice(
+                "always",
+                "Always allow “npm install … --save-dev”",
+                "Allows every command that starts with npm install left-pad --save-dev.",
+            ),
+            choice("no", "Deny", chat::ACP_REJECT_ONCE_DESCRIPTION),
+        ];
+        let (said, buttons) = read(on(&cards(&request), &answers));
+        assert_eq!(
+            buttons,
+            [
+                "Allow once",
+                "Deny",
+                "Always allow “npm install … --save-dev”"
+            ]
+        );
+        let terms: Vec<_> = said.iter().filter(|text| text.contains(": ")).collect();
+        assert_eq!(
+            terms,
+            [
+                "Always allow “npm install … --save-dev”: Allows every command that starts with \
+              npm install left-pad --save-dev."
+            ],
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn the_answers_stay_in_view_under_a_long_plan_and_a_long_change() {
+        let renderer = crate::app::tests::headless_renderer();
+        let answers = Answers::new();
+        for (request, last) in [
+            (plan(200), "Approve and accept edits automatically"),
+            (asks(vec![edit("a.rs", 250)]), "Deny"),
+        ] {
+            let cards = cards(&request);
+            let mut element = on(&cards, &answers).view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            assert!(node.size().height <= 480.0, "{:?}", node.size());
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let bounds = button_bounds(&nodes, last).expect(last);
+            assert!(
+                bounds.y1 <= f64::from(node.size().height),
+                "{last}: {bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_with_changes_written_recommends_no_approval() {
+        let answers = Answers::new();
+        let cards = cards(&plan(3));
+        assert_eq!(
+            on(&cards, &answers).main_answer().unwrap().id,
+            "approve:default"
+        );
+        let revising = || RequestCard {
+            revising: true,
+            ..on(&cards, &answers)
+        };
+        assert!(revising().main_answer().is_none());
+        let (said, buttons) = read(revising());
+        assert!(
+            said.contains(&"Approving doesn’t send what you wrote; it stays in the box.".into()),
+            "{said:?}"
+        );
+        assert_eq!(
+            buttons,
+            [
+                "Approve",
+                "Keep planning",
+                "Approve and accept edits automatically"
+            ]
+        );
+    }
+
+    /// A press lands on the request it began on: not on one that took its
+    /// place while the button was held, and not while the cards are moving.
+    #[test]
+    fn a_press_answers_only_the_request_it_began_on() {
+        let renderer = crate::app::tests::headless_renderer();
+        let answers = Answers::new();
+        let viewport = iced::Rectangle::with_size(PANE);
+        let first = asks(vec![edit("a.rs", 3)]);
+        let second = asks(vec![edit("b.rs", 3)]);
+        let mut cards = cards(&first);
+        let allow = |element: &Element<'_, Message>, tree: &Tree, node: &layout::Node| {
+            let nodes =
+                element
+                    .as_widget()
+                    .a11y_nodes(Layout::new(node), tree, mouse::Cursor::Unavailable);
+            mouse::Cursor::Available(centre(button_bounds(&nodes, "Allow once").unwrap()))
+        };
+        let send = |element: &mut Element<'_, Message>,
+                    tree: &mut Tree,
+                    node: &layout::Node,
+                    cursor: mouse::Cursor,
+                    event: mouse::Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &iced::Event::Mouse(event),
+                Layout::new(node),
+                cursor,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut iced::advanced::Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        let answered = |messages: &[Message]| -> Vec<chat::Request> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::ChatUi(Action::Answer(answer)) => Some((*answer.request).clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        for settling in [true, false] {
+            let mut element = RequestCard {
+                settling,
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (mut tree, node) = laid_out(&mut element, &renderer, PANE);
+            let cursor = allow(&element, &tree, &node);
+            let mut messages = Vec::new();
+            click(
+                &mut element,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                cursor,
+                &viewport,
+                &mut messages,
+            );
+            let expected = if settling {
+                vec![]
+            } else {
+                vec![first.clone()]
+            };
+            assert_eq!(answered(&messages), expected);
+        }
+
+        let (mut tree, cursor) = {
+            let mut element = on(&cards, &answers).view();
+            let (mut tree, node) = laid_out(&mut element, &renderer, PANE);
+            let cursor = allow(&element, &tree, &node);
+            let pressed = mouse::Event::ButtonPressed(mouse::Button::Left);
+            send(&mut element, &mut tree, &node, cursor, pressed);
+            (tree, cursor)
+        };
+        cards.follow(std::slice::from_ref(&second), SyntaxTheme::default());
+        cards.read_for_test();
+        let mut element = on(&cards, &answers).view();
+        tree.diff(element.as_widget_mut());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, PANE),
+        );
+        let released = mouse::Event::ButtonReleased(mouse::Button::Left);
+        let messages = send(&mut element, &mut tree, &node, cursor, released);
+        assert!(
+            answered(&messages).is_empty(),
+            "the press began on another request"
+        );
     }
 }

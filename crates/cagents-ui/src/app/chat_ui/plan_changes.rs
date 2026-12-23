@@ -70,11 +70,14 @@ impl Runtime {
         self.draft_plan = self.revisable_plan().map(|plan| plan.serial);
     }
 
-    /// Puts changes to a plan that were not taken back in the composer, ahead
-    /// of what was written since. They still ask for changes, unless what was
-    /// written since is a message.
-    pub(super) fn return_plan_changes(&mut self, changes: Outgoing) {
-        let aim = self.draft_plan;
+    /// Puts changes to the plan `request` that were not taken back in the
+    /// composer, ahead of what was written since. They still ask for changes
+    /// if that plan waits again, unless a message was written since.
+    pub(super) fn return_plan_changes(&mut self, request: &str, changes: Outgoing) {
+        let aim = self
+            .revisable_plan()
+            .filter(|plan| plan.request.id == request && self.composer_is_untouched())
+            .map(|plan| plan.serial);
         self.restore_outgoing(vec![changes]);
         self.draft_plan = aim;
     }
@@ -173,5 +176,263 @@ impl Cagents {
                 ),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{chat_runtime, live_app_for, settle};
+    use super::*;
+
+    fn plan(id: &str, text: &str) -> chat::Request {
+        chat::Request {
+            kind: chat::RequestKind::Plan,
+            id: id.into(),
+            title: "Claude proposed a plan".into(),
+            description: text.into(),
+            fields: vec![chat::Field {
+                id: "feedback".into(),
+                label: "What should change?".into(),
+                description: String::new(),
+                choices: Vec::new(),
+                multiple: false,
+                secret: false,
+                initial: String::new(),
+                choices_only: false,
+            }],
+            actions: ["approve:manual", "approve:acceptEdits", "deny"]
+                .map(|id| chat::Choice {
+                    id: id.into(),
+                    label: id.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+            subject: Some(Box::new(chat::Subject {
+                allows: Some("approve:manual".into()),
+                refuses: Some("deny".into()),
+                ..chat::Subject::default()
+            })),
+        }
+    }
+
+    /// A live chat, with what its pending requests are set to.
+    struct Chat {
+        app: Cagents,
+        card: CardId,
+        target: Target,
+    }
+
+    impl Chat {
+        fn new() -> Self {
+            let (app, card, target) = live_app_for(Provider::Claude, Some("plan-changes"));
+            Self { app, card, target }
+        }
+
+        fn asks(&mut self, requests: Vec<chat::Request>) {
+            let mut snapshot = (*self.runtime().snapshot).clone();
+            snapshot.generation += 1;
+            snapshot.requests = requests;
+            show_chat_snapshot_for_test(&mut self.app, self.card, snapshot);
+        }
+
+        fn runtime(&self) -> &Runtime {
+            chat_runtime(&self.app, self.card)
+        }
+
+        fn does(&mut self, action: Action) {
+            drop(self.app.update(Message::ChatUi(action)));
+        }
+
+        fn types(&mut self, text: &str) {
+            let paste = text_editor::Edit::Paste(Arc::new(text.into()));
+            self.does(Action::Composer(
+                self.target,
+                text_editor::Action::Edit(paste),
+            ));
+        }
+
+        fn sends(&mut self) {
+            self.does(Action::Submit(self.target, PromptMode::Send));
+        }
+
+        /// What the composer holds and what it would do with it.
+        fn draft(&self) -> (String, bool, bool) {
+            let runtime = self.runtime();
+            (
+                runtime.composer.text().trim_end().to_owned(),
+                runtime.plan_to_change().is_some(),
+                runtime.message_beside_plan(),
+            )
+        }
+    }
+
+    #[test]
+    fn what_is_written_once_a_plan_waits_turns_it_down_with_the_changes() {
+        let mut chat = Chat::new();
+        chat.asks(vec![plan("plan", "# One")]);
+        assert_eq!(chat.draft(), (String::new(), true, false));
+        // With nothing written there is nothing to send, and Enter in an
+        // empty box answers no plan.
+        chat.sends();
+        assert!(chat.runtime().commands.is_idle());
+
+        chat.types("Smaller steps\nwith tests");
+        assert_eq!(
+            chat.draft(),
+            ("Smaller steps\nwith tests".into(), true, false)
+        );
+        let runtime = chat.runtime();
+        assert!(runtime.revises(runtime.request_cards.get("plan").unwrap()));
+        chat.sends();
+        assert_eq!(chat.draft().0, "");
+        let pending = chat.runtime().commands.in_flight().unwrap();
+        assert_eq!(
+            pending.answer(),
+            Some(&Command::Answer {
+                request_id: "plan".into(),
+                action: "deny".into(),
+                answers: vec![chat::Answer {
+                    field: "feedback".into(),
+                    values: vec!["Smaller steps\nwith tests".into()],
+                }],
+            })
+        );
+        // While that is on its way the composer is for messages again.
+        assert!(chat.runtime().plan_to_change().is_none());
+    }
+
+    #[test]
+    fn changes_carry_the_files_beside_them() {
+        let mut chat = Chat::new();
+        chat.asks(vec![plan("plan", "# One")]);
+        let file = Attachment::file("sketch.png");
+        chat.app
+            .chat_runtime_mut(chat.target)
+            .unwrap()
+            .attachments
+            .push(file.clone());
+        chat.app
+            .chat_runtime_mut(chat.target)
+            .unwrap()
+            .aim_draft_at_plan();
+        chat.types("Like this");
+        chat.sends();
+        let pending = chat.runtime().commands.in_flight().unwrap();
+        assert_eq!(
+            pending.answer(),
+            Some(&Command::RevisePlan {
+                request_id: "plan".into(),
+                text: "Like this".into(),
+                attachments: vec![file],
+            })
+        );
+        assert!(chat.runtime().attachments.is_empty());
+    }
+
+    #[test]
+    fn a_draft_from_before_the_plan_stays_a_message_until_the_reader_says_otherwise() {
+        let mut chat = Chat::new();
+        chat.types("Also update the docs");
+        chat.asks(vec![plan("plan", "# One")]);
+        assert_eq!(chat.draft(), ("Also update the docs".into(), false, true));
+        // Writing on doesn't turn it into something else.
+        chat.types(", please");
+        assert!(chat.runtime().message_beside_plan());
+        let runtime = chat.runtime();
+        assert!(!runtime.revises(runtime.request_cards.get("plan").unwrap()));
+
+        chat.does(Action::AskForChangesWithDraft(chat.target));
+        assert_eq!(
+            chat.draft(),
+            ("Also update the docs, please".into(), true, false)
+        );
+        // The other way round: a new plan was not what this was about.
+        chat.asks(vec![plan("next", "# Two")]);
+        assert!(chat.runtime().message_beside_plan());
+        // Nor was one that took over the first one's request.
+        chat.does(Action::AskForChangesWithDraft(chat.target));
+        assert!(chat.runtime().plan_to_change().is_some());
+        chat.asks(vec![plan("next", "# Three")]);
+        assert!(chat.runtime().message_beside_plan());
+    }
+
+    #[test]
+    fn a_message_beside_a_plan_does_not_answer_it() {
+        let mut chat = Chat::new();
+        chat.types("Also update the docs");
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.sends();
+        let runtime = chat.runtime();
+        assert!(
+            runtime
+                .commands
+                .in_flight()
+                .is_none_or(|pending| pending.request.is_none())
+        );
+        assert!(!runtime.commands.answering("plan"));
+    }
+
+    #[test]
+    fn changes_not_taken_come_back_to_the_composer() {
+        let mut chat = Chat::new();
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.types("Smaller steps");
+        chat.sends();
+        settle(
+            &mut chat.app,
+            chat.card,
+            Err("Claude is not answering".into()),
+        );
+        assert_eq!(chat.draft(), ("Smaller steps".into(), true, false));
+        assert_eq!(
+            chat.runtime().error.as_deref(),
+            Some("Claude is not answering")
+        );
+
+        // A message written in the meantime is not sent as part of them.
+        chat.sends();
+        chat.types("Then the docs");
+        settle(
+            &mut chat.app,
+            chat.card,
+            Err("Claude is not answering".into()),
+        );
+        let (text, changes, message) = chat.draft();
+        assert_eq!(text, "Smaller steps\nThen the docs");
+        assert!(!changes && message);
+    }
+
+    #[test]
+    fn changes_wait_while_the_plan_is_new() {
+        let mut chat = Chat::new();
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.types("Smaller steps");
+        chat.app
+            .chat_runtime_mut(chat.target)
+            .unwrap()
+            .request_cards
+            .settle(Duration::from_secs(60));
+        chat.sends();
+        assert!(chat.runtime().commands.is_idle());
+        assert_eq!(chat.draft(), ("Smaller steps".into(), true, false));
+        assert!(chat.runtime().composer_note().is_some());
+    }
+
+    #[test]
+    fn walking_the_history_keeps_what_the_draft_was_about() {
+        let mut chat = Chat::new();
+        chat.app
+            .chat_runtime_mut(chat.target)
+            .unwrap()
+            .history
+            .seed_texts(&["An earlier prompt"]);
+        chat.asks(vec![plan("plan", "# One")]);
+        chat.types("Smaller steps");
+        chat.does(Action::HistoryOlder(chat.target));
+        let (text, changes, message) = chat.draft();
+        assert_eq!(text, "An earlier prompt");
+        assert!(!changes && message, "a recalled prompt was a message");
+        chat.does(Action::HistoryNewer(chat.target));
+        assert_eq!(chat.draft(), ("Smaller steps".into(), true, false));
     }
 }

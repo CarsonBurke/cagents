@@ -152,6 +152,14 @@ impl PendingCommand {
         self.message.take()
     }
 
+    /// The answer to a request this command gives.
+    #[cfg(test)]
+    pub(super) fn answer(&self) -> Option<&Command> {
+        self.repeat
+            .as_ref()
+            .filter(|command| command.answered_request().is_some())
+    }
+
     /// Whether this command stops something scheduled.
     pub(super) fn stops_scheduled(&self) -> bool {
         matches!(self.repeat, Some(Command::StopScheduled(_)))

@@ -1283,17 +1283,11 @@ fn approval_card_above_subagent_bar_labels_main_conversation_ownership() {
     let texts_for = |surface: view::RequestSurface| -> Vec<String> {
         let renderer = crate::app::tests::headless_renderer();
         let answer_context = runtime.answer_context();
-        let mut element = view::request_view(
-            runtime.target,
-            &answer_context,
-            &request,
-            &answers,
-            false,
-            None,
-            true,
+        let mut element = view::RequestCard {
             surface,
-            None,
-        );
+            ..view::RequestCard::new(runtime.target, answer_context, &request, &answers)
+        }
+        .view();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,

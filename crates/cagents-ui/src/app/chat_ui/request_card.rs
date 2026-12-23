@@ -272,9 +272,7 @@ impl Card {
     /// The answer the card may make its main one: the narrowest yes, once
     /// what it allows is all there to see.
     pub(super) fn main_answer(&self) -> Option<&chat::Choice> {
-        self.request
-            .main_answer()
-            .filter(|_| self.shows_whole())
+        self.request.main_answer().filter(|_| self.shows_whole())
     }
 
     fn unread(&self, theme: SyntaxTheme) -> bool {
@@ -446,6 +444,22 @@ impl Cards {
     }
 }
 
+#[cfg(test)]
+impl Cards {
+    /// Reads the changes at once, as the subscriptions do in time.
+    pub(super) fn read_for_test(&mut self) {
+        let theme = SyntaxTheme::default();
+        let read: Vec<_> = self
+            .cards
+            .values()
+            .map(|card| (card.serial, draw(&card.request, theme)))
+            .collect();
+        for (serial, drawn) in read {
+            self.take(serial, drawn, theme);
+        }
+    }
+}
+
 #[derive(Hash)]
 struct Settling {
     target: Target,
@@ -550,13 +564,6 @@ mod tests {
         }
     }
 
-    fn read(cards: &mut Cards, id: &str) {
-        let theme = SyntaxTheme::default();
-        let card = cards.get(id).unwrap();
-        let (serial, drawn) = (card.serial, draw(&card.request, theme));
-        cards.take(serial, drawn, theme);
-    }
-
     #[test]
     fn a_change_is_recommended_only_once_all_of_it_is_drawn() {
         let mut cards = Cards::default();
@@ -566,7 +573,7 @@ mod tests {
                 SyntaxTheme::default(),
             );
             let before = cards.get("ask").unwrap().main_answer().is_some();
-            read(&mut cards, "ask");
+            cards.read_for_test();
             let card = cards.get("ask").unwrap();
             (before, card.main_answer().is_some())
         };

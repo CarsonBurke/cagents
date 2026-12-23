@@ -1021,8 +1021,8 @@ impl Cagents {
         )
     }
 
-    /// Revalidates host, conversation, runtime, exact request,
-    /// available action, and that its card stood still, immediately before sending
+    /// Revalidates host, conversation, runtime, exact request, available
+    /// action, and that its card stood still, immediately before sending
     /// `Command::Answer`. If the live snapshot already retired or replaced the
     /// request (for example answered on another window or phone before
     /// `Wake::Changed` ran), refreshes the runtime immediately and refuses
@@ -1601,7 +1601,7 @@ mod tests {
             target,
             host: context.host.clone(),
             session: context.session,
-            request: original,
+            request: original.into(),
             action: "allow".into(),
         };
 
@@ -1662,7 +1662,7 @@ mod tests {
         // request leaves runtime immediately, and triage marks AnsweredElsewhere.
         drop(app.open_next_decision());
         let for_replacement = AnswerSubmission {
-            request: replacement,
+            request: replacement.into(),
             ..valid.clone()
         };
         let mut retired_snap = (**app.chat_runtime(target).unwrap().snapshot_for_test()).clone();
@@ -1693,7 +1693,7 @@ mod tests {
             target,
             host: app.chat_runtime(target).unwrap().answer_context().host,
             session,
-            request: fresh,
+            request: fresh.into(),
             action: "allow".into(),
         };
         assert_eq!(app.validate_answer_submission(&fresh_submission), Ok(()));
@@ -1723,7 +1723,7 @@ mod tests {
             target,
             host: context.host,
             session: context.session,
-            request: approval,
+            request: approval.into(),
             action: "allow".into(),
         };
 

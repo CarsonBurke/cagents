@@ -121,10 +121,7 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
                 &limits.shrink(Size::new(0.0, NOTICE_HEIGHT)),
             );
             reach = self.reach(child, Layout::new(&content), renderer);
-            size = Size::new(
-                content.size().width,
-                content.size().height + NOTICE_HEIGHT,
-            );
+            size = Size::new(content.size().width, content.size().height + NOTICE_HEIGHT);
         }
         *tree.state.downcast_mut::<Reach>() = reach;
         layout::Node::with_children(size, vec![content])
@@ -290,11 +287,9 @@ mod tests {
     fn laid_out(tall: f32, offset: f32) -> (Size, Reach) {
         let id = Id::new("scroll");
         let mut element: Element<'_, ()> = more_below(
-            cosmic::iced::widget::scrollable(
-                widget::Space::new().width(Length::Fill).height(tall),
-            )
-            .id(id.clone())
-            .height(Length::Shrink),
+            cosmic::iced::widget::scrollable(widget::Space::new().width(Length::Fill).height(tall))
+                .id(id.clone())
+                .height(Length::Shrink),
             |below| format!("{below}"),
         );
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();

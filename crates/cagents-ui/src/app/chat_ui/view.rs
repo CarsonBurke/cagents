@@ -13,8 +13,8 @@ mod turn_view;
 use composer_view::send_changes_control;
 pub(super) use model_picker::MODEL_LIST;
 use model_picker::*;
-use request_plan::*;
 pub(super) use request_plan::pinned_plan;
+use request_plan::*;
 use request_view::*;
 pub(super) use request_view::{RequestCard, RequestSurface};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
@@ -2971,7 +2971,9 @@ fn stake(choice: &chat::Choice) -> Stake {
     }
     if REFUSALS.iter().any(|word| mentions(choice, word)) {
         Stake::Refuse
-    } else if chat::decides_with_terms(choice) || BREADTH.iter().any(|word| mentions(choice, word))
+    } else if chat::decides_with_terms(choice)
+        || choice.label.ends_with(chat::FOR_THIS_CHAT)
+        || BREADTH.iter().any(|word| mentions(choice, word))
     {
         Stake::Session
     } else {
@@ -2980,21 +2982,15 @@ fn stake(choice: &chat::Choice) -> Stake {
 }
 
 /// An affirmative question control is visually primary even when skipping is
-/// available. Approval and consent decisions remain explicit secondary controls.
-///
-/// A plan's primary answer approves it, in the first mode the provider
-/// offered, as its own dialog does.
+/// available. What a consent would do, or an approval or a plan that doesn't
+/// say it in parts, can't be told from its answers, so none of them is.
 fn primary_answer(request: &chat::Request) -> Option<&chat::Choice> {
     match request.kind {
         chat::RequestKind::Question => request
             .actions
             .iter()
             .find(|choice| stake(choice) == Stake::Once),
-        chat::RequestKind::Plan => request
-            .actions
-            .iter()
-            .find(|choice| chat::plan_approval_mode(&choice.id).is_some()),
-        chat::RequestKind::Approval | chat::RequestKind::Consent => None,
+        chat::RequestKind::Approval | chat::RequestKind::Plan | chat::RequestKind::Consent => None,
     }
 }
 
@@ -4116,20 +4112,16 @@ fn field_view<'a>(
             }))
             // Enter submits an available question form; permissions and
             // consent require an explicit choice.
-            .on_submit_maybe(
-                submit_answer(request)
-                    .filter(|_| available)
-                    .map(|choice| {
-                        let answer = action(Action::Answer(Box::new(AnswerSubmission {
-                            target,
-                            host: context.host.clone(),
-                            session: context.session,
-                            request: Arc::new(request.clone()),
-                            action: choice.id.clone(),
-                        })));
-                        move |_: String| answer.clone()
-                    }),
-            )
+            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
+                let answer = action(Action::Answer(Box::new(AnswerSubmission {
+                    target,
+                    host: context.host.clone(),
+                    session: context.session,
+                    request: Arc::new(request.clone()),
+                    action: choice.id.clone(),
+                })));
+                move |_: String| answer.clone()
+            }))
             .into(),
         );
     }
@@ -4344,15 +4336,17 @@ pub(super) fn ordered_answers(request: &chat::Request) -> Vec<&chat::Choice> {
     answers
 }
 
+/// The answer `choice` of the request on `card`. A named control keeps its
+/// focus and its press for as long as something has its name, so the name
+/// belongs to the card: a request that replaces another has answers of its
+/// own.
 pub(super) fn answer_control_id(
     target: Target,
-    request: &chat::Request,
+    card: Option<&request_card::Card>,
     choice: &chat::Choice,
 ) -> widget::Id {
-    card_control_id(
-        target.card,
-        &format!("chat-answer-{}-{}", request.id, choice.id),
-    )
+    let card = card.map_or(0, |card| card.serial);
+    card_control_id(target.card, &format!("chat-answer-{card}-{}", choice.id))
 }
 
 #[cfg(test)]
