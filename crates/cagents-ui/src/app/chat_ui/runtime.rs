@@ -942,8 +942,9 @@ impl Runtime {
         if self.followups.is_empty() {
             self.followups_stopped = false;
         } else if !snapshot.busy
-            && chat::turn_outcome::TurnOutcome::of(snapshot)
-                == chat::turn_outcome::TurnOutcome::Stopped
+            && (snapshot.unknown_turn_stopped_by_reader
+                || chat::turn_outcome::TurnOutcome::of(snapshot)
+                    == chat::turn_outcome::TurnOutcome::Stopped)
             && self.followups_go != Some(snapshot.turn_generation)
             && !self.update_holds
             && !self

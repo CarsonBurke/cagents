@@ -2641,6 +2641,11 @@ impl Cagents {
                 if pending.stops_scheduled() && result.is_err() {
                     runtime.schedule_stops.clear();
                 }
+                // A Stop made here that came to nothing says nothing of how
+                // the turn ends: someone else may still stop it.
+                if result.is_err() && pending.repeat == Some(Command::Interrupt) {
+                    runtime.followups_go = None;
+                }
                 let provider = runtime.session.launch.provider;
                 if pending.prompt_source.is_some() {
                     runtime.refresh_session();

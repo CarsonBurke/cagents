@@ -107,20 +107,21 @@ impl Runtime {
         let armed = self.interrupt_armed.is_some() && at_stake > 0;
         // Stop brings the queue back rather than leave it to start by
         // itself. Send now reaches the turn without stopping it, so while
-        // it is on offer Stop points there.
-        let queued = match (self.can_send_now(), at_stake > 0) {
-            (true, true) => Some(
-                "Queued messages return to the composer. Send now delivers them without stopping \
-                 the turn or its subagents.",
-            ),
-            (true, false) => Some(
-                "Queued messages return to the composer. Send now delivers them without \
-                 stopping the turn.",
-            ),
-            (false, _) if self.can_take_back_all() && self.turn_running() => {
-                Some("Queued messages return to the composer.")
-            }
-            (false, _) => None,
+        // it is on offer Stop points there. Some can't come back, such as
+        // one too long to edit, and Stop promises nothing of those.
+        let returns = self.turn_running() && self.can_take_back_all();
+        let spared = if at_stake > 0 {
+            "without stopping the turn or its subagents."
+        } else {
+            "without stopping the turn."
+        };
+        let queued = match (returns, self.can_send_now()) {
+            (true, true) => Some(format!(
+                "Queued messages return to the composer. Send now delivers them {spared}"
+            )),
+            (true, false) => Some("Queued messages return to the composer.".to_owned()),
+            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (false, false) => None,
         };
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.

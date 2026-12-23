@@ -1566,13 +1566,17 @@ says so. OMP has no way to remove a queued message, and an entry longer than
 the 16 KiB preview or holding input the composer cannot represent can be
 removed but not taken back.
 
-**Stop** also takes back everything waiting, so nothing you wrote before it
-starts work by itself: the messages return to the composer in the order you
-wrote them, above anything typed since, with their attachments. What you write
-after pressing it goes once the turn has stopped. When the turn is stopped from
-another window, your phone or the command line, the messages stay in the queue
-and read **Waiting for you**. **Send now** sends them, and so does the next
-message you send. A turn that ends by itself sends the queue as usual.
+**Stop** also takes back what is waiting, so nothing you wrote before it starts
+work by itself: the messages return to the composer in the order you wrote
+them, above anything typed since, with their attachments. One that can't be
+taken back stays in the queue. What you write after pressing it goes once the
+turn has stopped. A turn that ends by itself sends the queue as usual.
+
+When the turn is stopped from another window, your phone or the command line,
+the messages stay in the queue, and none of them starts by itself. With Claude
+Code and ACP agents they read **Waiting for you**: **Send now** sends them, and
+so does the next message you send. Codex and OMP keep what they hold themselves
+until they have finished a turn after your next message.
 
 The branch control opens a separate Codex conversation, either from the whole
 thread or after a completed turn. OMP branches before the selected user message
