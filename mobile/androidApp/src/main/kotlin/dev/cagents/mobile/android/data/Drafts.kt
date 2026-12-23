@@ -222,6 +222,19 @@ class Drafts(
         delivered.tryEmit(Delivery(computer, session, sent))
     }
 
+    /**
+     * What is kept for [from] is [to]'s draft from now on, as once a saved
+     * conversation is open in a session. It stays where it is when [to] has
+     * a draft of its own, or while it is still [except].
+     */
+    fun move(computer: String, from: String, to: String, except: Draft? = null) = write(computer) {
+        val draft = load(computer, from)
+        if (draft != null && draft != except && load(computer, to) == null) {
+            save(computer, to, draft)
+            forget(computer, from, draft)
+        }
+    }
+
     fun clear() = write(null) { clear() }
 
     private fun write(computer: String?, change: DraftStore.() -> Unit) {

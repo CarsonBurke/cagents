@@ -695,12 +695,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val resumeKey = ResumeKey { UUID.randomUUID().toString() }
 
+    /** What was written to go on with saved conversations and not sent. */
+    internal val resumeMessages = ResumeMessages(drafts, viewModelScope) { settings.value.computer }
+
     /** Starts an agent that goes on with [conversation] from [prompt]. */
-    internal fun goOn(conversation: SavedConversation, prompt: String) = goOnWith(conversation.id) {
-        val started = resumeKey.under(conversation.id, prompt) { key ->
-            controller.resumeConversation(Call.ResumeConversation(conversation.id, prompt, key))
+    internal fun goOn(conversation: SavedConversation, prompt: String) {
+        val asked = settings.value.computer
+        goOnWith(conversation.id) {
+            val started = try {
+                resumeKey.under(conversation.id, prompt) { key ->
+                    controller.resumeConversation(Call.ResumeConversation(conversation.id, prompt, key))
+                }
+            } catch (e: Exception) {
+                if (mayHaveStarted(e)) resumeMessages.unsure(conversation.id, prompt)
+                throw e
+            }
+            resumeMessages.delivered(asked, conversation.id, prompt)
+            listed { it.id == started.session || it.agent?.id == started.agent }
         }
-        listed { it.id == started.session || it.agent?.id == started.agent }
     }
 
     /** Reopens [conversation] where it is open on the computer, its provider having stopped. */
@@ -739,11 +751,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun goOnFailure(e: Exception): String = when {
-        (e is ConnectionLost && !e.unsent) || (e is RequestFailed && e.code == ErrorCode.OutcomeUnknown) ->
-            "The answer was lost, so it may have started. Try again to find out; it won't start twice."
-        else -> explain(e)
-    }
+    private fun goOnFailure(e: Exception): String =
+        if (mayHaveStarted(e)) "The answer was lost, so it may have started. Try again to find out; it won't start twice." else explain(e)
+
+    private fun mayHaveStarted(e: Exception): Boolean =
+        (e is ConnectionLost && !e.unsent) || (e is RequestFailed && e.code == ErrorCode.OutcomeUnknown)
 
     private fun computer(): String = settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) }
 

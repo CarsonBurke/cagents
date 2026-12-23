@@ -76,12 +76,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.HistoryResults
@@ -218,6 +218,13 @@ internal fun HistoryScreen(
         },
     ) { padding ->
         when {
+            // Nothing was looked for since the words changed, so what shows would pass for what they match.
+            !link.live && results.answersAnother(wanted) -> EmptyState(
+                Icons.Outlined.History,
+                "Not connected",
+                "Your search runs once $computer is connected again.",
+                Modifier.padding(padding),
+            )
             results.conversations.isNotEmpty() -> Conversations(
                 results, showProject = within == null && projects.size > 1, padding,
                 onMore = search::more,
@@ -226,7 +233,12 @@ internal fun HistoryScreen(
                 onChoose = { conversation ->
                     focus.clearFocus()
                     val open = conversation.session?.takeIf { agents?.tree?.placeOf(it) != null }
-                    if (open != null) onOpen(open) else chosen = conversation
+                    if (open != null) {
+                        vm.resumeMessages.opened(conversation.id, open)
+                        onOpen(open)
+                    } else {
+                        chosen = conversation
+                    }
                 },
             )
             results.failure != null -> EmptyState(
@@ -425,18 +437,23 @@ private fun SavedConversationSheet(
     val goingOn by vm.goingOn.collectAsStateWithLifecycle()
     val going = goingOn?.takeIf { it.conversation == conversation.id }
     val busy = going?.busy == true
-    val latestOpen by rememberUpdatedState(onOpen)
-    val latestBusy by rememberUpdatedState(busy)
-    LaunchedEffect(going?.session) {
-        val session = going?.session ?: return@LaunchedEffect
+    val message = remember(conversation.id) { vm.resumeMessages.open(conversation.id) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { message.keep() }
+    val dictating = rememberDictating(message, { message.input }) { message.input = it }
+    val opened = { session: String ->
+        dictating.stop()
+        vm.resumeMessages.opened(conversation.id, session)
         vm.wentOn()
-        latestOpen(session)
+        onOpen(session)
     }
-    var message by rememberSaveable(conversation.id, stateSaver = MessageSaver) { mutableStateOf(TextFieldValue()) }
-    val dictating = rememberDictating(conversation.id, { message }) { message = it }
+    val latestOpened by rememberUpdatedState(opened)
+    val latestBusy by rememberUpdatedState(busy)
+    LaunchedEffect(going?.session) { going?.session?.let { latestOpened(it) } }
     val focus = LocalFocusManager.current
     val dismiss = {
         if (!latestBusy) {
+            dictating.stop()
+            vm.resumeMessages.close()
             vm.wentOn()
             onDismiss()
         }
@@ -488,10 +505,7 @@ private fun SavedConversationSheet(
                 else -> null
             }
             when {
-                open != null -> GoOnButton("Open", "Opening…", busy, enabled = true) {
-                    vm.wentOn()
-                    onOpen(open)
-                }
+                open != null -> GoOnButton("Open", "Opening…", busy, enabled = true) { opened(open) }
                 cant != null -> SheetNote(cant)
                 conversation.session != null -> {
                     SheetNote("It's open on $computer, but its agent has stopped.")
@@ -505,10 +519,11 @@ private fun SavedConversationSheet(
                     DictationStatus(dictating)
                     Spacer(Modifier.height(8.dp))
                     MessageField(
-                        value = message,
-                        onValueChange = { message = it },
+                        value = message.input,
+                        onValueChange = { message.input = it },
                         placeholder = "What should it do next?",
                         dictating = dictating,
+                        readOnly = !message.restored,
                         enabled = !busy,
                         isError = tooLong,
                         minLines = 2,
@@ -519,6 +534,7 @@ private fun SavedConversationSheet(
                     GoOnButton("Resume", "Resuming…", busy, enabled = link.live && message.text.isNotBlank() && !tooLong) {
                         dictating.stop()
                         focus.clearFocus()
+                        message.keep()
                         vm.goOn(conversation, message.text)
                     }
                 }
@@ -557,17 +573,6 @@ private fun SheetNote(text: String) {
         modifier = Modifier.padding(horizontal = 16.dp),
     )
 }
-
-/**
- * The message as the sheet's saved state keeps it, only while it is short: all
- * of an app's saved state shares Binder's limit of about a megabyte.
- */
-private val MessageSaver: Saver<TextFieldValue, String> = Saver(
-    save = { it.text.takeIf { text -> text.encodeToByteArray().size <= MAX_SAVED_BYTES } },
-    restore = { TextFieldValue(it, TextRange(it.length)) },
-)
-
-private const val MAX_SAVED_BYTES = 32 * 1024
 
 /** Why the last search failed, above what the one before found, or the next page did, below what was read. */
 @Composable
