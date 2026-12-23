@@ -1522,6 +1522,28 @@ impl Handle {
             Owner::Remote(remote) => remote.state().parent_turn,
         }
     }
+    /// Whether a Stop given at the publication `seen` came late: the turn it
+    /// was for has ended, and a later one has started. False wherever that
+    /// isn't certain, such as from a helper that predates reporting it.
+    pub fn stop_came_late(&self, seen: u64) -> bool {
+        let (ended, current) = match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    state.ended_turn.filter(|_| !state.exited),
+                    state.turn_generation,
+                )
+            }
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                (
+                    state.ended_turn.filter(|_| !state.completed),
+                    state.close.turn_generation,
+                )
+            }
+        };
+        ended.is_some_and(|ended| ended.stop_came_late(seen, current))
+    }
     pub fn interrupt_subagents(&self) -> Vec<String> {
         match &self.0 {
             Owner::Local(local) => local.interrupt_subagents(),

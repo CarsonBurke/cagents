@@ -2631,6 +2631,47 @@ fn turn_generation_retains_boundaries_across_coalesced_publications() {
 }
 
 #[test]
+fn a_stop_is_late_only_once_a_confirmed_turn_ended_and_another_started() {
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    let mut apply = |state: &mut Snapshot, event| {
+        apply_event(state, &mut indices, event);
+        state.generation += 1;
+    };
+    let late = |state: &Snapshot, seen| {
+        state
+            .ended_turn
+            .is_some_and(|ended| ended.stop_came_late(seen, state.turn_generation))
+    };
+    apply(&mut state, Event::TurnStarted);
+    apply(&mut state, Event::TurnStartConfirmed);
+    let first = state.generation;
+    assert!(!late(&state, first), "the turn still runs");
+    // An outcome can be an earlier turn's, told late.
+    apply(
+        &mut state,
+        Event::TurnFinished {
+            key: None,
+            outcome: crate::notifications::Kind::Succeeded,
+        },
+    );
+    assert_eq!(state.ended_turn, None);
+    apply(&mut state, Event::TurnSettled);
+    assert!(!late(&state, first), "nothing runs that it could stop");
+    let between = state.generation;
+    apply(&mut state, Event::TurnStarted);
+    assert!(late(&state, first));
+    assert!(!late(&state, between), "given once the turn had ended");
+    assert!(!late(&state, state.generation), "given for this turn");
+
+    // A turn the provider never confirmed may not have been one.
+    let second = state.generation;
+    apply(&mut state, Event::TurnSettled);
+    apply(&mut state, Event::TurnStarted);
+    assert!(!late(&state, second));
+}
+
+#[test]
 fn snapshot_plan_turn_records_the_turn_that_changed_the_plan() {
     use crate::chat::{PlanState, PlanStep};
     let mut state = Snapshot::default();
