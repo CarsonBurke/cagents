@@ -1464,7 +1464,10 @@ pub(super) fn menu<'a>(
             widget::column::with_children(items).spacing(space::XXS),
         )
     };
-    widget::container(content).width(300).into()
+    widget::container(content)
+        .id(open_menu_id())
+        .width(300)
+        .into()
 }
 
 /// What forgetting `account` removes from cagents: a linked home, or, for an

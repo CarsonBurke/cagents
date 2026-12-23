@@ -1158,6 +1158,41 @@ fn escape_through_the_menu(app: &mut Cagents, account: &AccountId, focus: Option
     }));
 }
 
+/// Each of the pane's menus opens with the keyboard on its first item, and
+/// closing one moves it nowhere new.
+#[test]
+fn the_account_menus_take_the_keyboard() {
+    use crate::ui_controls::accessibility_probe::keyboard_enters;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (account, _home) = linked_home(&mut app);
+    let provider = app.account_ui.account(&account).unwrap().account.provider;
+    for (name, open, close) in [
+        (
+            "account",
+            Action::Menu(Some(account.clone())),
+            Action::Menu(Some(account)),
+        ),
+        ("add", Action::AddMenu(true), Action::AddMenu(false)),
+        (
+            "provider",
+            Action::ProviderMenu(Some(provider)),
+            Action::ProviderMenu(None),
+        ),
+    ] {
+        let task = app.update_account_ui(open);
+        assert!(
+            keyboard_enters(table(&app, 1_100.0), task, &open_menu_id()),
+            "{name}"
+        );
+        let task = app.update_account_ui(close);
+        assert!(
+            !keyboard_enters(table(&app, 1_100.0), task, &open_menu_id()),
+            "{name} closed"
+        );
+        assert!(!app.account_ui.table.has_popup(), "{name} closed");
+    }
+}
+
 /// One Escape answers one thing. In a menu asking whether to forget a
 /// home, it withdraws the question and leaves the menu open; in a menu
 /// open over a rename, it closes the menu and leaves the rename.
