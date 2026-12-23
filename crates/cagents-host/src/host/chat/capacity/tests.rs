@@ -1907,12 +1907,7 @@ fn explicit_history_reads_a_saved_codex_conversation_without_its_app_server() {
     reader.launch.session_id = Some(conversation.into());
     // Nothing can be started from here: neither the program nor the checkout
     // exists.
-    reader.launch.recipe.program = directory
-        .path()
-        .join("no-codex")
-        .to_str()
-        .unwrap()
-        .into();
+    reader.launch.recipe.program = directory.path().join("no-codex").to_str().unwrap().into();
     reader.launch.recipe.working_directory = directory.path().join("missing-project");
     reader.launch.recipe.environment.insert(
         "CODEX_HOME".into(),
