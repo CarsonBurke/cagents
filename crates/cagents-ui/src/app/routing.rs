@@ -168,6 +168,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::CyclePaneWidth
         | Message::FitPanes
         | Message::CloseCard(_)
+        | Message::EndCard(_)
         | Message::Slots(_)
         | Message::OpenBrowserFromPage(_)
         | Message::OpenBrowserInSystem(_)

@@ -3000,9 +3000,7 @@ impl Cagents {
         if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
             return None;
         }
-        if matches!(&command, Command::Prompt { attachments, .. } if !attachments.is_empty())
-            && self.card_elsewhere(target.card)
-        {
+        if command.carries_attachments() && self.card_elsewhere(target.card) {
             return None;
         }
         let runtime = self.chat_runtime_mut(target)?;
@@ -3020,6 +3018,7 @@ impl Cagents {
                     | Command::UpdatePermissionSettings { .. }
                     | Command::DismissPermissionDenial { .. }
                     | Command::Answer { .. }
+                    | Command::RevisePlan { .. }
                     | Command::RemoveQueued { .. }
                     | Command::StartQueued { .. }
                     | Command::SendQueuedNow
@@ -3046,6 +3045,15 @@ impl Cagents {
                 &request.id == request_id
                     && request.actions.iter().any(|choice| &choice.id == action)
             })
+        {
+            return None;
+        }
+        if let Command::RevisePlan { request_id, .. } = &command
+            && !runtime
+                .snapshot
+                .requests
+                .iter()
+                .any(|request| &request.id == request_id)
         {
             return None;
         }
@@ -3151,6 +3159,8 @@ impl Cagents {
                 runtime.finish_history_walk_after_send(&attachments);
                 let mode = match &command {
                     Command::Prompt { mode, .. } => *mode,
+                    // Changes to a plan join the turn that waits on it.
+                    command if command.answered_request().is_some() => PromptMode::Steer,
                     _ => PromptMode::Send,
                 };
                 let mut outgoing =

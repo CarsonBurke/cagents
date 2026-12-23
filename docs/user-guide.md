@@ -158,6 +158,7 @@ last column.
 | Clone focused pane | `Ctrl+Shift+D` | `Cmd+Shift+D` |
 | Close focused pane | `Ctrl+W` | `Cmd+W` |
 | Reopen closed pane | `Ctrl+Shift+Z` | `Cmd+Shift+Z` |
+| End chat | Unbound | Unbound |
 | Rename focused pane | `F2` | `F2` |
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
@@ -215,7 +216,7 @@ selection is available before starting a conversation; provider capabilities
 determine which models and permission modes are available.
 
 - Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
-  its pane, **Alt+Q** and **Alt+R** move to the previous and next pane,
+  its tab, **Alt+Q** and **Alt+R** move to the previous and next pane,
   **Alt+W** cycles its width, **Alt+I** toggles its inspector, and **Ctrl+T**
   creates a native thread tab. These chords are withheld from the terminal
   program. Other shell keys reach the program unless you bind them to
@@ -1446,7 +1447,8 @@ project you open, still off until you turn it on.
 They never race you. You can answer a prompt at any time, and if you answer
 first, the automation's answer is dropped. A prompt has no time limit: when many
 arrive at once, they wait their turn. One is left for you when the automation
-can't tell what you'd want, and when it was already waiting as you turned the
+can't tell what you'd want, when it asks about more than a run can read, such as
+a very large patch, and when it was already waiting as you turned the
 automation on. When a run fails, or is ended because it made no progress for six
 minutes, its prompts wait a minute and are then tried one at a time in a new
 conversation, taking turns with new prompts. While runs keep failing, as in an
@@ -1732,6 +1734,17 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   and safe-save behavior; removed content is selectable read-only context.
   Staged and historical content are read-only. Syntax highlighting is kept in
   file and diff views.
+- Select text in a diff as in the editor: drag, double-click a word,
+  triple-click a line, **Shift+click** to extend, **Ctrl+A** for all of it. In
+  a split diff the selection stays on the side it began on. **Ctrl+C** copies
+  the code alone, without line numbers or signs, and includes the lines of a
+  fold inside the selection. The arrow keys, **Home**, **End**, **Page Up** and
+  **Page Down** move the caret, and select with **Shift**.
+- Right-click a selection or a line of a diff for the rest. **Copy as patch**
+  gives a patch of just those lines, which `git apply` takes on the old
+  version. **Copy line reference** gives `path:12-18`, and says `(old)` for
+  lines the new version doesn't have. **Copy without removed lines** appears
+  when a selection has both. **Open in editor** goes to the line in the file.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
@@ -2396,8 +2409,24 @@ and path so the producer can supply a concrete supported image.
 ### Chats in the background, closing and reconnecting
 
 Chat work keeps running in the background when you switch worktrees or close
-the window. **Stop and close chat** interrupts active work and waits for the
-daemon before removing the pane. A chat that loses its connection, as when the
+the window.
+
+Closing a tab never stops a chat. One that is working, waiting for you,
+scheduled, or has something you haven't seen only loses its tab: it stays in
+the sidebar and carries on, and nothing of it is deleted. While its channel has
+other tabs, the button after them, such as **2 more chats**, lists the chats
+without one and opens them again. When it has none, click its row in the
+sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
+going to the chat from a notification or search. A chat that is done and that
+you have seen closes with its
+tab; **Ctrl+Shift+Z** or **Resume conversation** opens it again.
+
+**End chat**, in a tab's menu, the command palette and that list, stops a chat
+that is still working. It asks first; **Stop it** in the notice after closing
+a tab doesn't. A terminal that runs an agent follows the same rule while the
+agent is known to be working or waiting for you.
+
+A chat that loses its connection, as when the
 daemon restarts, keeps its draft and reconnects by itself: the chats on screen
 first, a few at a time, waiting longer after each failed attempt. Its pane
 shows **Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat
@@ -2466,9 +2495,12 @@ preserving the original line wrapping and column coordinates.
 
 ### Close a terminal
 
-- Closing an idle shell needs no confirmation. A running agent, foreground
-  child, background job, or uncertain process state asks first, with Close
-  focused; Cancel or Escape keeps the pane. The close button and
+- Closing the tab of an agent known to be working or waiting for you keeps the
+  terminal: see
+  [Chats in the background](#chats-in-the-background-closing-and-reconnecting).
+- Closing an idle shell needs no confirmation. A foreground
+  child, background job, or uncertain process state asks first, as **End chat**
+  does for a running agent, with Close focused; Cancel or Escape keeps the pane. The close button and
   `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
   asking. **Don't ask again** turns confirmation off; Settings → General →

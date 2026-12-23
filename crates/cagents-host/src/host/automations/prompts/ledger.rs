@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
-    automations::prompts::{MAX_PROMPTS_PER_TURN, PromptRef},
+    automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
     chat,
     model::TerminalId,
 };
@@ -227,7 +227,17 @@ impl Ledger {
                 let due = if retries {
                     &waiting[new..=new]
                 } else {
-                    &waiting[..new.min(MAX_PROMPTS_PER_TURN)]
+                    // The oldest always goes, however long it is.
+                    let mut details = 0;
+                    let fits = waiting[..new.min(MAX_PROMPTS_PER_TURN)]
+                        .iter()
+                        .take_while(|(_, tracked)| {
+                            let first = details == 0;
+                            details += tracked.request.description.len().max(1);
+                            first || details <= MAX_DETAILS_BYTES
+                        })
+                        .count();
+                    &waiting[..fits]
                 };
                 let due: Vec<_> = due
                     .iter()

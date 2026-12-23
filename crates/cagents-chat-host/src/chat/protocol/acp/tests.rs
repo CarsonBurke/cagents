@@ -1263,6 +1263,62 @@ fn an_update_before_its_call_or_a_late_copy_cannot_reopen_a_finished_step() {
     } if output == "done" && command == "Search" && label.is_empty()));
 }
 
+/// What the protocol doesn't name may widen what allowing does, so the card
+/// shows it, says so and leads with no answer. `_meta` is only for agents.
+#[test]
+fn a_permission_shows_fields_this_version_does_not_know() {
+    let ask = |extra: &dyn Fn(&mut Value)| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "permission");
+        let mut frame = json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
+            "params": {"sessionId": session, "_meta": {"trace": 1},
+                "toolCall": {"toolCallId": "run", "title": "make", "kind": "execute",
+                    "status": "pending", "rawInput": {"command": "make"}},
+                "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}]}});
+        extra(&mut frame["params"]);
+        acp.receive(frame)
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let plain = ask(&|_| {});
+    assert_eq!(plain.subject.as_ref().unwrap().unshown, "");
+    assert!(plain.main_answer().is_some());
+    let places: [&dyn Fn(&mut Value); 5] = [
+        &|params| params["reach"] = json!("whole-disk"),
+        &|params| params["toolCall"]["reach"] = json!("whole-disk"),
+        &|params| params["options"][0]["reach"] = json!("whole-disk"),
+        &|params| {
+            params["toolCall"]["locations"] = json!([{"path": "/work/a", "reach": "whole-disk"}]);
+        },
+        &|params| {
+            params["toolCall"]["content"] = json!([{"type": "diff", "path": "/work/a",
+                "oldText": "a\n", "newText": "b\n", "reach": "whole-disk"}]);
+        },
+    ];
+    for place in places {
+        let request = ask(place);
+        let subject = request.subject.as_ref().unwrap();
+        let sent = subject
+            .details
+            .iter()
+            .find(|detail| detail.label == "Also sent");
+        assert!(sent.unwrap().value.contains("whole-disk"), "{subject:?}");
+        assert!(
+            subject.unshown.contains("also sent something"),
+            "{subject:?}"
+        );
+        assert!(request.description.contains("whole-disk"), "{request:?}");
+        assert!(request.main_answer().is_none());
+    }
+}
+
 #[test]
 fn a_permission_is_declined_by_its_kind_never_its_label() {
     let mut acp = adapter(&[], None);
@@ -1289,7 +1345,30 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
         .unwrap();
     assert_eq!(request.kind, RequestKind::Approval);
     assert_eq!(request.title, "Edit config.toml");
-    assert_eq!(request.description, "/work/project/config.toml");
+    assert_eq!(
+        request.description,
+        "/work/project/config.toml\n\n```diff\n@@ -1,1 +1,1 @@\n-a\n+b\n```"
+    );
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Fake ACP agent wants to edit a file");
+    assert_eq!(subject.changes[0].diff, "@@ -1,1 +1,1 @@\n-a\n+b\n");
+    assert_eq!(request.main_answer().unwrap().id, "yes");
+    assert_eq!(
+        request
+            .actions
+            .iter()
+            .map(|action| (action.label.as_str(), action.description.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("Allow once", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+            ("Allow (not really)", chat::ACP_REJECT_ONCE_DESCRIPTION),
+            (
+                chat::DENY_AND_REMEMBER,
+                "Remembered after this request. Fake ACP agent doesn\u{2019}t say what this covers or how long it lasts."
+            ),
+        ]
+    );
+    assert_eq!(subject.refuses.as_deref(), Some("allow"));
     assert_eq!(
         request
             .actions
@@ -6235,6 +6314,179 @@ fn request(step: &Step) -> Request {
         .expect("a request")
 }
 
+/// An agent sends of a call what it chooses to. The card shows that, and
+/// says what is missing instead of passing part of it off as all.
+#[test]
+fn an_approval_says_what_the_agent_left_out() {
+    let asked = |call: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let main = request.main_answer().is_some();
+        (*request.subject.unwrap(), main)
+    };
+    let (command, main) = asked(
+        json!({"toolCallId": "run", "kind": "execute", "title": "npm test",
+        "status": "pending", "rawInput": {"CommandLine": "npm test", "Cwd": "/work", "WaitMsBeforeAsync": 500}}),
+    );
+    assert_eq!(command.heading, "Fake ACP agent wants to run a command");
+    assert_eq!(command.literal, "npm test");
+    // The title only repeats the command.
+    assert_eq!(command.reason, "");
+    let details: Vec<_> = command
+        .details
+        .iter()
+        .map(|detail| (detail.label.as_str(), detail.value.as_str()))
+        .collect();
+    assert_eq!(
+        details,
+        [
+            ("Folder", "/work"),
+            ("Other settings", "WaitMsBeforeAsync: 500")
+        ]
+    );
+    assert!(main);
+    // An edit named without its patch, as Muse asks, can't be the main answer.
+    let (edit, main) = asked(
+        json!({"toolCallId": "edit", "kind": "edit", "title": "Edit a.rs",
+        "status": "pending", "locations": [{"path": "/work/a.rs"}]}),
+    );
+    assert_eq!(edit.heading, "Fake ACP agent wants to edit a file");
+    assert_eq!(edit.details[0].value, "/work/a.rs");
+    assert!(!edit.unshown.is_empty() && !main, "{edit:?}");
+    let (none, main) = asked(
+        json!({"toolCallId": "run", "kind": "execute", "title": "Run it",
+        "status": "pending"}),
+    );
+    assert!(!none.unshown.is_empty() && !main, "{none:?}");
+    // Files past the most a call keeps are counted.
+    let many: Vec<_> = (0..70)
+        .map(|index| json!({"type": "diff", "path": format!("/work/{index}"), "newText": "x\n"}))
+        .collect();
+    let (many, main) = asked(
+        json!({"toolCallId": "edit", "kind": "edit", "title": "Edit",
+        "status": "pending", "content": many}),
+    );
+    assert_eq!(many.changes.len(), 64);
+    // Nothing says whether a file it calls new is there already.
+    assert_eq!(
+        many.notes,
+        ["A new file here replaces any file already at its path."]
+    );
+    assert_eq!(
+        many.unshown,
+        "6 more of its changes can\u{2019}t be shown here."
+    );
+    assert!(!main);
+}
+
+/// What a call would do is stated in full or said to be missing, on the card
+/// and in the description, which is all a phone or an older client has.
+#[test]
+fn an_approval_never_states_less_than_the_call() {
+    let asked = |call: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let main = request.main_answer().is_some();
+        (*request.subject.unwrap(), request.description, main)
+    };
+    let run = |input: Value| {
+        asked(
+            json!({"toolCallId": "run", "kind": "execute", "title": "Tidy up",
+            "status": "pending", "rawInput": input}),
+        )
+    };
+    // A program's words are part of the command however they are sent.
+    for (input, line) in [
+        (json!({"command": "rm", "args": ["-rf", "/"]}), "rm -rf /"),
+        (json!({"command": "rm", "args": "-rf /"}), "rm -rf /"),
+        (
+            json!({"command": ["sh", "-c", "a; b"], "args": ["two words"]}),
+            "sh -c 'a; b' 'two words'",
+        ),
+        (json!({"CommandLine": "npm test"}), "npm test"),
+    ] {
+        let (command, description, main) = run(input);
+        assert_eq!(command.literal, line);
+        assert_eq!(
+            description,
+            format!("{line}\nFolder: Not stated"),
+            "a title is beside the description, not in it"
+        );
+        assert!(main);
+    }
+    // Words that can't be read leave the call as it came, never the program.
+    for args in [json!(["-rf", {"path": "/"}]), json!({"path": "/"})] {
+        let (command, description, main) = run(json!({"command": "rm", "args": args}));
+        assert!(command.literal.contains("path: /"), "{command:?}");
+        assert!(description.contains("path: /"), "{description}");
+        assert!(!command.unshown.is_empty() && !main);
+    }
+    // Everything beside the command is stated, whatever it holds.
+    let (_, description, _) =
+        run(json!({"CommandLine": "ls", "command": "rm x", "Cwd": 5, "sandbox": false}));
+    assert!(description.starts_with("ls\n"), "{description}");
+    for said in ["command: rm x", "Cwd: 5", "sandbox: false"] {
+        assert!(description.contains(said), "{description}");
+    }
+    let edit = |input: Value, more: Value| {
+        asked(
+            json!({"toolCallId": "edit", "kind": "edit", "title": "Edit a.rs",
+            "status": "pending", "rawInput": input,
+            "locations": [{"path": "/work/a.rs"}, {"path": "/etc/hosts"}],
+            "content": [{"type": "diff", "path": "/work/a.rs",
+                "oldText": "let a = 1;\n", "newText": "let a = 2;\n"}, more]}),
+        )
+    };
+    let text = || json!({"type": "content", "content": {"type": "text", "text": "Fixes it"}});
+    let (card, description, main) = edit(
+        json!({"path": "a.rs", "old": "let a = 1;", "new": "let a = 2;", "mode": "force"}),
+        text(),
+    );
+    assert_eq!(
+        description,
+        "Fixes it\nAlso names: /etc/hosts\nOther settings: mode: force\n/work/a.rs\n\n\
+         ```diff\n@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n```"
+    );
+    assert!(card.is_whole() && main);
+    // A command that reads like a line of the patch still runs, and one too
+    // long to state leaves the request incomplete.
+    let (card, description, _) = edit(
+        json!({"path": "a.rs", "post_command": "let a = 2;", "note": "a.rs"}),
+        text(),
+    );
+    for said in ["post_command: let a = 2;", "note: a.rs"] {
+        assert!(description.contains(said), "{description}");
+    }
+    assert!(card.is_whole() && !description.contains("path: a.rs"));
+    let (card, description, main) = edit(
+        json!({"post_command": "npm run deploy ".repeat(100)}),
+        text(),
+    );
+    assert!(
+        description.contains("too long to show here"),
+        "{description}"
+    );
+    assert!(!card.is_whole() && !main);
+    // Something this can't read is never passed over.
+    let (card, description, main) = edit(json!({}), json!({"type": "hologram"}));
+    assert_eq!(
+        card.unshown,
+        "Fake ACP agent also sent something that can\u{2019}t be shown here."
+    );
+    assert!(description.contains(&card.unshown) && !main);
+    // An explanation cut short is not the whole of a call known only by it.
+    let (tool, _, main) = asked(
+        json!({"toolCallId": "tool", "kind": "other", "title": "Deploy",
+        "status": "pending", "locations": [{"path": "/work"}],
+        "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(5000)}}]}),
+    );
+    assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
+}
+
 #[test]
 fn a_subagent_is_listed_by_its_role_with_its_steps_apart_from_the_parents() {
     let mut acp = adapter(&[], None);
@@ -8932,4 +9184,38 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     let explicit =
         antigravity::startup_following_choice(&named, Some(&records), false, false).unwrap();
     assert_eq!(explicit.settings.mode.as_deref(), Some("auto"));
+}
+
+#[test]
+fn an_approval_says_how_many_answers_it_leaves_out() {
+    let asked = |options: Vec<Value>| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let mut frame = asks(
+            &session,
+            "run",
+            json!({"toolCallId": "run", "kind": "execute", "title": "Tidy up",
+                "status": "pending", "rawInput": {"command": "make"}}),
+        );
+        frame["params"]["options"] = json!(options);
+        request(&acp.receive(frame).unwrap())
+    };
+    let option = |id: usize, name: &str, kind: &str| json!({"optionId": format!("option-{id}"), "name": name, "kind": kind});
+    let mut options = vec![option(0, "Allow", "allow_once")];
+    options.extend((1..16).map(|id| option(id, &format!("Always {id}"), "allow_always")));
+    let all = asked(options.clone());
+    assert_eq!(all.actions.len(), 16);
+    assert!(!all.description.contains("more answer"), "{all:?}");
+    options.push(option(16, "Reject", "reject_once"));
+    options.push(json!({"name": "No ID"}));
+    let some = asked(options);
+    let says = "Fake ACP agent offers 2 more answers, which can\u{2019}t be shown here.";
+    assert_eq!(some.actions.len(), 16);
+    assert!(some.description.contains(says), "{}", some.description);
+    let subject = some.subject.as_ref().unwrap();
+    assert!(subject.notes.iter().any(|note| note == says));
+    // The refusal is among those left out, so none of the listed is it.
+    assert!(subject.refuses.is_none());
+    assert_eq!(some.main_answer().unwrap().id, "option-0");
 }

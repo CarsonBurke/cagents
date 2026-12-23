@@ -9,6 +9,8 @@ pub(super) struct EditorDraft {
     composer: text_editor::Content<cosmic::Renderer>,
     undo: draft_images::History,
     detached: Vec<draft_images::Detached>,
+    /// The plan it was written about; see [`plan_changes`](super::plan_changes).
+    plan: Option<u64>,
 }
 
 impl Runtime {
@@ -32,7 +34,9 @@ impl Runtime {
         self.replace_draft(editor.composer);
         self.composer_undo = editor.undo;
         self.detached_attachments = editor.detached;
+        self.draft_plan = editor.plan;
         self.refresh_reference_counts();
+        self.aim_empty_draft();
     }
 
     /// Restores the draft so incoming content replaces it rather than the
@@ -110,6 +114,7 @@ impl Runtime {
                     composer: std::mem::take(&mut self.composer),
                     undo: std::mem::replace(&mut self.composer_undo, draft_images::History::new()),
                     detached: std::mem::take(&mut self.detached_attachments),
+                    plan: self.draft_plan,
                 },
                 attachments: std::mem::take(&mut self.attachments),
             },
@@ -143,6 +148,7 @@ impl Runtime {
                 composer: std::mem::take(&mut self.composer),
                 undo: std::mem::replace(&mut self.composer_undo, draft_images::History::new()),
                 detached: std::mem::take(&mut self.detached_attachments),
+                plan: self.draft_plan,
             },
             attachments: self.attachments.clone(),
         }) {

@@ -2952,6 +2952,7 @@ fn adapter() -> Codex {
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
         next_id: 0,
         pending: BTreeMap::new(),
+        unknown_kinds: BTreeMap::new(),
         requests: BTreeMap::new(),
         request_limit_notified: false,
         terminals: Default::default(),
@@ -6888,6 +6889,38 @@ fn assert_deleted_child_refusal(step: &Step, id: Value) {
     );
 }
 
+/// A field a later Codex adds may widen what accepting does, so the card
+/// shows it, says so and leads with no answer.
+#[test]
+fn a_command_approval_shows_fields_this_version_does_not_know() {
+    let mut frame = command_approval(1, "thread-exact");
+    let ask = |frame: &Value| {
+        let step = adapter().receive(frame.clone()).unwrap();
+        let mut events = step.events.into_iter();
+        events
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(ask(&frame).main_answer().is_some());
+    frame["params"]["reach"] = json!("whole-disk");
+    let request = ask(&frame);
+    let subject = request.subject.as_ref().unwrap();
+    let sent = subject
+        .details
+        .iter()
+        .find(|detail| detail.label == "Also sent");
+    assert!(sent.unwrap().value.contains("whole-disk"), "{subject:?}");
+    assert!(
+        subject.unshown.contains("also sent something"),
+        "{subject:?}"
+    );
+    assert!(request.description.contains("whole-disk"), "{request:?}");
+    assert!(request.main_answer().is_none());
+}
+
 #[test]
 fn child_deletion_refuses_late_requests_before_and_after_its_resume_ack() {
     for response in [
@@ -10764,23 +10797,23 @@ fn decisions_with_terms_read_as_words() {
         (json!("accept"), "Allow once", ""),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
-            "Allow and remember git push",
-            "Remembers commands starting with: git push",
+            "Always allow “git push”",
+            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
-            "Allow and remember git commit -m 'two words'",
-            "Remembers commands starting with: git commit -m 'two words'",
+            "Always allow “git commit -m 'two words'”",
+            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("allow"),
-            "Allow and remember registry.npmjs.org",
-            "Remembers to allow network access to registry.npmjs.org",
+            "Always allow registry.npmjs.org",
+            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("deny"),
-            "Deny and remember registry.npmjs.org",
-            "Remembers to refuse network access to registry.npmjs.org",
+            "Always deny registry.npmjs.org",
+            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         // Nothing the wording would leave out goes unsaid.
         (
@@ -10790,7 +10823,7 @@ fn decisions_with_terms_read_as_words() {
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"],"expires":true}}),
-            "Allow and remember",
+            "Always allow",
             "expires: true\nexecpolicy_amendment:\n  - git",
         ),
         (
@@ -10811,13 +10844,16 @@ fn decisions_with_terms_read_as_words() {
     let grant = json!({"permissions":{"network":{"enabled":true}},"scope":"session"});
     assert_eq!(
         answer("grant-session", grant),
-        ("Grant for session".into(), String::new())
+        (
+            "Allow in this chat".into(),
+            "Codex keeps this access until this chat closes.".into()
+        )
     );
 }
 
 /// The label and description of a request's only answer.
 fn answer(id: &str, value: Value) -> (String, String) {
-    let [choice] = terms::choices([(&id.to_owned(), &value)])
+    let [choice] = terms::choices(terms::Asked::Command, [(&id.to_owned(), &value)])
         .try_into()
         .unwrap();
     (choice.label, choice.description)
@@ -10839,10 +10875,13 @@ fn answers_that_remember_different_things_never_read_the_same() {
             .enumerate()
             .map(|(index, value)| (format!("decision-{index}"), value.clone()))
             .collect();
-        terms::choices(decisions.iter().map(|(id, value)| (id, value)))
-            .into_iter()
-            .map(|choice| choice.label)
-            .collect()
+        terms::choices(
+            terms::Asked::Command,
+            decisions.iter().map(|(id, value)| (id, value)),
+        )
+        .into_iter()
+        .map(|choice| choice.label)
+        .collect()
     };
     assert_eq!(
         labels(&[
@@ -10853,9 +10892,9 @@ fn answers_that_remember_different_things_never_read_the_same() {
         ]),
         [
             "Allow once",
-            "Allow and remember npm install",
-            "Allow and remember registry.npmjs.org",
-            "Deny and remember registry.npmjs.org",
+            "Always allow “npm install”",
+            "Always allow registry.npmjs.org",
+            "Always deny registry.npmjs.org",
         ]
     );
     // A command keeps both its ends; a host keeps the end that says whose it
@@ -10875,8 +10914,8 @@ fn answers_that_remember_different_things_never_read_the_same() {
             network("allow", host),
         ]),
         [
-            "Allow and remember cargo test --package… -- --exact a::test",
-            "Allow and remember …y.npmjs.org.packages.mirror.example.com",
+            "Always allow “cargo test --package… -- --exact a::test”",
+            "Always allow …y.npmjs.org.packages.mirror.example.com",
         ]
     );
     // Rules that only differ in what the label leaves out are numbered.
@@ -10897,7 +10936,7 @@ fn answers_that_remember_different_things_never_read_the_same() {
     // A name that would break out of its line or turn it around is left to
     // the terms.
     for word in ["push\nDeny", "push\u{202e}", "push\u{2028}", "pu\u{200b}sh"] {
-        assert_eq!(labels(&[command(&["git", word])]), ["Allow and remember"]);
+        assert_eq!(labels(&[command(&["git", word])]), ["Always allow"]);
     }
 }
 
@@ -11693,6 +11732,286 @@ fn a_sample_refused_for_a_stale_turn_says_so_and_rereads_the_thread() {
     assert_eq!(
         ask(&mut current)["params"]["expectedTurnId"],
         "turn-after-live"
+    );
+}
+
+/// The description of the file change approval `frames` end with, on
+/// `thread` of `codex`.
+fn file_change_asked(codex: &mut Codex, thread: &str, item: &Value, params: Value) -> String {
+    let mut asked = json!({"threadId":thread,"turnId":"turn","itemId":item["id"]});
+    for (key, value) in params.as_object().unwrap() {
+        asked[key] = value.clone();
+    }
+    codex
+        .receive(json!({"method":"item/started","params":{"threadId":thread,"turnId":"turn","item":item}}))
+        .unwrap();
+    codex
+        .receive(json!({"id":71,"method":"item/fileChange/requestApproval","params":asked}))
+        .unwrap()
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request.description),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_file_change_approval_shows_the_patch_it_asks_about() {
+    let mut codex = adapter();
+    let one = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]});
+    assert_eq!(
+        file_change_asked(&mut codex, "thread-exact", &one, json!({"reason":"Fix it"})),
+        "Fix it\n/work/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```"
+    );
+    // Several files, or what becomes of one, are named above their hunks.
+    let several = json!({"id":"several","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"},
+        {"path":"/work/b.rs","kind":{"type":"add"},"diff":"added\n"},
+        {"path":"/work/c.rs","kind":{"type":"update","move_path":"/work/d.rs"},"diff":""}]});
+    assert_eq!(
+        file_change_asked(
+            &mut codex,
+            "thread-exact",
+            &several,
+            json!({"grantRoot":"/work"})
+        ),
+        "Codex also asks to write anywhere in the folder it names, until this chat closes.\n\
+         A new file here replaces any file already at its path.\n\
+         Requested root: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
+         /work/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
+         /work/b.rs (new file)\n@@ -0,0 +1,1 @@\n+added\n\
+         /work/c.rs \u{2192} /work/d.rs\n```"
+    );
+}
+
+/// A request for more than its changes, or one with something this version
+/// doesn't know, never reads as the changes alone.
+#[test]
+fn an_approval_that_asks_for_more_than_it_shows_says_so() {
+    let mut codex = adapter();
+    codex
+        .receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn",
+            "item":{"id":"one","type":"fileChange","status":"inProgress","changes":[
+                {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]}}}))
+        .unwrap();
+    let mut asked = |method: &str, params: Value| {
+        let mut params = params;
+        params["threadId"] = json!("thread-exact");
+        params["turnId"] = json!("turn");
+        params["itemId"] = json!("one");
+        codex
+            .receive(json!({"id":73,"method":method,"params":params}))
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let files = "item/fileChange/requestApproval";
+    let plain = asked(files, json!({}));
+    assert_eq!(plain.main_answer().unwrap().id, "accept");
+    let root = asked(files, json!({"grantRoot":"/work"}));
+    assert!(
+        root.main_answer().is_none(),
+        "accepting may grant the folder"
+    );
+    for (id, label, says) in [
+        ("accept", "Allow once", "leave to write in that folder"),
+        (
+            "acceptForSession",
+            "Allow in this chat",
+            "any change in that folder",
+        ),
+    ] {
+        let choice = root.actions.iter().find(|choice| choice.id == id).unwrap();
+        assert_eq!(choice.label, label);
+        assert!(choice.description.contains(says), "{choice:?}");
+    }
+    let more = asked(files, json!({"environmentId":"remote","runsAfter":"make"}));
+    for said in ["environment: remote", "runsAfter: make"] {
+        assert!(more.description.contains(said), "{}", more.description);
+    }
+    assert_eq!(more.subject.unwrap().details.len(), 2);
+    let access = asked(
+        "item/permissions/requestApproval",
+        json!({"permissions":{"network":{"enabled":true}},"cwd":"/work","forAll":true}),
+    );
+    for said in [
+        "Use the network",
+        "Working directory: /work",
+        "forAll: true",
+    ] {
+        assert!(access.description.contains(said), "{}", access.description);
+    }
+    let unknown = asked(
+        "item/commandExecution/requestApproval",
+        json!({"command":"ls","cwd":"/work","kind":"scheduled"}),
+    );
+    let subject = unknown.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Codex asks to continue");
+    assert!(!subject.is_whole() && unknown.main_answer().is_none());
+}
+
+/// Asks to make `changes`, with `more` in the request, and returns it.
+fn asks_to_change(changes: Value, more: Value) -> chat::Request {
+    let mut codex = adapter();
+    codex
+        .receive(
+            json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn",
+            "item":{"id":"one","type":"fileChange","status":"inProgress","changes":changes}}}),
+        )
+        .unwrap();
+    let mut params = more;
+    params["threadId"] = json!("thread-exact");
+    params["turnId"] = json!("turn");
+    params["itemId"] = json!("one");
+    codex
+        .receive(json!({"id":73,"method":"item/fileChange/requestApproval","params":params}))
+        .unwrap()
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_kind_of_change_this_version_does_not_know_is_named_and_not_drawn_as_an_edit() {
+    let edit =
+        json!({"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"});
+    let link = json!({"path":"/work/b","kind":{"type":"symlink"},"diff":"-> /etc/passwd"});
+    let unstated = json!({"path":"/work/c","diff":""});
+    let request = asks_to_change(json!([edit, link, unstated]), json!({"reason":"Tidy up"}));
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Codex wants to change 3 files");
+    let drawn: Vec<_> = subject.changes.iter().map(|change| &change.path).collect();
+    assert_eq!(drawn, ["/work/a.rs"]);
+    assert_eq!(
+        subject.details[0].value,
+        "symlink: /work/b\nnot stated: /work/c"
+    );
+    assert_eq!(subject.literal, "symlink: /work/b\n-> /etc/passwd");
+    assert!(!subject.unshown.is_empty() && request.main_answer().is_none());
+    for said in [
+        "Tidy up\n",
+        &subject.unshown,
+        &subject.details[0].value,
+        "-> /etc/passwd",
+        "```diff\n@@ -1 +1 @@",
+    ] {
+        assert!(
+            request.description.contains(said),
+            "{}",
+            request.description
+        );
+    }
+    // One it knows, with more than it knows, isn't drawn as if that were all.
+    let shared = json!({"path":"/work/d","kind":{"type":"update","mode":"100755"},
+        "diff":"@@ -1 +1 @@\n-old\n+new\n","everywhere":true});
+    let moved_new =
+        json!({"path":"/work/e","kind":{"type":"add","move_path":"/etc/e"},"diff":"new\n"});
+    let request = asks_to_change(json!([edit, shared, moved_new]), json!({}));
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.changes.len(), 1);
+    for said in ["100755", "everywhere", "/work/d", "/etc/e", "+new"] {
+        assert!(subject.literal.contains(said), "{said}: {subject:?}");
+        assert!(request.description.contains(said), "{said}");
+    }
+    assert!(request.main_answer().is_none());
+    let alone = asks_to_change(json!([link]), json!({}));
+    let subject = alone.subject.as_ref().unwrap();
+    assert_eq!(subject.heading, "Codex wants to change a file");
+    assert!(subject.changes.is_empty() && alone.main_answer().is_none());
+}
+
+#[test]
+fn a_folder_codex_asks_for_in_another_form_is_stated() {
+    let edit =
+        json!([{"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]);
+    let request = asks_to_change(edit, json!({"grantRoot":{"paths":["/", "/etc"]}}));
+    let subject = request.subject.as_ref().unwrap();
+    assert!(subject.unshown.contains("asks for a folder"), "{subject:?}");
+    assert!(subject.details[0].value.contains("/etc"), "{subject:?}");
+    for said in [subject.unshown.as_str(), "/etc"] {
+        assert!(
+            request.description.contains(said),
+            "{}",
+            request.description
+        );
+    }
+    assert!(request.main_answer().is_none());
+}
+
+#[test]
+fn a_file_change_approval_that_names_no_change_says_so_in_words() {
+    let request = asks_to_change(json!([]), json!({}));
+    let says = "Codex didn\u{2019}t say what it wants to change.";
+    assert_eq!(request.description, says);
+    assert_eq!(request.subject.as_ref().unwrap().unshown, says);
+    assert!(request.main_answer().is_none());
+    let root = asks_to_change(json!([]), json!({"grantRoot":"/work"}));
+    assert!(root.description.contains(says), "{}", root.description);
+    assert!(root.description.contains("Requested root: /work"));
+}
+
+#[test]
+fn a_file_change_approval_is_not_shaped_by_what_the_model_wrote() {
+    let mut codex = adapter();
+    let item = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a\n```\nb.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-```\n+~~~\n"}]});
+    assert_eq!(
+        file_change_asked(
+            &mut codex,
+            "thread-exact",
+            &item,
+            json!({"reason":"Fix it\n```sh\ncargo fmt\n```"})
+        ),
+        "Fix it\n'''sh\ncargo fmt\n'''\n/work/a\u{fffd}'''\u{fffd}b.rs\n\n```diff\n@@ -1 +1 @@\n-```\n+~~~\n```"
+    );
+}
+
+#[test]
+fn a_file_change_too_large_to_show_says_so() {
+    let mut codex = adapter();
+    let item = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":"x".repeat(MAX_ITEM_BYTES + 1)}]});
+    assert_eq!(
+        file_change_asked(&mut codex, "thread-exact", &item, json!({})),
+        "/work/a.rs\n\n```diff\n/work/a.rs: its patch is too large to show here\n```"
+    );
+}
+
+#[test]
+fn a_childs_file_change_approval_shows_its_patch_even_while_its_history_loads() {
+    let mut codex = adapter();
+    let mut discovered = Step::default();
+    codex
+        .discover_child("child-exact", &json!({"status":"running"}), &mut discovered)
+        .unwrap();
+    let item = |id: &str| {
+        json!({"id":id,"type":"fileChange","status":"inProgress","changes":[
+            {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]})
+    };
+    let shown = "/work/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```";
+    assert!(codex.child_buffer.contains_key("child-exact"));
+    assert_eq!(
+        file_change_asked(&mut codex, "child-exact", &item("early"), json!({})),
+        shown
+    );
+    codex.receive(json!({"id":discovered.writes[0]["id"],"result":{"thread":{"id":"child-exact","status":{"type":"active"}},"initialTurnsPage":{"data":[],"nextCursor":null}}})).unwrap();
+    codex.receive(json!({"method":"turn/started","params":{"threadId":"child-exact","turn":{"id":"turn","status":"inProgress","items":[]}}})).unwrap();
+    assert!(!codex.child_buffer.contains_key("child-exact"));
+    assert_eq!(
+        file_change_asked(&mut codex, "child-exact", &item("later"), json!({})),
+        shown
     );
 }
 

@@ -20,6 +20,7 @@ fn approval() -> chat::Request {
             choice("allow_session", "Allow for this session"),
             choice("deny", "Deny"),
         ],
+        subject: None,
     }
 }
 
@@ -52,6 +53,7 @@ fn question() -> chat::Request {
             },
         ],
         actions: vec![choice("submit", "Submit"), choice("cancel", "Cancel")],
+        subject: None,
     }
 }
 
@@ -220,10 +222,14 @@ fn a_plan_is_approved_only_into_the_mode_that_asks_before_each_edit() {
                 "approve:bypassPermissions",
                 "Approve and bypass permissions",
             ),
-            choice("approve:acceptEdits", "Approve and auto-accept edits"),
-            choice("approve:manual", "Approve and review edits"),
+            choice(
+                "approve:acceptEdits",
+                "Approve and accept edits automatically",
+            ),
+            choice("approve:manual", "Approve"),
             choice("keep_planning", "Keep planning"),
         ],
+        subject: None,
     };
     let approve = verdict(
         r#"{"prompts":[{"ref":"P1","decision":"answer","action":"approve:manual","reason":"ok"}]}"#,
@@ -330,6 +336,43 @@ fn the_prompt_fences_untrusted_text_and_lists_what_can_be_chosen() {
 }
 
 #[test]
+fn a_prompt_too_long_to_read_whole_is_only_ever_refused_or_left() {
+    let mut request = approval();
+    request.description = format!("{}é unread", "x".repeat(MAX_DETAILS_BYTES - 1));
+    let context = PromptContext {
+        reference: "P1".into(),
+        request: request.clone(),
+        provider: Provider::Codex,
+        directory: "/work/tree".into(),
+        permission_mode: None,
+        title: None,
+        task: None,
+        transcript: String::new(),
+    };
+    let text = input(&[context]);
+    assert!(text.len() < MAX_DETAILS_BYTES + 8 * 1024);
+    assert!(text.contains("refuse or defer this prompt"));
+    assert!(!text.contains("unread"));
+
+    // Whatever it answers, what it couldn't read isn't granted.
+    let allow = verdict(
+        r#"{"prompts": [{"ref": "P1", "decision": "answer", "action": "allow", "reason": "Fine."}]}"#,
+    );
+    let left = resolve(&request, &allow).unwrap();
+    assert_eq!((left.outcome, left.answer), (Outcome::Deferred, None));
+    let deny = verdict(
+        r#"{"prompts": [{"ref": "P1", "decision": "answer", "action": "deny", "reason": "No."}]}"#,
+    );
+    assert_eq!(resolve(&request, &deny).unwrap().outcome, Outcome::Denied);
+
+    request.description.truncate(MAX_DETAILS_BYTES - 1);
+    assert_eq!(
+        resolve(&request, &allow).unwrap().outcome,
+        Outcome::Approved
+    );
+}
+
+#[test]
 fn only_an_agent_that_can_only_read_may_answer_prompts() {
     let mode = read_only_mode(Provider::Codex).unwrap();
     Provider::Codex.check_permission_mode(mode).unwrap();
@@ -366,10 +409,19 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
         choice("allow", "Allow once"),
         choice("allow_session", "Allow for this session"),
         choice("decision-1", "Allow for session"),
+        choice("decision-5", "Allow in this chat"),
+        choice("decision-6", "Allow these 3 files in this chat"),
+        choice("decision-7", "Always allow \u{201c}npm install\u{201d}"),
+        choice("decision-8", "Always deny registry.npmjs.org"),
         chat::Choice {
             id: "proceed_always".into(),
             label: "Always".into(),
             description: "Allow from now on".into(),
+        },
+        chat::Choice {
+            id: "proceed_always_server".into(),
+            label: "Yes, for all of its tools".into(),
+            description: chat::ACP_LASTING_DESCRIPTION.into(),
         },
         // Codex names what it would remember.
         choice("decision-2", "Allow and remember npm install"),
@@ -387,6 +439,11 @@ fn a_lasting_permission_is_never_chosen_or_offered() {
         "decision-2",
         "decision-3",
         "decision-4",
+        "decision-5",
+        "decision-6",
+        "decision-7",
+        "decision-8",
+        "proceed_always_server",
     ];
     for lasting in lasting {
         let lasting = verdict(&format!(

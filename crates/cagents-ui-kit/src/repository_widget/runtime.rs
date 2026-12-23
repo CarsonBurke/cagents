@@ -141,6 +141,7 @@ impl RepositoryRuntime {
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
+            diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
             preview_user_scrolled: Cell::new(false),
@@ -1863,11 +1864,13 @@ impl RepositoryRuntime {
     }
 
     /// Where the keyboard goes when the reader arrives at this pane: the
-    /// buffer in Edit, the rendered document in Preview.
+    /// buffer in Edit, the rendered document in Preview, the comparison's
+    /// text in Diff.
     #[must_use]
     pub fn content_focus_target(&self, card: CardId) -> Option<widget::Id> {
         self.editor_focus_target(card)
             .or_else(|| self.preview_arrival_target(card))
+            .or_else(|| self.diff_focus_target(card))
     }
 
     /// The preview's keyboard target for a reader arriving at it, except

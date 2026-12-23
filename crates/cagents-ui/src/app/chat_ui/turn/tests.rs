@@ -1843,6 +1843,42 @@ fn a_group_of_a_command_not_yet_known_names_it_as_one() {
     }
 }
 
+/// The plan Claude proposes shows its draft's text, so the draft's own edit is
+/// a step like any other, while an edit to the project keeps its card.
+#[test]
+fn a_draft_of_a_plan_is_a_step_and_not_a_card() {
+    let edit = |paths: &[&str], status| Item {
+        id: "e1".into(),
+        role: Role::Assistant,
+        content: ItemContent::Changes {
+            changes: paths
+                .iter()
+                .map(|path| FileChange {
+                    lines: crate::chat::LineOrigin::File,
+                    path: (*path).into(),
+                    kind: ChangeKind::Added,
+                    diff: "+# Plan\n".into(),
+                    patch_too_large: false,
+                })
+                .collect(),
+            status,
+        },
+        started_at: None,
+        at: None,
+    };
+    const DRAFT: &str = "/home/someone/.claude/plans/quiet-river.md";
+    const PROJECT: &str = "/project/plans/quiet-river.md";
+    assert!(!is_carded_edit(&edit(&[DRAFT], ToolStatus::Succeeded)));
+    assert!(is_carded_edit(&edit(&[PROJECT], ToolStatus::Succeeded)));
+    // Nothing in the project goes without its card.
+    assert!(is_carded_edit(&edit(
+        &[DRAFT, PROJECT],
+        ToolStatus::Succeeded
+    )));
+    assert!(!is_carded_edit(&edit(&[PROJECT], ToolStatus::Failed)));
+    assert!(!is_carded_edit(&edit(&[], ToolStatus::Succeeded)));
+}
+
 /// A group still preparing an edit says so, rather than summarizing only
 /// the steps that have finished describing themselves.
 #[test]

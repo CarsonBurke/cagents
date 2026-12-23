@@ -47,19 +47,9 @@ pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     ))
 }
 
+/// What the agent was blocked from, for the footer. A permission it asks for
+/// is not: its request stands above the composer.
 pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
-    let approvals = snapshot
-        .requests
-        .iter()
-        .filter(|request| request.kind == chat::RequestKind::Approval)
-        .count();
-    if approvals > 0 {
-        return Some(if approvals == 1 {
-            "Approval needed".into()
-        } else {
-            format!("{approvals} approvals needed")
-        });
-    }
     match snapshot.permission_denials.as_slice() {
         [] => None,
         [denial] => Some(format!(
@@ -109,10 +99,11 @@ impl Runtime {
                 .iter()
                 .filter(|request| request.kind == chat::RequestKind::Approval)
             {
+                let card = self.request_cards.get(&request.id);
                 controls.extend(
                     view::ordered_answers(request)
                         .into_iter()
-                        .map(|choice| view::answer_control_id(self.target, request, choice)),
+                        .map(|choice| view::answer_control_id(self.target, card, choice)),
                 );
             }
             for denial in self.snapshot.permission_denials.iter().rev() {
@@ -243,21 +234,24 @@ impl Runtime {
             .iter()
             .filter(|request| request.kind == chat::RequestKind::Approval)
             .collect();
-        let answer_context = self.answer_context();
         for request in approvals {
-            content.push(view::request_view(
-                target,
-                &answer_context,
-                request,
-                &self.answers,
-                false,
-                None,
-                enabled,
-                view::RequestSurface::Permissions,
-                prompt_answering
-                    .as_ref()
-                    .and_then(|review| review.note(&request.id)),
-            ));
+            content.push(
+                view::RequestCard {
+                    card: self.request_cards.get(&request.id),
+                    available: enabled,
+                    settling: self.request_cards.settling(),
+                    surface: view::RequestSurface::Permissions,
+                    prompt_answering: prompt_answering
+                        .as_ref()
+                        .and_then(|review| review.note(&request.id)),
+                    directory: self.working_directory(),
+                    width,
+                    ceiling: view::REQUEST_CEILING,
+                    theme: self.syntax_theme,
+                    ..view::RequestCard::new(target, self.answer_context(), request, &self.answers)
+                }
+                .view(),
+            );
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {
             snapshot
@@ -662,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_keeps_blocks_visible_while_idle_or_busy_and_prioritizes_pending_approvals() {
+    fn the_footer_tells_blocks_and_leaves_what_is_asked_to_its_request() {
         let mut snapshot = Snapshot {
             permission_denials: vec![denial()],
             ..Snapshot::default()
@@ -677,17 +671,12 @@ mod tests {
             description: String::new(),
             fields: vec![],
             actions: vec![],
+            subject: None,
         });
-        assert_eq!(notice(&snapshot).as_deref(), Some("Approval needed"));
-        assert_eq!(notice(&Snapshot::default()), None);
+        assert_eq!(notice(&snapshot).as_deref(), Some("Bash blocked"));
         snapshot.permission_denials.clear();
         for kind in [chat::RequestKind::Question, chat::RequestKind::Consent] {
             snapshot.requests[0].kind = kind;
-            assert_eq!(
-                notice(&snapshot),
-                None,
-                "fieldless human prompts are not tool approvals"
-            );
             assert!(!super::super::permissions_available(&snapshot));
         }
         snapshot.requests[0].kind = chat::RequestKind::Approval;
@@ -701,7 +690,7 @@ mod tests {
             initial: String::new(),
             choices_only: false,
         });
-        assert_eq!(notice(&snapshot).as_deref(), Some("Approval needed"));
+        assert_eq!(notice(&snapshot), None, "its card says it");
         assert!(super::super::permissions_available(&snapshot));
     }
 

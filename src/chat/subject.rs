@@ -1,0 +1,412 @@
+//! What an approval asks to do, in the parts a card lays out.
+//!
+//! An approval's title and description are one text, which a phone, the CLI
+//! and an older client show as it is. A card needs the parts apart, to draw a
+//! change as a change and set a label off from its value, and above all to
+//! know when it can't show everything: a person must never take part of a
+//! request for all of it. The adapter that read the request states both.
+
+use super::{ChangeKind, Choice, FileChange, Request, RequestKind};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+/// The parts of what an approval asks. The request's description still says
+/// all of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    /// Who asks and what for, "Codex wants to run a command".
+    pub heading: String,
+    /// Why, in the agent's own words. Empty when it gave no reason.
+    pub reason: String,
+    /// The command to run, or a tool's input, exactly as asked. Empty when
+    /// the request is about files or permissions alone.
+    pub literal: String,
+    /// The file changes the request would apply, each with its patch.
+    pub changes: Vec<FileChange>,
+    /// What else would happen that the command or the patch doesn't show,
+    /// such as "This replaces the whole file.", a sentence each.
+    pub notes: Vec<String>,
+    /// Facts with a name, such as where a command runs.
+    pub details: Vec<Detail>,
+    /// What the request leaves out or this version can't show of it, as a
+    /// sentence. Empty when the parts above are the whole request.
+    pub unshown: String,
+    /// A file holding every change in full, on the agent's own device, when
+    /// they are too large for the request to carry.
+    pub whole: Option<String>,
+    /// The action that allows the least: this request alone where the
+    /// provider offers that. The only one a card may make its main answer,
+    /// so it is what the provider reads the action as, never a guess from
+    /// its words. `None` when no action is known to be that.
+    pub allows: Option<String>,
+    /// The action that refuses this request and nothing more.
+    pub refuses: Option<String>,
+}
+
+/// A fact about a request, with the name that sets it apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detail {
+    pub label: String,
+    /// One value to a line.
+    pub value: String,
+}
+
+/// The most patch text a request carries. A request is part of the
+/// conversation's state, which every window is sent again as it changes, and
+/// nobody reads this much in a card.
+pub const MAX_CARRIED_PATCH: usize = 256 * 1024;
+
+/// Why a card can't draw a file's change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undrawn {
+    /// Its patch is too large for the request to carry.
+    TooLarge,
+    /// The file would change, but the patch shows no line that does, as when
+    /// only the last line break differs.
+    NothingToShow,
+}
+
+impl FileChange {
+    /// Why this change can't be drawn from what it carries, or `None` when
+    /// its patch shows it. A new or deleted empty file and a file only moved
+    /// have no lines to show, and their kind says all there is.
+    pub fn undrawn(&self) -> Option<Undrawn> {
+        if self.patch_too_large {
+            Some(Undrawn::TooLarge)
+        } else if self.kind == ChangeKind::Updated && !has_changed_line(&self.diff) {
+            Some(Undrawn::NothingToShow)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether a patch's hunks add or remove a line.
+fn has_changed_line(diff: &str) -> bool {
+    let mut in_hunk = false;
+    diff.lines().any(|line| {
+        in_hunk |= line.starts_with("@@");
+        in_hunk && line.starts_with(['+', '-'])
+    })
+}
+
+impl Subject {
+    /// Whether the parts show the whole request. Only then may a card make
+    /// allowing it the main answer.
+    pub fn is_whole(&self) -> bool {
+        self.unshown.is_empty() && self.changes.iter().all(|change| change.undrawn().is_none())
+    }
+
+    /// Whether what the parts leave out can be read in [`whole`](Self::whole):
+    /// patches too large to carry are, and nothing else is.
+    pub fn opens_whole(&self) -> bool {
+        self.whole.is_some()
+            && self.unshown.is_empty()
+            && self
+                .changes
+                .iter()
+                .all(|change| change.undrawn().is_none_or(|why| why == Undrawn::TooLarge))
+    }
+
+    /// Adds a named fact, unless it is empty.
+    pub fn detail(&mut self, label: &str, value: impl Into<String>) {
+        let value = value.into();
+        if !value.trim().is_empty() {
+            self.details.push(Detail {
+                label: label.into(),
+                value,
+            });
+        }
+    }
+
+    /// Shows what `agent` sent with a request that this version doesn't know.
+    /// It may widen what allowing the request does, so no answer leads then.
+    pub fn also_sent(&mut self, agent: &str, unknown: impl Into<String>) {
+        let unknown = unknown.into();
+        if unknown.trim().is_empty() {
+            return;
+        }
+        self.detail("Also sent", unknown);
+        if !self.unshown.is_empty() {
+            self.unshown.push(' ');
+        }
+        self.unshown.push_str(&format!(
+            "{agent} also sent something this version of cagents doesn\u{2019}t know."
+        ));
+    }
+
+    /// "Codex wants to edit a file", for the changes it asks to make.
+    pub fn wants_changes(agent: &str, changes: &[FileChange]) -> String {
+        match changes {
+            [change] => {
+                let does = match change.kind {
+                    ChangeKind::Added => "add",
+                    ChangeKind::Deleted => "delete",
+                    ChangeKind::Updated => "edit",
+                    ChangeKind::Renamed { .. } => "move",
+                };
+                format!("{agent} wants to {does} a file")
+            }
+            [] => format!("{agent} wants to change files"),
+            changes => format!("{agent} wants to change {} files", changes.len()),
+        }
+    }
+}
+
+/// Leaves out the patches past [`MAX_CARRIED_PATCH`], each file keeping its
+/// name and what happens to it. Returns whether any was left out.
+pub fn bound(changes: &mut [FileChange]) -> bool {
+    let mut left = MAX_CARRIED_PATCH;
+    let mut cut = false;
+    for change in changes {
+        match left.checked_sub(change.diff.len()) {
+            Some(rest) => left = rest,
+            None => {
+                change.diff = String::new();
+                change.patch_too_large = true;
+                cut = true;
+            }
+        }
+    }
+    cut
+}
+
+impl Request {
+    /// Whether everything this request asks for is in what its card shows.
+    /// An approval whose adapter doesn't say is taken as not known.
+    pub fn shows_whole(&self) -> bool {
+        match (&self.subject, self.kind) {
+            (Some(subject), _) => subject.is_whole(),
+            (None, kind) => kind != RequestKind::Approval,
+        }
+    }
+
+    /// The answers in the order a card gives them: the narrowest yes, then
+    /// the no beside it, then what covers more, then any other way to refuse.
+    /// `None` when the request doesn't say which answers those are.
+    pub fn answers_in_order(&self) -> Option<Vec<&Choice>> {
+        let subject = self.subject.as_ref()?;
+        let place = |choice: &Choice| {
+            if subject.allows.as_ref() == Some(&choice.id) {
+                0
+            } else if subject.refuses.as_ref() == Some(&choice.id) {
+                1
+            } else if super::declines(&choice.id) || choice.label.starts_with("Deny") {
+                3
+            } else {
+                2
+            }
+        };
+        let mut ordered: Vec<_> = self.actions.iter().collect();
+        ordered.sort_by_key(|choice| place(choice));
+        Some(ordered)
+    }
+
+    /// The action a card may make its main answer: the one that allows the
+    /// least, and only while the card shows all that it would allow.
+    pub fn main_answer(&self) -> Option<&Choice> {
+        let subject = self.subject.as_ref().filter(|subject| subject.is_whole())?;
+        self.actions
+            .iter()
+            .find(|choice| subject.allows.as_ref() == Some(&choice.id))
+    }
+}
+
+/// `text` with every character that would hide in it, or turn it around,
+/// written out as its code: `rm \u{202e}txt.sh`. What a person is asked to
+/// allow must not hold something they can't see. Line breaks, tabs and the
+/// joiners that shape emoji and scripts other than Latin stay.
+pub fn spelled_out(text: &str) -> Cow<'_, str> {
+    let hidden = |previous: Option<char>, character: char, next: Option<char>| match character {
+        '\r' => next != Some('\n'),
+        '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' => {
+            previous.is_none_or(|previous| previous.is_ascii())
+        }
+        '\u{2028}' | '\u{2029}' => true,
+        character => crate::notifications::presentation::hides(character),
+    };
+    let mut previous = None;
+    let mut characters = text.chars().peekable();
+    let mut shown: Option<String> = None;
+    let mut at = 0;
+    while let Some(character) = characters.next() {
+        if hidden(previous, character, characters.peek().copied()) {
+            shown
+                .get_or_insert_with(|| text[..at].to_owned())
+                .extend(character.escape_unicode());
+        } else if let Some(shown) = &mut shown {
+            shown.push(character);
+        }
+        at += character.len_utf8();
+        previous = Some(character);
+    }
+    shown.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// Whether `terms` tell the person something `label` doesn't: a line under
+/// the answers only repeats a button otherwise.
+pub fn says_more(label: &str, terms: &str) -> bool {
+    let plain = |text: &str| {
+        text.chars()
+            .filter(|character| character.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let (label, terms) = (plain(label), plain(terms));
+    // What an ACP agent's kinds of answer mean, where the button's own words
+    // already do. A button whose words don't, or say the opposite, keeps it.
+    let said: &[&str] = if terms == plain(super::ACP_ALLOW_ONCE_DESCRIPTION) {
+        &["allowonce"]
+    } else if terms == plain(super::ACP_REJECT_ONCE_DESCRIPTION) {
+        &["deny"]
+    } else if terms == plain(super::ACP_LASTING_DESCRIPTION) {
+        &["always", "never", "session"]
+    } else {
+        &[]
+    };
+    !terms.is_empty() && terms != label && !said.iter().any(|said| label.contains(said))
+}
+
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+mod tests {
+    use super::*;
+    use crate::chat::LineOrigin;
+
+    fn change(kind: ChangeKind, diff: &str) -> FileChange {
+        FileChange {
+            path: "/work/src/a.rs".into(),
+            kind,
+            diff: diff.into(),
+            lines: LineOrigin::File,
+            patch_too_large: false,
+        }
+    }
+
+    fn asks(changes: Vec<FileChange>) -> Subject {
+        Subject {
+            heading: "Codex wants to edit a file".into(),
+            changes,
+            ..Subject::default()
+        }
+    }
+
+    #[test]
+    fn a_subject_is_whole_only_when_every_change_is_drawn() {
+        let edit = change(ChangeKind::Updated, "@@ -1 +1 @@\n-a\n+b\n");
+        assert!(asks(vec![edit.clone()]).is_whole());
+        assert!(asks(vec![change(ChangeKind::Added, "")]).is_whole());
+        assert!(asks(vec![change(ChangeKind::Deleted, "")]).is_whole());
+        let mut large = edit.clone();
+        large.patch_too_large = true;
+        assert_eq!(large.undrawn(), Some(Undrawn::TooLarge));
+        assert!(!asks(vec![edit.clone(), large]).is_whole());
+        // An update that shows no changed line is still a change.
+        for diff in ["", "--- a\n+++ b\n", "@@ -1 +1 @@\n a\n"] {
+            let unseen = change(ChangeKind::Updated, diff);
+            assert_eq!(unseen.undrawn(), Some(Undrawn::NothingToShow), "{diff:?}");
+            assert!(!asks(vec![unseen]).is_whole());
+        }
+        let mut unsaid = asks(vec![edit]);
+        unsaid.unshown = "Muse didn't say what it would change.".into();
+        assert!(!unsaid.is_whole());
+    }
+
+    #[test]
+    fn patches_past_the_bound_are_named_and_not_shown_in_part() {
+        let half = "+".repeat(MAX_CARRIED_PATCH / 2 + 1);
+        let mut subject = asks(vec![
+            change(ChangeKind::Updated, &half),
+            change(ChangeKind::Updated, &half),
+            change(ChangeKind::Updated, "@@ -1 +1 @@\n-a\n+b\n"),
+        ]);
+        assert!(bound(&mut subject.changes));
+        assert_eq!(subject.changes.len(), 3);
+        assert_eq!(subject.changes[0].diff, half);
+        assert!(subject.changes[1].patch_too_large);
+        assert_eq!(subject.changes[1].diff, "");
+        assert!(!subject.changes[2].patch_too_large);
+        assert!(!subject.is_whole());
+    }
+
+    #[test]
+    fn only_oversized_patches_can_be_read_elsewhere() {
+        let mut large = change(ChangeKind::Updated, "");
+        large.patch_too_large = true;
+        let mut subject = asks(vec![large]);
+        assert!(!subject.opens_whole());
+        subject.whole = Some("/var/lib/change.diff".into());
+        assert!(subject.opens_whole());
+        subject.unshown = "One file is missing.".into();
+        assert!(!subject.opens_whole());
+    }
+
+    #[test]
+    fn the_no_stands_beside_the_narrowest_yes() {
+        let choice = |id: &str, label: &str| Choice {
+            id: id.into(),
+            label: label.into(),
+            description: String::new(),
+        };
+        let edit = change(ChangeKind::Updated, "@@ -1 +1 @@\n-a\n+b\n");
+        let mut request = Request {
+            kind: RequestKind::Approval,
+            id: "ask".into(),
+            title: "Command approval".into(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: vec![
+                choice("decision-0", "Deny and stop the turn"),
+                choice("decision-1", "Always allow \u{201c}git push\u{201d}"),
+                choice("decision-2", "Allow once"),
+                choice("decision-3", "Deny"),
+            ],
+            subject: Some(Box::new(Subject {
+                allows: Some("decision-2".into()),
+                refuses: Some("decision-3".into()),
+                ..asks(vec![edit])
+            })),
+        };
+        let order: Vec<_> = request
+            .answers_in_order()
+            .unwrap()
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            ["decision-2", "decision-3", "decision-1", "decision-0"]
+        );
+        assert_eq!(request.main_answer().unwrap().id, "decision-2");
+        // What isn't shown whole has no main answer, and neither has a
+        // request that doesn't say what its answers do.
+        request.subject.as_mut().unwrap().unshown = "Something is missing.".into();
+        assert!(request.main_answer().is_none());
+        request.subject = None;
+        assert!(request.main_answer().is_none());
+        assert!(request.answers_in_order().is_none());
+    }
+
+    #[test]
+    fn hidden_characters_are_written_out() {
+        assert_eq!(spelled_out("rm \u{202e}txt.sh"), "rm \\u{202e}txt.sh");
+        assert_eq!(spelled_out("a\u{1b}[2Kb"), "a\\u{1b}[2Kb");
+        assert_eq!(spelled_out("safe\rrm -rf"), "safe\\u{d}rm -rf");
+        assert_eq!(spelled_out("ls\u{200d}"), "ls\\u{200d}");
+        // What only shapes the text around it stays.
+        for plain in ["a\r\nb\tc\n", "\u{2764}\u{fe0f}", "\u{645}\u{200c}\u{647}"] {
+            assert!(matches!(spelled_out(plain), Cow::Borrowed(same) if same == plain));
+        }
+    }
+
+    #[test]
+    fn terms_are_shown_only_when_they_say_more_than_their_answer() {
+        assert!(!says_more("Allow once", ""));
+        assert!(!says_more("Allow once", "Allow once."));
+        let once = crate::chat::ACP_ALLOW_ONCE_DESCRIPTION;
+        assert!(!says_more("Allow once", once));
+        // An agent's own words for the answer don't say what it does.
+        assert!(says_more("Yes, go ahead", once));
+        assert!(says_more("Refuse this time", once));
+        assert!(says_more("Always allow", "Allows cargo test in this chat."));
+    }
+}

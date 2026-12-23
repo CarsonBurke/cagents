@@ -17,7 +17,9 @@ impl Adapter for Claude {
         if string(asked, "subtype") != "can_use_tool" {
             return None;
         }
-        approval_line(string(asked, "tool_name"), &asked["input"])
+        let mut line = approval_line(string(asked, "tool_name"), &asked["input"])?;
+        line.whole &= unnamed_path(asked).is_none();
+        Some(line)
     }
 
     fn command_for_run(
@@ -621,6 +623,11 @@ impl Adapter for Claude {
                 action,
                 answers,
             } => self.answer(request_id, action, answers),
+            Command::RevisePlan {
+                request_id,
+                text,
+                attachments,
+            } => self.revise_plan(request_id, text, attachments),
             Command::StopSubagent { id } => {
                 // Claude Code stops an agent by its task, which is the agent
                 // ID. A task frame names the call that started it; an agent

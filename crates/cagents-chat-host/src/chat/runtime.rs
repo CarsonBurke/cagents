@@ -30,6 +30,7 @@ use std::{
 };
 #[cfg(test)]
 use std::{os::unix::process::CommandExt, process::Command as Process};
+mod change_file;
 mod child_diagnostics;
 mod child_text_copy;
 #[cfg(any(test, feature = "test-support"))]
@@ -1140,6 +1141,8 @@ struct Actor {
     /// Recovery must not erase an unrelated provider/cache error.
     history_error: Option<String>,
     login_recovery: Option<String>,
+    /// What was too large for a waiting request to carry.
+    change_files: change_file::ChangeFiles,
     login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,

@@ -1605,7 +1605,11 @@ impl Cagents {
                     TerminalStartIntent::Background,
                     DurableChange::Navigation,
                 );
-                Task::batch([back, scope])
+                // The row is all that is left of a chat whose tab was closed.
+                let away = self
+                    .put_away_behind_row(id)
+                    .map_or_else(Task::none, |card| self.focus_attention_card(card));
+                Task::batch([back, scope, away])
             }
             Action::Delete(id) => self.begin_channel_deletion(id, false),
             Action::RequestDelete(id) => self.begin_channel_deletion(id, true),
@@ -1790,7 +1794,7 @@ impl Cagents {
         )
     }
 
-    /// Whether a card closed in channel `id` reopens from `scope`: from the
+    /// Whether a chat kept from channel `id` reopens from `scope`: from the
     /// channel it now resolves to, or, once that channel retired, from the
     /// project's worktrees, where the window fell back to when it retired.
     /// Another channel keeps reopening its own panes.
@@ -3586,12 +3590,30 @@ impl Cagents {
     /// newest first.
     fn channel_successor(&self, index: usize) -> (ProjectId, Option<ChannelId>) {
         let leaving = &self.durable.channels[index];
+        (leaving.project_id, self.channel_nearest(leaving, |_| true))
+    }
+
+    /// The nearest channel to `leaving` that shows a tab, where the workspace
+    /// goes when `leaving` shows none.
+    pub(in crate::app) fn nearest_channel_with_a_tab(
+        &self,
+        leaving: &ProjectChannel,
+    ) -> Option<ChannelId> {
+        self.channel_nearest(leaving, |channel| self.channel_shows_a_tab(channel))
+    }
+
+    fn channel_nearest(
+        &self,
+        leaving: &ProjectChannel,
+        suits: impl Fn(&ProjectChannel) -> bool,
+    ) -> Option<ChannelId> {
         let internal = self.internal_channels();
         let stays = |channel: &ProjectChannel| {
             channel.id != leaving.id
                 && channel.project_id == leaving.project_id
                 && !self.channel_ui.is_deleting(channel.id)
                 && !internal.contains(&channel.id)
+                && suits(channel)
         };
         let rows = self.visible_sidebar_rows();
         let shown = || {
@@ -3614,7 +3636,7 @@ impl Cagents {
                     .or_else(|| shown().filter(|(at, _)| *at < leaving_at).last())
             });
         if let Some((_, id)) = neighbour {
-            return (leaving.project_id, Some(id));
+            return Some(id);
         }
         let mut below = None::<&ProjectChannel>;
         let mut above = None::<&ProjectChannel>;
@@ -3632,10 +3654,7 @@ impl Cagents {
                 above = Some(channel);
             }
         }
-        (
-            leaving.project_id,
-            below.or(above).map(|channel| channel.id),
-        )
+        below.or(above).map(|channel| channel.id)
     }
 
     /// The channels the daemon keeps for automations' own sessions, such as

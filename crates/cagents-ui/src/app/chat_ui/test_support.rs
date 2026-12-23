@@ -120,8 +120,8 @@ impl iced::advanced::widget::Operation for Texts {
     }
 }
 
-/// Collects each text and selectable prose's plain text an element draws, in
-/// the order it draws them.
+/// Collects the plain text of each text, selectable prose and selectable
+/// Markdown an element draws, in the order it draws them.
 #[derive(Default)]
 pub(super) struct TextsAndProse(pub(super) Vec<String>);
 
@@ -140,6 +140,8 @@ impl iced::advanced::widget::Operation for TextsAndProse {
     ) {
         if let Some(prose) = state.downcast_mut::<selectable_prose::State>() {
             self.0.push(prose.plain.to_string());
+        } else if let Some(text) = state.downcast_ref::<crate::text_selection::Selectable>() {
+            self.0.push(text.plain().to_owned());
         }
     }
 }

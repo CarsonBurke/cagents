@@ -7247,6 +7247,7 @@ fn busy_chat_snapshot() -> crate::chat::Snapshot {
                     description: String::new(),
                 },
             ],
+            subject: None,
         }],
         ..Snapshot::default()
     }
@@ -15124,6 +15125,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         update_ui: update_ui::State::default(),
         update_resume: update_resume::State::default(),
         pane_follow: None,
+        put_away: Default::default(),
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),

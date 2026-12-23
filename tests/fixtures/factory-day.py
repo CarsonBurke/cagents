@@ -6,7 +6,8 @@ against private stand-ins, and counts what it cost the person:
 
     tests/fixtures/factory-day.py run --binaries DIR \\
         [--restart update|crash|killed|reboot] \\
-        [--limits CALLER,TOTAL] [--patience SECONDS] [--root DIR] [--keep]
+        [--limits CALLER,TOTAL] [--night SECONDS] [--patience SECONDS] \\
+        [--root DIR] [--keep]
 
 DIR holds a matched `cagents` and `cagentsd`. No window opens: closing the app
 leaves the daemon doing exactly what this one does. It needs Linux, bwrap and a
@@ -35,7 +36,9 @@ is handed to the second, so that the restart finds it at work):
   5. While one works and one waits for its answer, the daemon restarts for an
      update, or is killed (`crash`), or its agents are killed with it (`killed`),
      or the computer boots again (`reboot`).
-  6. In the morning the person reads what cagents says about each, then does
+  6. The night passes: --night bounds how long cagents has to see to what is
+     wrong by itself. With no window open it reads GitHub every ten minutes.
+  7. In the morning the person reads what cagents says about each, then does
      the least that gets each merged, with the commands cagents has. What
      cagents shows nothing against is merged. Main is well again by then.
 
@@ -54,7 +57,8 @@ It prints one JSON object: each thing's story and four numbers.
 `stepped_in_for` lists each of those with its reason. What fewer steps cost is
 beside them: `turns`, every turn an agent started, and `sent`, those that
 cagents began with words of its own. `sent_for_main` counts the ones about the
-check that main broke, which should be none.
+check that main broke, which should be none. `night` is how many seconds the
+night lasted.
 """
 
 import sys
@@ -617,6 +621,19 @@ class Day:
         (self.root / "gates" / RESTARTED).unlink()
         self.wait(f"{RESTARTED} goes on by itself", lambda: self.happened("done", RESTARTED), 45)
 
+    def mended(self, thing):
+        """Whether its agent put right what was wrong, and pushed that."""
+        rows = [row["event"] for row in ledger(self.root) if row.get("thing") == thing]
+        return "mend" in rows and "push" in rows[rows.index("mend"):]
+
+    def night(self):
+        """Until everything a pull request's own agent can mend is mended."""
+        began = time.monotonic()
+        if self.options.night:
+            self.wait("everything is mended", lambda: all(map(self.mended, WRONG)) and all(
+                self.state(thing) == "succeeded" for thing in WRONG), self.options.night)
+        self.slept = round(time.monotonic() - began)
+
     # The morning
 
     def look(self):
@@ -642,11 +659,15 @@ class Day:
             why = (run.get("result") or {}).get("diagnostic")
             pull_request = cards.get(thing, {}).get("pull_request") or {}
             says = []
-            if thing in AGAINST:
+            if thing in AGAINST and not (thing in WRONG and self.mended(thing)):
                 # Its agent only knows that it finished.
                 field, value = AGAINST[thing]
                 if pull_request.get(field) == value:
                     says.append("work")
+            elif thing in AGAINST and (state != "succeeded" or not pull_request or
+                                       pull_request.get(AGAINST[thing][0]) == AGAINST[thing][1]):
+                # Mended, yet what cagents says of it isn't so.
+                pass
             elif thing in done:
                 says += [name for name, true in (("agents", state == "succeeded"),
                                                  ("work", bool(pull_request))) if true]
@@ -695,7 +716,7 @@ class Day:
                 state = str((run or {}).get("state", "")).lower()
                 pull_request = next((row for row in seeds(self.root)
                                      if row["headRefName"] == thing), None)
-                mended = self.happened("mend", thing)
+                mended = self.mended(thing)
                 if state in ("running", "accepted"):
                     continue
                 if state == "waiting":
@@ -725,7 +746,7 @@ class Day:
 
     def leave_or_push_on(self, thing, run, reason, prompt):
         """Give cagents time to send it back by itself, and do it where it doesn't."""
-        if not self.wait(f"something mends {thing}", lambda: self.happened("mend", thing),
+        if not self.wait(f"something mends {thing}", lambda: self.mended(thing),
                          self.options.patience):
             self.push_on(thing, run, reason, prompt)
 
@@ -760,7 +781,8 @@ class Day:
             "sent_for_main": sum(row["thing"] == "main-red" for row in sent),
             "in_agent_list": sum("agents" in row["said_by"] for row in told.values()),
             "in_work_list": sum("work" in row["said_by"] for row in told.values()),
-            "restart": self.options.restart, "refused_at_first": self.refused,
+            "restart": self.options.restart, "night": self.slept,
+            "patience": self.options.patience, "refused_at_first": self.refused,
             "never_started": never, "twice": twice, "lost": lost, "unmerged": self.unmerged,
             "stepped_in_for": self.steps, "theirs": self.theirs, "told": told,
             "before": self.before, "refusal": self.refusal, "ledger": events}
@@ -786,6 +808,8 @@ def main():
     parser.add_argument("--binaries", required=True)
     parser.add_argument("--restart", choices=["update", "crash", "killed", "reboot"], default="update")
     parser.add_argument("--limits", metavar="CALLER,TOTAL")
+    parser.add_argument("--night", type=float, default=0, metavar="SECONDS",
+                        help="how long cagents has, at most, before the person looks")
     parser.add_argument("--patience", type=float, default=0, metavar="SECONDS",
                         help="wait this long for cagents to send what is wrong back by itself")
     parser.add_argument("--root")
@@ -798,6 +822,7 @@ def main():
     try:
         day.evening()
         day.restart()
+        day.night()
         look = day.look()
         day.asks = bool(look["requests"].get("data", {}).get("requests"))
         day.after = day.told(look)
