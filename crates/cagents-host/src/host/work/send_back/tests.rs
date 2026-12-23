@@ -377,7 +377,7 @@ fn an_agent_is_told_of_a_conflict_once_and_as_cagents() {
     assert!(message.from.is_cagents());
     assert_eq!(
         message.body,
-        "Pull request #7 conflicts with main at abc. Bring the branch up to date and push."
+        "Pull request #7 conflicts with \"main\" at abc. Bring the branch up to date and push."
     );
     assert_eq!(fixture.row(7), Some(SendBack::Sent));
     // The message carries no settings, so the agent may do what it could.
@@ -542,6 +542,64 @@ fn a_message_the_person_stopped_the_agent_before_is_never_given() {
         .store(|store| store.told(std::slice::from_ref(&name)))
         .unwrap();
     assert_eq!(told[&name].len(), 1);
+}
+
+/// The daemon stopped after an agent a person talks to had ended without a
+/// recorded stop, and before it read what cagents wrote.
+#[test]
+fn a_message_that_waits_for_an_agent_that_ended_needs_the_person() {
+    let mut fixture = Fixture::new(conflicting());
+    let agent = fixture.handed_over();
+    let message = Message {
+        id: begin(&fixture, "abc", 30),
+        from: Party::cagents(),
+        to: Party {
+            lineage: Some(Lineage(fixture.agent_record(agent).session.unwrap().id())),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Pull request #7 conflicts with \"main\"".into(),
+        wait_until_ms: None,
+        state: MessageState::Pending,
+        created_ms: at(30),
+    };
+    let registry = agent_execution::registry(&fixture.daemon.host).unwrap();
+    let path = registry.lock().unwrap().path().to_owned();
+    let database = rusqlite::Connection::open(path).unwrap();
+    database
+        .execute(
+            "INSERT INTO agent_policies (agent, interactive) VALUES (?1, 1)
+             ON CONFLICT (agent) DO UPDATE SET interactive = 1",
+            [agent.to_string()],
+        )
+        .unwrap();
+    let kept = registry.lock().unwrap().keep_relayed_message(&message);
+    kept.unwrap();
+
+    let look = |fixture: &mut Fixture, now| {
+        let Fixture {
+            daemon, watcher, ..
+        } = fixture;
+        let again = watcher.pass(&daemon.work, &daemon.host, now).unwrap();
+        (fixture.row(7), again)
+    };
+    // It may only be about to be attached to again.
+    let quiet = Duration::from_millis(QUIET);
+    assert_eq!(
+        look(&mut fixture, at(61)),
+        (Some(SendBack::Sent), Some(quiet))
+    );
+    let (row, _) = look(&mut fixture, at(61) + QUIET);
+    assert_eq!(row, Some(SendBack::AgentCutOff));
+
+    // The person reopened it, and it read the message.
+    let given = database.execute(
+        "UPDATE messages SET state = 'delivered' WHERE id = ?1",
+        [message.id.to_string()],
+    );
+    assert_eq!(given, Ok(1));
+    let (row, _) = look(&mut fixture, at(62));
+    assert_eq!(row, Some(SendBack::Sent));
 }
 
 /// An agent that works again reports to the one that started it, which would
