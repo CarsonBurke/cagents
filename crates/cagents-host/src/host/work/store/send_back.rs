@@ -254,6 +254,7 @@ impl Store {
         pull_request: &str,
         cause: &str,
     ) -> Result<bool, String> {
+        use rusqlite::OptionalExtension as _;
         self.0
             .query_row(
                 "SELECT 1 FROM sent_back_causes WHERE pull_request = ?1 AND cause = ?2 LIMIT 1",
