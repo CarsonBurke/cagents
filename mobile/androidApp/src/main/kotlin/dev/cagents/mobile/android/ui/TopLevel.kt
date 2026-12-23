@@ -299,8 +299,8 @@ fun sessionName(session: Session): SessionName {
     return when {
         provider != null && folder != null -> SessionName("$provider in $folder", provider, folder)
         provider != null -> SessionName(provider, provider)
-        folder != null -> SessionName("Untitled session in $folder", folder = folder)
-        else -> SessionName("Untitled session")
+        folder != null -> SessionName("Untitled in $folder", folder = folder)
+        else -> SessionName("Untitled")
     }
 }
 
