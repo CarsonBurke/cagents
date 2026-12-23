@@ -1108,7 +1108,8 @@ class RemoteController(
 
     private suspend fun keepalive(bridge: BridgeSession, resumes: ReceiveChannel<Unit>) {
         while (true) {
-            val checkingOnReturn = if (foreground.value) {
+            // Also while files go in the background: a connection that hangs would hold them up.
+            val checkingOnReturn = if (wanted()) {
                 // Once the connection has been quiet a while, since what the
                 // computer sends shows it is there; and once the phone itself
                 // has said nothing for as long, since what it sends tells the
@@ -1124,7 +1125,7 @@ class RemoteController(
                 resumes.receive()
                 true
             }
-            if (foreground.value && !ping(bridge, resumes, checkingOnReturn)) return
+            if (wanted() && !ping(bridge, resumes, checkingOnReturn)) return
         }
     }
 
