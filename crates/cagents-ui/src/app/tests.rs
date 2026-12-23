@@ -18530,9 +18530,9 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
     for (outcome, offered) in [
         (Err("the device is unreachable".to_owned()), true),
         (
-            Ok(crate::repository::Discarded::nothing_saved(
+            Ok(Box::new(crate::repository::Discarded::nothing_saved(
                 MutationOutcome::Applied { paths: Vec::new() },
-            )),
+            ))),
             false,
         ),
     ] {

@@ -940,7 +940,7 @@ impl Cagents {
                 key,
                 operation,
                 report: mutation_report(MutationOperation::Discard, outcome),
-                undo,
+                undo: undo.map_err(Box::new),
             }
         })
     }
@@ -977,7 +977,8 @@ impl Cagents {
             };
             let outcome = ask_repository(request, cancellation)
                 .await
-                .and_then(RepositoryReply::into_discarded);
+                .and_then(RepositoryReply::into_discarded)
+                .map(Box::new);
             Message::SourceControlDiscardUndone {
                 key,
                 operation,

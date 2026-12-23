@@ -82,7 +82,10 @@ pub enum Message {
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
         report: Option<sidebar::MutationReport>,
-        undo: Result<Option<crate::repository::SavedDiscard>, source_control_binding::LostDiscard>,
+        undo: Result<
+            Option<crate::repository::SavedDiscard>,
+            Box<source_control_binding::LostDiscard>,
+        >,
     },
     /// What the worktree still keeps, to look for the `lost` discards in.
     LostDiscardsRead {
@@ -95,7 +98,7 @@ pub enum Message {
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
         recovery: String,
-        outcome: Result<crate::repository::Discarded, String>,
+        outcome: Result<Box<crate::repository::Discarded>, String>,
     },
     /// A stage Git was not asked to run, because conflicted paths in it still
     /// hold conflict markers. The mutation ends as if it reported nothing,

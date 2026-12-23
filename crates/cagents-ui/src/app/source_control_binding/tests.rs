@@ -25,7 +25,7 @@ fn a_lost_discard_is_looked_for_until_the_worktree_answers() {
             MutationOperation::Discard,
             Err("the connection closed".to_owned()),
         ),
-        undo: Err(lost),
+        undo: Err(Box::new(lost)),
     }));
     let source = |app: &Cagents| app.source_control_model(&key).unwrap().error.clone();
     let problem = source(&app).expect("the discard is reported as failed");

@@ -3212,7 +3212,7 @@ impl Cagents {
                         self.lost_discards
                             .entry(key.clone())
                             .or_default()
-                            .push(lost);
+                            .push(*lost);
                     }
                 }
                 handled!(self.index_mutation_settled(key, operation, report, false))
