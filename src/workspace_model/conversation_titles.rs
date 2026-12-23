@@ -106,7 +106,7 @@ pub fn channel_title(text: &str) -> Option<String> {
 }
 
 /// The longest a request's line names its conversation whole.
-const SHORT_WHOLE: usize = 44;
+const SHORT_WHOLE: usize = 45;
 /// How much of a longer one names it.
 const SHORT: usize = 36;
 /// Fewer characters than this seldom say what was asked.
