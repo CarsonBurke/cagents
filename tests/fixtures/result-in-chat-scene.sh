@@ -22,7 +22,8 @@
 #              history
 #   changed    the file was written again after the answer
 #   folded     an answer, then background work ending twice, then the next
-#              question, which folds all of it
+#              question, asked while another chat shows: what is in view never
+#              folds
 set -u
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -80,6 +81,14 @@ printf '%s\n' "$pair" >"$config/fixture-reply.md"
 printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
 "$ne" cli project open "$project" >/dev/null 2>&1 || log 'project open failed'
 sleep 2
+# Opens the channel whose title starts with $1 once the sidebar lists it.
+open_channel() {
+    local row
+    row=$("$ne" drive observe 2>/dev/null | grep -E "Open channel $1" | head -1 |
+        sed -E 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
+        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
+    [ -n "$row" ] && "$ne" drive click "$row" >/dev/null 2>&1
+}
 agent=$("$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
     --repository "$project" --prompt 'Show overdue invoices first, with how late they are' |
     jq -r '.data.agent.id // .data.session.id // .data.id')
@@ -87,11 +96,7 @@ opened=
 for _ in $(seq 20); do
     sleep 3
     "$ne" drive hover 1,1 >/dev/null 2>&1
-    row=$("$ne" drive observe 2>/dev/null | grep -E 'Open channel Show overdue' | head -1 |
-        sed -E 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
-        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
-    [ -n "$row" ] || continue
-    "$ne" drive click "$row" >/dev/null 2>&1
+    open_channel 'Show overdue' || continue
     sleep 2
     shows 'how many days they are overdue' && { opened=1; break; }
 done
@@ -124,8 +129,7 @@ shot 'pull request is open' committed
 ask 'Show it once more' <<<"$pair"
 sleep 3
 cp "$here/result-in-chat-scene/invoices-before.png" "$shots/invoices-after.png"
-sleep 6
-shot 'how many days' changed
+shot 'Changed after this message' changed
 
 ended() {
     jq -cn --arg id "$1" --arg said "$2" '
@@ -141,6 +145,16 @@ ended first 'One suite is still running.' >>"$config/fixture-frames.jsonl"
 ask 'Add it to the export as well' <<<'Nothing new.'
 sleep 4
 rm -f -- "$config/fixture-frames.jsonl"
+printf '%s\n' 'The build folder is empty.' >"$config/fixture-reply.md"
+"$ne" cli agent spawn --provider claude --model haiku --surface chat \
+    --repository "$project" --prompt 'Empty the build folder' >/dev/null 2>&1 || log 'no second chat'
+for _ in $(seq 10); do
+    sleep 1
+    "$ne" drive hover 1,1 >/dev/null 2>&1
+    open_channel 'Empty the build' && break
+done
+sleep 2
 ask 'Thanks' <<<'Glad to help.'
+open_channel 'Show overdue' || log 'the conversation did not open again'
 shot 'Glad to help' folded
 log done
