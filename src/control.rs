@@ -643,6 +643,10 @@ impl ControlClient {
     }
 
     /// What this connection and its daemon both understand.
+    #[cfg(any(
+        feature = "ui",
+        all(any(test, feature = "test-support"), feature = "host")
+    ))]
     pub(crate) fn capabilities(&self) -> crate::terminal_ipc::capabilities::Capabilities {
         self.capabilities
     }
