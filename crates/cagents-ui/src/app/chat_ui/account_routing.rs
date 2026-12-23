@@ -66,8 +66,7 @@ impl Cagents {
     /// pane no longer shown, a hidden channel's for example, is not drawn
     /// and must not hold the pointer's focus everywhere.
     pub(in crate::app) fn chat_menu_open(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(
                 |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.has_open_menu()),
@@ -145,7 +144,7 @@ impl Cagents {
         command: crate::workspace_widget::GlobalShortcut,
     ) -> Task<Message> {
         use crate::workspace_widget::GlobalShortcut;
-        let Some(card) = self.workspace.focused() else {
+        let Some(card) = self.composing_card() else {
             return Task::none();
         };
         if self.pane_content_inputs_blocked(card) {
@@ -288,8 +287,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_picker_owns_keyboard(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .filter(|card| !self.pane_content_inputs_blocked(*card))
             .and_then(|card| self.cards.get(&card))
             .is_some_and(|card| {
@@ -307,7 +305,7 @@ impl Cagents {
         if !self.chat_picker_owns_keyboard() {
             return None;
         }
-        let card = self.workspace.focused()?;
+        let card = self.composing_card()?;
         if self.pane_content_inputs_blocked(card) {
             return None;
         }

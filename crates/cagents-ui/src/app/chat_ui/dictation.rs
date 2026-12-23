@@ -1147,7 +1147,7 @@ impl Cagents {
         &mut self,
         held: Option<keyboard::key::Physical>,
     ) -> Task<Message> {
-        let Some(card) = self.workspace.focused() else {
+        let Some(card) = self.composing_card() else {
             return Task::none();
         };
         if !crate::dictation::available() || self.pane_content_inputs_blocked(card) {

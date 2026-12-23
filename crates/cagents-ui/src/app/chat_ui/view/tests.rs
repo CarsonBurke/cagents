@@ -7731,6 +7731,7 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
         works_in: None,
         branch: Some("feat/status-bar".into()),
         scope: None,
+        fitted: false,
     };
     let (mut runtime, _handle) = furnished_runtime();
     // A chat on a loop, every half hour.

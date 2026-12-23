@@ -3124,19 +3124,20 @@ impl Runtime {
         // needs the transcript's room, so the composer stands below it.
         let mut place = place;
         let scope = place.scope.take().filter(|_| selected.is_none());
-        let centred = scope.is_some()
+        let composer_alone = scope.is_some()
             && show_transcript
             && self.nothing_said()
             && self.image_viewer.is_none();
+        let fitted = composer_alone && place.fitted;
         if let Some(scope) = scope {
             content.push(self.new_chat_row(scope, transitioning));
         }
-        let transcript_slot = if centred {
+        let transcript_slot = if composer_alone {
             widget::Space::new().into()
         } else {
             transcript_slot
         };
-        let body_height = if centred {
+        let body_height = if composer_alone {
             Length::Shrink
         } else {
             Length::Fill
@@ -4012,11 +4013,14 @@ impl Runtime {
                 .map(|control| card_control_id(target.card, control)),
             ),
         );
-        let arrange = if centred {
+        let arrange = if fitted {
+            super::super::layout::fitted_pane
+        } else if composer_alone {
             super::super::layout::centred_pane
         } else {
             super::super::layout::pane
         };
+        let pane_height = if fitted { Length::Shrink } else { Length::Fill };
         let pane = widget::container(arrange(
             // The first block holds the transcript, which runs on down to
             // the next block when it ends that one: see `transcript` above.
@@ -4055,10 +4059,10 @@ impl Runtime {
             ),
         ))
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(pane_height);
         let pane = widget::container(pane)
             .center_x(Length::Fill)
-            .height(Length::Fill);
+            .height(pane_height);
         // The whole pane takes a drop, not just the composer: the transcript
         // is most of what a reader aims at, and a drop lands in the draft
         // wherever it was aimed.

@@ -1007,8 +1007,7 @@ impl Cagents {
     /// Whether the focused chat shows one of the pickers
     /// [`Self::dismiss_chat_picker`] puts away.
     pub(in crate::app) fn chat_picker_is_open(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(|card| {
                 matches!(card, CardRuntime::Chat(runtime)
@@ -1022,7 +1021,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn dismiss_chat_picker(&mut self) -> bool {
-        let Some(card) = self.workspace.focused() else {
+        let Some(card) = self.composing_card() else {
             return false;
         };
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {

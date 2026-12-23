@@ -134,7 +134,8 @@ pub(super) struct ScopeRow {
 pub(super) struct NewChatScope {
     /// `None` until one is chosen, where the project it was for isn't here.
     pub(super) project: Option<String>,
-    pub(super) device: String,
+    /// `None` where only the project can change, among those already open.
+    pub(super) device: Option<String>,
     pub(super) local: bool,
     /// The open choice's rows; empty while neither is open.
     pub(super) rows: Vec<ScopeRow>,
@@ -240,7 +241,7 @@ impl Cagents {
         let device = current_device();
         Some(NewChatScope {
             project,
-            device: device_ui::device_label(device).to_owned(),
+            device: Some(device_ui::device_label(device).to_owned()),
             local: device == "local",
             rows: runtime
                 .scope_picker

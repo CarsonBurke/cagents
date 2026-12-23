@@ -3426,6 +3426,7 @@ impl Cagents {
         let directory = &runtime.session.launch.recipe.working_directory;
         Place {
             scope: self.new_chat_scope(runtime),
+            fitted: false,
             works_in: self
                 .card_chrome
                 .get(&card)
@@ -3527,7 +3528,7 @@ impl Cagents {
                     self.body_height(),
                     trailing_clearance,
                     place,
-                    !self.workspace_inputs_blocked(),
+                    !self.composer_covered(card),
                     accounts,
                     offers,
                     self.default_footer(runtime),
@@ -3681,6 +3682,9 @@ struct Place {
     branch: Option<String>,
     /// The project and device a new chat can still change.
     scope: Option<super::new_chat_scope::NewChatScope>,
+    /// Whether a new chat takes only the room its composer needs, shown over
+    /// something else rather than in a pane.
+    fitted: bool,
 }
 
 /// How much of a command an agent waits on its caption names. The caption

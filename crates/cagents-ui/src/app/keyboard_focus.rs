@@ -115,6 +115,16 @@ impl Cagents {
         }
     }
 
+    /// The card whose composer a shortcut or a menu key acts on.
+    pub(super) fn composing_card(&self) -> Option<CardId> {
+        self.workspace.focused()
+    }
+
+    /// Whether something over the window keeps input from `card`'s composer.
+    pub(super) fn composer_covered(&self, _card: CardId) -> bool {
+        self.workspace_inputs_blocked()
+    }
+
     /// Whether `card` is where the keyboard belongs: the focused pane, in the
     /// widget tree, with nothing over the workspace taking input instead.
     ///
