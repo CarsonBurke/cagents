@@ -6177,6 +6177,47 @@ fn an_interrupt_stops_the_subagents_it_includes_or_says_they_go_on() {
     omp.close().unwrap();
 }
 
+/// Where the interrupt only withdrew a prompt, no interrupt takes the
+/// subagents with it, whatever the provider's would do, and the refusal claims
+/// no interrupted turn.
+#[test]
+fn a_withdrawn_prompt_leaves_no_included_subagent_running_unsaid() {
+    let directory = tempfile::tempdir().unwrap();
+    for provider in [Provider::Codex, Provider::Claude] {
+        for turn in [false, true] {
+            let (handle, stopped) = delegating(directory.path(), turn, true);
+            stop_remaining_subagents(provider, &handle, PROMPT_WITHDRAWN).unwrap();
+            assert_eq!(*stopped.lock().unwrap(), ["child"]);
+            handle.close().unwrap();
+        }
+    }
+
+    let (omp, stopped) = delegating(directory.path(), false, false);
+    let error = stop_remaining_subagents(Provider::Omp, &omp, PROMPT_WITHDRAWN).unwrap_err();
+    assert!(
+        error.starts_with("The prompt was withdrawn unsent, but")
+            && error.contains("can't stop its background subagents"),
+        "{error}"
+    );
+    assert!(!error.contains("interrupted"), "{error}");
+    assert!(stopped.lock().unwrap().is_empty());
+    omp.close().unwrap();
+}
+
+#[test]
+fn a_failed_interrupt_names_the_withdrawn_prompts_after_one_full_stop() {
+    for error in ["The subagents are still running.", "The provider is gone"] {
+        assert_eq!(noting_withdrawn(error.into(), 0), error);
+        assert_eq!(
+            noting_withdrawn(error.into(), 2),
+            format!(
+                "{}. The 2 prompt(s) waiting behind it were withdrawn unsent",
+                error.trim_end_matches('.')
+            )
+        );
+    }
+}
+
 /// A subagent's question leaves nothing else to interrupt only while the
 /// conversation has no turn of its own under way.
 #[test]
