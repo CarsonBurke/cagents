@@ -2120,7 +2120,7 @@ fn find_room<T>(
     source: &chat::Session,
     chosen: &AccountId,
     kept: &Kept,
-    take: impl FnOnce(&mut account_selection::Routing<'_>, Room<'_>) -> T,
+    take: impl FnOnce(account_selection::Routing<'_>, Room<'_>) -> T,
 ) -> Result<Result<T, Lack>, String> {
     let provider = source.launch.provider;
     let model = super::settings::normalize_recorded_model(provider, kept.model.clone());
@@ -2151,7 +2151,7 @@ fn find_room<T>(
                     effort,
                     selected,
                 };
-                return Ok(Ok(take(&mut routing, room)));
+                return Ok(Ok(take(routing, room)));
             }
         }
         let refresh = (!std::mem::replace(&mut refreshed, true))
