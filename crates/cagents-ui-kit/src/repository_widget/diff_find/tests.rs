@@ -253,6 +253,26 @@ fn a_match_added_above_leaves_find_on_the_same_line() {
     }
 }
 
+/// Edits above and below it at once leave Find on the same line too.
+#[test]
+fn edits_on_both_sides_leave_find_on_the_same_line() {
+    for split in [false, true] {
+        let mut pane = Pane::new("", "let one\nlet two\nlet three\n");
+        if split {
+            pane = pane.split();
+        }
+        find(&mut pane, "let");
+        step(&mut pane, true);
+        assert_eq!(position(&pane), (1, 3));
+        replace(
+            &mut pane,
+            "",
+            "let zero\nlet one\nlet two\nlet three\nlet four\n",
+        );
+        assert_eq!(position(&pane), (2, 5));
+    }
+}
+
 /// When the line Find was on is gone, as after choosing another comparison of
 /// the file, Find is on the first match on screen.
 #[test]
