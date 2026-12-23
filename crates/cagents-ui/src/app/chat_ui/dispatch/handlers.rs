@@ -180,6 +180,9 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_wake(&mut self, target: Target, wake: Wake) -> Task<Message> {
+        if let Some(task) = self.saved_view_woke(target, &wake) {
+            return task;
+        }
         let wake = match wake {
             Wake::CompletedQueue {
                 source,
@@ -416,10 +419,10 @@ impl Cagents {
                     hydrated,
                 );
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
-                self.sync_decision_inbox_summary();
+                self.sync_decision_inbox_for(target.card, session.id);
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
-                    self.refresh_candidate_halts();
+                    self.refresh_limit_rows();
                 }
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
@@ -442,6 +445,11 @@ impl Cagents {
                     refresh_limits,
                     if reported_limit {
                         self.refresh_alternates_for_limit(target)
+                    } else {
+                        Task::none()
+                    },
+                    if limit_changed {
+                        self.ask_limit_wait(target)
                     } else {
                         Task::none()
                     },
@@ -476,13 +484,18 @@ impl Cagents {
                 runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
-                    self.refresh_candidate_halts();
+                    self.refresh_limit_rows();
                 }
-                if reported_limit {
-                    self.refresh_alternates_for_limit(target)
-                } else {
-                    Task::none()
-                }
+                // The daemon tells of the same limit again when what the
+                // conversation waits for changes.
+                Task::batch([
+                    if reported_limit {
+                        self.refresh_alternates_for_limit(target)
+                    } else {
+                        Task::none()
+                    },
+                    self.ask_limit_wait(target),
+                ])
             }
             // A hidden conversation's row learns this way that it
             // will run again by itself, without its transcript.
@@ -502,10 +515,11 @@ impl Cagents {
                 let activity = runtime.observed_activity(state);
                 runtime.follow_waiting(activity.state);
                 let session = runtime.session.clone();
-                self.decision_inbox.clear_disconnected(session.id);
+                let session_id = session.id;
+                self.decision_inbox.clear_disconnected(session_id);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
-                self.sync_decision_inbox_summary();
+                self.sync_decision_inbox_for(target.card, session_id);
                 self.trim_warm_chats();
                 Task::none()
             }
@@ -698,7 +712,7 @@ impl Cagents {
         if runtime.is_draft() {
             return self.route_chat_draft(target);
         }
-        if runtime.can_send_after_idle_resume() {
+        if runtime.can_send_after_idle_resume() || runtime.sends_by_reconnecting() {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }

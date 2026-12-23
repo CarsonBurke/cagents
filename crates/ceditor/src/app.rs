@@ -1681,6 +1681,7 @@ fn shortcut_setting<'a>(
         detail,
         widget::text_input(title, value)
             .on_input(move |value| Message::ShortcutChanged(action, value))
+            .width(Length::Fixed(200.0))
             .into(),
     )
 }
@@ -1764,16 +1765,17 @@ impl Editor {
             let controls = match category {
                 SettingsCategory::General => vec![settings_group(
                     "General",
-                    "Preferences for the standalone editor.",
+                    "",
                     vec![
                         settings_field(
                             "Settings file",
-                            "Your editor preferences are independent from workbench settings.",
+                            "Settings in cagents stay as they are.",
                             design::body(self.settings_path.to_string_lossy()).into(),
-                        ),
+                        )
+                        .stacked(),
                         settings_field(
                             "Reset all settings",
-                            "Restore default editor preferences and keyboard shortcuts. Open files and saved tabs are preserved.",
+                            "Shortcuts too. Open files and tabs stay.",
                             ui_controls::button::destructive("Reset all settings")
                                 .instead("Confirm reset all settings", self.settings_reset_confirm)
                                 .on_press_maybe(
@@ -1796,24 +1798,21 @@ impl Editor {
                     );
                     controls.push(settings_field(
                         "Line height",
-                        "Relative spacing between editor lines. Use a value from 1.0 to 2.0.",
+                        "From 1.0 to 2.0.",
                         widget::text_input("Line height", &self.line_height_draft)
                             .on_input(Message::LineHeightChanged)
+                            .width(Length::Fixed(96.0))
                             .into(),
                     ));
-                    vec![settings_group(
-                        "Editor",
-                        "Shared native editor and diff preferences.",
-                        controls,
-                    )]
+                    vec![settings_group("Editor", "", controls)]
                 }
                 SettingsCategory::Appearance => vec![settings_group(
                     "Appearance",
-                    "Application colors and interface scale.",
+                    "",
                     vec![
                         settings_field(
-                            "App theme",
-                            "Colors for the entire application. Syntax palettes are independent.",
+                            "Theme",
+                            "",
                             widget::dropdown(
                                 AppTheme::ALL
                                     .iter()
@@ -1827,8 +1826,8 @@ impl Editor {
                             .into(),
                         ),
                         settings_field(
-                            "Interface scale",
-                            "Size of text and controls.",
+                            "Interface size",
+                            "",
                             widget::row::with_children(vec![
                                 icon_button(Icon::Minus, "Decrease scale")
                                     .on_press_maybe((self.settings.ui_scale > 0.75).then_some(

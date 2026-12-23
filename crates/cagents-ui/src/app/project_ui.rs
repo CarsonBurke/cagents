@@ -2745,20 +2745,12 @@ impl Cagents {
         iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App)
     }
 
-    /// What removing the project closes, and what it leaves where it is.
-    fn project_removal_note(&self, removal: &ProjectRemoval) -> String {
-        let sessions = match removal.kind {
-            ProjectKind::Folder => {
-                "Terminals and chats in this folder, including detached sessions, will close."
-            }
-            ProjectKind::Git => {
-                "Terminals and chats in its worktrees, including detached sessions, will close."
-            }
-        };
+    /// What removing the project leaves where it is.
+    fn project_removal_kept(&self, removal: &ProjectRemoval) -> String {
         // A project that could not be read may have no folder left to
         // keep, so its dialog says why it could not be read and promises
         // only that removing it touches nothing on disk.
-        let kept = match self.project_removal_read_failure(removal) {
+        match self.project_removal_read_failure(removal) {
             Some(reason) => format!(
                 "Couldn’t read this project. {} Any project files stay {}.",
                 crate::ui_controls::sentence(reason),
@@ -2773,8 +2765,7 @@ impl Cagents {
                     files_stay()
                 ),
             },
-        };
-        format!("{sessions} {kept}")
+        }
     }
 
     /// Why the project a removal names could not be read, as its row says
@@ -3131,15 +3122,6 @@ impl Cagents {
                 .filter(|id| !internal.contains(id))
                 .count()
                 + removal.local_channels.len();
-            let detail = if count == 0 {
-                "No channels are attached to this project.".to_owned()
-            } else {
-                format!(
-                    "Its {} channel{} will be removed from every window.",
-                    count,
-                    if count == 1 { "" } else { "s" }
-                )
-            };
             let mut rows = vec![
                 design::title("Remove project from cagents?").into(),
                 super::notice_body(&removal.name),
@@ -3148,19 +3130,18 @@ impl Cagents {
                         .display()
                         .to_string(),
                 ),
-                super::notice_body(detail),
-                super::notice_detail(self.project_removal_note(removal)),
+                super::notice_body(removal_note(1, count)),
+                super::notice_detail(self.project_removal_kept(removal)),
             ];
             if let Some(reason) = workspace_hold {
                 rows.push(super::notice_detail(reason));
             }
-            if self.asks(REMOVAL) {
-                rows.push(self.dont_ask_again_control(REMOVAL, true));
-            }
             return Some(super::dialog_ui::confirmation_surface(
                 super::dialog_ui::Question::RemoveProject,
                 widget::column::with_children(rows).spacing(space::M),
-                super::dialog_ui::confirmation_actions(
+                super::dialog_ui::confirmation_actions_beside(
+                    self.asks(REMOVAL)
+                        .then(|| self.dont_ask_again_control(REMOVAL, true)),
                     crate::ui_controls::button::secondary("Cancel")
                         .id(widget::Id::new("dialog.project.remove.cancel"))
                         .on_press(Message::ProjectUi(Action::Dismiss)),
@@ -3538,6 +3519,26 @@ pub(super) use crate::project_sessions::scope_resolutions;
 #[cfg(test)]
 pub(super) fn device_aware_scope_contains(roots: &[PathBuf], directory: &Path) -> bool {
     ProjectSessionScope::new(roots.to_vec(), Vec::new()).contains(directory)
+}
+
+/// What removing `projects` projects, with `channels` channels between them,
+/// closes, and where their chats can be opened again.
+pub(super) fn removal_note(projects: usize, channels: usize) -> String {
+    let (this, its) = if projects == 1 {
+        ("this project", "its")
+    } else {
+        ("these projects", "their")
+    };
+    let channels = match channels {
+        0 => String::new(),
+        1 => format!(" and removes {its} channel from every window"),
+        channels => format!(" and removes {its} {channels} channels from every window"),
+    };
+    format!(
+        "This stops and closes every chat and terminal in {this}{channels}. \
+         You can open the chats again {}.",
+        super::channel_ui::REOPENING_CHATS
+    )
 }
 
 /// Where a removed project's files stay: on this computer's disk, or on the

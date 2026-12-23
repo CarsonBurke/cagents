@@ -299,7 +299,17 @@ pub(super) fn list(
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
-    let (model, agents, scopes, delegations, lineages, succession, channel_history, names) = {
+    let (
+        model,
+        agents,
+        scopes,
+        delegations,
+        lineages,
+        succession,
+        channel_history,
+        names,
+        limited_until,
+    ) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.with_session_directory(|model| {
@@ -388,6 +398,11 @@ pub(super) fn list(
                 .iter()
                 .map(|entry| Ok((entry.id, registry.saved_names(entry.id)?)))
                 .collect::<Result<HashMap<_, _>, String>>()?;
+            let limited_until = if standing {
+                registry.limited_until()?
+            } else {
+                BTreeMap::new()
+            };
             Ok((
                 model,
                 agents,
@@ -397,6 +412,7 @@ pub(super) fn list(
                 succession,
                 channel_history,
                 names,
+                limited_until,
             ))
         })?
     };
@@ -572,7 +588,7 @@ pub(super) fn list(
             .zip(live.chat.as_ref())
             .zip(live.provider)
             .and_then(|((accounts, chat), provider)| accounts.of(provider, chat));
-        let limit = live
+        let mut limit = live
             .provider
             .filter(|_| standing && !live.exited)
             .and_then(|provider| {
@@ -585,6 +601,11 @@ pub(super) fn list(
                     now,
                 )
             });
+        if let Some(limit) = &mut limit
+            && let Some(until) = limited_until.get(&lineage(live.id))
+        {
+            until_it_goes_on(limit, *until);
+        }
         // Allowance read before the provider refused a turn is no basis for a
         // plan: the refusal is newer evidence.
         if limit.is_some()
@@ -819,6 +840,17 @@ fn stopping_limit(
     let failure = failure?;
     usage_limit(provider, failure, failed_at, None, now_ms)?;
     usage_limit(provider, failure, failed_at, account().as_ref(), now_ms)
+}
+
+/// Dates `limit` by when its conversation goes on by itself, `until_ms`,
+/// rather than by when the account it ran out on is back.
+pub(in crate::host) fn until_it_goes_on(limit: &mut UsageLimit, until_ms: u64) {
+    let until = i64::try_from(until_ms.div_ceil(1000)).ok();
+    if limit.resets_at != until {
+        // The provider's words are of the other time.
+        limit.reset = None;
+        limit.resets_at = until;
+    }
 }
 
 /// The usage limit a provider's reported `failure` names, while it holds.

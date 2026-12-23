@@ -622,7 +622,7 @@ fn standing(
     }
     // Helpers still at work keep a refused chat reading as busy; the daemon
     // drops the limit once a turn of its own is taken.
-    if !settled && let Some(why) = limited(member, provider, now_ms) {
+    if let Some(why) = limited(member, provider, now_ms) {
         return (Group::NotFinished, Some(AttentionState::Limited), Some(why));
     }
     if member.session.state == ActivityState::Working && !member.exited {
@@ -663,16 +663,42 @@ pub fn out_of_usage(limit: &UsageLimit, provider: Provider, now_ms: u64) -> Opti
     if limit.has_reset(now_ms) {
         return None;
     }
-    let until = limit
-        .resets_at
-        .and_then(|at| jiff::Timestamp::from_second(at).ok())
-        .and_then(|at| Calendar::at_unix_ms(now_ms).until(at));
     // The daemon lifts a limit whose reset it can date. One dated only in
     // the provider's words may have passed.
-    Some(match (until, &limit.reset) {
-        (Some(at), _) => format!("Out of usage until {at}"),
+    Some(match (until(limit, now_ms), &limit.reset) {
+        (Some(until), _) => until,
         (None, Some(reset)) => said_to_reset(provider, reset),
-        (None, None) => "Out of usage".to_owned(),
+        (None, None) => OUT.to_owned(),
+    })
+}
+
+const OUT: &str = "Out of usage";
+
+fn until(limit: &UsageLimit, now_ms: u64) -> Option<String> {
+    let at = jiff::Timestamp::from_second(limit.resets_at?).ok()?;
+    let at = Calendar::at_unix_ms(now_ms).until(at)?;
+    Some(format!("{OUT} until {at}"))
+}
+
+/// [`out_of_usage`] for a row of the sidebar, whose words stand beside a
+/// title: what is longer than those goes in its tooltip.
+pub fn limit_fact(limit: &UsageLimit, provider: Provider, now_ms: u64) -> Option<Fact> {
+    if limit.has_reset(now_ms) {
+        return None;
+    }
+    let until = until(limit, now_ms);
+    let detail = limit
+        .reset
+        .as_ref()
+        .filter(|_| until.is_none())
+        .map(|reset| format!("{} said it resets {reset}", provider.label()));
+    Some(Fact {
+        kind: crate::sidebar::OUT_OF_USAGE.to_owned(),
+        words: until.unwrap_or_else(|| OUT.to_owned()),
+        unfinished: false,
+        at_ms: None,
+        detail,
+        pull_request: None,
     })
 }
 

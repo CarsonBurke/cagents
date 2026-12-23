@@ -216,6 +216,11 @@ pub(super) fn begin_chat_command(
         chat::Command::SetPermissionMode { mode } => Some(mode.clone()),
         _ => None,
     };
+    let choosing = set_mode
+        .as_ref()
+        .map(|mode| super::super::agent_execution::continuation::choosing_mode(host, chat_id, mode))
+        .transpose()
+        .map_err(unavailable)?;
     let interrupts = matches!(command, chat::Command::Interrupt);
     let outcome = if interrupts {
         super::super::unfinished::stopping(host, Some(chat_id), &handle, || {
@@ -272,6 +277,9 @@ pub(super) fn begin_chat_command(
     } else {
         handle.try_command(command)
     };
+    if let (Err(chat::runtime::Rejection::Refused(_)), Some(choosing)) = (&outcome, choosing) {
+        choosing.refused(host);
+    }
     outcome.map_err(|error| {
         // A key is tried again only once every earlier sending under it was
         // refused, so one tried and refused now has delivered nothing.

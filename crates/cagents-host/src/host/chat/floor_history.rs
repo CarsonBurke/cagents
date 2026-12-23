@@ -122,7 +122,8 @@ pub(super) fn saved_projection(
         reason: saved
             .limitation
             .clone()
-            .unwrap_or_else(|| crate::upgrade::floor::default_limitation(&saved.source).into()),
+            .unwrap_or_else(|| crate::upgrade::floor::default_limitation(&saved.source).into())
+            .into(),
     });
     events.push(chat::Event::Exited { code: None });
     let initial = Step {

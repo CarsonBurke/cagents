@@ -73,7 +73,7 @@ impl Runtime {
     /// Whether the message that the user item at `index` is part of joined a
     /// turn already at work. Its words say so where an image, as one from an
     /// older daemon, does not.
-    fn steered(&self, index: usize) -> bool {
+    pub(super) fn steered(&self, index: usize) -> bool {
         let provider = self.session.launch.provider;
         let key = |item: &chat::Item| {
             cagents_ui_composer::history::message_key(provider, &item.id).map(str::to_owned)
@@ -92,7 +92,7 @@ impl Runtime {
     }
 
     /// The reader's last message as the composer would send it again.
-    fn last_message(&self) -> Option<cagents_ui_composer::history::Prompt> {
+    pub(super) fn last_message(&self) -> Option<cagents_ui_composer::history::Prompt> {
         cagents_ui_composer::history::last_sent(self.session.launch.provider, &self.snapshot.items)
     }
 

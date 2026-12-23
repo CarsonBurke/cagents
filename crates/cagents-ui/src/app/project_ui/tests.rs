@@ -484,9 +484,8 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
     // The folder is gone, so the dialog says so rather than promising
     // that it stays on disk (#7465).
     assert_eq!(
-        app.project_removal_note(removal),
-        "Terminals and chats in this folder, including detached sessions, will close. \
-             Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
+        app.project_removal_kept(removal),
+        "Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
     );
 
     // The checkout loads while the dialog is open.
@@ -501,9 +500,8 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
         vec![],
     ));
     assert_eq!(
-        app.project_removal_note(app.project_ui.remove_dialog.as_ref().unwrap()),
-        "Terminals and chats in this folder, including detached sessions, will close. \
-             The folder and its files stay on disk.",
+        app.project_removal_kept(app.project_ui.remove_dialog.as_ref().unwrap()),
+        "The folder and its files stay on disk.",
         "a folder that loaded is kept again"
     );
     drop(app.handle_project_action(Action::ConfirmRemove));
@@ -1947,6 +1945,73 @@ fn a_skipped_project_removal_goes_at_once_and_a_worktree_still_asks() {
         if remove {
             assert!(running.units() > 0, "the removal itself runs");
         }
+    }
+}
+
+/// Taking a pull request over from an agent the person closed only drafts a
+/// chat: in the worktree's channel, or in a new one of the project where the
+/// pull request has no worktree here.
+#[test]
+fn an_agent_for_a_pull_request_is_drafted_where_its_work_is() {
+    let repository = tempfile::tempdir().unwrap();
+    let linked_directory = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let primary = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        repository.path().into(),
+        Some("main".into()),
+    );
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        linked_directory.path().into(),
+        Some("feature/login".into()),
+    );
+    let (mut app, _state, project) = deletable_app(repository.path(), &linked, &primary);
+    app.worktree_protections
+        .use_fixture_runtime(runtime.path().into());
+
+    let channels = app.durable.channels.len();
+    let cards = app.durable.cards.len();
+    drop(app.draft_agent_for(Path::new("/repos/elsewhere/.git"), 42, None));
+    assert_eq!(app.durable.channels.len(), channels);
+    assert_eq!(app.durable.cards.len(), cards);
+    assert!(app.status.is_some(), "a project not open here is said");
+
+    for (worktree, directory) in [
+        (Some(linked_directory.path()), linked_directory.path()),
+        (None, repository.path()),
+    ] {
+        let old_cards = app.durable.cards.clone();
+        drop(app.draft_agent_for(repository.path(), 42, worktree.map(Path::to_path_buf)));
+
+        let added = app
+            .durable
+            .cards
+            .iter()
+            .filter(|card| !old_cards.iter().any(|old| old.id == card.id))
+            .collect::<Vec<_>>();
+        let [card] = added[..] else {
+            panic!("one chat is drafted");
+        };
+        let CardKind::Chat(session) = &card.kind else {
+            panic!("a native chat")
+        };
+        assert_eq!(session.launch.recipe.working_directory, directory);
+        let channel = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| Some(channel.id) == app.durable.active_channel)
+            .expect("its channel is shown");
+        assert_eq!(channel.project_id, project);
+        assert_eq!(channel.checkout.as_deref(), worktree);
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card.id) else {
+            panic!("the chat is open");
+        };
+        assert!(runtime.is_draft(), "nothing starts until it is sent");
+        let text = runtime.unsent_text();
+        assert!(text.starts_with("Pull request #42 needs work"), "{text}");
+        assert_eq!(text.contains("a worktree of its own"), worktree.is_none());
     }
 }
 

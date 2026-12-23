@@ -133,11 +133,11 @@ const terminalColours = ({ fg, bg, ansi }) => ({
 //
 // How the app colours an edit card's lines (diff_view.rs's DiffPalette and
 // styled_line_spans): an added or removed row is the surface mixed 22% of
-// the way toward the success or destructive colour, a replaced line's
-// changed words lie on that tint mixed a further 24% (18% on a light theme)
-// toward it, and each token's syntax colour, or the theme's text where its
-// syntax gives none, moves toward black or white only as far as it takes to
-// read at 4.5:1 on whichever ground it is drawn on.
+// the way (15% on Light) toward the success or destructive colour, a
+// replaced line's changed words lie on that tint mixed a further 24% (18% on
+// a light theme) toward it, and each token's syntax colour, or the theme's
+// text where its syntax gives none, moves toward black or white only as far
+// as it takes to read at 4.5:1 on whichever ground it is drawn on.
 
 const TEXT_CONTRAST = 4.5;
 const rgb = (colour) => channels(colour).map((channel) => channel / 255);
@@ -176,20 +176,16 @@ function readable(foreground, grounds) {
 }
 
 // Each scope lib/edit-card.js names, as [colour, bold, italic]; a missing
-// colour draws in the theme's text. syntect's base16-ocean.dark and
-// InspiredGitHub, which Match app picks for Dark and Light, colour them so.
+// colour draws in the theme's text. syntect's base16-ocean.dark, which Match
+// app picks for Dark, colours them so.
 const OCEAN = {
   storage: ["#b48ead"], keyword: ["#b48ead"], operator: ["#c0c5ce"], self: ["#bf616a"], method: ["#96b5b4"],
   definition: ["#8fa1b3"], number: ["#d08770"], comment: ["#65737e"], quote: ["#c0c5ce"], string: ["#a3be8c"],
   parameter: ["#bf616a"], attribute: ["#bf616a"], builtin: [],
 };
-const INSPIRED_GITHUB = {
-  storage: ["#a71d5d", true], keyword: ["#a71d5d", true], operator: ["#a71d5d", true], self: ["#323232"], method: ["#62a35c"],
-  definition: ["#795da3", true], number: ["#0086b3"], comment: ["#969896", false, true], quote: ["#183691"], string: ["#183691"],
-  parameter: ["#323232"], attribute: ["#323232"], builtin: ["#0086b3"],
-};
 
-// The palette Match app generates from a named theme's terminal palette
+// The palette Match app generates from a named theme's terminal palette, and
+// from the Light terminal's for Light
 // (syntax_theme.rs's from_palette): each role takes an ANSI colour, moved
 // just far enough to read on the pane and on code's raised surfaces, each
 // channel rounded the way it moved.
@@ -219,9 +215,9 @@ export const EDIT_GROUNDS = ["add", "del", "add-em", "del-em", "code"];
 // A theme's colours with its edit cards' added: their surfaces, row tints,
 // and each scope's colour, with its correction on each ground where it
 // needs one.
-function editCardColours({ light, colours, syntax }) {
+function editCardColours({ light, colours, syntax, tint = 0.22 }) {
   const [bg, fg, success, danger] = [colours.bg, colours.fg, colours.success, colours.danger].map(rgb);
-  const row = (hue) => mixed(bg, hue, 0.22);
+  const row = (hue) => mixed(bg, hue, tint);
   const emphasis = (hue) => mixed(row(hue), hue, light ? 0.18 : 0.24);
   const grounds = { add: row(success), del: row(danger), "add-em": emphasis(success), "del-em": emphasis(danger), code: bg };
   const added = {
@@ -260,6 +256,7 @@ export function themes(palettes = terminalPalettes(), accents = defaultAccents()
     if (!palettes[name]) throw new Error(`theme.rs has no ${name} palette`);
     return palettes[name];
   };
+  const lightSyntax = generatedSyntax(palette("Light"));
   return withEditCards([
     {
       key: "dark", name: "Dark", light: false,
@@ -277,15 +274,16 @@ export function themes(palettes = terminalPalettes(), accents = defaultAccents()
     {
       key: "light", name: "Light", light: true,
       colours: {
-        bg: "#d7d7d7", fg: "#1b1b1b", surface: "#ebebeb", selected: "#d5d5d5", code: "#cbcbcb",
-        // COSMIC's bright green and red (cosmic-theme's light.ron).
-        accent: accents.light, success: "#00572c", warning: "#8e5f00", danger: "#890418",
-        // syntect's InspiredGitHub, which Match app picks on a light tone.
-        "syn-plain": "#323232", "syn-keyword": "#a71d5d", "syn-fn": "#795da3", "syn-method": "#63a35c",
-        "syn-type": "#0086b3", "syn-number": "#0086b3", "syn-self": "#323232",
-        ...terminalColours(onPane(palette("Light"), { bg: "#d7d7d7", fg: "#1b1b1b" })),
+        // design/light.rs's values, and the ink COSMIC derives for them.
+        bg: "#ffffff", fg: "#2a2c32", surface: "#f1f2f5", selected: "#d8d9dd", code: "#f2f2f3",
+        accent: accents.light, success: "#116b30", warning: "#8e5f00", danger: "#b51b26",
+        "syn-plain": lightSyntax.operator[0], "syn-keyword": lightSyntax.keyword[0], "syn-fn": lightSyntax.definition[0],
+        "syn-method": lightSyntax.method[0], "syn-type": lightSyntax.builtin[0], "syn-number": lightSyntax.number[0],
+        "syn-self": lightSyntax.self[0],
+        ...terminalColours(onPane(palette("Light"), { bg: "#ffffff", fg: "#2a2c32" })),
       },
-      syntax: INSPIRED_GITHUB,
+      // Match app's syntax theme, from the Light terminal's palette.
+      syntax: lightSyntax, tint: 0.15,
     },
     ...NAMED_THEMES.map(([key, name, variant]) => {
       const { fg, bg, ansi, light } = palette(variant);

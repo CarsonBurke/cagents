@@ -236,11 +236,28 @@ pub fn confirmation_actions<'a, M: 'a>(
     dismiss: impl Into<Element<'a, M>>,
     confirm: impl Into<Element<'a, M>>,
 ) -> Element<'a, M> {
+    confirmation_actions_beside(None, dismiss, confirm)
+}
+
+/// [`confirmation_actions`] with `aside`, such as "Don't ask again", at the
+/// row's other end: across the dialog from the answers, where a press meant
+/// for one of them can't land on it. It takes the width they leave, so a
+/// narrow window wraps it rather than squeezing them.
+pub fn confirmation_actions_beside<'a, M: 'a>(
+    aside: Option<Element<'a, M>>,
+    dismiss: impl Into<Element<'a, M>>,
+    confirm: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
+    let aside = aside.unwrap_or_else(|| iced::widget::Space::new().into());
     widget::row::with_children(vec![
-        iced::widget::Space::new().width(Length::Fill).into(),
+        widget::container(aside)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(|_| Default::default()))
+            .into(),
         dismiss.into(),
         confirm.into(),
     ])
+    .align_y(iced::Alignment::Center)
     .spacing(space::S)
     .into()
 }

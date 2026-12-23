@@ -105,10 +105,11 @@ pub(super) fn record_turn_outcome(
 }
 
 /// Sets `detail` from what the provider last said and how the last turn
-/// ended. At rest, a turn stopped or left without an outcome says so in the
-/// words every client reads, whatever the provider calls its idle state: OMP
-/// says "Ready" after any turn, and Claude "Claude is idle" after one that
-/// went quiet without a result. Otherwise the provider's own words stand.
+/// ended. At rest, a turn that failed, was stopped or was left without an
+/// outcome says so in the words every client reads, whatever the provider
+/// calls its idle state: OMP and the ACP agents say "Ready" after any turn,
+/// and Claude "Claude turn complete" after one that ended in an error.
+/// Otherwise the provider's own words stand.
 /// Whether `detail` changed.
 pub(super) fn say_turn_outcome(state: &mut Snapshot) -> bool {
     use crate::notifications::Kind;
@@ -116,6 +117,7 @@ pub(super) fn say_turn_outcome(state: &mut Snapshot) -> bool {
         _ if state.busy => None,
         Some(Kind::Interrupted) => Some(super::super::TURN_OUTCOME_UNKNOWN),
         Some(Kind::Cancelled) => Some(super::super::TURN_INTERRUPTED),
+        Some(Kind::Failed) => Some(super::super::TURN_FAILED),
         _ => None,
     };
     let detail = match (said, &state.provider_detail) {
@@ -811,7 +813,7 @@ pub(super) fn apply_projected_event(
                 state.schedule.paused = true;
             }
         }
-        Event::ReadOnlyHistory { reason } => state.read_only_reason = Some(reason),
+        Event::ReadOnlyHistory { reason } => state.read_only_reason = Some(reason.into()),
         Event::Ready(ready) => {
             if !ready {
                 state.prompt_suggestion = None;

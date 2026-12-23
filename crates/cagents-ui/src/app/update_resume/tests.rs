@@ -4,14 +4,14 @@ use crate::app::chat_ui::tests::{held, live_chat_for_provider, sent, submit, wri
 use crate::update::UpdatePhase;
 use crate::update::in_flight::{Fate, Task as InFlightTask};
 
-fn session_id(app: &Cagents, card: CardId) -> TerminalId {
+pub(super) fn session_id(app: &Cagents, card: CardId) -> TerminalId {
     match app.card_state(card).map(|state| &state.kind) {
         Some(CardKind::Chat(session)) => session.id,
         _ => panic!("the card holds a chat"),
     }
 }
 
-fn outcome(id: TerminalId, fate: Fate, work: impl FnOnce(&mut InFlight)) -> Outcome {
+pub(super) fn outcome(id: TerminalId, fate: Fate, work: impl FnOnce(&mut InFlight)) -> Outcome {
     let mut recorded = InFlight {
         id,
         ..InFlight::default()
@@ -27,7 +27,7 @@ fn outcome(id: TerminalId, fate: Fate, work: impl FnOnce(&mut InFlight)) -> Outc
     }
 }
 
-fn job(phase: UpdatePhase, in_flight: Vec<Outcome>) -> UpdateJob {
+pub(super) fn job(phase: UpdatePhase, in_flight: Vec<Outcome>) -> UpdateJob {
     UpdateJob {
         id: "update-1".into(),
         version: "1.2.3".into(),
@@ -43,7 +43,7 @@ fn job(phase: UpdatePhase, in_flight: Vec<Outcome>) -> UpdateJob {
 
 /// Takes `job` in, as a window's status poll does, with `handled` as the
 /// shared record's answer.
-fn offer(app: &mut Cagents, job: &UpdateJob, handled: &[TerminalId]) {
+pub(super) fn offer(app: &mut Cagents, job: &UpdateJob, handled: &[TerminalId]) {
     drop(app.offer_update_resume(job));
     drop(app.update_update_resume(Action::Loaded(job.id.clone(), Ok(handled.to_vec()))));
 }

@@ -1719,6 +1719,7 @@ impl Runtime {
             closed_elsewhere: false,
             files_elsewhere: None,
             usage_limit: None,
+            limit_wait: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -1848,6 +1849,8 @@ impl Runtime {
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
+            saved_view: None,
+            connect: saved_view::Connect::default(),
             rejoin: reattach::Rejoin::Left,
             listed_models: 0,
             visible: AtomicBool::new(visible),
@@ -2915,6 +2918,7 @@ impl Runtime {
         self.start_blocked.is_none()
             && self.queued.is_none()
             && (self.is_draft()
+                || self.sends_by_reconnecting()
                 || (!self.disconnected
                     && (!self.provider_stopped() || self.can_send_after_idle_resume())
                     && self.snapshot.read_only_reason.is_none()
@@ -3045,6 +3049,15 @@ impl Runtime {
     /// What to say of the agent while its account has no usage left.
     pub(in crate::app) fn out_of_usage(&self) -> Option<String> {
         crate::agents_ui::out_of_usage(
+            self.usage_limit.as_ref()?,
+            self.session.launch.provider,
+            self.source_now_ms().unwrap_or_default(),
+        )
+    }
+
+    /// The same for the row that speaks for its chat.
+    pub(in crate::app) fn limit_fact(&self) -> Option<crate::chat::unfinished::Fact> {
+        crate::agents_ui::limit_fact(
             self.usage_limit.as_ref()?,
             self.session.launch.provider,
             self.source_now_ms().unwrap_or_default(),
@@ -3708,7 +3721,7 @@ impl Runtime {
         let context = self.selected_subagent.clone();
         let theme = self.syntax_theme;
         let provider = self.session.launch.provider;
-        let handle = self.handle().cloned();
+        let handle = self.reader().cloned();
         let reader_proofs = self.scroll_memory.reader_proofs(context.as_deref());
         self.preparation.set_reader_proofs(reader_proofs.clone());
         self.preparation.set_provider(provider);

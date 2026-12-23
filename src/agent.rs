@@ -620,7 +620,7 @@ impl Provider {
     /// provider, so an automation run that never bound one has no saved
     /// conversation. For any other provider cagents saves the automation
     /// run's transcript itself. A provider that has it needs a history reader
-    /// in `chat::protocol::create_automation_history_for_start`.
+    /// in `chat::protocol::create_history_for_start`.
     pub fn keeps_history_by_session_id(self) -> bool {
         self.adapter().keeps_history_by_session_id
     }

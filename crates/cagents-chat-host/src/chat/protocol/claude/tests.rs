@@ -3771,7 +3771,7 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
             assert!(expired.events.iter().any(|event| matches!(
                 event,
                 Event::TurnFinished {
-                    outcome: crate::notifications::Kind::Failed,
+                    outcome: crate::notifications::Kind::Interrupted,
                     ..
                 }
             )));
@@ -12826,9 +12826,9 @@ fn an_expired_stop_reply_cannot_settle_the_next_run() {
     let expired = adapter.expire_outcome(deadline).unwrap();
     assert!(expired.suppress_current_notification);
     assert!(expired.events.iter().any(|event| matches!(event,
-        Event::TurnFinished { key, outcome: Kind::Failed } if key.as_deref() == Some("claude:first-result"))));
+        Event::TurnFinished { key, outcome: Kind::Interrupted } if key.as_deref() == Some("claude:first-result"))));
     assert!(expired.events.iter().any(|event| matches!(event,
-        Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Failed } } if *run == first)));
+        Event::Execution { run, event: ProviderEvent::Finished { outcome: Kind::Interrupted } } if *run == first)));
     assert!(!adapter.outcome_pending());
     assert!(adapter.expire_outcome(deadline).is_none());
     assert_eq!(adapter.controls.len(), 1);
@@ -13965,7 +13965,10 @@ fn deleted_working_directory_keeps_exact_history_readable_without_a_provider() {
         handle.snapshot(None).filter(|snapshot| snapshot.exited)
     });
     assert!(!snapshot.ready);
-    assert!(snapshot.detail.contains("read-only"));
+    assert_eq!(
+        crate::chat::ReadOnlyReason::from(snapshot.detail.as_str()),
+        crate::chat::ReadOnlyReason::FolderMissing(launch.recipe.working_directory.clone())
+    );
     assert_eq!(
         snapshot.read_only_reason.as_deref(),
         Some(snapshot.detail.as_str())

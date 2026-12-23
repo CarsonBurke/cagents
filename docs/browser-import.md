@@ -4,7 +4,8 @@ The integrated browser offers **Import browser logins** when its first tab
 opens. The offer is made once for the in-app browser's profile, and again if
 the desktop keyring that protects its saved logins becomes unavailable. Choose
 **Skip** to continue without reading any installed browser profile. Open the
-same flow later from **Settings → Links → Browser logins**.
+same flow later from **Settings → Browser & links → Logins from
+another browser**.
 
 **Scan local profiles** grants access to local profile metadata and cookie
 databases. The scan lists browsers, profiles, and cookie hosts; it does not

@@ -35,7 +35,7 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     const OWN: &[&str] = &[
         "ssh: ",
         "Permission denied",
-        "Host key verification failed",
+        HOST_KEY_REFUSED,
         "kex_exchange_identification",
         "ssh_exchange_identification",
         "Unable to negotiate with",
@@ -79,6 +79,14 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     } else if !OWN.iter().any(|own| line.contains(own)) {
         return None;
     }
+    // SSH ends alike for a key it never saw and one that differs, which call
+    // for different care, and says which only further up.
+    if line.starts_with(HOST_KEY_REFUSED)
+        && (stderr.contains("HOST IDENTIFICATION HAS CHANGED")
+            || stderr.contains("has changed and you have requested strict checking"))
+    {
+        return Some(HOST_KEY_CHANGED.to_owned());
+    }
     let reason = line.strip_prefix("ssh: ").unwrap_or(line);
     let reason = reason.trim_end_matches('.');
     if reason.is_empty() {
@@ -89,6 +97,37 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         end -= 1;
     }
     Some(reason[..end].to_owned())
+}
+
+const HOST_KEY_REFUSED: &str = "Host key verification failed";
+const HOST_KEY_CHANGED: &str = "its host key is not the one this computer knows";
+
+/// What to do about SSH's `reason` for not connecting to `host`. cagents
+/// connects without a terminal, so whatever SSH would ask has to be answered
+/// in one first.
+pub(super) fn ssh_remedy(reason: &str, host: &str) -> String {
+    if reason == HOST_KEY_CHANGED {
+        format!(
+            "Make sure that is expected, as another computer could be answering in its place. If it is, run `ssh {host}` in a terminal, which says which saved key to remove, then try again."
+        )
+    } else if reason.starts_with(HOST_KEY_REFUSED) {
+        format!(
+            "This computer hasn't accepted that device's host key yet. Run `ssh {host}` in a terminal, answer yes, then try again."
+        )
+    } else if let Some((_, methods)) = reason.split_once("Permission denied") {
+        // SSH lists the ways the device would have let it in.
+        if methods.contains("password") || methods.contains("keyboard-interactive") {
+            format!(
+                "It wanted a password, which can't be asked for here. Run `ssh-copy-id {host}` in a terminal to sign in with a key instead, after `ssh-keygen` if you have no key. If your key has a passphrase, unlock it with `ssh-add`. Then try again."
+            )
+        } else {
+            format!(
+                "It didn't accept this computer's key. If the key has a passphrase, unlock it with `ssh-add`. Check that `ssh {host}` connects without asking anything, then try again."
+            )
+        }
+    } else {
+        format!("Check that `ssh {host}` connects without asking for a password, then try again.")
+    }
 }
 
 /// Whether SSH's `reason` says the device cannot be reached over the network
@@ -170,6 +209,42 @@ mod tests {
             ssh_reason("tunnel: slow\nConnection closed by 192.0.2.1 port 22").as_deref(),
             Some("Connection closed by 192.0.2.1 port 22")
         );
+    }
+
+    #[test]
+    fn what_ssh_would_have_asked_is_named_with_the_command_that_answers_it() {
+        let remedy = |stderr: &str| ssh_remedy(&ssh_reason(stderr).unwrap(), "me@studio");
+        let unknown = remedy(
+            "No ED25519 host key is known for studio and you have requested strict checking.\r\nHost key verification failed.\r\n",
+        );
+        assert!(
+            unknown.contains("`ssh me@studio`") && unknown.contains("answer yes"),
+            "{unknown}"
+        );
+        // A key that differs is never answered with a plain yes.
+        for changed in [
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\nHost key verification failed.\r\n",
+            // Only the end of a long warning is kept.
+            "Host key for studio has changed and you have requested strict checking.\r\nHost key verification failed.\r\n",
+        ] {
+            assert_eq!(ssh_reason(changed).as_deref(), Some(HOST_KEY_CHANGED));
+            let changed = remedy(changed);
+            assert!(
+                changed.contains("another computer") && !changed.contains("answer yes"),
+                "{changed}"
+            );
+        }
+        for asks in ["publickey,password", "publickey,keyboard-interactive"] {
+            let password = remedy(&format!("me@studio: Permission denied ({asks}).\r\n"));
+            assert!(password.contains("`ssh-copy-id me@studio`"), "{password}");
+        }
+        let key = remedy("me@studio: Permission denied (publickey).\r\n");
+        assert!(
+            key.contains("`ssh-add`") && !key.contains("password"),
+            "{key}"
+        );
+        let other = remedy("ssh: connect to host studio port 22: Connection refused\r\n");
+        assert!(other.contains("`ssh me@studio`"), "{other}");
     }
 
     #[test]
