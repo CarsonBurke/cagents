@@ -30,7 +30,10 @@ const PANE_CLOSED: &str =
     "This pane was closed before the conversation could start. Nothing was started.";
 const PANE_RUNNING: &str =
     "This pane's conversation is already starting or running. Nothing was started.";
-const PANE_EDIT_BUSY: &str = "A conversation is starting or running in this pane. Stop it before starting a new one, or close this pane.";
+/// Another window can have reopened the chat this one still shows as stopped,
+/// so this neither names a Stop the reader may not have nor suggests closing
+/// the pane, which would end that window's chat too.
+const PANE_EDIT_BUSY: &str = "This pane's chat is already starting or running, perhaps from another window. Nothing was changed. Try again if it doesn't open here.";
 const NOT_A_CHAT: &str = "This pane no longer holds a conversation. Nothing was started.";
 const REPLACED: &str =
     "This pane moved on to another conversation before this one started. Nothing was started.";
