@@ -1264,6 +1264,15 @@ fn a_report_another_command_printed_is_no_work() {
             (branch(Some(("o", "r")), "mine"), Relation::Pushed),
         ]
     );
+    let output = format!("{ours}https://github.com/o/r/pull/3\n");
+    assert_eq!(
+        of(&work(
+            "git push && cat >pr.md <<'BODY'\nWhat changed.\nBODY\ngh pr create --body-file pr.md",
+            &output,
+            None,
+        ))[0],
+        (branch(Some(("o", "r")), "mine"), Relation::Pushed),
+    );
 }
 
 /// The line's success says nothing of a command it did not depend on.
