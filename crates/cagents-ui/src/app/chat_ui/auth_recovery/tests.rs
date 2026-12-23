@@ -423,6 +423,22 @@ fn a_sign_in_that_finishes_out_of_view_leaves_the_focus_alone() {
     assert!(!is_open(&app, sign_in));
 }
 
+/// The chat a sign-in was started from comes back with its tab, if that was
+/// closed meanwhile.
+#[test]
+fn a_finished_sign_in_brings_back_a_chat_without_a_tab() {
+    let (mut app, card, target, _, id) = expired();
+    let sign_in = open_sign_in(&mut app, target, &id);
+    app.sidebar_state.observe_card_update(card);
+    assert!(app.put_away(card).is_some());
+    assert!(app.workspace.is_hidden(card));
+
+    end_sign_in(&mut app, sign_in, 0);
+    drop(app.update(Message::AccountUi(account_ui::Action::LeaveSignIn(sign_in))));
+    assert!(!app.workspace.is_hidden(card));
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
 /// A sign-in that failed or was called off stays where it is and offers to
 /// start over, and leads back to the chat once that works.
 #[test]

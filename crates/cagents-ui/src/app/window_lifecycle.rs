@@ -1302,11 +1302,7 @@ impl Cagents {
 
     pub(super) fn close_pane_group(&mut self) -> Task<Message> {
         let cards = std::mem::take(&mut self.chrome_ui.closing_group);
-        let tasks: Vec<_> = cards
-            .into_iter()
-            .map(|card| self.begin_card_close(card))
-            .collect();
-        Task::batch(tasks)
+        self.close_tabs(cards)
     }
 
     pub(super) fn advance_dirty_close(&mut self) -> Task<Message> {

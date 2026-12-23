@@ -999,7 +999,7 @@ mod tests {
     /// Closes `card` as its close button does, answering any question with
     /// its confirmation, and checks the card is gone.
     fn close(app: &mut Cagents, card: CardId) {
-        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::EndCard(card)));
         if app.chat_close_asked(card) {
             drop(app.update(Message::ConfirmChatClose));
         }
@@ -1118,7 +1118,7 @@ mod tests {
         let card = draft_chat_in(&mut app, Provider::Claude, directory.path());
         write(&mut app, card, "Unsent draft");
 
-        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::EndCard(card)));
         assert!(!app.chat_close_asked(card));
         assert!(
             app.notices
@@ -1239,7 +1239,7 @@ mod tests {
         }
         write(&mut app, card, "still writing");
 
-        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::EndCard(card)));
         assert!(app.chat_close_asked(card));
         let text = dialog_text(&app);
         assert!(text.contains("It is still working"), "{text}");
@@ -1979,7 +1979,7 @@ mod tests {
             if let Some(written) = written {
                 write(&mut app, card, written);
             }
-            drop(app.update(Message::CloseCard(card)));
+            drop(app.update(Message::EndCard(card)));
             assert!(app.chat_close_asked(card));
             let text = dialog_text(&app);
             assert!(text.contains("first message is still on its way"), "{text}");
@@ -2007,13 +2007,13 @@ mod tests {
     fn a_confirmed_discard_does_not_outlive_its_question() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = chat_sending_its_first_message(&mut app);
-        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::EndCard(card)));
         drop(app.update(Message::CancelChatClose));
         assert!(!app.chat_ui.confirmed_losses.contains_key(&card));
         let session = app.chat_return_session(card).unwrap().id;
         app.confirm_close_loss(card, session, dialog_ui::Question::StopSendingFirstMessage);
         // A new close asks again, and starts from keeping.
-        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::EndCard(card)));
         assert!(app.chat_close_asked(card));
         assert!(!app.chat_ui.confirmed_losses.contains_key(&card));
         drop(app.update(Message::CancelChatClose));
@@ -2099,7 +2099,7 @@ mod tests {
                 None,
                 "disconnected {disconnect}: the close asks nothing"
             );
-            drop(app.update(Message::CloseCard(card)));
+            drop(app.update(Message::EndCard(card)));
             assert!(!app.chat_close_asked(card));
             close(&mut app, card);
             let kept = app

@@ -158,6 +158,7 @@ last column.
 | Clone focused pane | `Ctrl+Shift+D` | `Cmd+Shift+D` |
 | Close focused pane | `Ctrl+W` | `Cmd+W` |
 | Reopen closed pane | `Ctrl+Shift+Z` | `Cmd+Shift+Z` |
+| End chat | Unbound | Unbound |
 | Rename focused pane | `F2` | `F2` |
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
@@ -215,7 +216,7 @@ selection is available before starting a conversation; provider capabilities
 determine which models and permission modes are available.
 
 - Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
-  its pane, **Alt+Q** and **Alt+R** move to the previous and next pane,
+  its tab, **Alt+Q** and **Alt+R** move to the previous and next pane,
   **Alt+W** cycles its width, **Alt+I** toggles its inspector, and **Ctrl+T**
   creates a native thread tab. These chords are withheld from the terminal
   program. Other shell keys reach the program unless you bind them to
@@ -2396,8 +2397,24 @@ and path so the producer can supply a concrete supported image.
 ### Chats in the background, closing and reconnecting
 
 Chat work keeps running in the background when you switch worktrees or close
-the window. **Stop and close chat** interrupts active work and waits for the
-daemon before removing the pane. A chat that loses its connection, as when the
+the window.
+
+Closing a tab never stops a chat. One that is working, waiting for you,
+scheduled, or has something you haven't seen only loses its tab: it stays in
+the sidebar and carries on, and nothing of it is deleted. While its channel has
+other tabs, the button after them, such as **2 more chats**, lists the chats
+without one and opens them again. When it has none, click its row in the
+sidebar. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
+going to the chat from a notification or search. A chat that is done and that
+you have seen closes with its
+tab; **Ctrl+Shift+Z** or **Resume conversation** opens it again.
+
+**End chat**, in a tab's menu, the command palette and that list, stops a chat
+that is still working. It asks first; **Stop it** in the notice after closing
+a tab doesn't. A terminal that runs an agent follows the same rule while the
+agent is known to be working or waiting for you.
+
+A chat that loses its connection, as when the
 daemon restarts, keeps its draft and reconnects by itself: the chats on screen
 first, a few at a time, waiting longer after each failed attempt. Its pane
 shows **Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat
@@ -2466,9 +2483,12 @@ preserving the original line wrapping and column coordinates.
 
 ### Close a terminal
 
-- Closing an idle shell needs no confirmation. A running agent, foreground
-  child, background job, or uncertain process state asks first, with Close
-  focused; Cancel or Escape keeps the pane. The close button and
+- Closing the tab of an agent known to be working or waiting for you keeps the
+  terminal: see
+  [Chats in the background](#chats-in-the-background-closing-and-reconnecting).
+- Closing an idle shell needs no confirmation. A foreground
+  child, background job, or uncertain process state asks first, as **End chat**
+  does for a running agent, with Close focused; Cancel or Escape keeps the pane. The close button and
   `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
   asking. **Don't ask again** turns confirmation off; Settings → General →
