@@ -1510,6 +1510,18 @@ impl Handle {
             }
         }
     }
+    /// Whether the conversation's own turn is under way, as opposed to a
+    /// subagent of it waiting for a decision. `None` from a helper that
+    /// predates reporting it.
+    pub fn parent_turn_active(&self) -> Option<bool> {
+        match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                Some(super::active_parent_turn(&state).is_some())
+            }
+            Owner::Remote(remote) => remote.state().parent_turn,
+        }
+    }
     pub fn interrupt_subagents(&self) -> Vec<String> {
         match &self.0 {
             Owner::Local(local) => local.interrupt_subagents(),
