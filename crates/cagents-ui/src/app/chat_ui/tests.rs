@@ -20126,21 +20126,9 @@ fn a_resumed_chat_that_asks_needs_attention() {
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let live = finish_parked_resume(&mut app, card, true);
 
-    let mut asking = (*live.snapshot()).clone();
-    asking.generation += 1;
-    asking.busy = true;
-    asking.requests = vec![chat::Request {
-        kind: chat::RequestKind::Question,
-        id: "deploy".into(),
-        title: "Deploy".into(),
-        description: String::new(),
-        fields: Vec::new(),
-        actions: Vec::new(),
-        subject: None,
-    }];
-    live.publish_snapshot_for_test(asking);
+    live.observe_activity_for_test(crate::agent::ActivityState::Question);
     let resumed = chat_runtime(&app, card).target;
-    drop(app.update(Message::ChatUi(Action::Wake(resumed, Wake::Changed))));
+    drop(app.update(Message::ChatUi(Action::Wake(resumed, Wake::Activity))));
     assert!(app.sidebar_state.card_attention(card).waits_on_user());
     assert!(
         app.sidebar_state
