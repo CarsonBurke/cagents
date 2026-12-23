@@ -4,7 +4,7 @@ use cagents::{
     account::info::Report,
     agent::Provider,
     agent_execution::{self, Agent, Operation, Origin, Placement, Spec, State, Surface, Target},
-    automations,
+    automations, device_service,
     model::{BootId, ChannelId, HostIncarnation, HostSessionId, HostSessionProof},
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     terminal::ipc::{
@@ -797,6 +797,25 @@ fn accepted_wait_output(
                                     }],
                                     ..Default::default()
                                 },
+                            },
+                        },
+                    );
+                    continue;
+                }
+                // This daemon says it can't start agents on the person's
+                // defaults, so a spawn reads them first. They fixed none.
+                if matches!(
+                    &request.request,
+                    ClientRequest::DeviceOperation {
+                        operation: device_service::Operation::AccountsRead
+                    }
+                ) {
+                    respond(
+                        &mut stream,
+                        request.request_id,
+                        ServerMessage::Response {
+                            response: ServerResponse::DeviceOperation {
+                                reply: device_service::Reply::Accounts(serde_json::json!({})),
                             },
                         },
                     );

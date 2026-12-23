@@ -185,6 +185,13 @@ fn truncate_cleanly(text: &str, max_bytes: usize) -> String {
     format!("{trimmed}…")
 }
 
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect()
+    })
+}
+
 fn first_sentence_or_clamped(text: &str, max_bytes: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((first, _)) = collapsed.split_once(". ")
@@ -246,7 +253,22 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
     let subject = version_subject(&job.version);
 
     if is_internal_census_dump(&raw) {
-        let (summary, headline) = if let Some(missing) = extract_missing_count(&lower) {
+        let missing = extract_missing_count(&lower);
+        let (summary, headline) = if let Some(consoles) =
+            crate::chat::unfinished::quoted_disconnected_consoles(&raw)
+        {
+            let summary = format!(
+                "{subject} needs attention — {}",
+                lowercase_first(consoles.trim_end_matches('.'))
+            );
+            // The agents named can be only some of what wasn't found.
+            let all = missing
+                .filter(|&missing| missing > 1)
+                .map(|missing| format!(" In all, {missing} saved sessions couldn't be verified."))
+                .unwrap_or_default();
+            let headline = format!("{summary}. Press Retry in the pane to reconnect.{all}");
+            (summary, headline)
+        } else if let Some(missing) = missing {
             let noun = if missing == 1 {
                 "saved session"
             } else {

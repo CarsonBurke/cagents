@@ -655,6 +655,13 @@ impl Cagents {
             .filter(|(card, _)| open_cards.contains(card))
             .map(|(card, delivery)| (*card, delivery.clone()))
             .collect::<HashMap<_, _>>();
+        let mut chat_drafts_sending = self
+            .chat_ui
+            .sending_on_close
+            .iter()
+            .filter(|(card, _)| open_cards.contains(card))
+            .map(|(card, after)| (*card, after.clone()))
+            .collect::<HashMap<_, _>>();
         // What an earlier window saved and no chat has taken yet stays saved.
         let mut chat_update_held = self
             .chat_ui
@@ -705,6 +712,14 @@ impl Cagents {
                 chat_draft_deliveries.insert(*card, delivery.clone());
             } else {
                 chat_draft_deliveries.remove(card);
+            }
+            match runtime.draft_in_doubt() {
+                Some(after) if !draft.is_empty() || !attachments.is_empty() => {
+                    chat_drafts_sending.insert(*card, after);
+                }
+                _ => {
+                    chat_drafts_sending.remove(card);
+                }
             }
             if attachments.is_empty() {
                 chat_draft_attachments.remove(card);
@@ -776,6 +791,10 @@ impl Cagents {
         // Durable holds what was last saved of these too, as it does unread
         // state: a draft written once would otherwise differ from durable at
         // every later save, each of which then copied the whole workspace.
+        let unsent_text = self.unsent_text();
+        if unsent_text != self.durable.unsent_text {
+            Arc::make_mut(&mut self.durable).unsent_text = unsent_text;
+        }
         if chat_drafts != self.durable.chat_drafts {
             Arc::make_mut(&mut self.durable).chat_drafts = chat_drafts;
         }
@@ -787,6 +806,9 @@ impl Cagents {
         }
         if chat_draft_deliveries != self.durable.chat_draft_deliveries {
             Arc::make_mut(&mut self.durable).chat_draft_deliveries = chat_draft_deliveries;
+        }
+        if chat_drafts_sending != self.durable.chat_drafts_sending {
+            Arc::make_mut(&mut self.durable).chat_drafts_sending = chat_drafts_sending;
         }
         if chat_waiting_messages != self.durable.chat_waiting_messages {
             Arc::make_mut(&mut self.durable).chat_waiting_messages = chat_waiting_messages;
@@ -1826,6 +1848,10 @@ impl Cagents {
                         .is_some_and(|text| delivery.matches_draft(text))
             });
 
+        // Told until the conversation shows the message, just below or later.
+        if sending_on_close.is_some() || delivery.is_some() {
+            runtime.note_may_have_arrived();
+        }
         let selection = self.chat_ui.recovered_draft_selections.remove(&card);
         if let Some(draft) = self.chat_ui.drafts.remove(&card)
             && !draft.is_empty()
@@ -2005,6 +2031,7 @@ impl Cagents {
             }
         }
         let delivery = self.chat_ui.draft_deliveries.remove(&from);
+        let sending = self.chat_ui.sending_on_close.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
@@ -2013,6 +2040,9 @@ impl Cagents {
             }
             if let Some(attachments) = attachments {
                 runtime.replace_attachments(attachments);
+            }
+            if sending.is_some() || delivery.is_some() {
+                runtime.note_may_have_arrived();
             }
             if let Some(delivery) = delivery.filter(|delivery| {
                 delivery.matches_session(&runtime.session)
@@ -2032,6 +2062,9 @@ impl Cagents {
         }
         if let Some(attachments) = attachments {
             self.chat_ui.draft_attachments.insert(to, attachments);
+        }
+        if let Some(sending) = sending {
+            self.chat_ui.sending_on_close.insert(to, sending);
         }
     }
 
@@ -2160,6 +2193,20 @@ impl Cagents {
                 self.chat_ui.draft_deliveries.insert(card, delivery.clone());
             } else {
                 self.chat_ui.draft_deliveries.remove(&card);
+            }
+            let doubt = runtime.draft_in_doubt().or_else(|| {
+                runtime
+                    .commands
+                    .draft_may_have_gone(true)
+                    .then_some(SentAfter::Unseen)
+            });
+            match doubt {
+                Some(after) => {
+                    self.chat_ui.sending_on_close.insert(card, after);
+                }
+                None => {
+                    self.chat_ui.sending_on_close.remove(&card);
+                }
             }
 
             if attachments.is_empty() {
@@ -3038,10 +3085,11 @@ impl Cagents {
             .values()
             .find_map(|runtime| runtime.restart_blocker())
     }
-    /// The conversation a close of `card` would stop while it is working, and
-    /// whether that is known. This window may be unable to tell: it is still
-    /// attaching, failed to attach to a start made elsewhere, or still holds
-    /// the draft that start came from.
+    /// The conversation a close of `card` would stop while it is working, or
+    /// while something it left running goes on, and whether that is known.
+    /// This window may be unable to tell: it is still attaching, failed to
+    /// attach to a start made elsewhere, or still holds the draft that start
+    /// came from.
     pub(in crate::app) fn chat_working_session(&self, card: CardId) -> Option<(TerminalId, bool)> {
         let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
@@ -3076,15 +3124,17 @@ impl Cagents {
                     | crate::agent::ActivityState::Question
                     | crate::agent::ActivityState::Plan => true,
                     crate::agent::ActivityState::Unknown => return None,
-                    // What it was asked still goes on in the background.
-                    crate::agent::ActivityState::Background => true,
+                    // What it was asked still goes on in the background, or it
+                    // finished and closing would end what it left running.
+                    crate::agent::ActivityState::Background
+                    | crate::agent::ActivityState::LeftRunning => true,
                     // The provider says nothing of what it has not been handed.
                     _ if runtime.message_on_its_way() => true,
                     // Nor can one that has not come up yet say it is idle.
                     _ if !snapshot.ready && snapshot.error.is_none() => false,
-                    crate::agent::ActivityState::Idle
-                    | crate::agent::ActivityState::LeftRunning
-                    | crate::agent::ActivityState::Scheduled => return None,
+                    crate::agent::ActivityState::Idle | crate::agent::ActivityState::Scheduled => {
+                        return None;
+                    }
                 }
             }
             // A pane that lost its connection or provider says so already, and
@@ -3103,6 +3153,24 @@ impl Cagents {
             _ => return None,
         };
         Some((session.id, certain))
+    }
+
+    /// What `card`'s agent has going in the background while it does nothing
+    /// itself, in a line that names it, with whether the agent has finished.
+    /// Closing the chat ends it.
+    pub(in crate::app) fn chat_background_sentence(&self, card: CardId) -> Option<(String, bool)> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let snapshot = runtime.handle().filter(|_| runtime.connected())?.snapshot();
+        let state = snapshot.activity();
+        state.runs_in_background().then(|| {
+            let sentence = snapshot
+                .background()
+                .unwrap_or_default()
+                .sentence(state, chat::now_ms().unwrap_or_default());
+            (sentence, !state.is_unfinished())
+        })
     }
 
     /// The first message this window is still sending, which closing would

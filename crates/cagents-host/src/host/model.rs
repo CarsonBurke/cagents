@@ -2261,6 +2261,7 @@ fn migrate_through(
     }
     if version < 68 && target >= 68 {
         limit_waits::migrate(tx)?;
+        execution::saved_conversation::restore(tx)?;
         schema::migration_checkpoint(68)?;
     }
     Ok(())

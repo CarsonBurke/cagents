@@ -2466,7 +2466,14 @@ fn restore_actor_for_start(
                 (sources, Some(inspection.state.retained_runs))
             });
             sources.push(requested.clone());
-            super::console_relaunch::hold(host, requested.id, sources, runs, &error.to_string());
+            super::console_relaunch::hold(
+                host,
+                requested.id,
+                &owner,
+                sources,
+                runs,
+                &error.to_string(),
+            );
         }
     }
     result

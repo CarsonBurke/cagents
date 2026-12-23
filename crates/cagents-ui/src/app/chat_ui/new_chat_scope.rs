@@ -14,6 +14,7 @@ use super::*;
 use crate::account::routing::Hold;
 use crate::app::device_ui::{self, OpenFailure};
 use crate::app::sidebar::SidebarProject;
+pub(super) use crate::chat::PROJECT_UNCHOSEN;
 use crate::instance::new_chat::{self, Answer, NewChat};
 use std::io;
 
@@ -39,12 +40,6 @@ const PROJECTS_WAIT: Duration = Duration::from_secs(15);
 /// How long a window has to save a chat it was handed, within the time its
 /// source waits for one that is claimed.
 const SAVE_WAIT: Duration = Duration::from_secs(8);
-
-/// Marks a draft whose project is still to be chosen, since the one it was
-/// written for isn't on this device. The recipe carries it across saved
-/// drafts and shared windows, as it does
-/// [`REMEMBERED_DRAFT_PERMISSION`], and no launch exports it.
-pub(super) const PROJECT_UNCHOSEN: &str = "CAGENTS_DRAFT_PROJECT_UNCHOSEN";
 
 /// Leaves `to`, which replaces the draft `from` in the same folder, waiting
 /// for a project if `from` does.
@@ -987,6 +982,12 @@ impl Cagents {
 
     /// Whether a chat that has `waited` for this window can open here now.
     pub(super) fn new_chat_reception(&self, waited: Duration) -> Reception {
+        self.new_chat_reception_in(waited, crate::device::is_remote())
+    }
+
+    /// [`Self::new_chat_reception`], in a window of another device where
+    /// `on_device`.
+    pub(super) fn new_chat_reception_in(&self, waited: Duration, on_device: bool) -> Reception {
         if self.workspace_write_held()
             || self.modal_is_open()
             // It is closing, or restarting for an update, and may yet stay.
@@ -998,10 +999,19 @@ impl Cagents {
         }
         // The project it is for may be one this window hasn't read yet.
         let connecting = self.shared_registry_connecting();
-        if (connecting || self.shared_project_recovery.is_loading()) && waited < PROJECTS_WAIT {
+        let projects = &self.sidebar_model.projects;
+        // A device lists its projects before it has read where their checkouts
+        // are, which is where the chat works.
+        let reading = if on_device {
+            projects
+                .iter()
+                .any(|it| self.project_takes_chats(it) && it.awaits_device_checkouts())
+        } else {
+            self.shared_project_recovery.is_loading()
+        };
+        if (connecting || reading) && waited < PROJECTS_WAIT {
             return Reception::Wait;
         }
-        let projects = &self.sidebar_model.projects;
         if connecting {
             Reception::Refuse("Its window isn't connected to it yet.")
         } else if projects.is_empty() {
@@ -1144,11 +1154,19 @@ impl Cagents {
         if named.next().is_some() {
             return Err(NoProject::Several);
         }
-        if !self.project_takes_chats(found) {
+        if !self.project_takes_chats(found)
+            || (crate::device::is_remote() && checkout_unread(found))
+        {
             return Err(NoProject::Unreadable);
         }
         Ok(found.id)
     }
+}
+
+/// Whether a device has yet to say where `project` is checked out and its key
+/// doesn't tell either, as a submodule's names a Git directory kept elsewhere.
+pub(super) fn checkout_unread(project: &SidebarProject) -> bool {
+    project.awaits_device_checkouts() && project.folder() == project.repository
 }
 
 /// Leaves `chat` for window `slot`, brings that window forward and waits for

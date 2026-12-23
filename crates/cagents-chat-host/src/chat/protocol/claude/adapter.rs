@@ -633,19 +633,8 @@ impl Adapter for Claude {
                 // ID. A task frame names the call that started it; an agent
                 // restored from history is known only by its launch.
                 let task = self
-                    .agent_task_calls
-                    .iter()
-                    .rev()
-                    .find(|(tool, _)| *tool == id)
-                    .map(|(_, task)| task)
-                    .or_else(|| {
-                        self.agent_calls
-                            .iter()
-                            .rev()
-                            .find(|(_, tool)| *tool == id)
-                            .map(|(agent, _)| agent)
-                    })
-                    .cloned()
+                    .agent_task(&id)
+                    .map(str::to_owned)
                     .ok_or("Claude has not reported a task for this subagent yet")?;
                 self.control(json!({"subtype":"stop_task", "task_id":task}))
             }

@@ -70,6 +70,7 @@ pub enum Capability {
     WorkShow,
     WorkSentBack,
     StartAgent,
+    ChatSettle,
 }
 
 impl Capability {
@@ -131,6 +132,7 @@ impl Capability {
         Self::WorkShow,
         Self::WorkSentBack,
         Self::StartAgent,
+        Self::ChatSettle,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -192,6 +194,7 @@ impl Capability {
             Self::WorkShow => "work.show.v1",
             Self::WorkSentBack => "work.sent_back.v1",
             Self::StartAgent => "agent.start.v1",
+            Self::ChatSettle => "chat.settle.v1",
         }
     }
 

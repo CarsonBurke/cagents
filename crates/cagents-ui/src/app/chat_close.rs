@@ -1,6 +1,7 @@
 //! Closing a pane closes it in every window and stops what it runs, so a chat
-//! that is still working asks first, as a terminal running a process does. The
-//! window may not be the one that started it, or know how far it has got.
+//! that is still working, or that left a command running, asks first, as a
+//! terminal running a process does. The window may not be the one that started
+//! it, or know how far it has got.
 //! The conversation stays in history, and this window keeps anything it had
 //! not sent for when it reopens (see `chat_ui::kept_draft`), so this is a
 //! routine question: Enter answers it, and the person may choose not to be
@@ -27,6 +28,9 @@ pub(super) struct ChatCloseConfirm {
     session: TerminalId,
     /// False when this window cannot tell, as while it is still attaching.
     certain: bool,
+    /// What its agent has going in the background, where that is all that
+    /// goes on, and whether the agent itself has finished.
+    background: Option<(String, bool)>,
     /// Decided when the question opens, so the answer it starts on doesn't
     /// change under the person reading it.
     question: dialog_ui::Question,
@@ -122,6 +126,7 @@ impl Cagents {
             card,
             session,
             certain,
+            background: self.chat_background_sentence(card),
             question,
             keeps_unsent,
             restore_card: self.workspace.focused(),
@@ -249,22 +254,31 @@ impl Cagents {
             intent.question
         });
         let discard_draft = question == dialog_ui::Question::DiscardUnsentMessage;
+        // A finished agent has nothing to stop but what it left running.
+        let background = intent
+            .filter(|_| question == dialog_ui::Question::StopWorkingChat)
+            .and_then(|intent| intent.background.as_ref());
+        let finished = background.is_some_and(|(_, finished)| *finished);
+        let verb = if finished { "End" } else { "Stop" };
         let title = if discard_draft {
             "Discard this message?".to_owned()
         } else {
             name.map_or_else(
-                || "Stop this chat?".to_owned(),
-                |name| format!("Stop \u{201c}{name}\u{201d}?"),
+                || format!("{verb} this chat?"),
+                |name| format!("{verb} \u{201c}{name}\u{201d}?"),
             )
         };
-        let body = if discard_draft {
-            "Closing this tab discards your unsent message."
+        let body: Cow<'static, str> = if discard_draft {
+            "Closing this tab discards your unsent message.".into()
         } else if first_message.is_some() {
-            "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window."
+            "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window.".into()
+        } else if let Some((sentence, _)) = background {
+            format!("{sentence}. Ending this chat stops that too, and closes it in every window.")
+                .into()
         } else if intent.is_some_and(|intent| intent.certain) {
-            "It is still working. Closing it stops it and closes it in every window."
+            "It is still working. Closing it stops it and closes it in every window.".into()
         } else {
-            "It may still be working. Closing it stops it and closes it in every window."
+            "It may still be working. Closing it stops it and closes it in every window.".into()
         };
         // What isn't lost, the reader should know where to find.
         let kept = intent
@@ -298,6 +312,8 @@ impl Cagents {
                         .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
                     crate::ui_controls::button::secondary(if discard_draft {
                         "Cancel"
+                    } else if finished {
+                        "Keep open"
                     } else {
                         "Keep working"
                     })

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "tests" / "fixtures" / "conversation-work.py"
 FORGE = ROOT / "tests" / "fixtures" / "fixture-gh.sh"
 REVIEW_QUERY = ROOT / "crates" / "cagents-repository" / "src" / "github" / "review_refresh.rs"
+BASE_QUERY = REVIEW_QUERY.with_name("base_checks.rs")
 QUIET_GIT = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
@@ -193,6 +194,30 @@ class ConversationWork(unittest.TestCase):
         # The forge keeps nothing of the mentioned ones but their listing.
         for number in (29, 12):
             self.assertEqual(self.review(number), (1, None))
+
+    def test_the_base_branch_has_the_checks_the_scene_gives_it(self):
+        self.helper()
+        source = BASE_QUERY.read_text()
+        query = re.search(r'"(query CagentsBaseChecks\([^"]*)"', source)[1]
+
+        def commits():
+            answer = self.gh("api", "graphql", "-f", "query=" + query, "-f", "owner=octo-org",
+                             "-f", "name=lantern", "-F", "number=41", "-f", "base=refs/heads/main",
+                             "-F", "commits=20")
+            repository = answer["data"]["repository"]
+            self.assertEqual(repository["pullRequest"], {"commits": {"nodes": []}})
+            return repository["ref"]["target"]["history"]["nodes"]
+
+        self.assertEqual(commits(), [{"statusCheckRollup": None}])
+        (self.fixture / "home/.config/fixture-forge-base-checks.json").write_text(json.dumps([{
+            "__typename": "CheckRun", "name": "lint", "status": "COMPLETED",
+            "conclusion": "FAILURE", "workflowName": "CI"}]))
+        [commit] = commits()
+        contexts = commit["statusCheckRollup"]["contexts"]
+        self.assertEqual(contexts["totalCount"], 1)
+        self.assertEqual(contexts["nodes"], [{
+            "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
+            "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}])
 
     def test_spent_graphql_quota_preserves_rest_and_expires(self):
         self.helper()

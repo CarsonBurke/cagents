@@ -27,6 +27,29 @@ impl Cagents {
         Arc::make_mut(&mut self.durable).focused = focused;
     }
 
+    /// What was typed outside the chats and not sent, which the window saves.
+    pub(super) fn unsent_text(&self) -> crate::model::UnsentText {
+        crate::model::UnsentText {
+            feedback: self.candidates_ui.unsent_feedback(),
+            runs: self.palette.unsent_runs(),
+        }
+    }
+
+    /// Puts back what a window saved of what was typed in it, as it starts.
+    pub(super) fn restore_unsent_text(&mut self, unsent: crate::model::UnsentText) {
+        self.candidates_ui = crate::candidates_ui::State::with_unsent_feedback(unsent.feedback);
+        self.palette.restore_unsent_runs(unsent.runs);
+    }
+
+    /// Saves what was typed outside the chats, when it changed.
+    pub(super) fn save_unsent_text_soon(&mut self) -> Task<Message> {
+        if self.unsent_text() == self.durable.unsent_text {
+            Task::none()
+        } else {
+            self.save_snapshot_soon()
+        }
+    }
+
     /// Saves the workspace and publishes its views, reported titles included.
     pub(super) fn persist(&mut self) {
         let _ = self.persist_workspace();

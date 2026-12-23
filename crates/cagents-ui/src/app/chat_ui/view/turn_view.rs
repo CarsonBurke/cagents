@@ -960,6 +960,7 @@ impl Runtime {
         }
         if item.content.is_step() {
             disclosure::item_duration_fingerprint(item).hash(hasher);
+            self.step_wait(item).hash(hasher);
         }
         if slot == Some(turn::Slot::Thinking) {
             // A newer turn starting does not revive old reasoning that

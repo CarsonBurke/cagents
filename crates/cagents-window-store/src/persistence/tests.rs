@@ -157,12 +157,14 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_drafts: HashMap::new(),
         chat_draft_attachments: HashMap::new(),
         chat_draft_deliveries: HashMap::new(),
+        chat_drafts_sending: HashMap::new(),
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
         chat_unconfirmed: HashMap::new(),
         recovered_chat_prompts: Vec::new(),
         kept_chat_drafts: HashMap::new(),
+        unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
@@ -2065,6 +2067,125 @@ fn workspace_chat_drafts_commit_and_restore_with_terminal_cards() {
     );
 }
 
+/// What was typed on a candidate or for a saved command is restored with the
+/// window, down to the request nobody confirmed, and goes once it is sent.
+#[test]
+fn unsent_feedback_and_command_text_survive_a_restart() {
+    use crate::{
+        candidates::{
+            Feedback, FeedbackDestination, InlineComment, UnconfirmedFeedback, UnsentFeedback,
+        },
+        commands::{RunRequest, SubjectKind, UnsentRun},
+        model::UnsentText,
+    };
+    let directory = tempdir().unwrap();
+    let boot_id = boot("unsent-text-boot");
+    let store = StateStore::open(directory.path().join("unsent.sqlite3"), boot_id.clone()).unwrap();
+    let mut workspace = workspace_with_terminal(&boot_id);
+    let command = uuid::Uuid::from_u128(2);
+    let destination = FeedbackDestination::NewSession {
+        provider: Some(crate::agent::Provider::Claude),
+        account: None,
+    };
+    let unsent = UnsentText {
+        feedback: BTreeMap::from([(
+            uuid::Uuid::from_u128(1),
+            UnsentFeedback {
+                comment: "Split this function".into(),
+                destination: Some(destination.clone()),
+                review: vec![InlineComment {
+                    file: "src/lib.rs".into(),
+                    line: 3,
+                    commit: "a".repeat(40),
+                    text: "Rename this".into(),
+                }],
+                unconfirmed: Some(UnconfirmedFeedback {
+                    id: uuid::Uuid::from_u128(3),
+                    feedback: Feedback::Comment("Split this function".into()),
+                    destination,
+                    failure: None,
+                }),
+            },
+        )]),
+        runs: BTreeMap::from([(
+            command,
+            UnsentRun {
+                subject: Some((SubjectKind::Issue, "42".into())),
+                input: "why is CI red".into(),
+                project: Some("/work/app".into()),
+                unconfirmed: Some(RunRequest {
+                    command,
+                    revision: 1,
+                    subject: None,
+                    input: Some("why is CI red".into()),
+                    project: None,
+                    agent: None,
+                    idempotency_key: uuid::Uuid::from_u128(4),
+                    account: None,
+                }),
+            },
+        )]),
+    };
+    workspace.unsent_text = unsent.clone();
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(restored.unsent_text, unsent);
+
+    // A new window starts from a copy of this one, without what only one of
+    // them may send.
+    let copy = directory.path().join("window/copy.sqlite3");
+    StateStore::copy_snapshot(&directory.path().join("unsent.sqlite3"), &copy).unwrap();
+    let copied = StateStore::open(&copy, boot_id)
+        .unwrap()
+        .load_workspace(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(copied.unsent_text.is_empty());
+    assert_eq!(copied.cards.len(), workspace.cards.len());
+
+    workspace.unsent_text = UnsentText::default();
+    lane.save(&store, &workspace).unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(restored.unsent_text.is_empty());
+}
+
+/// Unsent text in a form this build doesn't know costs the window nothing
+/// else, and stays for the build that wrote it.
+#[test]
+fn unsent_text_this_build_cannot_read_does_not_keep_the_window_from_loading() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("unread-text-boot");
+    let path = directory.path().join("unread.sqlite3");
+    let store = StateStore::open(&path, boot_id.clone()).unwrap();
+    let workspace = workspace_with_terminal(&boot_id);
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    let key = unsent_text_key(&workspace.id.to_string());
+    let newer = r#"{"feedback":"written another way"}"#;
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE metadata SET value = ?2 WHERE key = ?1",
+            [key.as_str(), newer],
+        )
+        .unwrap();
+    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(restored.unsent_text.is_empty());
+    assert_eq!(restored.cards.len(), workspace.cards.len());
+
+    lane.save(&store, &restored).unwrap();
+    let kept: String = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [key.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, newer);
+}
+
 /// A closed chat's draft is restored for reopening its conversation,
 /// after a restart too; the window holds a bounded number of them.
 #[test]
@@ -2157,6 +2278,54 @@ fn kept_chat_drafts_survive_a_restart() {
             .kept_chat_drafts
             .is_empty()
     );
+}
+
+/// A build from before messages could be kept as not confirmed drops them
+/// from a closed chat as it saves. They are still there for the next build
+/// that knows of them, until one lets them go.
+#[test]
+fn a_closed_chats_unconfirmed_messages_outlive_an_older_builds_save() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("unconfirmed.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, _) = agent_workspace(crate::agent::Provider::Claude);
+    let closed = CardId::new();
+    let kept = KeptChatDraft {
+        unconfirmed: vec![crate::model::UnconfirmedMessage {
+            text: "run the migration".into(),
+            attachments: Vec::new(),
+            mode: crate::chat::PromptMode::Send,
+            sending: crate::model::MessageSending {
+                key: crate::chat::DeliveryKey::new_v4(),
+                service: None,
+            },
+            earlier: Vec::new(),
+        }],
+        closed_at_unix_ms: now_unix_ms(),
+        ..KeptChatDraft::default()
+    };
+    workspace.kept_chat_drafts.insert(closed, kept.clone());
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    // Such a build finds nothing it knows in the draft, and saves none.
+    let changed = Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE metadata SET value = '{}' WHERE key = ?1",
+            [format!(
+                "workspace:{}:navigation:kept_chat_drafts",
+                workspace.id
+            )],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let load = || store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(load().kept_chat_drafts[&closed], kept);
+
+    let mut let_go = workspace.clone();
+    let_go.kept_chat_drafts.clear();
+    lane.save(&store, &let_go).unwrap();
+    assert!(load().kept_chat_drafts.is_empty());
 }
 
 /// A chat closed before the daemon answered for it, or that the daemon

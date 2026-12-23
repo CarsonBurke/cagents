@@ -11,7 +11,11 @@ use crate::{
     agent_execution::{Agent, Destination, HostedSession, Placement, Saved, Spec, Submit},
     model::{AgentId, CardKind, ChannelId},
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+/// Why a prompt ended that an older daemon can't send where it was meant to go.
+const NOT_SENT_BY_OLDER: &str = "This wasn't sent: an earlier version of cagents was put back, \
+    which can't go on with a saved conversation. Update cagents, then send it again.";
 
 /// The conversation `agent` was started to go on with, which every launch of
 /// it resumes until it has a session: one that failed to start is still about
@@ -34,6 +38,70 @@ pub(super) fn of(db: &Connection, agent: AgentId) -> Result<Option<Saved>, Strin
             _ => None,
         },
     )
+}
+
+/// An older daemon can't read [`Destination::Saved`], nor list any agent
+/// while it holds one, so each request becomes a new agent's. Older daemons
+/// ignore unknown request fields: the conversation stays in one, for
+/// [`restore`]. A prompt still waiting for its agent's first session would
+/// start an empty conversation there, so it ends unsent.
+pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
+    let sql = |error: rusqlite::Error| error.to_string();
+    let moved = tx
+        .execute(
+            "UPDATE agent_runs SET request = json_set(request,
+                 '$.destination',
+                     json_object('New', json(json_extract(request, '$.destination.Saved[0]'))),
+                 '$.saved_conversation', json(json_extract(request, '$.destination.Saved[1]')))
+             WHERE json_type(request, '$.destination.Saved') = 'array'",
+            [],
+        )
+        .map_err(sql)?;
+    if moved == 0 {
+        return Ok(());
+    }
+    let ended = tx
+        .execute(
+            "UPDATE agent_runs AS r SET state = 'cancelled', revision = revision + 1,
+                 record = json_set(record,
+                     '$.state', 'Cancelled',
+                     '$.revision', revision + 1,
+                     '$.finished_ms', ?1,
+                     '$.result.diagnostic', ?2)
+             WHERE r.state = 'accepted'
+               AND json_extract(r.record, '$.provider_key') IS NULL
+               AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
+               AND NOT EXISTS(SELECT 1 FROM agent_run_update_resumptions u WHERE u.run = r.id)
+               AND r.agent IN (
+                   SELECT a.id FROM agents a JOIN agent_runs s ON s.agent = a.id
+                   WHERE a.session_id IS NULL
+                     AND json_type(s.request, '$.saved_conversation') = 'object')",
+            rusqlite::params![crate::chat::now_ms().unwrap_or(0), NOT_SENT_BY_OLDER],
+        )
+        .map_err(sql)?;
+    if ended > 0 {
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+/// Gives the requests [`downgrade`] rewrote their saved conversation back.
+pub(in crate::host::model) fn restore(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute(
+        "UPDATE agent_runs SET request = json_set(json_remove(request, '$.saved_conversation'),
+             '$.destination', json_object('Saved', json_array(
+                 json(json_extract(request, '$.destination.New')),
+                 json(json_extract(request, '$.saved_conversation')))))
+         WHERE json_type(request, '$.saved_conversation') = 'object'
+           AND json_type(request, '$.destination.New') = 'object'",
+        [],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 /// Refuses a conversation that a pane or an agent other than `except` has

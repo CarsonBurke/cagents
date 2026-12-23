@@ -291,12 +291,14 @@ pub struct WorkspaceManifest {
     pub chat_drafts: HashMap<CardId, String>,
     pub chat_draft_attachments: HashMap<CardId, Vec<crate::chat::Attachment>>,
     pub chat_draft_deliveries: HashMap<CardId, crate::model::ChatDraftDelivery>,
+    pub chat_drafts_sending: HashMap<CardId, crate::model::SentAfter>,
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
     pub chat_unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
     pub recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
+    pub unsent_text: crate::model::UnsentText,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub device_layouts: BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>,
     /// How many devices' stored layouts this build could not read. Storage
@@ -362,6 +364,46 @@ impl StoredKeptChatDraft {
     fn restore(mut self) -> KeptChatDraft {
         decode_submitted_queue(&mut self.draft.waiting, self.with_agent);
         self.draft
+    }
+}
+
+/// The messages not confirmed of a closed chat, saved beside its kept draft
+/// as well. A build from before they existed drops them from the draft it
+/// saves again, but leaves this alone.
+#[derive(Serialize, Deserialize)]
+struct StoredKeptUnconfirmed {
+    messages: Vec<crate::model::UnconfirmedMessage>,
+    closed_at_unix_ms: i64,
+}
+
+impl StoredKeptUnconfirmed {
+    fn for_save(drafts: &HashMap<CardId, KeptChatDraft>) -> HashMap<CardId, Self> {
+        drafts
+            .iter()
+            .filter(|(_, draft)| !draft.unconfirmed.is_empty())
+            .map(|(card, draft)| {
+                (
+                    *card,
+                    Self {
+                        messages: draft.unconfirmed.clone(),
+                        closed_at_unix_ms: draft.closed_at_unix_ms,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Gives `drafts` back what such a build dropped from them.
+    fn restore(stored: HashMap<CardId, Self>, drafts: &mut HashMap<CardId, KeptChatDraft>) {
+        for (card, kept) in stored {
+            let draft = drafts.entry(card).or_insert_with(|| KeptChatDraft {
+                closed_at_unix_ms: kept.closed_at_unix_ms,
+                ..KeptChatDraft::default()
+            });
+            if draft.unconfirmed.is_empty() {
+                draft.unconfirmed = kept.messages;
+            }
+        }
     }
 }
 
@@ -1015,6 +1057,8 @@ impl StateStore {
 
     /// Copies a live store through SQLite's transactionally consistent VACUUM
     /// snapshot. The source is never startup-reconciled or checkpointed here.
+    /// What was typed and not sent stays with the window it was typed in: in
+    /// both, it could be sent from both.
     pub fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
         enforce_private_database(source)?;
         let parent = destination
@@ -1035,6 +1079,14 @@ impl StateStore {
             [crate::secure_file::sqlite_path(temporary.path())
                 .to_string_lossy()
                 .as_ref()],
+        )?;
+        Connection::open_with_flags(
+            crate::secure_file::sqlite_path(temporary.path()),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+        .execute(
+            "DELETE FROM metadata WHERE key LIKE ?1",
+            [unsent_text_key("%")],
         )?;
         temporary.as_file().sync_all()?;
         temporary
@@ -2621,12 +2673,14 @@ impl StateStore {
             chat_drafts: manifest.chat_drafts,
             chat_draft_attachments: manifest.chat_draft_attachments,
             chat_draft_deliveries: manifest.chat_draft_deliveries,
+            chat_drafts_sending: manifest.chat_drafts_sending,
             chat_draft_models: manifest.chat_draft_models,
             chat_waiting_messages: manifest.chat_waiting_messages,
             chat_update_held: manifest.chat_update_held,
             chat_unconfirmed: manifest.chat_unconfirmed,
             recovered_chat_prompts: manifest.recovered_chat_prompts,
             kept_chat_drafts: manifest.kept_chat_drafts,
+            unsent_text: manifest.unsent_text,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
             device_layouts: manifest.device_layouts,
@@ -2658,6 +2712,11 @@ impl StateStore {
                     .chat_draft_attachments
                     .get(id)
                     .is_none_or(Vec::is_empty)
+        });
+        state.chat_drafts_sending.retain(|id, _| {
+            open_chats.contains_key(id)
+                && (state.chat_drafts.contains_key(id)
+                    || state.chat_draft_attachments.contains_key(id))
         });
 
         state

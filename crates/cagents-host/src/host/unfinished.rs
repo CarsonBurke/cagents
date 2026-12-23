@@ -45,7 +45,10 @@ use crate::{
     chat::{
         Session,
         runtime::Rejection,
-        unfinished::{CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request, still_running},
+        unfinished::{
+            CONSOLE_DISCONNECTED, CRASHED, CUT_OFF, Chat, FAILED, Fact, Reply, Request, Seen,
+            still_running,
+        },
     },
     model::TerminalId,
 };
@@ -489,6 +492,21 @@ impl Record {
         }
     }
 
+    /// Settles the chats whose fact is still the one the person saw.
+    fn settle_seen(&mut self, seen: &[Seen]) -> bool {
+        let ids: Vec<_> = seen
+            .iter()
+            .filter(|seen| {
+                self.entries
+                    .get(&seen.session)
+                    .and_then(Entry::fact)
+                    .is_some_and(|fact| (&fact.kind, fact.at_ms) == (&seen.kind, seen.at_ms))
+            })
+            .map(|seen| seen.session)
+            .collect();
+        self.settle(&ids)
+    }
+
     fn settle(&mut self, ids: &[TerminalId]) -> bool {
         let mut shown = false;
         for id in ids {
@@ -755,9 +773,14 @@ impl Handle {
         self.lock().latest.since(request.since)
     }
 
-    /// `id` was closed for good, and what it was asked and said goes with it.
-    pub(super) fn closed(&self, id: TerminalId) {
-        self.exchange(|exchanges| exchanges.forget(id));
+    /// `sessions` were closed for good, and what each was asked and said goes
+    /// with it.
+    pub(super) fn closed(&self, sessions: &BTreeSet<TerminalId>) {
+        self.exchange(|exchanges| {
+            for &id in sessions {
+                exchanges.forget(id);
+            }
+        });
     }
 
     /// The chat left the daemon's list.
@@ -791,9 +814,10 @@ impl Handle {
             && self.change_chat(id, |record| record.ended(id, asked, at_exit, now()))
     }
 
-    /// Every chat that left something unfinished, hosted or not, newest
-    /// first. A chat another agent started is left out while that agent is
-    /// at work: what becomes of it is still that agent's to say.
+    /// Every agent whose console is disconnected, then every other chat that
+    /// left something unfinished, hosted or not, newest first. A chat another
+    /// agent started is left out while that agent is at work: what becomes of
+    /// it is still that agent's to say.
     pub(super) fn chats(&self, host: &SharedHost) -> Vec<Chat> {
         let mut chats: Vec<Chat> = self
             .lock()
@@ -805,6 +829,7 @@ impl Handle {
                     session,
                     provider: entry.provider,
                     conversation: entry.conversation.clone(),
+                    title: None,
                     fact: entry.fact()?,
                 })
             })
@@ -818,7 +843,13 @@ impl Handle {
                 .get(&chat.session)
                 .is_none_or(|sessions| !sessions.iter().any(|&id| inner.record.at_work(id)))
         });
-        chats
+        drop(inner);
+        // That an agent can't be reached matters more than how its last turn
+        // ended.
+        let mut all = disconnected(host);
+        chats.retain(|chat| all.iter().all(|held| held.session != chat.session));
+        all.append(&mut chats);
+        all
     }
 
     pub(super) fn serve(&self, host: &SharedHost, request: Request) -> Reply {
@@ -827,6 +858,18 @@ impl Handle {
         {
             host.watchers().notifications_changed();
         }
+        self.reply(host)
+    }
+
+    /// The person says the chats they saw stop left nothing to do.
+    pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
+        if self.change(|record| record.settle_seen(seen)) {
+            host.watchers().notifications_changed();
+        }
+        self.reply(host)
+    }
+
+    fn reply(&self, host: &SharedHost) -> Reply {
         Reply {
             chats: self.chats(host),
             unchecked: Vec::new(),
@@ -840,6 +883,33 @@ impl Handle {
                 .collect(),
         }
     }
+}
+
+/// The agents that still run but whose consoles could not reconnect. Nobody
+/// can settle that: it ends once the console reconnects or the agent closes.
+fn disconnected(host: &SharedHost) -> Vec<Chat> {
+    let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+    state
+        .held_agents()
+        .filter(|(id, held)| state.awaiting_console(*id).is_some() && held.helper.is_current())
+        .filter_map(|(session, held)| {
+            let source = held.sources.last()?;
+            Some(Chat {
+                session,
+                provider: source.launch.provider,
+                conversation: source.launch.session_id.clone(),
+                title: held.title.clone(),
+                fact: Fact {
+                    kind: CONSOLE_DISCONNECTED.into(),
+                    words: "console disconnected".into(),
+                    unfinished: false,
+                    at_ms: None,
+                    detail: Some(held.reason.clone()),
+                    pull_request: None,
+                },
+            })
+        })
+        .collect()
 }
 
 /// The sessions of the conversation that started each of `chats`, for those
@@ -903,11 +973,35 @@ pub(super) fn turn_started(
 }
 
 /// Chat `id` was closed for good, rather than parked, replaced or ended with
-/// the daemon.
+/// the daemon. So are the sessions it carried on, as from another account,
+/// except one that still runs. The caller holds neither the host nor the
+/// registry.
 pub(super) fn closed(host: &SharedHost, id: TerminalId) {
-    if let Some(record) = host.services().unfinished() {
-        record.closed(id);
+    let Some(record) = host.services().unfinished() else {
+        return;
+    };
+    let mut sessions = super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .notice_predecessors(id)
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(chat = %id, %error, "could not tell which earlier sessions closed with a chat");
+            BTreeSet::new()
+        });
+    if !sessions.is_empty() {
+        let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|earlier| {
+            state
+                .chats
+                .get(earlier)
+                .is_none_or(|chat| chat.handle().is_completed())
+        });
     }
+    sessions.insert(id);
+    record.closed(&sessions);
 }
 
 /// The commands a chat runs in the background changed.

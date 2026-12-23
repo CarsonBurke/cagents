@@ -655,6 +655,43 @@ fn existing_daemon_is_preserved_before_launch_selection() {
 }
 
 #[test]
+fn a_daemon_that_ends_as_it_is_reached_is_not_there_to_join() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let ending = thread::spawn(move || {
+        // Its connections close before its listener does, as a killed
+        // process's descriptors do in any order.
+        for _ in 0..2 {
+            drop(accept_connection(&listener));
+        }
+    });
+    let found = connect_remaining_daemon(&socket);
+    ending.join().unwrap();
+    assert!(matches!(found, Ok(None)), "{found:?}");
+}
+
+#[test]
+fn a_daemon_that_never_answers_a_connection_is_still_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    thread::spawn(move || {
+        loop {
+            drop(accept_connection(&listener));
+        }
+    });
+    let started = Instant::now();
+    let found = connect_remaining_daemon(&socket);
+    assert!(
+        matches!(&found, Err(HostedTerminalStartError::HostProtocol(error))
+            if error.is_connection_closed()),
+        "{found:?}"
+    );
+    assert!(started.elapsed() >= DAEMON_LEAVING_TIMEOUT);
+}
+
+#[test]
 fn existing_listener_handshake_waits_out_restoration_with_and_without_checkpoint() {
     use std::io::Write;
     const CHILD: &str = "CAGENTS_TEST_EXISTING_DAEMON_RESTORE";

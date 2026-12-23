@@ -404,7 +404,9 @@ pub enum Call {
     /// what the client showed, such as the provider's
     /// [`StartProvider::default_permission_mode`], [`StartProvider::model`]
     /// and [`StartProvider::reasoning`]; each one absent is the provider's
-    /// own default, never the computer's remembered choice. `reasoning`
+    /// own default, never the computer's remembered choice; one without
+    /// `permission_mode` is refused where the person set a default for new
+    /// chats, which the client then never showed. `reasoning`
     /// without `model` is for the provider's default model.
     /// `idempotency_key` is a UUID the client makes for this start and reuses
     /// on retry, which then answers with the same agent; reused for a

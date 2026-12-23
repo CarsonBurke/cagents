@@ -12461,11 +12461,14 @@ fn a_command_left_running_is_named_until_it_ends() {
         )
     );
     assert!(codex.snapshot.has_finished());
+    // Should Codex or the computer crash now, this is what was cut off.
+    assert_eq!(codex.snapshot.background_commands, ["cargo build"]);
     let left = &codex.snapshot.left_running.listed[0];
     assert_eq!(left.item.as_deref(), Some(&*item_key("one", "build")));
 
     codex.command("one", "build", "cargo build", true);
     assert_eq!(codex.says(), (ActivityState::Idle, None));
+    assert!(codex.snapshot.background_commands.is_empty());
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Succeeded));
 }
 
@@ -12547,5 +12550,6 @@ fn a_lost_thread_leaves_no_command_running() {
     codex.lists(&asked, &[("build", "cargo build")]);
     codex.receive(json!({"method":"thread/status/changed","params":{"threadId":"thread-exact","status":{"type":"notLoaded"}}}));
     assert!(codex.snapshot.left_running.is_empty());
+    assert!(codex.snapshot.background_commands.is_empty());
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
 }

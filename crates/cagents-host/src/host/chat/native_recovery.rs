@@ -320,6 +320,14 @@ pub(in crate::host) fn reconnect_held_agent(
     if state.chats.contains_key(&id) {
         return Ok(());
     }
+    let ended = state
+        .held_agent(id)
+        .is_some_and(|held| !held.helper.is_current());
+    if ended {
+        // Nothing else says that its helper has died, so the windows would go
+        // on showing the agent as running.
+        state.watchers_state.notifications_changed();
+    }
     // Asking again at once would fail the same way, so this says how to end
     // the hold as well as what failed.
     Err(state.held_agent(id).map_or(failure.clone(), |held| {
@@ -406,8 +414,13 @@ fn restore_with_policy_for_start(
         } else {
             false
         };
-        if !capacity::holding(&state, &source.id) && admission.is_none() && !retained_startup {
-            capacity::require_available(&state)?;
+        // A held agent kept its place from the moment its console failed.
+        if !capacity::holding(&state, &source.id)
+            && admission.is_none()
+            && !retained_startup
+            && state.awaiting_console(source.id).is_none()
+        {
+            capacity::require_adoptable(&state)?;
         }
         capacity::Reservation::install(&mut admission, host, &mut state, source)?;
         state.inventory_changed();

@@ -296,9 +296,7 @@ impl Cagents {
                         self.settings.set_chat_permission_mode(provider, &mode);
                     }
                     None => {
-                        self.settings
-                            .chat_permission_modes
-                            .remove(provider.executable());
+                        self.settings.clear_chat_permission_mode(provider);
                     }
                 }
                 (DefaultPart::PermissionMode, provider)

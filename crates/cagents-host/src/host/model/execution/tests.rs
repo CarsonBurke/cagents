@@ -7025,6 +7025,59 @@ fn a_saved_conversation_open_in_a_terminal_is_not_gone_on_with_elsewhere() {
     assert!(refused.to_string().contains("already open"), "{refused}");
 }
 
+/// An older daemon reads an agent started on a saved conversation as a new
+/// agent, with its conversation where a newer one finds it again. The prompt
+/// it hadn't sent ends, as it would start an empty conversation there; one of
+/// an agent that has its session goes on.
+#[test]
+fn downgrading_keeps_agents_on_saved_conversations_readable() {
+    let (mut registry, directory, request) = fixture();
+    let conversation = uuid::Uuid::new_v4().to_string();
+    let unsent = going_on(&request, &conversation, "unsent");
+    let waiting = registry.submit_agent(&Origin::User, &unsent, 1).unwrap();
+    let bound = going_on(&request, &uuid::Uuid::new_v4().to_string(), "bound");
+    let open = registry.submit_agent(&Origin::User, &bound, 2).unwrap();
+    let session = source();
+    registry
+        .reserve_agent_launch(open.agent.id, &session)
+        .unwrap();
+    registry.bind_agent(open.agent.id, None, session).unwrap();
+    drop(registry);
+
+    let path = directory.path().join("model.sqlite3");
+    assert_eq!(
+        super::super::schema::downgrade(&path, 67).unwrap(),
+        Some(super::super::SCHEMA_VERSION)
+    );
+    let db = Connection::open(&path).unwrap();
+    for (run, request) in [(waiting.run.id, &unsent), (open.run.id, &bound)] {
+        let stored: String = db
+            .query_row(
+                "SELECT request FROM agent_runs WHERE id = ?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // What an older daemon reads, which has no other destinations.
+        let older: Submit = decode(&stored).unwrap();
+        assert_eq!(
+            older.destination,
+            Destination::New(request.destination.launch().unwrap().clone())
+        );
+    }
+    drop(db);
+
+    let registry = Registry::at(&path).unwrap();
+    assert_eq!(registry.agent_request(waiting.run.id).unwrap(), unsent);
+    assert_eq!(registry.agent_request(open.run.id).unwrap(), bound);
+    let ended = registry.agent_run(waiting.run.id).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.revision, waiting.run.revision + 1);
+    assert!(ended.finished_ms.is_some());
+    assert!(ended.result.diagnostic.unwrap().contains("wasn't sent"));
+    assert_eq!(registry.agent_run(open.run.id).unwrap(), open.run);
+}
+
 #[test]
 fn an_agent_whose_first_launch_failed_still_goes_on_with_its_conversation() {
     let (mut registry, _directory, request) = fixture();

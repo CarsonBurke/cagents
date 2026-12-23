@@ -181,6 +181,7 @@ last column.
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
+| Move from a chat's message box to the request waiting for you | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
@@ -1743,6 +1744,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the code alone, without line numbers or signs, and includes the lines of a
   fold inside the selection. The arrow keys, **Home**, **End**, **Page Up** and
   **Page Down** move the caret, and select with **Shift**.
+- The changes listed in a chat, and a comparison of two copies of a file, can be
+  selected and copied with the pointer in the same way.
+- **Ctrl+F** finds text in a diff, in removed and added lines alike. A line both
+  sides share counts once. A match among folded lines opens just enough of the
+  fold, and a fold says how many matches it still hides.
 - Right-click a selection or a line of a diff for the rest. **Copy as patch**
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
@@ -2401,6 +2407,20 @@ and path so the producer can supply a concrete supported image.
   pending approvals, and permission modes. **Review retry** appends an explicit
   authorization to your draft for you to review and send; **Dismiss** clears
   the notice without approving or running the action.
+- To answer an approval or a plan from the keyboard, press **Shift+Tab** in the
+  message box. The keyboard moves to the first request that waits: onto the
+  highlighted answer, or onto the one that refuses while none is highlighted.
+  **Tab** and **Shift+Tab** move between the answers, **Enter** chooses the
+  focused one, and **Escape** refuses without stopping the agent. The card names
+  the answer each key gives. If the focused answer is scrolled out of view,
+  **Enter** only brings it into view. The keyboard then returns to the message
+  box, which ignores **Enter** and **Escape** for half a second, so a key pressed
+  twice doesn't send your draft or stop the agent. No key answers a request while
+  you are typing a message, where **Escape** still stops the agent. Holding a key
+  down, or pressing **Enter** together with other keys, never answers. While you
+  write a note to go with a refusal, **Escape** puts the note away and keeps what
+  you wrote. It isn't sent until you open it again, and until then **Escape**
+  doesn't refuse; choose an answer instead.
 - In Claude's panel, **Rules** shows allow, ask and deny rules with their source;
   **Auto context** lets you describe trusted repositories or services. Additions
   and removals apply to the running provider process and appear only after

@@ -418,6 +418,19 @@ impl Operation for ChatUnfinished {
     type Reply = ChatUnfinishedReply;
 }
 
+/// Settles what stopped agents left unfinished, as the person, where it is
+/// still what the person saw. [`ChatUnfinished`] names only the chats, and a
+/// daemon that knows no more than that would refuse a request that says more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSettle(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::chat::unfinished::Seen>,
+);
+
+impl Operation for ChatSettle {
+    const CAPABILITY: Capability = Capability::ChatSettle;
+    type Reply = ChatUnfinishedReply;
+}
+
 /// Reads what each chat was last asked and last said, as far as it changed;
 /// see [`crate::chat::latest`]. As JSON, so an exchange can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1411,6 +1424,24 @@ mod tests {
     }
 
     #[test]
+    fn chat_settle_frames_match_the_recording() {
+        use crate::chat::unfinished::{FAILED, Reply, Seen};
+        let session = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
+        exchange_matches_its_recording(
+            322,
+            &ChatSettle(vec![Seen {
+                session,
+                kind: FAILED.into(),
+                at_ms: Some(1),
+            }]),
+            &ChatUnfinishedReply(Reply {
+                settled: vec![session],
+                ..Reply::default()
+            }),
+        );
+    }
+
+    #[test]
     fn chat_unfinished_frames_match_the_recording() {
         use crate::chat::unfinished::{CUT_OFF, Chat, Fact, Reply, Request};
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
@@ -1433,6 +1464,7 @@ mod tests {
                 session,
                 provider: crate::agent::Provider::Claude,
                 conversation: Some("conversation".into()),
+                title: None,
                 fact: Fact {
                     kind: CUT_OFF.into(),
                     words: "cut off".into(),

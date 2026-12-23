@@ -248,8 +248,12 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
-            // An older daemon carries on no conversation a limit stopped.
-            68 => super::limit_waits::downgrade(&tx)?,
+            // An older daemon carries on no conversation a limit stopped, and
+            // may not know agents started on a saved conversation.
+            68 => {
+                super::limit_waits::downgrade(&tx)?;
+                super::execution::saved_conversation::downgrade(&tx)?;
+            }
             // An older daemon keeps receipts of stewarded candidates.
             67 => super::retired_automation_steward::migrate(&tx)?,
             // An older daemon would carry on a run a usage limit holds as

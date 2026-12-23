@@ -1424,6 +1424,31 @@ impl Runtime {
         }
     }
 
+    /// What the reader had said last, where the draft a window saves now holds
+    /// a message its conversation may have: a first message on its way, or
+    /// one already put back here as such. [`Self::pending_draft_delivery`]
+    /// tells of one that repeats an earlier message.
+    pub(super) fn draft_in_doubt(&self) -> Option<SentAfter> {
+        let latest = if self.queued.is_some() && self.commands.first_prompt_going() {
+            matches!(
+                self.commands.sending_draft(true),
+                Some((_, SentAfter::Different))
+            )
+        } else if self.may_have_arrived() {
+            matches!(
+                &self.draft_echo,
+                Some((revision, DraftEcho::Latest)) if *revision == self.revision
+            )
+        } else {
+            return None;
+        };
+        Some(if latest {
+            SentAfter::Different
+        } else {
+            SentAfter::Unseen
+        })
+    }
+
     pub(in crate::app) fn pending_draft_delivery(
         &self,
         text: &str,
@@ -1531,6 +1556,7 @@ impl Runtime {
         };
         if let Some(rest) = repeated {
             self.replace_draft(text_editor::Content::with_text(&rest));
+            self.end_standing(&composer_note::Standing::MayHaveArrived);
             self.draft_echo_settled = true;
         }
     }
@@ -1656,6 +1682,7 @@ impl Runtime {
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
+            self.commands.retarget();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
@@ -1858,6 +1885,8 @@ impl Runtime {
             answers: HashMap::new(),
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
+            keyboard_card: None,
+            composer_rests: std::cell::Cell::new(None),
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
@@ -2268,7 +2297,8 @@ impl Runtime {
     }
 
     /// What the reader has written or chosen for each of `request`'s fields,
-    /// as `action` sends it: a note goes only with the refusal it explains.
+    /// as `action` sends it: a note goes only with the refusal it explains, and
+    /// only while the reader sees it.
     pub(super) fn answers_with(&self, request: &chat::Request, action: &str) -> Vec<chat::Answer> {
         request
             .fields
@@ -2278,7 +2308,10 @@ impl Runtime {
                 values: self
                     .answers
                     .get(&(request.id.clone(), field.id.clone()))
-                    .filter(|_| field.id != chat::DENIAL_NOTE || action == chat::DENY)
+                    .filter(|_| {
+                        field.id != chat::DENIAL_NOTE
+                            || (action == chat::DENY && self.denial_notes.contains(&request.id))
+                    })
                     .cloned()
                     .unwrap_or_default(),
             })
