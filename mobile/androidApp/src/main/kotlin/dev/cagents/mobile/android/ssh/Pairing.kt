@@ -73,10 +73,31 @@ class Pairing(
 
     /** Saves the computer as the one to connect to, its host key pinned for every address. */
     private fun adopt(code: PairingCode) {
-        val adopted = ConnectionSettings(hosts = code.hosts, port = code.port, user = code.user, name = code.name)
-        hostKeys.pin(adopted.hostKeyIds, code.hostKey, HostKeyStore.ED25519)
-        settings.save(adopted)
+        settings.update { computers ->
+            val known = computers.all.firstOrNull { code.names(it, hostKeys::pinnedKey) }
+            // A name the person gave it here stays.
+            val name = known?.name?.ifEmpty { null } ?: code.name
+            computers.saving(ConnectionSettings(hosts = code.hosts, port = code.port, user = code.user, name = name), known).also {
+                // Before anything can connect to it.
+                hostKeys.pin(it.current!!.hostKeyIds, code.hostKey, HostKeyStore.ED25519)
+            }
+        }
     }
+}
+
+/**
+ * Whether this code is for [computer], to the same account there. The host
+ * key says so, whatever addresses or port the code lists. A code names the
+ * computer's Ed25519 key, so only an Ed25519 pin can be compared with it: one
+ * of another type, trusted on first use, may be the same computer's other
+ * key. A computer with no such pin is known by its port and addresses.
+ */
+internal fun PairingCode.names(computer: ConnectionSettings, pinned: (hostKeyId: String) -> PinnedKey?): Boolean {
+    if (!computer.isComplete || computer.user != user) return false
+    val pins = computer.hostKeyIds.mapNotNull { pinned(it)?.ed25519 }
+    if (pins.isNotEmpty()) return hostKey in pins
+    val addresses = computer.hosts.map { it.trim().lowercase() }.toSet()
+    return computer.port == port && hosts.any { it.trim().lowercase() in addresses }
 }
 
 /**

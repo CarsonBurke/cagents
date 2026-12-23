@@ -427,10 +427,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveSettings(new: ConnectionSettings) {
         val old = graph.settings.settings.value
-        graph.settings.save(new)
-        val changed = !old.sameComputer(graph.settings.settings.value)
-        // Drafts were written to the old computer's conversations.
-        if (changed) graph.drafts.clear()
+        graph.settings.update { it.saving(new, known = it.current) }
+        // Another address or account may be another list of sessions; what is kept for this computer stays.
+        val changed = old.reach != graph.settings.settings.value.reach
         // Closing the old connection may wait on the network.
         viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = changed) }
     }

@@ -10,7 +10,10 @@ import java.security.PublicKey
 import java.util.Base64
 
 /** A trusted host key's fingerprint and its [type], such as `ssh-ed25519`; null in a pin saved before types were. */
-data class PinnedKey(val fingerprint: String, val type: String?)
+data class PinnedKey(val fingerprint: String, val type: String?) {
+    /** Its fingerprint when it is, or may be, an Ed25519 key. */
+    val ed25519: String? get() = fingerprint.takeIf { type == null || type == HostKeyStore.ED25519 }
+}
 
 /**
  * The host keys the phone trusts, one per computer address, shown as
