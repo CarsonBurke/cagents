@@ -876,14 +876,18 @@ showing that session. Closing a window leaves its processes running.
 
 ## Scheduled automations
 
-Open **Automations** from the clock button in the sidebar footer. Choose an open
-project or worktree, provider, account, prompt, model, and permission mode. The
-account starts as the one a new conversation in that directory would use, and
-follows the provider and directory until you pick another. Pick an hourly,
-daily, weekday, weekly, or five-field cron schedule with an explicit IANA
-timezone: it starts as the system's, and typing a city or region searches the
-known zones. The editor shows when the schedule as entered runs next, in its
-timezone and, if that differs, in yours. New definitions are paused. **Enable…** and **Run now…** show the
+Open **Automations** from the clock button in the sidebar footer. Say what the
+agent should do, then when: every hour, day, weekday or week, or a cron
+expression. A time can be typed as `9`, `9:30`, `21:30` or `9:30 pm`. The
+timezone starts as the system's, and typing a city or region searches the known
+ones. The form shows when the schedule as entered runs next, in its timezone
+and, if that differs, in yours. Left empty, the name is made from how the
+instructions begin.
+
+Under **Where**, choose the project or worktree, the agent, its account, model
+and effort. The account starts as the one a new chat there would use, and
+follows the agent and project until you pick another. **Show more settings** has
+the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
 exact saved launch settings before confirmation; changing those settings or the
 schedule pauses future runs until you confirm again. Renaming preserves the
 existing execution settings.
@@ -912,7 +916,8 @@ deadlines as skipped. Nonexistent local times during a clock change are skipped;
 repeated local minutes run once. Each automation has one active run, and an
 overlapping deadline is skipped rather than queued behind it.
 
-An optional shell precheck runs in the chosen directory with a bounded timeout.
+**Run a command first** runs a shell command, the precheck, in the chosen
+directory with a bounded timeout.
 Exit zero permits the prompt; another exit skips it. Cancellation and timeout
 terminate and reap the precheck's descendants before releasing capacity. An
 uncertain result after daemon loss is recorded as interrupted and never resent
@@ -929,7 +934,7 @@ A precheck that passed before the wait is not run again. Once started, the
 run's history notes that it waited, unless it ends with an error of its own.
 
 A fresh conversation closes the automation's idle provider after its result is
-durable. **Continue in the same agent** keeps its own verified idle conversation
+durable. **Continue in the same chat** keeps its own verified idle conversation
 for the next occurrence. **Start over when idle for** limits how long: once that
 long has passed since its last run finished, cagents stops the idle conversation
 as it would a fresh one's, and the next run starts a new conversation, so earlier
