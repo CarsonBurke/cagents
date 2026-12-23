@@ -41,7 +41,7 @@ mod resume;
 mod saved_conversation;
 pub(in crate::host) mod settings;
 mod starting;
-pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
+pub(super) use resume::{reopen_ended, resume_after_boot, stage_stopped_login_prompt};
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
@@ -408,6 +408,31 @@ pub(super) fn submit(
     }
     // An older caller learns of a failed start from the run, as before.
     accept(host, authority, request, false).map(|(accepted, _)| accepted)
+}
+
+/// Remembers that the person gave a new agent its task: `request`, as
+/// `authority` made it, was `accepted`. Another agent's request
+/// is none, and neither is what an automation, a saved command or an attempt's
+/// feedback starts.
+pub(super) fn handed_over(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+    accepted: &Accepted,
+) {
+    if !matches!(request.destination, Destination::New(_)) {
+        return;
+    }
+    let by_person = match accepted.agent.origin {
+        Origin::User => true,
+        // Typed in a shell they opened in cagents.
+        Origin::Child { .. } => matches!(caller(host, authority), Ok((_, Some(session)))
+            if presenter::person_in(authority, session)),
+        Origin::Automation { .. } | Origin::Browser => false,
+    };
+    if by_person && let Some(work) = host.services().work() {
+        work.handed_over(accepted.agent.id);
+    }
 }
 
 /// [`spawn`] for a caller that holds no control admission to release.
@@ -2151,6 +2176,11 @@ fn dispatch(
             .map_err(before)?;
         }
     }
+    if carry_on.is_none()
+        && mailbox::run_stays_unsaid(host, &registry, &request, session.id).map_err(before)?
+    {
+        return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
+    }
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]
@@ -3440,7 +3470,9 @@ pub(super) fn process_request(
             console(host, &authority, agent, command)
         }
         crate::agent_execution::Operation::Submit(request) => {
-            submit(host, &authority, request).map(crate::agent_execution::Reply::Accepted)
+            let accepted = submit(host, &authority, request.clone())?;
+            handed_over(host, &authority, &request, &accepted);
+            Ok(crate::agent_execution::Reply::Accepted(accepted))
         }
         crate::agent_execution::Operation::Prompt { request, interrupt } => {
             prompt(host, &authority, request, interrupt).map(|(accepted, start)| {

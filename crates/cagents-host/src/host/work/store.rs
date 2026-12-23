@@ -1,7 +1,8 @@
 //! The Work board's own durable facts, independent of the workspace model:
 //! when an agent last worked in each worktree, the user's pins, the last forge
 //! listing per repository and the Linear tickets cards name.
-//! What conversations did to pull requests is in [`holders`].
+//! What conversations did to pull requests is in [`holders`], and what was
+//! sent back to their agents in [`send_back`].
 //! Everything else on a card is re-read from Git.
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,7 +18,9 @@ use rusqlite::{
 use crate::work::Column;
 
 mod holders;
+mod send_back;
 pub(super) use holders::{Conversation, Position, Span, Touch, Worked};
+pub(super) use send_back::{CONFLICT, Sending, Told};
 
 // The next migration must use version 3. Version 2 identifies the old forge activity layout.
 const SCHEMA_VERSION: i32 = 1;
@@ -166,7 +169,9 @@ impl Store {
             tx.commit().map_err(failed)?;
         }
         // Tables an older daemon ignores need no new version.
-        connection.execute_batch(holders::TABLES).map_err(failed)?;
+        for tables in [holders::TABLES, send_back::TABLES] {
+            connection.execute_batch(tables).map_err(failed)?;
+        }
         Ok(Self(connection))
     }
 
