@@ -1498,9 +1498,13 @@ impl Cagents {
             && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session)
                 || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
         // The copy can only be read and copied, so only text and attachments
-        // earn one. A model choice alone stays bound to its own draft and is
+        // earn one, and messages the old conversation may have. A model choice alone stays bound to its own draft and is
         // not offered to the replacement, and whitespace is not text.
-        if !same_source && !same_conversation && runtime.has_unsent_words_or_attachments() {
+        if !same_source
+            && !same_conversation
+            && (runtime.has_unsent_words_or_attachments()
+                || !runtime.commands.unconfirmed().is_empty())
+        {
             let retained = CardId::new();
             let mut state = self
                 .card_state(pane.id)

@@ -2311,7 +2311,7 @@ impl Cagents {
         runtime.snapshot = Arc::new(snapshot);
         runtime.forget_transcript();
         let unsent = runtime.commands.abandon();
-        runtime.commands.forget_unconfirmed();
+        runtime.commands.forget_unconfirmed_of_failed_start();
         runtime.restore_outgoing(unsent);
         runtime.set_disconnected(false);
         runtime.error = error;

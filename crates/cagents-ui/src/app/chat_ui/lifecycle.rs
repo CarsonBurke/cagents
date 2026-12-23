@@ -1849,6 +1849,11 @@ impl Cagents {
                 .draft_attachments
                 .get(&card)
                 .is_some_and(|images| !images.is_empty())
+            || self
+                .chat_ui
+                .unconfirmed
+                .get(&card)
+                .is_some_and(|messages| !messages.is_empty())
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared

@@ -1438,8 +1438,9 @@ mod tests {
 
         close(&mut app, card);
         assert_eq!(app.durable.kept_chat_drafts[&card].unconfirmed.len(), 1);
-        let reopened = reopen_with(&mut app, card, vec![user_said("u-1", "an earlier message")]);
+        let reopened = reopen_with(&mut app, card, vec![user_said("u-1", "run the migration")]);
         let runtime = chat_runtime(&app, reopened);
+        // An earlier message that reads the same isn't this one.
         assert_eq!(runtime.commands.unconfirmed().len(), 1);
         assert_eq!(runtime.commands.unconfirmed()[0].outgoing.delivery, key);
         assert!(runtime.composer.text().trim().is_empty());

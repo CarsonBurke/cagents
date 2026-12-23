@@ -350,6 +350,21 @@ pub(super) struct Outgoing {
     /// it again from not confirmed. It goes back there, not to the composer,
     /// unless the copy is taken: any of them may still have arrived.
     again: Vec<MessageSending>,
+    /// Where it was sent from, as seen from here.
+    sent: SentFrom,
+}
+
+/// Where a message was sent from. Only over the connection it went can the
+/// transcript say that it arrived: a provider can number its messages anew
+/// when it reopens a conversation, and an older one may read the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SentFrom {
+    /// Over the connection this window has.
+    ThisConnection,
+    /// By this window, over a connection since lost.
+    EarlierConnection,
+    /// By an earlier window or runtime, which saved it.
+    EarlierRuntime,
 }
 
 impl Outgoing {
@@ -376,6 +391,7 @@ impl Outgoing {
             delivery: chat::DeliveryKey::new_v4(),
             service: None,
             again: Vec::new(),
+            sent: SentFrom::ThisConnection,
         };
         // Taken again as it goes, by [`Commands::next`], which knows whether
         // the transcript is at hand.
@@ -402,8 +418,6 @@ impl Outgoing {
             mode: self.mode,
             sending,
             earlier,
-            last_user: self.newest_user.clone(),
-            from_end: self.from_end,
         }
     }
 
@@ -414,8 +428,8 @@ impl Outgoing {
             preview: prompt::queue_preview(&saved.text),
             prompt: prompt::LocalPrompt::new(saved.text, saved.attachments),
             mode: saved.mode,
-            newest_user: saved.last_user,
-            from_end: saved.from_end,
+            newest_user: None,
+            from_end: false,
             held: Vec::new(),
             turns: u64::MAX,
             error: None,
@@ -427,6 +441,7 @@ impl Outgoing {
             delivery: saved.sending.key,
             service: saved.sending.service,
             again: saved.earlier,
+            sent: SentFrom::EarlierRuntime,
         }
     }
 
@@ -442,6 +457,13 @@ impl Outgoing {
         self.error = snapshot.error.clone();
         self.generation = snapshot.generation;
         self.busy_seen = false;
+        self.sent = SentFrom::ThisConnection;
+    }
+
+    /// Whether the conversation may have this message already, though it
+    /// doesn't show it: it is with the daemon, or a copy of one that was.
+    fn may_have_arrived(&self) -> bool {
+        !self.arrived && (self.service.is_some() || !self.again.is_empty())
     }
 
     /// Whether the transcript shows this message as its own: a message sent
@@ -520,9 +542,10 @@ impl Outgoing {
     /// behind others sent since. Where the window doesn't show which of the
     /// reader's messages came after that one, an older message can read the
     /// same, so one that starts a turn is not looked for until a turn has.
+    /// One sent over another connection is never looked for: see [`SentFrom`].
     fn seen_in(&self, snapshot: &Snapshot, items: bool) -> bool {
         let text = self.prompt.text().trim();
-        if text.is_empty() {
+        if text.is_empty() || self.sent != SentFrom::ThisConnection {
             return false;
         }
         let held = snapshot
@@ -1292,10 +1315,13 @@ impl Commands {
     }
 
     /// Has the daemon asked anew about every message not confirmed, as when
-    /// this window reaches it again.
+    /// this window reaches it again. Only it can say now: see [`SentFrom`].
     pub(super) fn ask_all_unconfirmed_again(&mut self) {
         for unconfirmed in &mut self.unconfirmed {
             unconfirmed.doubt = Doubt::ToAsk;
+            if unconfirmed.outgoing.sent == SentFrom::ThisConnection {
+                unconfirmed.outgoing.sent = SentFrom::EarlierConnection;
+            }
         }
     }
 
@@ -1346,6 +1372,16 @@ impl Commands {
         self.unconfirmed.clear();
     }
 
+    /// Forgets the messages never confirmed that were sent to a conversation
+    /// that never came to be. Those carried here from another may still have
+    /// arrived there.
+    pub(super) fn forget_unconfirmed_of_failed_start(&mut self) {
+        self.unconfirmed.retain(|unconfirmed| {
+            unconfirmed.outgoing.sent == SentFrom::EarlierRuntime
+                || !unconfirmed.outgoing.again.is_empty()
+        });
+    }
+
     /// The messages whose outcome the provider never confirmed, in the
     /// order they were sent.
     pub(super) fn unconfirmed(&self) -> &[Unconfirmed] {
@@ -1357,8 +1393,9 @@ impl Commands {
     }
 
     /// The messages the conversation may already have, to save with the
-    /// window: those not confirmed, and those being sent again, which go
-    /// back to not confirmed if this window never hears of them.
+    /// window: those not confirmed, and those on their way or being sent
+    /// again, which are not confirmed if this window never hears of them. A
+    /// draft's first message and held follow-ups are saved where they wait.
     pub(super) fn unconfirmed_to_save(&self) -> Vec<UnconfirmedMessage> {
         let mut messages: Vec<_> = self
             .unconfirmed
@@ -1366,8 +1403,8 @@ impl Commands {
             .map(|unconfirmed| &unconfirmed.outgoing)
             .chain(
                 self.iter()
-                    .filter_map(PendingCommand::message)
-                    .filter(|outgoing| !outgoing.arrived && !outgoing.again.is_empty()),
+                    .filter_map(|pending| pending.outgoing.as_ref())
+                    .filter(|outgoing| outgoing.may_have_arrived()),
             )
             .collect();
         messages.sort_by_key(|outgoing| outgoing.written);
@@ -1450,10 +1487,11 @@ impl Commands {
     }
 
     /// The messages to put back in the composer where nobody can wait for
-    /// them any longer: [`Self::unsent`] without those sent again, which are
-    /// saved as not confirmed.
+    /// them any longer: [`Self::unsent`] without those that may have arrived,
+    /// which are saved as not confirmed.
     pub(super) fn unsent_to_save(&self) -> impl Iterator<Item = &Outgoing> {
-        self.unsent().filter(|outgoing| outgoing.again.is_empty())
+        self.unsent()
+            .filter(|outgoing| !outgoing.may_have_arrived())
     }
 
     /// The messages the provider has not accepted yet, nor the conversation
@@ -2781,6 +2819,62 @@ mod tests {
             let returned = commands.became(key, chat::sent::Became::NotSent);
             assert_eq!(returned.is_some(), keys.is_empty());
         }
+        assert!(commands.unconfirmed().is_empty());
+    }
+
+    /// A message with the daemon may arrive after this window is gone, so it
+    /// is saved as not confirmed. One still waiting here is saved unsent.
+    #[test]
+    fn a_message_with_the_daemon_is_saved_as_not_confirmed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Only once");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.commands.unconfirmed_to_save().is_empty());
+        assert_eq!(runtime.commands.unsent_to_save().count(), 1);
+
+        let id = runtime.commands.in_flight().unwrap().id;
+        runtime.commands.goes_to(
+            id,
+            HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new("host"),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+            },
+        );
+        assert_eq!(runtime.commands.unsent_to_save().count(), 0);
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_unconfirmed[&card][0].text, "Only once");
+        assert!(!saved.chat_drafts.contains_key(&card));
+
+        settle(&mut app, card, Ok(()));
+        let saved = app.persistent_workspace();
+        assert!(!saved.chat_unconfirmed.contains_key(&card));
+        assert!(!saved.chat_drafts.contains_key(&card));
+    }
+
+    /// A message saved by an earlier window isn't taken for an older one that
+    /// reads the same, nor forgotten with a start that failed.
+    #[test]
+    fn a_saved_unconfirmed_message_is_settled_only_by_the_daemon() {
+        let mut commands = Commands::default();
+        let key = chat::DeliveryKey::new_v4();
+        commands.restore_unconfirmed(vec![UnconfirmedMessage {
+            text: "continue".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+            sending: MessageSending { key, service: None },
+            earlier: Vec::new(),
+        }]);
+        let snapshot = Snapshot {
+            items: vec![user_text("renumbered", "continue")],
+            turn_generation: 4,
+            ..Snapshot::default()
+        };
+        let _ = commands.settle(&snapshot, true);
+        commands.forget_unconfirmed_of_failed_start();
+        assert_eq!(commands.unconfirmed().len(), 1);
+        assert!(commands.became(key, chat::sent::Became::Taken).is_none());
         assert!(commands.unconfirmed().is_empty());
     }
 

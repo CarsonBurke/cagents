@@ -693,13 +693,6 @@ pub struct UnconfirmedMessage {
     /// The earlier times it was sent, oldest first. Each may have arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<MessageSending>,
-    /// The transcript item id of the reader's last message when it went, and
-    /// whether that was the end of the conversation, which tell a later
-    /// message that reads the same as this one arriving.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_user: Option<String>,
-    #[serde(default)]
-    pub from_end: bool,
 }
 
 /// One time a message was sent: the key it went under, and the daemon it

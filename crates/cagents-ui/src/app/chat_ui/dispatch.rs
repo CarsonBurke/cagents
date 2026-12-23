@@ -2664,6 +2664,9 @@ impl Cagents {
                 let again = answers
                     .iter()
                     .any(|(_, became)| *became == chat::sent::Became::Pending);
+                let changed = answers
+                    .iter()
+                    .any(|(_, became)| *became != chat::sent::Became::Pending);
                 let returned: Vec<_> = answers
                     .into_iter()
                     .filter_map(|(key, became)| runtime.commands.became(key, became))
@@ -2685,7 +2688,9 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
-                self.persist();
+                if changed {
+                    self.persist();
+                }
                 if again {
                     return cosmic::task::future(async move {
                         tokio::time::sleep(commands::ASK_DELIVERING_EVERY).await;
