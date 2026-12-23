@@ -1221,3 +1221,20 @@ fn a_linked_picture_that_cannot_be_looked_for_adds_nothing_and_a_missing_one_say
         assert_eq!(shared.withheld(&url), withheld, "{url}");
     }
 }
+
+#[test]
+fn a_file_changed_after_its_message_says_so() {
+    let at = Some(1_000_000);
+    let modified = |millis| Some(Duration::from_millis(millis));
+    assert!(!changed_since(at, modified(999_000)));
+    assert!(!changed_since(at, modified(1_002_000)), "written with it");
+    assert!(changed_since(at, modified(1_002_001)));
+    assert!(
+        !changed_since(None, modified(2_000_000)),
+        "still being written"
+    );
+    assert!(
+        !changed_since(at, None),
+        "a picture at a commit never changes"
+    );
+}

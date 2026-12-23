@@ -301,6 +301,7 @@ impl Figures {
         Shared {
             figures: self.clone(),
             child,
+            at: None,
         }
     }
 
@@ -642,11 +643,27 @@ impl Figures {
 }
 
 /// What a prepared item draws its images through: its conversation's
-/// [`Figures`], and whether it belongs to a child conversation.
+/// [`Figures`], whether it belongs to a child conversation, and when it was
+/// finished.
 #[derive(Clone, Default)]
 pub(in crate::app) struct Shared {
     figures: Figures,
     child: bool,
+    /// In Unix milliseconds.
+    at: Option<u64>,
+}
+
+/// How much later than its message a file's last change may be and still be
+/// the one the message showed: clocks and file times are coarse.
+const SETTLED: Duration = Duration::from_secs(2);
+
+/// Whether a file last written at `modified` changed after a message finished
+/// at `at` had shown it.
+fn changed_since(at: Option<u64>, modified: Option<Duration>) -> bool {
+    match (at, modified) {
+        (Some(at), Some(modified)) => modified > Duration::from_millis(at) + SETTLED,
+        _ => false,
+    }
 }
 
 /// The file image `url` names, found as a link in the same answer is, so the
@@ -1122,6 +1139,11 @@ fn menu(
 }
 
 impl Shared {
+    /// As shown by a message finished `at`, in Unix milliseconds.
+    pub(in crate::app::chat_ui) fn finished(self, at: Option<u64>) -> Self {
+        Self { at, ..self }
+    }
+
     /// Changes whenever any image this item could show draws differently.
     pub(in crate::app::chat_ui) fn version(&self) -> u64 {
         self.figures.version()
@@ -1209,7 +1231,10 @@ impl Shared {
             });
             let entry = &store.entries[&id];
             let shown = match &entry.state {
-                State::Ready { handle, .. } => Shown::Ready(handle.clone()),
+                State::Ready { handle, stamp, .. } => Shown::Ready(
+                    handle.clone(),
+                    changed_since(self.at, stamp.and_then(|stamp| stamp.modified)),
+                ),
                 State::Failed { reason, detail, .. } => Shown::Failed(*reason, detail.clone()),
                 State::Waiting { size } => Shown::Waiting(*size),
                 State::Unseen { size } => Shown::Pending(*size),
@@ -1231,7 +1256,7 @@ impl Shared {
             line(url, glyph, name.clone(), tip, note, target, id, kind)
         };
         match (kind, shown) {
-            (Kind::Local | Kind::Committed, Shown::Ready(handle)) => {
+            (Kind::Local | Kind::Committed, Shown::Ready(handle, changed)) => {
                 let image = handle.id();
                 let preview = widget::button::custom(super::preview::image(handle))
                     .class(crate::ui_controls::control_style(false, None))
@@ -1254,7 +1279,11 @@ impl Shared {
                     },
                 );
                 // Seeing a preview again checks that its file is unchanged.
-                widget::column::with_children(vec![preview, mark()]).into()
+                let mut shown = vec![preview, mark()];
+                if changed {
+                    shown.push(design::caption("Changed after this message").into());
+                }
+                widget::column::with_children(shown).into()
             }
             (Kind::Local | Kind::Committed, Shown::Pending(Some((width, height)))) => {
                 widget::column::with_children(vec![super::preview::room(width, height), mark()])
@@ -1325,7 +1354,8 @@ fn clipped(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
 }
 
 enum Shown {
-    Ready(iced::widget::image::Handle),
+    /// Its pixels, and whether the file changed after the message.
+    Ready(iced::widget::image::Handle, bool),
     Failed(Reason, String),
     Waiting(Option<(u32, u32)>),
     Pending(Option<(u32, u32)>),
