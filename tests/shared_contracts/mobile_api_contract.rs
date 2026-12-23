@@ -2238,7 +2238,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 passage: None,
                                 session: None,
                                 unavailable: Some(
-                                    "The folder it worked in is no longer on the computer.".into(),
+                                    "Its folder no longer exists. Restore the folder to resume it.".into(),
                                 ),
                             },
                         ],

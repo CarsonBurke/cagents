@@ -214,7 +214,7 @@ class RecordedMessagesTest {
         assertEquals("…the invoice rounding differs by a cent", open.passage)
         assertNull(open.unavailable)
         assertNull(gone.session)
-        assertEquals("The folder it worked in is no longer on the computer.", gone.unavailable)
+        assertEquals("Its folder no longer exists. Restore the folder to resume it.", gone.unavailable)
         val failed = assertIs<ServerLine.Error>(server("error history.resume start failed"))
         assertEquals(ErrorCode.StartFailed, failed.error.code)
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.History))

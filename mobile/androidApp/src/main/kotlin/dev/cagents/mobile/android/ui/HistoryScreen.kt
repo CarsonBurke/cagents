@@ -152,7 +152,7 @@ internal fun HistoryScreen(
                     },
                     title = {
                         Column {
-                            Text("Past conversations", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("Resume conversation", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
                                 "On $computer",
                                 style = MaterialTheme.typography.labelMedium,
@@ -177,7 +177,7 @@ internal fun HistoryScreen(
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it.take(MAX_QUERY) },
-                        placeholder = { Text("Title, branch or what was said") },
+                        placeholder = { Text("Search titles, prompts, replies, branches…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Outlined.Search, null) },
                         trailingIcon = if (query.isEmpty()) {
                             null
@@ -191,7 +191,7 @@ internal fun HistoryScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
-                            .semantics { contentDescription = "Search past conversations" }
+                            .semantics { contentDescription = "Search conversations" }
                             .escapeLeavesField(focus),
                     )
                     if (projects.size > 1) {
@@ -231,7 +231,7 @@ internal fun HistoryScreen(
             )
             results.failure != null -> EmptyState(
                 Icons.Outlined.History,
-                "Couldn't look for conversations",
+                "No conversations could be listed",
                 vm.explainHistory(results.failure!!),
                 Modifier.padding(padding),
                 action = { TextButton(onClick = { search.ask(wanted, again = true) }) { Text("Try again") } },
@@ -239,23 +239,26 @@ internal fun HistoryScreen(
             // Until the computer has read everything, nothing found yet isn't nothing to find.
             results.answers == null || results.searching || results.reading ->
                 if (results.reading) {
-                    EmptyState(Icons.Outlined.History, "Reading conversations", "$computer hasn't read them all yet.", Modifier.padding(padding))
+                    EmptyState(Icons.Outlined.History, "Looking for conversations…", "$computer hasn't read them all yet.", Modifier.padding(padding))
                 }
             results.answers!!.query.isBlank() -> EmptyState(
                 Icons.Outlined.History,
-                "No past conversations",
-                "Conversations with agents in the projects open on $computer appear here once they have a message.",
+                if (within == null) "No conversations yet" else "No conversations in ${projects.first { it.id == within }.name.ifBlank { "this project" }} yet",
+                "Conversations with your agents appear here once they have started.",
                 Modifier.padding(padding),
             )
             else -> EmptyState(
                 Icons.Outlined.History,
-                "Nothing found",
-                "No conversation in ${if (within == null) "the projects open on $computer" else "this project"} has all of those words.",
+                "No conversations match “${results.answers!!.query.trim()}”",
+                "Searched ${if (within == null) "the projects open on $computer" else "this project"}.",
                 Modifier.padding(padding),
             )
         }
     }
 }
+
+/** One written to this recently may still be running elsewhere, as the desktop's Resume conversation says. */
+private const val RECENT_MS = 2 * 60 * 1_000L
 
 /** The most characters looked for: a phrase, not a pasted page. */
 private const val MAX_QUERY = 200
@@ -368,10 +371,12 @@ private fun ConversationRow(conversation: SavedConversation, showProject: Boolea
                     Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
                 }
             }
-            if (project != null || conversation.worktree != null || conversation.session != null) {
+            if (project != null || conversation.worktree != null || conversation.session != null || cant != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (conversation.session != null) {
                         Text("Open", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    } else if (cant != null) {
+                        Text("Can't resume", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                     }
                     project?.let {
                         Text(
@@ -470,8 +475,8 @@ private fun SavedConversationSheet(
                 }
                 conversation.worktree?.let { WorktreeChip(it) }
                 conversation.passage?.let { Said("Found in", it) }
-                conversation.lastPrompt?.let { Said("You, last", it) }
-                conversation.lastReply?.let { Said("${conversation.providerLabel}, last", it) }
+                conversation.lastPrompt?.let { Said("Asked", it) }
+                conversation.lastReply?.let { Said("Replied", it) }
             }
             Spacer(Modifier.padding(top = 12.dp))
             // Opened since it was chosen, here or on the computer, whatever the answer was.
@@ -479,7 +484,7 @@ private fun SavedConversationSheet(
             if (open == null) going?.error?.let { SheetProblem(it) }
             val cant = when {
                 conversation.unavailable != null -> conversation.unavailable
-                !link.startWork -> if (link.startWorkWithheld) pairAgainToStartWork(computer) else "Go on with it on $computer."
+                !link.startWork -> if (link.startWorkWithheld) pairAgainToStartWork(computer) else "Resume it on $computer."
                 else -> null
             }
             when {
@@ -490,9 +495,12 @@ private fun SavedConversationSheet(
                 cant != null -> SheetNote(cant)
                 conversation.session != null -> {
                     SheetNote("It's open on $computer, but its agent has stopped.")
-                    GoOnButton("Reopen", "Reopening…", busy, enabled = link.live) { vm.reopen(conversation) }
+                    GoOnButton("Resume", "Resuming…", busy, enabled = link.live) { vm.reopen(conversation) }
                 }
                 else -> {
+                    if (now - conversation.updatedAt < RECENT_MS) {
+                        SheetNote("Active moments ago. It may still be running in another window or terminal.")
+                    }
                     val tooLong = promptProblem(message.text) != null
                     DictationStatus(dictating)
                     Spacer(Modifier.height(8.dp))
@@ -508,7 +516,7 @@ private fun SavedConversationSheet(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     )
                     if (tooLong) Note("This message is too long to send from the phone.", error = true)
-                    GoOnButton("Continue", "Starting…", busy, enabled = link.live && message.text.isNotBlank() && !tooLong) {
+                    GoOnButton("Resume", "Resuming…", busy, enabled = link.live && message.text.isNotBlank() && !tooLong) {
                         dictating.stop()
                         focus.clearFocus()
                         vm.goOn(conversation, message.text)

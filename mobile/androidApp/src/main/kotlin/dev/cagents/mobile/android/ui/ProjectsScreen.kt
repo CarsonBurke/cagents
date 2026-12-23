@@ -104,7 +104,7 @@ fun ProjectsScreen(
         "Projects", vm, snackbar, onSettings,
         onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat },
         actions = { link ->
-            if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Past conversations") }
+            if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Resume conversation") }
         },
     ) { link, padding ->
         // Before the list's early returns: a start under way stays in view if the projects go.

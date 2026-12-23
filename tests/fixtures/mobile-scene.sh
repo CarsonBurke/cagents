@@ -385,7 +385,7 @@ saved() {
     touch -d "$age ago" "$transcript"
 }
 
-# Conversations from before, for the phone's Past conversations: across
+# Conversations from before, for the phone's Resume conversation: across
 # projects and a worktree, one found only by what was said in it ("cent"),
 # and one whose folder is gone.
 cmd_history() {

@@ -18,7 +18,7 @@ What it does:
   its conversation; a terminal agent's tab shows its screen as it changes,
   read-only. **Earlier output**, at the top of that screen, reads up through
   what it printed before, and **Latest** goes back.
-- **Past conversations.** The clock at the top of Projects lists the
+- **Resume conversation.** The clock at the top of Projects lists the
   conversations Claude Code, Codex and the others keep on the computer, for
   its open projects, whether or not cagents started them. Search their titles
   and what was said in them. Tap one to read how it ended, then open it where
