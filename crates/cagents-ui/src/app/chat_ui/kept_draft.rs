@@ -1430,7 +1430,7 @@ mod tests {
         assert_eq!(saved.chat_unconfirmed[&card][0].sending.key, key);
         assert!(!saved.chat_drafts.contains_key(&card));
 
-        let restored = restart_with_saved_draft(&saved, project.path());
+        let mut restored = restart_with_saved_draft(&saved, project.path());
         assert_eq!(
             restored.persistent_workspace().chat_unconfirmed,
             saved.chat_unconfirmed
