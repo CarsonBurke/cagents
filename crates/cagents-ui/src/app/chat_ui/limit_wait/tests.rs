@@ -369,11 +369,13 @@ fn the_line_says_a_reset_only_the_provider_named() {
 #[test]
 fn a_turn_cut_short_by_a_limit_only_stopped_while_the_chat_goes_on_by_itself() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("limited"));
     let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target).unwrap().show(true);
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     super::super::tests::publish(&mut app, target, &handle, |snapshot| {
         snapshot.busy = false;
+        snapshot.turn_generation = 1;
         snapshot.finished_at = chat::now_ms();
         snapshot.detail = chat::TURN_FAILED.into();
         snapshot.items = vec![
