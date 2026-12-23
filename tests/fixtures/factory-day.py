@@ -6,7 +6,8 @@ against private stand-ins, and counts what it cost the person:
 
     tests/fixtures/factory-day.py run --binaries DIR \\
         [--restart update|crash|killed|reboot] \\
-        [--limits CALLER,TOTAL] [--patience SECONDS] [--root DIR] [--keep]
+        [--limits CALLER,TOTAL] [--night SECONDS] [--patience SECONDS] \\
+        [--root DIR] [--keep]
 
 DIR holds a matched `cagents` and `cagentsd`. No window opens: closing the app
 leaves the daemon doing exactly what this one does. It needs Linux, bwrap and a
@@ -35,7 +36,9 @@ is handed to the second, so that the restart finds it at work):
   5. While one works and one waits for its answer, the daemon restarts for an
      update, or is killed (`crash`), or its agents are killed with it (`killed`),
      or the computer boots again (`reboot`).
-  6. In the morning the person reads what cagents says about each, then does
+  6. The night passes: --night bounds how long cagents has to see to what is
+     wrong by itself. With no window open it reads GitHub every ten minutes.
+  7. In the morning the person reads what cagents says about each, then does
      the least that gets each merged, with the commands cagents has. What
      cagents shows nothing against is merged. Main is well again by then.
 
@@ -617,6 +620,12 @@ class Day:
         (self.root / "gates" / RESTARTED).unlink()
         self.wait(f"{RESTARTED} goes on by itself", lambda: self.happened("done", RESTARTED), 45)
 
+    def night(self):
+        """Until everything a pull request's own agent can mend is mended."""
+        self.wait("everything is mended", lambda: all(
+            self.happened("mend", thing) for thing in WRONG) and all(
+            self.state(thing) == "succeeded" for thing in WRONG), self.options.night)
+
     # The morning
 
     def look(self):
@@ -642,7 +651,7 @@ class Day:
             why = (run.get("result") or {}).get("diagnostic")
             pull_request = cards.get(thing, {}).get("pull_request") or {}
             says = []
-            if thing in AGAINST:
+            if thing in AGAINST and not self.happened("mend", thing):
                 # Its agent only knows that it finished.
                 field, value = AGAINST[thing]
                 if pull_request.get(field) == value:
@@ -786,6 +795,8 @@ def main():
     parser.add_argument("--binaries", required=True)
     parser.add_argument("--restart", choices=["update", "crash", "killed", "reboot"], default="update")
     parser.add_argument("--limits", metavar="CALLER,TOTAL")
+    parser.add_argument("--night", type=float, default=0, metavar="SECONDS",
+                        help="how long cagents has, at most, before the person looks")
     parser.add_argument("--patience", type=float, default=0, metavar="SECONDS",
                         help="wait this long for cagents to send what is wrong back by itself")
     parser.add_argument("--root")
@@ -798,6 +809,7 @@ def main():
     try:
         day.evening()
         day.restart()
+        day.night()
         look = day.look()
         day.asks = bool(look["requests"].get("data", {}).get("requests"))
         day.after = day.told(look)
