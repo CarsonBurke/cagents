@@ -106,6 +106,14 @@ struct State {
     arrived: BTreeMap<TerminalId, TerminalId>,
 }
 
+impl State {
+    fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
+        self.written
+            .get(&chat)
+            .is_some_and(|(turn, at)| *turn == stop.turn && *at >= stop.at)
+    }
+}
+
 /// A turn of a conversation, in the process that ran it: a process counts its
 /// own turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +320,13 @@ impl Continuations {
             Some(mode) => state.modes.insert(conversation.into(), mode.clone()),
             None => state.modes.remove(conversation),
         };
+    }
+
+    /// Whether the person wrote to `chat` since `stop`. That message comes
+    /// instead of what was stopped, even while their window can't send it yet.
+    /// One lined up before the stop was to follow the turn, and still does.
+    fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
+        self.state().wrote_since(chat, stop)
     }
 
     fn has_ended(&self, chat: TerminalId, turn: &Turn) -> bool {
@@ -563,6 +578,9 @@ impl Continuations {
         {
             return Ok(Verdict::Wait(Some(at)));
         }
+        if self.wrote_since(chat, &stop) {
+            return Ok(Verdict::Leave);
+        }
         let Some((availability, handle)) = host.chat_presentation().availability_and_handle(chat)
         else {
             return Ok(Verdict::Leave);
@@ -664,15 +682,20 @@ impl Continuations {
         limit: &UsageLimit,
     ) -> bool {
         let done = Arc::new(Done::default());
-        self.state().moving = Some(Moving {
-            source: chat,
-            turn: stop.turn,
-            successor: None,
-            closed: false,
-            ends: false,
-            wrote: false,
-            done: Arc::clone(&done),
-        });
+        {
+            let mut state = self.state();
+            // They can have written since `stop` was judged.
+            let wrote = state.wrote_since(chat, &stop);
+            state.moving = Some(Moving {
+                source: chat,
+                turn: stop.turn,
+                successor: None,
+                closed: false,
+                ends: false,
+                wrote,
+                done: Arc::clone(&done),
+            });
+        }
         let (courier, host, limit) = (courier.clone(), Arc::clone(host), limit.clone());
         let ended = Arc::clone(&done);
         let worker = std::thread::Builder::new()
@@ -1134,12 +1157,18 @@ impl Attempt<'_> {
             Ok(ServerResponse::ChatAttached { session, .. }) => return Ok(session),
             Ok(_) => "The daemon did not attach the moved conversation".to_owned(),
             Err(failure) => {
-                if !original.is_completed() {
-                    self.continuations.owe(conversation, None);
+                // One not admitted never came to close the original. Where
+                // that has ended all the same, the person's own switch or
+                // close ended it, and what comes next is theirs.
+                let ours = failure.code != ProtocolErrorCode::NotAdmitted;
+                if !ours || !original.is_completed() {
+                    if !original.is_completed() {
+                        self.continuations.owe(conversation, None);
+                    }
                     if withdrawn() {
                         return Err(Outcome::left(Next::Settled).into());
                     }
-                    if failure.code != ProtocolErrorCode::NotAdmitted {
+                    if ours {
                         tracing::info!(%chat, error = %failure.message, "a limited conversation could not move to another account yet");
                     }
                     return Err(Outcome::refused().into());
@@ -1367,9 +1396,13 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
 /// The person closes `chat`. Returns where to close it, if it is on its way to
 /// another account or has arrived there since the close was asked for.
 pub(in crate::host) fn closed(host: &SharedHost, chat: TerminalId) -> Option<Whereabouts> {
+    close(host, chat, Ending::Close)
+}
+
+fn close(host: &SharedHost, chat: TerminalId, how: Ending) -> Option<Whereabouts> {
     let courier = host.services().mailbox()?;
     let continuations = courier.continuations();
-    let end = |chat| continuations.end(chat, Turn::of(host, chat), Ending::Close);
+    let end = |chat| continuations.end(chat, Turn::of(host, chat), how);
     // A move says where it went as it ends, so one looked for first can't be
     // missed in between.
     if let Some(moving) = end(chat) {
@@ -1399,35 +1432,44 @@ pub(in crate::host) fn closed(host: &SharedHost, chat: TerminalId) -> Option<Whe
 }
 
 /// The person closes `chat` and doesn't wait for a move it is on, which then
-/// closes the process it arrives in. Returns whether it is on one.
-pub(in crate::host) fn closed_wherever(host: &SharedHost, chat: TerminalId) -> bool {
-    host.services().mailbox().is_some_and(|courier| {
-        courier
-            .continuations()
-            .end(chat, Turn::of(host, chat), Ending::CloseThere)
-            .is_some()
-    })
+/// closes the process it arrives in. One that has arrived is closed there.
+/// Returns whether either was so. The caller is admitted.
+pub(in crate::host) fn closed_wherever(
+    host: &SharedHost,
+    chat: TerminalId,
+) -> Result<bool, ProtocolError> {
+    match close(host, chat, Ending::CloseThere) {
+        None => Ok(false),
+        Some(Whereabouts {
+            arrived: Some(session),
+            moving: None,
+        }) => close_there(host, &session).map(|()| true),
+        Some(_) => Ok(true),
+    }
 }
 
 /// Closes `session`, where a conversation arrived that was closed on its way.
 fn close_arrived(host: &SharedHost, session: &chat::Session) {
-    let closed: Result<(), String> = mailbox::with_open_control(host, || {
-        let target = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(record) = state.chats.get(&session.id) else {
-                return Ok(());
-            };
-            super::super::chat::CloseTarget::for_execution(&state, record, session)
-        }
-        .map_err(|error| error.message)?;
-        super::super::chat::close_captured(host, target).map_err(|error| error.message)?;
-        super::super::schedules::closed(host, session.id);
-        Ok(())
+    let closed = mailbox::with_open_control(host, || {
+        close_there(host, session).map_err(|error| error.message)
     })
     .unwrap_or_else(|| Err("the daemon is closing".into()));
     if let Err(error) = closed {
         tracing::warn!(successor = %session.id, %error, "a conversation closed on its way to another account still runs there");
     }
+}
+
+fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), ProtocolError> {
+    let target = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.chats.get(&session.id) else {
+            return Ok(());
+        };
+        super::super::chat::CloseTarget::for_execution(&state, record, session)
+    }?;
+    super::super::chat::close_captured(host, target)?;
+    super::super::schedules::closed(host, session.id);
+    Ok(())
 }
 
 /// The person writes to `chat`. Returns whether it was on its way to another

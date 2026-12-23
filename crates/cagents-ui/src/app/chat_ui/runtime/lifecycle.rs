@@ -467,11 +467,28 @@ impl Runtime {
     pub(in crate::app::chat_ui) fn holds_messages(&self) -> bool {
         !self.followups.is_empty()
             || self.send_waits
-            || (self.send_refused
-                && self.composer_has_draft()
-                && (self.provider_stopped()
-                    || self.provider_coming_up()
-                    || self.reported_account_limit()))
+            || (self.send_refused && self.composer_has_draft() && self.takes_no_send())
+    }
+
+    fn takes_no_send(&self) -> bool {
+        self.provider_stopped() || self.provider_coming_up() || self.reported_account_limit()
+    }
+
+    /// The person pressed Send and what they wrote stays here.
+    pub(in crate::app::chat_ui) fn keep_refused_send(&mut self) {
+        self.send_refused = self.takes_no_send();
+        if self.send_refused {
+            self.note_written();
+        }
+        let _ = self.present();
+    }
+
+    /// The person wrote a message this window now holds, which the daemon is
+    /// told of with the next [`Self::present`].
+    pub(in crate::app::chat_ui) fn note_written(&self) {
+        if let Some(handle) = self.handle() {
+            let _ = handle.note_written();
+        }
     }
 
     pub(in crate::app) fn show(&mut self, visible: bool) {

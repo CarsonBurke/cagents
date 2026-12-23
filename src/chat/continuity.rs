@@ -17,6 +17,18 @@ impl Session {
     }
 }
 
+/// The process in `live` that runs `session`'s conversation now, where that is
+/// another one than `session` names: it can change accounts by itself between
+/// two looks.
+pub fn moved_elsewhere<'a>(session: &Session, live: &'a [Session]) -> Option<&'a Session> {
+    let conversation = session.launch.session_id.as_deref()?;
+    live.iter().find(|other| {
+        other.id != session.id
+            && other.launch.provider == session.launch.provider
+            && other.launch.session_id.as_deref() == Some(conversation)
+    })
+}
+
 /// Account recovery changes only account selection. It never changes the
 /// provider, conversation, executable, working directory, or launch options.
 /// Runtime identities and daemon-allocated listener paths may be refreshed,

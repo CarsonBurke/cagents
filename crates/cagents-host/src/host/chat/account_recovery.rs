@@ -955,7 +955,7 @@ pub(super) fn require_same_resume_account(
 /// Where an automatic switch is when it calls [`REACHED`].
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reached {
+pub(in crate::host) enum Reached {
     /// Outside the control gate, about to copy the history.
     Staging,
     /// The original has closed and no successor has started.
@@ -967,7 +967,7 @@ pub(super) enum Reached {
 #[cfg(test)]
 thread_local! {
     /// Lets a test meet a switch that runs on its own thread at each step.
-    pub(super) static REACHED: std::cell::RefCell<Option<Box<dyn FnMut(Reached)>>> =
+    pub(in crate::host) static REACHED: std::cell::RefCell<Option<Box<dyn FnMut(Reached)>>> =
         const { std::cell::RefCell::new(None) };
 }
 

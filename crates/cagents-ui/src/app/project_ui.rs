@@ -3279,8 +3279,9 @@ fn close_sessions_in_scope(
         {
             continue;
         }
+        let (session, closed) = super::channel_ui::close_followed(&mut client, &socket, session);
         let id = session.id;
-        if let Err(error) = client.close_chat(session) {
+        if let Err(error) = closed {
             client = crate::control::ControlClient::connect(&socket)
                 .map_err(|reconnect| format!("Could not check that a chat closed: {reconnect}"))?;
             if client

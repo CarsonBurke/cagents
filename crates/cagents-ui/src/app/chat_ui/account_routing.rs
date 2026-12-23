@@ -2013,7 +2013,6 @@ impl Cagents {
             && !runtime.disconnected
             && !runtime.snapshot.exited
         {
-            runtime.send_refused = true;
             runtime.error = Some(match failure.recovery {
                 chat::Recovery::Busy => chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
                 chat::Recovery::Unresponsive => {
@@ -2028,6 +2027,7 @@ impl Cagents {
                 ),
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
             });
+            runtime.keep_refused_send();
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
@@ -2113,6 +2113,9 @@ impl Cagents {
             && runtime.send_waits != waits
         {
             runtime.send_waits = waits;
+            if waits {
+                runtime.note_written();
+            }
             let _ = runtime.present();
         }
     }
@@ -2282,7 +2285,8 @@ impl Cagents {
     pub(super) fn refuse_send(&mut self, target: Target) -> bool {
         let refusal = self.chat_send_refusal(target);
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.send_refused = refusal.is_some();
+            // One with something to keep is marked below.
+            runtime.send_refused = false;
             let _ = runtime.present();
         }
         let Some((reason, note)) = refusal else {

@@ -1431,6 +1431,11 @@ impl Cagents {
                     let rescroll = !matches!(action, text_editor::Action::Scroll { .. })
                         && runtime.completion.restart(action.is_edit());
                     runtime.composer_action(action);
+                    if runtime.send_refused && !runtime.composer_has_draft() {
+                        // The message that was refused is gone.
+                        runtime.send_refused = false;
+                        let _ = runtime.present();
+                    }
                     if rescroll {
                         return Task::batch([stop, view::completion_scroll(target, 0.0)]);
                     }

@@ -104,102 +104,178 @@ fn scripted_daemon(
         crate::terminal::ipc::ServerResponse,
     )>,
 ) -> (crate::control::ControlClient, std::thread::JoinHandle<()>) {
-    use crate::terminal::ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
-        ServerResponse, read_frame, write_frame,
-    };
-    use std::os::unix::net::UnixStream;
-    let (stream, mut peer) = UnixStream::pair().unwrap();
-    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    peer.set_write_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let captured = source.clone();
-    let server = std::thread::spawn(move || {
-        let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-        assert!(matches!(connect.request, ClientRequest::Connect { .. }));
-        let mut respond = |request_id, response| {
-            write_frame(
-                &mut peer,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request_id),
-                    proof: proof(),
-                    message: ServerMessage::Response { response },
-                },
-            )
-            .unwrap();
-        };
-        respond(
-            connect.request_id,
-            ServerResponse::Connected {
-                proof: proof(),
-                resumed: Vec::new(),
-            },
-        );
-        let mut terminal_inventory_read = false;
-        for (expected, response) in steps {
-            let request = loop {
-                let request: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-                assert_eq!(request.proof, Some(proof()));
-                // Ordinary Close asks for terminal inventory too. Permit
-                // that ordering so the old ID-substitution policy reaches
-                // the ownership assertion, not a fixture protocol mismatch.
-                if request.request == (ClientRequest::ListPage { after: None }) {
-                    assert_eq!(expected, ClientRequest::ChatList);
-                    assert!(
-                        !terminal_inventory_read,
-                        "terminal inventory may be read only once"
-                    );
-                    terminal_inventory_read = true;
-                    write_frame(
-                        &mut peer,
-                        &ServerEnvelope {
-                            version: PROTOCOL_VERSION,
-                            request_id: Some(request.request_id),
-                            proof: proof(),
-                            message: ServerMessage::Response {
-                                response: ServerResponse::ListedPage {
-                                    terminals: Vec::new(),
-                                    complete: true,
-                                },
-                            },
-                        },
-                    )
-                    .unwrap();
-                    continue;
-                }
-                break request;
-            };
-            assert_eq!(request.request, expected);
-            write_frame(
-                &mut peer,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request.request_id),
-                    proof: proof(),
-                    message: ServerMessage::Response { response },
-                },
-            )
-            .unwrap();
-        }
-        if let Some(request) = read_frame::<ClientEnvelope>(&mut peer).unwrap() {
-            if let ClientRequest::ChatAttach { session } = &request.request {
-                assert_eq!(
-                    session, &captured,
-                    "Fresh must never attach the replacement occupying the captured native ID"
-                );
-            }
-            panic!(
-                "unexpected cleanup after the captured source: {:?}",
-                request.request
-            );
-        }
-    });
+    let server = std::thread::spawn(move || answer_steps(peer, &captured, steps));
     (
         crate::control::ControlClient::from_stream(stream).unwrap(),
         server,
     )
+}
+
+fn answer_steps(
+    mut peer: std::os::unix::net::UnixStream,
+    captured: &crate::chat::Session,
+    steps: Vec<(
+        crate::terminal::ipc::ClientRequest,
+        crate::terminal::ipc::ServerResponse,
+    )>,
+) {
+    use crate::terminal::ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, read_frame, write_frame,
+    };
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    peer.set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+    assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+    let mut respond = |request_id, response| {
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request_id),
+                proof: proof(),
+                message: ServerMessage::Response { response },
+            },
+        )
+        .unwrap();
+    };
+    respond(
+        connect.request_id,
+        ServerResponse::Connected {
+            proof: proof(),
+            resumed: Vec::new(),
+        },
+    );
+    let mut terminal_inventory_read = false;
+    for (expected, response) in steps {
+        let request = loop {
+            let request: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert_eq!(request.proof, Some(proof()));
+            // Ordinary Close asks for terminal inventory too. Permit
+            // that ordering so the old ID-substitution policy reaches
+            // the ownership assertion, not a fixture protocol mismatch.
+            if request.request == (ClientRequest::ListPage { after: None }) {
+                assert_eq!(expected, ClientRequest::ChatList);
+                assert!(
+                    !terminal_inventory_read,
+                    "terminal inventory may be read only once"
+                );
+                terminal_inventory_read = true;
+                write_frame(
+                    &mut peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof(),
+                        message: ServerMessage::Response {
+                            response: ServerResponse::ListedPage {
+                                terminals: Vec::new(),
+                                complete: true,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+                continue;
+            }
+            break request;
+        };
+        assert_eq!(request.request, expected);
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: proof(),
+                message: ServerMessage::Response { response },
+            },
+        )
+        .unwrap();
+    }
+    if let Some(request) = read_frame::<ClientEnvelope>(&mut peer).unwrap() {
+        if let ClientRequest::ChatAttach { session } = &request.request {
+            assert_eq!(
+                session, captured,
+                "Fresh must never attach the replacement occupying the captured native ID"
+            );
+        }
+        panic!(
+            "unexpected cleanup after the captured source: {:?}",
+            request.request
+        );
+    }
+}
+
+/// A conversation that changes accounts by itself after its channel's or
+/// worktree's conversations were listed is closed in the process it has now.
+#[test]
+fn a_close_follows_a_conversation_that_changed_accounts() {
+    use crate::terminal::ipc::{ClientRequest, ServerResponse};
+    let source = captured_source();
+    let next = crate::chat::Session {
+        id: TerminalId::new(),
+        ..source.clone()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (client, server) = scripted_daemon(
+        &source,
+        vec![
+            (ClientRequest::ChatList, listed(vec![source.clone()])),
+            // It left this process between the list and here.
+            (
+                ClientRequest::ChatAttach {
+                    session: source.clone(),
+                },
+                ServerResponse::Accepted,
+            ),
+            (
+                ClientRequest::ChatDetach { chat_id: source.id },
+                ServerResponse::Detached,
+            ),
+        ],
+    );
+    let live = next.clone();
+    let fresh = std::thread::spawn(move || {
+        let (peer, _) = listener.accept().unwrap();
+        answer_steps(
+            peer,
+            &live,
+            vec![
+                (ClientRequest::ChatList, listed(vec![live.clone()])),
+                (
+                    ClientRequest::ChatAttach {
+                        session: live.clone(),
+                    },
+                    ServerResponse::ChatAttached {
+                        session: live.clone(),
+                        snapshot: Default::default(),
+                    },
+                ),
+                (
+                    ClientRequest::ChatClose { chat_id: live.id },
+                    ServerResponse::ChatClosed {
+                        chat_id: live.id,
+                        snapshot: Default::default(),
+                    },
+                ),
+            ],
+        );
+    });
+    close_sessions_through(
+        client,
+        &socket,
+        &[CardKind::Chat(source.clone())],
+        OpenAgents::Keep,
+    )
+    .unwrap();
+    server.join().unwrap();
+    fresh.join().unwrap();
 }
 
 /// #3095: giving up a conversation that failed to start must not retire

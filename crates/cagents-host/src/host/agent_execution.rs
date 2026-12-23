@@ -3168,7 +3168,9 @@ pub(super) fn close_owned(
     {
         // It was to end here, so one that moves by itself isn't asked to go
         // on under the next account, and ends once it is there.
-        return Err(if continuation::closed_wherever(host, session.id) {
+        let moves =
+            continuation::closed_wherever(host, session.id).map_err(|error| error.message)?;
+        return Err(if moves {
             "The agent's conversation is changing accounts and closes once it has. If the agent is still open after that, close it again."
         } else {
             "The agent's conversation is changing accounts. Close the agent once it has."

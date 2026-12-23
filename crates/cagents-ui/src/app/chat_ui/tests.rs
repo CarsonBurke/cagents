@@ -7027,6 +7027,7 @@ fn a_message_that_waits_for_an_account_is_reported_as_held() {
     drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
     assert!(!chat_runtime(&app, card).holds_messages());
 
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let receipt = Arc::clone(&app.chat_ui.routing_sends[&target].receipt);
     app.chat_ui.routing_sends.get_mut(&target).unwrap().deadline = Instant::now();
@@ -7035,14 +7036,30 @@ fn a_message_that_waits_for_an_account_is_reported_as_held() {
     ))));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(!runtime.send_waits);
-    runtime.usage_limit = Some(crate::agent_execution::directory::UsageLimit {
-        summary: "Codex usage limit reached".into(),
-        reset: None,
-        resets_at: i64::try_from(crate::chat::now_ms().unwrap() / 1000 + 3600).ok(),
-    });
     assert!(runtime.holds_messages(), "it found no account");
     runtime.replace_draft(text_editor::Content::new());
     assert!(!runtime.holds_messages());
+}
+
+fn codex_limit() -> crate::agent_execution::directory::UsageLimit {
+    crate::agent_execution::directory::UsageLimit {
+        summary: "Codex usage limit reached".into(),
+        reset: None,
+        resets_at: i64::try_from(crate::chat::now_ms().unwrap() / 1000 + 3600).ok(),
+    }
+}
+
+/// A draft whose Send was refused before the account ran out isn't a message
+/// that came after it, so it doesn't keep the conversation from going on.
+#[test]
+fn a_draft_refused_before_the_limit_is_not_reported_as_held_at_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    let _ = app.decline_send(target, SendRefusal::FileChooserOpen, "Choose first.");
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+    assert!(!chat_runtime(&app, card).holds_messages());
+    let _ = app.decline_send(target, SendRefusal::AccountUnavailable, "None has usage.");
+    assert!(chat_runtime(&app, card).holds_messages());
 }
 
 /// The conversation can move by itself while the check runs. The message then

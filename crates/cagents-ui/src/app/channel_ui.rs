@@ -167,6 +167,37 @@ fn close_sessions_with(
     close_sessions_through(client, &socket, &sessions, open_agents)
 }
 
+/// Closes `session` on `client`, or the process its conversation runs in where
+/// it changed accounts by itself since the caller listed it. Returns the one
+/// the result is about.
+pub(in crate::app) fn close_followed(
+    client: &mut crate::control::ControlClient,
+    socket: &std::path::Path,
+    session: crate::chat::Session,
+) -> (
+    crate::chat::Session,
+    Result<(), crate::control::ControlError>,
+) {
+    let closed = client.close_chat(session.clone());
+    if closed.is_ok() {
+        return (session, closed);
+    }
+    // On a fresh connection: a failed request can leave this one out of step
+    // with the daemon.
+    let next = connect(socket).ok().flatten().and_then(|fresh| {
+        *client = fresh;
+        let live = client.list_chats().ok()?;
+        crate::chat::moved_elsewhere(&session, &live).cloned()
+    });
+    match next {
+        Some(next) => {
+            let closed = client.close_chat(next.clone());
+            (next, closed)
+        }
+        None => (session, closed),
+    }
+}
+
 /// [`close_sessions_with`] on a connected `client`; `socket` reconnects when a
 /// failed request leaves it out of step with the daemon.
 fn close_sessions_through(
@@ -184,7 +215,11 @@ fn close_sessions_through(
     let mut agents = None;
     for kind in sessions {
         if let CardKind::Chat(session) = kind {
-            let Some(live) = chats.iter().find(|live| live.id == session.id) else {
+            let hosted = chats
+                .iter()
+                .find(|live| live.id == session.id)
+                .or_else(|| crate::chat::moved_elsewhere(session, &chats));
+            let Some(live) = hosted else {
                 if closes_unhosted(session, open_agents, &mut agents, &mut client)?
                     && let Err(error) = client.close_retained_chat(session.clone())
                 {
@@ -202,7 +237,8 @@ fn close_sessions_through(
                 }
                 continue;
             };
-            let closed = client.close_chat(live.clone());
+            let (live, closed) = close_followed(&mut client, socket, live.clone());
+            let live = &live;
             if closed.is_ok() && open_agents == OpenAgents::Retire {
                 // A reopened conversation that was given no work yet leaves
                 // its agent stopped when it closes, for a later reopening to

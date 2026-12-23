@@ -241,7 +241,9 @@ the move would cancel it.
 
 Sending a message or closing the chat keeps it from being asked to finish, and
 once it works again Stop stops it as usual. The message goes to an account with
-usage left, and takes the chat there. If the chat's process has already ended
+usage left, and takes the chat there. With none left it stays in the composer,
+and the chat waits for you to send it. A message you lined up before the
+account ran out follows the finished turn. If the chat's process has already ended
 by then, the chat still arrives under the other account and waits for you
 there, or is closed there; a message sent in that moment is refused and stays
 in the composer. The chat does not return to an account before that account's usage

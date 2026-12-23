@@ -1328,8 +1328,9 @@ pub(super) fn process_inner(
                 attached_mut(&mut state, client, chat_id)?;
             }
             let changed = host.held_followups().set_held(chat_id, client, held);
-            if changed && held {
-                // The person wrote while it is on its way to another account.
+            if held {
+                // The person wrote. A window says so again for every message,
+                // also while it holds an earlier one.
                 super::super::agent_execution::continuation::wrote(host, chat_id);
             }
             // A message waiting behind them may go now.
@@ -1778,8 +1779,8 @@ pub(super) fn process_inner(
         ClientRequest::ChatClose { chat_id } => {
             // Also where its process has already ended on the way to another
             // account. The move then asks nothing of the next one, and
-            // closes it.
-            super::super::agent_execution::continuation::closed_wherever(host, chat_id);
+            // closes it. One that has just arrived is closed there first.
+            super::super::agent_execution::continuation::closed_wherever(host, chat_id)?;
             let closed = close_attached(host, client, chat_id)?;
             // What the reader closes for good takes its schedule with it.
             super::super::schedules::closed(host, chat_id);

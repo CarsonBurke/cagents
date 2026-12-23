@@ -15,7 +15,10 @@ use crate::{
         Submit,
     },
     host::{
-        chat::background_close::{Journal, WriteRetry},
+        chat::{
+            REACHED, Reached,
+            background_close::{Journal, WriteRetry},
+        },
         client::process_request,
     },
     model::{AgentId, LaunchRecipe},
@@ -702,6 +705,27 @@ fn a_close_that_names_the_process_a_conversation_left_closes_the_one_it_has() {
     assert_eq!(chat.running(), []);
 }
 
+/// The same where the close waits for no move, as when a window closes every
+/// conversation of a worktree or a channel that it listed before.
+#[test]
+fn a_close_that_waits_for_no_move_also_finds_where_the_conversation_went() {
+    if isolated("host::agent_execution::continuation::tests::a_close_that_waits_for_no_move_also_finds_where_the_conversation_went").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.run_out();
+    let successor = chat.assert_moved();
+    assert_ne!(successor, chat.chat.id);
+    let _ = process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatClose {
+            chat_id: chat.chat.id,
+        },
+    );
+    assert_eq!(chat.running(), []);
+}
+
 /// Closing a worktree's sessions leaves none of its conversations running
 /// under another account.
 #[test]
@@ -899,6 +923,112 @@ fn a_message_between_the_two_processes_leaves_the_next_word_to_the_person() {
     std::fs::write(chat.root.join("initialize-release"), "").unwrap();
     chat.assert_moved();
     assert_eq!(chat.prompts().len(), 1, "it is asked nothing else");
+}
+
+/// A message their window could only keep at the limit comes instead of what
+/// was stopped, however long the window keeps it, and also where the window
+/// held an earlier one already.
+#[test]
+fn a_message_kept_at_the_limit_is_not_overtaken_by_the_old_task() {
+    if isolated("host::agent_execution::continuation::tests::a_message_kept_at_the_limit_is_not_overtaken_by_the_old_task").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    chat.scan();
+    chat.hold(true);
+    chat.continuations().yielded_long_ago(chat.chat.id);
+    chat.assert_stays(1);
+    chat.hold(false);
+    chat.assert_stays(1);
+}
+
+/// One lined up while the turn still ran was to follow it. A window that
+/// can't send it doesn't keep the turn from being finished first.
+#[test]
+fn a_message_lined_up_before_the_limit_follows_the_old_task() {
+    if isolated("host::agent_execution::continuation::tests::a_message_lined_up_before_the_limit_follows_the_old_task").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    chat.scan();
+    assert!(!chat.continuations().continuations().moving());
+    chat.continuations().yielded_long_ago(chat.chat.id);
+    chat.assert_moved();
+    eventually("the conversation being asked to go on", || {
+        chat.prompts().len() == 2
+    });
+}
+
+/// The person's own switch can end the original while a move that was not yet
+/// admitted waits. What runs next is theirs, so that move opens nothing.
+#[test]
+fn a_move_never_admitted_reopens_nothing() {
+    if isolated("host::agent_execution::continuation::tests::a_move_never_admitted_reopens_nothing")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    let id = chat.chat.id;
+    let source = chat.session(id);
+    let original = chat.handle(id);
+    let snapshot = original.snapshot(None).unwrap();
+    let courier = chat.continuations();
+    let stop = Stop::new(
+        Turn::of(&chat.host, id).unwrap(),
+        original.finished_at().unwrap(),
+    );
+    courier.continuations().state().moving = Some(Moving {
+        source: id,
+        turn: stop.turn,
+        successor: None,
+        closed: false,
+        ends: false,
+        wrote: false,
+        done: Arc::default(),
+    });
+    let limit = UsageLimit {
+        summary: "Claude usage limit reached".into(),
+        reset: None,
+        resets_at: None,
+    };
+    let attempt = Attempt {
+        host: &chat.host,
+        continuations: courier.continuations(),
+        chat: id,
+        stop,
+        run: None,
+        limit: &limit,
+    };
+    let mut replacement = source.account_successor();
+    chat.accounts
+        .other
+        .bind_launch(&mut replacement.launch.recipe)
+        .unwrap();
+    let host = Arc::clone(&chat.host);
+    let closing = original.clone();
+    let generation = snapshot.generation;
+    REACHED.set(Some(Box::new(move |step| {
+        assert_eq!(step, Reached::Staging, "it goes no further");
+        assert!(wrote(&host, id));
+        closing
+            .close_if_idle_for_resume(generation, Default::default())
+            .unwrap();
+        eventually("the original ending", || closing.is_completed());
+    })));
+    let outcome = attempt
+        .recover(&source, &original, replacement, &Kept::of(&snapshot))
+        .expect_err("the person came first");
+    REACHED.set(None);
+    assert!(outcome.successor.is_none());
+    assert_eq!(chat.running(), []);
+    courier.continuations().state().moving = None;
 }
 
 /// A window that can't send to a process that has ended, or one still
