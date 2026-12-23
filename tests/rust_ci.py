@@ -455,10 +455,59 @@ for name in ("waits", "fails", "crashes"):
                     started.append(log.with_suffix(".exit").exists()), run(*asked, **how))[1]):
                 status = ci.side_by_side([f"{home}/cargo", "test"], log, dict(os.environ))
             # A job stopped while they run must not leave an exit status, which would be a verdict.
-            self.assertEqual(started, [False] * 3)
+            # The two that failed ran again.
+            self.assertEqual(started, [False] * 5)
             self.assertEqual((status, log.read_text()), (0, "Running waits\nended 0\nRunning fails\nfails --show-output none\n"
-                                                            "ended 101\nRunning crashes\nended -6\n"))
+                                                            "alone| fails --show-output none\nrust-ci: fails: failed both times\n"
+                                                            "ended 101\nRunning crashes\n\nrust-ci: crashes: failed both times\n"
+                                                            "ended -6\n"))
             self.assertFalse(Path(home, "programs").exists())
+
+    def test_what_failed_beside_others_runs_again_alone_and_the_verdict_says_how_it_did(self):
+        # Two harnesses with a test that needs its program to itself. One has a test that never passes,
+        # and the third program crashes unless nothing runs beside it.
+        def once(words, output):
+            alone = words[-1] if "--exact" in words else None
+            asked.append((Path(words[0]).name, alone))
+            if words[0].endswith("crashes"):
+                Path(output).write_text("half a li" if len(asked) == 1 else "ok\n")
+                return -6 if len(asked) == 1 else 0
+            failed = [test for test in ([alone] if alone else ["a::timing", "a::wrong", "a::gone"]) if alone != "a::timing"]
+            if alone == "a::gone":
+                Path(output).write_text("test result: ok. 0 passed; 0 failed\n")
+                return 0
+            Path(output).write_text("---- a::x stdout ----\nskipped: no tool\n" + (
+                "failures:\n" + "".join(f"    {test}\n" for test in failed) + "\ntest result: FAILED. 0 passed\n"
+                if failed else "test result: ok. 1 passed; 0 failed\n"))
+            return 101 if failed else 0
+
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, contextlib.redirect_stdout(io.StringIO()):
+            log, asked = "", []
+            for name in ("crashes", "one"):
+                output, words = Path(home, f"{name}.log"), [f"/x/{name}", "--show-output"]
+                status = once(words, output)
+                ci.repeat(words, status, output, once)
+                log += output.read_text()
+            self.assertEqual(asked, [("crashes", None), ("crashes", None), ("one", None), ("one", "a::timing"),
+                                     ("one", "a::wrong"), ("one", "a::gone")])
+            for name, text in (("build.log", ""), ("build.exit", "0"), ("test.exit", "101"),
+                               ("test.log", log + "error: 1 target failed:\n    `-p x --lib`\n")):
+                Path(home, name).write_text(text)
+            found = ci.verdict(SHA, "ui", Path(home))
+            self.assertEqual((found["result"], found["repeats"]), ("failed", [
+                {"program": "crashes", "test": None, "says": "crashed beside others, passed alone"},
+                {"program": "one", "test": "a::timing", "says": "failed beside others, passed alone"},
+                {"program": "one", "test": "a::wrong", "says": "failed both times"},
+                {"program": "one", "test": "a::gone", "says": "failed beside others, was not found alone"}]))
+            # What it printed the second time counts for nothing else.
+            self.assertEqual(found["failed_tests"], [{"target": "-p x --lib", "test": test}
+                                                     for test in ("a::timing", "a::wrong", "a::gone")])
+            self.assertEqual(found["skipped_tests"], [{"test": "a::x", "says": "skipped: no tool"}])
+            self.assertIn("- `a::timing` failed beside others, passed alone\n", ci.summary(found))
+            # A change that breaks everything is no accident of timing.
+            output.write_text("failures:\n" + "    a::b\n" * (ci.REPEATS + 1) + "\ntest result: FAILED\n")
+            ci.repeat(words, 101, output, None)
+            self.assertIn("21 tests failed, too many to run again alone", output.read_text())
 
     def test_a_test_program_that_did_not_run_fails(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as home, contextlib.redirect_stdout(io.StringIO()) as shown:
