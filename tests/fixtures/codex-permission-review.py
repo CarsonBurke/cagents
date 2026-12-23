@@ -246,6 +246,8 @@ class Scenario(peer.Scenario):
         method, identifier = frame.get("method"), frame.get("id")
         if identifier is not None and method is None:
             return self._answered(identifier, frame)
+        if method == "turn/interrupt":
+            return self._withdrawn(frame, super()._request(frame, codex_home))
         if method != "turn/start":
             return super()._request(frame, codex_home)
         self.home = codex_home
@@ -330,6 +332,14 @@ class Scenario(peer.Scenario):
             return super().play(responses, publish, request_lock, generations)
         super().play(responses[:-1], publish, request_lock, generations)
         os._exit(responses[-1]["_exit"])
+
+    def _withdrawn(self, frame, responses):
+        """Codex withdraws the approval a stopped turn was waiting on."""
+        turn = (frame.get("params") or {}).get("turnId")
+        if self.approval is None or self.approval[1] != turn or "error" in responses[0]:
+            return responses
+        request, self.approval = self.approval[0], None
+        return [responses[0], self._notify("serverRequest/resolved", requestId=request), *responses[1:]]
 
     def _answered(self, identifier, frame):
         """Finish the turn whose approval the client answered."""

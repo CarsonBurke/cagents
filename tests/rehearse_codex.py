@@ -361,6 +361,23 @@ class PermissionReviewerTests(unittest.TestCase):
             resumed = adapter.scenario_class(peer, Path(directory) / "state", Path("/chat/control.sock"))()
             self.assertEqual(resumed.latest["status"], "completed")
 
+    def test_stopping_the_turn_withdraws_its_approval(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            _, scenario = self.scenario(directory)
+            request = self.prompt(scenario, "Permission rehearsal: run the test suite", directory)[-1]
+            # An interrupt Codex refuses withdraws nothing.
+            refused = scenario.request({"id": 3, "method": "turn/interrupt", "params": {
+                "threadId": scenario.thread, "turnId": "another"}}, directory)
+            self.assertIn("error", refused[0])
+            frames = scenario.request({"id": 4, "method": "turn/interrupt", "params": {
+                "threadId": scenario.thread, "turnId": scenario.latest["id"]}}, directory)
+            self.assertEqual([frame.get("method") for frame in frames],
+                             [None, "serverRequest/resolved", "turn/completed", "thread/status/changed"])
+            self.assertEqual(frames[1]["params"]["requestId"], request["id"])
+            # An answer that crossed it finishes nothing.
+            self.assertEqual(scenario.request(
+                {"id": request["id"], "result": {"decision": "accept"}}, directory), [])
+
     def test_the_reviewers_turn_approves_running_the_tests(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
             _, scenario = self.scenario(directory)
