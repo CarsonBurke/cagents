@@ -668,7 +668,7 @@ impl Cagents {
                                 .map_err(|error| error.to_string())
                                 .and_then(|result| result.map_err(|error| error.to_string()));
                         if let Err(error) = restored {
-                            tracing::warn!(%error, "could not put a conversation back on offer");
+                            tracing::warn!(%error, "could not put a chat back on offer");
                         }
                     })
                     .discard(),
@@ -765,7 +765,7 @@ impl Cagents {
                 let label = outcome.label.trim();
                 (!label.is_empty()).then(|| label.to_owned())
             })
-            .unwrap_or_else(|| "A conversation".to_owned())
+            .unwrap_or_else(|| "A chat".to_owned())
     }
 
     pub(super) fn update_resume_banner(&self) -> Element<'_, Message> {
@@ -802,7 +802,7 @@ impl Cagents {
         if all > 1 {
             buttons.push(
                 crate::ui_controls::button::primary("Resume all")
-                    .name("Resume every conversation listed")
+                    .name("Resume every chat listed")
                     .on_press_maybe(enabled.then_some(Message::UpdateResume(Action::ResumeAll)))
                     .into(),
             );
@@ -833,8 +833,8 @@ impl Cagents {
         if !offered.is_empty() {
             rows.push(header(
                 match offered.len() {
-                    1 => "The update stopped work in 1 conversation".to_owned(),
-                    count => format!("The update stopped work in {count} conversations"),
+                    1 => "The update stopped work in 1 chat".to_owned(),
+                    count => format!("The update stopped work in {count} chats"),
                 },
                 if offered.len() == 1 {
                     "Resume asks it to check where it got to and carry on."
@@ -857,8 +857,8 @@ impl Cagents {
         if !overdue.is_empty() {
             rows.push(header(
                 match overdue.len() {
-                    1 => "1 conversation has had its usage back for over a day".to_owned(),
-                    count => format!("{count} conversations have had their usage back for over a day"),
+                    1 => "1 chat has had its usage back for over a day".to_owned(),
+                    count => format!("{count} chats have had their usage back for over a day"),
                 },
                 "After that long, cagents doesn’t continue by itself. Resume asks for the work to be finished.",
                 buttons,
@@ -890,8 +890,8 @@ impl Cagents {
         let enabled = !self.modal_is_open();
         let mut rows = vec![header(
             match unsure.len() {
-                1 => "Look at 1 conversation before you start it again".to_owned(),
-                count => format!("Look at {count} conversations before you start them again"),
+                1 => "Look at 1 chat before you start it again".to_owned(),
+                count => format!("Look at {count} chats before you start them again"),
             },
             if unsure.len() == 1 {
                 "It ran out of usage, and cagents can’t tell whether it was already asked to continue."
@@ -900,7 +900,7 @@ impl Cagents {
             },
             vec![dismiss(
                 "update-resume.dismiss-unsure",
-                "Dismiss the conversations to look at",
+                "Dismiss the chats to look at",
                 enabled.then_some(Action::DismissUnsure),
             )],
         )];

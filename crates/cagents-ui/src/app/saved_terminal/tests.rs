@@ -629,17 +629,12 @@ fn a_saved_agent_offers_what_its_relaunch_will_start() {
     };
     for (arguments, hint, label, refused) in [
         // The saved command names the conversation exactly.
-        (
-            vec!["--resume", CONVERSATION],
-            None,
-            "Resume session",
-            false,
-        ),
+        (vec!["--resume", CONVERSATION], None, "Resume chat", false),
         // Observation lost track of it, as after `/clear`: the picker.
         (
             vec!["--resume", CONVERSATION],
             Some(2),
-            "Choose conversation",
+            "Choose chat",
             false,
         ),
         // The same, with an option the picker won't replay: nothing safe.

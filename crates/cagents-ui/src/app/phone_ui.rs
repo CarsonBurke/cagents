@@ -117,7 +117,7 @@ impl Question {
 /// asked about one and beside those already paired.
 fn can(allowed: &Allowed) -> String {
     let mut can = vec![
-        "read your conversations, code and pull requests",
+        "read your chats, code and pull requests",
         "message your agents",
         "approve what they ask",
     ];
@@ -1643,7 +1643,7 @@ mod tests {
     fn what_a_phone_can_do_names_only_what_it_was_allowed() {
         assert_eq!(
             can(&Allowed::follow()),
-            "read your conversations, code and pull requests, message your agents and approve \
+            "read your chats, code and pull requests, message your agents and approve \
              what they ask, as you"
         );
         let asked = can(&Allowed::asked());

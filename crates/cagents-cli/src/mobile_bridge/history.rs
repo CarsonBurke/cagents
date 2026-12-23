@@ -91,10 +91,10 @@ impl Resume {
             .split_once(':')
             .and_then(|(account, conversation)| Some((account.parse().ok()?, conversation)))
             .filter(|(_, conversation): &(AccountId, _)| !conversation.is_empty())
-            .ok_or_else(|| bad_request("Name the conversation by the ID it was listed with."))?;
+            .ok_or_else(|| bad_request("Name the chat by the ID it was listed with."))?;
         if uuid::Uuid::parse_str(&idempotency_key).is_err() {
             return Err(bad_request(
-                "Go on with the conversation with a UUID as its idempotency key.",
+                "Go on with the chat with a UUID as its idempotency key.",
             ));
         }
         if prompt.trim().is_empty() {
@@ -306,7 +306,7 @@ fn ask(control: &mut ControlClient, search: &Search) -> Result<Found, api::Error
     let unread = |detail: &dyn std::fmt::Display| {
         error(
             api::ErrorCode::Unavailable,
-            &format!("Couldn't search the computer's conversations: {detail}"),
+            &format!("Couldn't search the computer's chats: {detail}"),
         )
     };
     let request = search.request().map_err(|error| unread(&error))?;
@@ -400,7 +400,7 @@ fn unavailable(hit: &Hit) -> Option<String> {
         Some("Its folder no longer exists. Restore the folder to resume it.".into())
     } else if !hit.provider.has_native_chat() {
         Some(format!(
-            "{} conversations go on only in its own app.",
+            "{} chats go on only in its own app.",
             hit.provider.label()
         ))
     } else {
@@ -416,7 +416,7 @@ pub fn reopen(control: &mut ControlClient, session: TerminalId) -> Result<Done, 
         .into_values()
         .find(|open| open.session == session && open.closed_project.is_none())
         .ok_or_else(|| {
-            not_found("That conversation is no longer open on the computer; search for it again.")
+            not_found("That chat is no longer open on the computer; search for it again.")
         })?;
     if open.terminal {
         return Err(bad_request(ENDED_TERMINAL));
@@ -425,11 +425,11 @@ pub fn reopen(control: &mut ControlClient, session: TerminalId) -> Result<Done, 
         Ok(Reply::Resumed(resumed)) => Ok(Done::Reopened(resumed.session)),
         Ok(_) => Err(error(
             api::ErrorCode::OutcomeUnknown,
-            "The computer may or may not have reopened the conversation. Try again to find out.",
+            "The computer may or may not have reopened the chat. Try again to find out.",
         )),
         Err(error) => Err(unsure(
             error,
-            "The computer may or may not have reopened the conversation",
+            "The computer may or may not have reopened the chat",
         )),
     }
 }
@@ -447,7 +447,7 @@ fn earlier(control: &mut ControlClient, resume: &Resume) -> Result<Option<Accept
         _ => {
             return Err(error(
                 api::ErrorCode::Unavailable,
-                "Couldn't find out whether the conversation was gone on with already.",
+                "Couldn't find out whether the chat was gone on with already.",
             ));
         }
     };
@@ -525,13 +525,13 @@ pub fn resume(control: &mut ControlClient, resume: Resume) -> Result<Done, api::
             Some(hit) => break hit,
             None if !found.reading => {
                 return Err(not_found(
-                    "That conversation is no longer in an open project's history.",
+                    "That chat is no longer in an open project's history.",
                 ));
             }
             None if Instant::now() >= until => {
                 return Err(error(
                     api::ErrorCode::Unavailable,
-                    "The computer is still reading its conversations; try again shortly.",
+                    "The computer is still reading its chats; try again shortly.",
                 ));
             }
             None => {}
@@ -540,7 +540,7 @@ pub fn resume(control: &mut ControlClient, resume: Resume) -> Result<Done, api::
     let checkout = hit
         .place
         .and_then(|place| checkouts.get(place))
-        .ok_or_else(|| not_found("That conversation's project isn't open on this computer."))?;
+        .ok_or_else(|| not_found("That chat's project isn't open on this computer."))?;
     let open_elsewhere = open_sessions(&model)
         .remove(&(hit.provider, hit.conversation.clone()))
         .filter(|open| open.closed_project.is_some())

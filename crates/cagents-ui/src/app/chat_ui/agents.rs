@@ -1023,7 +1023,7 @@ impl Runtime {
                         "Stop {}",
                         self.child_label(child, CHILD_LABEL_CHARS)
                     ))
-                    .note("The conversation and its other subagents carry on"),
+                    .note("The chat and its other subagents carry on"),
                 )
                 .dense()
                 .id(card_control_id(target.card, &stop_control(&child.id)))
@@ -1332,7 +1332,7 @@ impl Runtime {
         )];
         back.push(
             design::heading(if fit >= BarFit::Roomy {
-                "Back to the conversation"
+                "Back to the chat"
             } else {
                 "Back"
             })
@@ -1365,18 +1365,17 @@ impl Runtime {
             .center_y(Length::Fill),
         )
         .name(match &parent {
-            Some((_, state)) => format!("Back to the conversation: {state}"),
-            None => "Back to the conversation".to_owned(),
+            Some((_, state)) => format!("Back to the chat: {state}"),
+            None => "Back to the chat".to_owned(),
         })
         .id(card_control_id(target.card, BACK_CONTROL))
         .class(crate::ui_controls::button::soft_class())
         .padding([0.0, space::S])
         .height(design::DENSE_ROW_HEIGHT)
         .on_press(action(Action::SelectSubagent(target, None)));
-        let mut tip =
-            crate::interaction::RichTip::new("Back to the conversation").shortcut("Escape");
+        let mut tip = crate::interaction::RichTip::new("Back to the chat").shortcut("Escape");
         if let Some((_, state)) = &parent {
-            tip = tip.note(format!("The conversation: {state}"));
+            tip = tip.note(format!("The chat: {state}"));
         }
         tip = tip.note("Messages you write go to the main agent");
         let mut row = vec![crate::interaction::tooltip(back, tip)];
@@ -1445,7 +1444,7 @@ impl Runtime {
         // Its Stop says so in words at every width, so it is not taken for
         // the composer's, which stops the whole turn, just below it.
         if self.stoppable(child) {
-            const CARRY_ON: &str = "The conversation and its other subagents carry on";
+            const CARRY_ON: &str = "The chat and its other subagents carry on";
             let mut button = crate::ui_controls::button::quiet("Stop")
                 .icon(Icon::Stop)
                 .compact()

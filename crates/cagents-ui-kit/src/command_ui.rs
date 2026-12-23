@@ -881,7 +881,8 @@ impl State {
                 None
             }
             _ => {
-                self.error = Some("The daemon answered with something unexpected.".into());
+                self.error =
+                    Some("The background service answered with something unexpected.".into());
                 None
             }
         }
@@ -1634,9 +1635,9 @@ impl State {
             if draft.advanced {
                 block = block.push(
                     widget::column::with_children(vec![
-                        crate::design::caption("Permission mode (blank uses the provider default)")
+                        crate::design::caption("Permissions (blank uses the provider default)")
                             .into(),
-                        crate::ui_controls::field::text("Permission mode", &variant.permission)
+                        crate::ui_controls::field::text("Permissions", &variant.permission)
                             .on_input(move |value| Action::VariantPermission(index, value))
                             .into(),
                     ])

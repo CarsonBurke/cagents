@@ -398,7 +398,7 @@ fn device_account_permission_check_records_why_the_first_send_stopped() {
                 Arc::make_mut(&mut draft.snapshot).permission_mode = Some("workspace-write".into());
                 (
                     SendRefusal::PermissionModeChanged,
-                    "The permission mode changed",
+                    "The permissions changed",
                     Ok(same_mode),
                 )
             }
@@ -913,9 +913,7 @@ fn refused_or_unavailable_first_start_checkpoint_preserves_draft_and_never_start
             );
             assert!(
                 app.draft_start_save_failure(card, result.as_ref().unwrap_err())
-                    .contains(
-                        "Your draft is retained. Copy it into a new conversation and send it there."
-                    )
+                    .contains("Your draft is retained. Copy it into a new chat and send it there.")
             );
         }
         drop(app.draft_start_checkpointed(target, attempt, result));

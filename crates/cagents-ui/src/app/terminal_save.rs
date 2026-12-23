@@ -33,8 +33,10 @@ impl SaveError {
     fn control(error: ControlError) -> Self {
         let reason = match &error {
             ControlError::Remote { message, .. } => message.clone(),
-            _ => "Could not reach the terminal service. Keep this terminal open and retry saving."
-                .into(),
+            _ => {
+                "Could not reach the background service. Keep this terminal open and retry saving."
+                    .into()
+            }
         };
         Self {
             reason,
@@ -252,7 +254,7 @@ fn retry_save(
         crate::terminal::HostedTerminalStartError::Connect(error) => SaveError::control(error),
         error => SaveError {
             reason:
-                "The terminal service is unavailable. Keep this terminal open and retry saving."
+                "The background service is unavailable. Keep this terminal open and retry saving."
                     .into(),
             diagnostics: error.to_string(),
         },
@@ -260,8 +262,8 @@ fn retry_save(
     .client;
     if client.proof() != &expected {
         return Err(SaveError {
-            reason: "The terminal service changed. This terminal has not been saved.".into(),
-            diagnostics: "daemon proof changed before retry save".into(),
+            reason: "The background service changed. This terminal has not been saved.".into(),
+            diagnostics: "background service proof changed before retry save".into(),
         });
     }
     client

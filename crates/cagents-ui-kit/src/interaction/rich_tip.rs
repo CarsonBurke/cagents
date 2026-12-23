@@ -752,10 +752,10 @@ mod tests {
             .shortcut("Ctrl+U")
             .row(TipRow::new("Weekly", "4% left").detail("resets in 3d"))
             .row(TipRow::shortcut("Terminal", "Ctrl+Shift+T"))
-            .note("Pinned to this conversation.");
+            .note("Pinned to this chat.");
         assert_eq!(
             tip.plain(),
-            "Choose an account (Ctrl+U)\nWeekly: 4% left, resets in 3d\nTerminal: Ctrl+Shift+T\nPinned to this conversation."
+            "Choose an account (Ctrl+U)\nWeekly: 4% left, resets in 3d\nTerminal: Ctrl+Shift+T\nPinned to this chat."
         );
         assert_eq!(TipBody::from(tip).title(), "Choose an account");
     }

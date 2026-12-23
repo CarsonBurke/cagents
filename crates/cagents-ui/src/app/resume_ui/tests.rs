@@ -649,7 +649,7 @@ fn a_busy_picker_reports_refusals_from_a_row_and_enter() {
         drop(app.update(Message::ResumeConversation(action)));
         assert_eq!(
             app.resume_ui.error.as_deref(),
-            Some("A conversation is already opening. Wait for it to open, then try again.")
+            Some("A chat is already opening. Wait for it to open, then try again.")
         );
         assert!(app.resume_ui.open && app.resume_ui.loading);
         assert_eq!(app.resume_ui.queued_draft_check, Some(1));
@@ -671,7 +671,7 @@ fn a_busy_picker_reports_refusals_from_a_row_and_enter() {
         entry.notice
             == TransientNotice::error(
                 Raised::Asked,
-                "A conversation is already opening. Wait for it to open, then try again.",
+                "A chat is already opening. Wait for it to open, then try again.",
             )
             && entry.repeats == 2
     }));
@@ -698,7 +698,7 @@ fn retained_claude_reopen_places_its_pane_before_preparation_answers() {
     assert!(!app.cards.contains_key(&card), "drawn as starting");
     assert!(!app.chat_start_began(card));
     assert!(app.chat_start_pending(card));
-    assert!(!app.resume_ui.loading, "other conversations stay resumable");
+    assert!(!app.resume_ui.loading, "other chats stay resumable");
     // Returning it to a terminal now would retire the actor being prepared.
     assert!(app.chat_switch_blocker(card).unwrap().contains("reopening"));
     // Its identity is not known yet, so it is neither saved nor shared.
@@ -1412,7 +1412,7 @@ fn closing_and_reopening_history_leave_the_unsent_prompt_with_the_refused_actor(
 
     let entry = SavedConversation {
         card: original,
-        title: "Saved conversation".into(),
+        title: "Saved chat".into(),
         session: source.clone(),
         open: false,
         updated_at_unix_ms: 1,
@@ -1765,7 +1765,7 @@ fn missing_history_restores_its_indexed_worktree_without_its_terminal() {
     assert_eq!(
         app.existing_conversation_card(&entry.session, None),
         Some(terminal),
-        "an exact terminal without an observed exit still owns the conversation"
+        "an exact terminal without an observed exit still owns the chat"
     );
     let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
         unreachable!();
@@ -3868,7 +3868,7 @@ fn refresh_keeps_the_pointed_conversation_when_it_is_saved() {
     session.launch.session_id = Some(OUTSIDE.into());
     let entry = SavedConversation {
         card: CardId::new(),
-        title: "Saved conversation".into(),
+        title: "Saved chat".into(),
         session,
         open: false,
         updated_at_unix_ms: 40,
@@ -4099,16 +4099,16 @@ fn an_agent_that_cannot_list_says_why() {
     assert_eq!(app.resume_ui.rows.len(), 1);
     assert_eq!(
         app.resume_unlisted(),
-        ["Antigravity did not list its conversations, so these are the ones it listed before."]
+        ["Antigravity did not list its chats, so these are the ones it listed before."]
     );
     answered(&mut app, Some(Err(Unlisted::SignedOut)), &[]);
     assert_eq!(
         app.resume_unlisted(),
-        ["Sign in to Antigravity to list its conversations here."]
+        ["Sign in to Antigravity to list its chats here."]
     );
     // A device that could not be asked is not the agent's failure: it
     // says so, keeps the rows and is asked again next time.
-    let unreached = "Lost the connection to build-server while listing its conversations.";
+    let unreached = "Lost the connection to build-server while listing its chats.";
     let account = crate::account::Account::system(Provider::Antigravity).id();
     app.resume_ui.in_flight.insert(account.clone());
     let _ = app.update_resume(Action::Listed(Box::new(Listened {

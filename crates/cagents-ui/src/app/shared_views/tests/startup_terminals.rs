@@ -1846,7 +1846,7 @@ fn an_attachment_edit_conflict_settles_on_the_record_that_won() {
         let report = window.app.startup_pane_check().unwrap_err();
         assert!(
             report.contains(
-                "this window's record of it names a different terminal service than the one it is attached to"
+                "this window's record of it names a different background service than the one it is attached to"
             ),
             "{report}"
         );
@@ -2524,7 +2524,7 @@ fn a_held_terminal_under_a_retained_restore_does_not_promise_to_reconnect() {
     assert_eq!(window.app.startup_gave_up_title(card), "Couldn't reconnect");
     let caption = window.app.startup_gave_up_caption(card);
     assert!(
-        caption.contains("cannot reconnect until the terminal service restarts"),
+        caption.contains("cannot reconnect until the background service restarts"),
         "{caption}"
     );
     assert!(

@@ -1730,7 +1730,7 @@ impl<'a> View<'a> {
             chips.push(self.disclosure(
                 row,
                 "Show fewer".to_owned(),
-                format!("Show fewer sessions in {place}"),
+                format!("Show fewer chats and terminals in {place}"),
                 false,
             ));
         } else if !hidden.is_empty() {
@@ -1880,7 +1880,7 @@ impl<'a> View<'a> {
                 .into(),
                 popover_item(
                     Icon::Chat.handle(),
-                    "New thread here",
+                    "New chat here",
                     "A chat working in this checkout",
                     command(ProjectCommand::NewChannel),
                 )
