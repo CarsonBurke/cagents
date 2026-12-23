@@ -94,8 +94,7 @@ impl Section {
     ];
 
     /// The order [`Self::ALL`] was while a worktree's changes sat beneath its
-    /// row in Work. A window saves its order whether or not the reader moved
-    /// anything, so one that saved this had the default, and gets today's.
+    /// row in Work. See [`Order::CHANGES_LEAD`].
     const FORMER_DEFAULT: [Self; 8] = [
         Self::Environment,
         Self::Work,
@@ -137,6 +136,13 @@ impl Default for Order {
 }
 
 impl Order {
+    /// Saved after the sections' names since [`Section::Workspace`] comes
+    /// before [`Section::Work`] by default. A window saves its order whether
+    /// or not the reader moved anything, so one without this that is
+    /// [`Section::FORMER_DEFAULT`] was never arranged, and one with it was.
+    /// A build that doesn't know the name skips it, as it does any other.
+    const CHANGES_LEAD: &'static str = "ChangesLead";
+
     fn rank(&self, section: Section) -> usize {
         self.0
             .iter()
@@ -195,9 +201,6 @@ impl Order {
             order.insert(at, section);
         }
         lead_with_environment(&mut order);
-        if order == Section::FORMER_DEFAULT {
-            return Self::default();
-        }
         Self(order.try_into().unwrap_or(Section::ALL))
     }
 }
@@ -214,14 +217,25 @@ fn lead_with_environment(order: &mut [Section]) {
 
 impl serde::Serialize for Order {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(|section| section.saved_name()))
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|section| section.saved_name())
+                .chain([Self::CHANGES_LEAD]),
+        )
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Order {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let names = Vec::<String>::deserialize(deserializer)?;
-        Ok(Self::from_names(names.iter().map(String::as_str)))
+        let order = Self::from_names(names.iter().map(String::as_str));
+        let arranged = names.iter().any(|name| name == Self::CHANGES_LEAD);
+        Ok(if order.0 == Section::FORMER_DEFAULT && !arranged {
+            Self::default()
+        } else {
+            order
+        })
     }
 }
 
@@ -1920,7 +1934,8 @@ pub(super) mod tests {
             serde_json::from_value(serde_json::json!(["Work", "Environment", "Agents"])).unwrap();
         assert_eq!(
             order.0[..3],
-            [Section::Environment, Section::Work, Section::Agents]
+            [Section::Environment, Section::Work, Section::Workspace],
+            "and Workspace, which it lacks, follows where Environment was"
         );
         // A window saved before the order existed keeps the default.
         let sections: Sections =
@@ -1931,8 +1946,11 @@ pub(super) mod tests {
 
     #[test]
     fn a_window_that_saved_the_former_order_unmoved_gets_todays() {
-        let former = serde_json::to_value(Order(Section::FORMER_DEFAULT)).unwrap();
-        let restored: Order = serde_json::from_value(former).unwrap();
+        // As a build that led with Work saved its order.
+        let former =
+            |order: Order| serde_json::to_value(order.0.map(|section| section.saved_name()));
+        let read = |saved| serde_json::from_value::<Order>(saved).unwrap();
+        let restored = read(former(Order(Section::FORMER_DEFAULT)).unwrap());
         assert_eq!(restored, Order::default());
         assert_eq!(
             restored.0[..3],
@@ -1942,8 +1960,10 @@ pub(super) mod tests {
         // One the reader arranged stays as it was left.
         let mut moved = Order(Section::FORMER_DEFAULT);
         moved.place(Section::Agents, Some(Section::Work), &Section::ALL);
-        let saved = serde_json::to_value(moved).unwrap();
-        assert_eq!(serde_json::from_value::<Order>(saved).unwrap(), moved);
+        assert_eq!(read(former(moved).unwrap()), moved);
+        // So does that same order, arranged since it stopped being the default.
+        let arranged = Order(Section::FORMER_DEFAULT);
+        assert_eq!(read(serde_json::to_value(arranged).unwrap()), arranged);
     }
 
     #[test]

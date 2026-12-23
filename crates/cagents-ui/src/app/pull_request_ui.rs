@@ -1778,7 +1778,7 @@ mod tests {
         assert!(
             app.status
                 .as_ref()
-                .is_some_and(|notice| notice.message.contains("Wait for the checkout"))
+                .is_some_and(|notice| notice.message.contains("still being checked out"))
         );
     }
 

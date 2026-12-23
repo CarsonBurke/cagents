@@ -632,15 +632,21 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         state.discussion.composer.as_ref().unwrap().content.text(),
         "Unsaved text"
     );
-    // Waiting wouldn't save it, so the way out is the button that does.
+    // Waiting wouldn't save it, and neither would another try here, so the
+    // reason stays in view and a refused press points at it.
     let blocked = state.restart_blocker().unwrap();
-    assert!(blocked.contains("Press Retry saving draft"), "{blocked}");
-    assert!(state.cache_save_error);
+    assert!(blocked.contains("The reason is above"), "{blocked}");
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(state.refused(2), Some(blocked));
+    assert_eq!(
+        state.unsaved_draft_reason(),
+        Some("Draft changed in another window")
+    );
     drop(state.update_inner(super::super::Action::RetryCacheSave));
     let blocked = state.restart_blocker().unwrap();
     assert!(blocked.contains("still being saved"), "{blocked}");
     assert!(state.cache_dirty);
-    assert!(!state.cache_save_error);
+    assert_eq!(state.unsaved_draft_reason(), None);
     assert!(!state.discussion.drafts_saved);
 }
 
@@ -792,6 +798,56 @@ fn resolve_and_reply_controls_remain_usable_during_background_refresh() {
         "the action is sent, never dropped by refresh"
     );
     assert!(!state.refreshing);
+}
+
+/// Each write is named for what it is while something else waits for it.
+#[test]
+fn a_write_under_way_is_named_for_what_it_is() {
+    let reply = |add_to_review| Mutation::Reply {
+        thread: "thread".into(),
+        body: "Yes".into(),
+        add_to_review,
+    };
+    let comment = |single| Mutation::Comment {
+        anchor: anchor(),
+        body: "Why?".into(),
+        single,
+    };
+    for (mutation, named) in [
+        (comment(true), "Your comment is still being sent."),
+        (
+            comment(false),
+            "Your comment is still being added to your review.",
+        ),
+        (reply(false), "Your reply is still being sent."),
+        (
+            reply(true),
+            "Your reply is still being added to your review.",
+        ),
+        (
+            Mutation::Edit {
+                comment: "comment".into(),
+                body: "Why not?".into(),
+            },
+            "Your edited comment is still being saved.",
+        ),
+        (
+            Mutation::Delete {
+                comment: "comment".into(),
+            },
+            "Your comment is still being deleted.",
+        ),
+        (
+            Mutation::Discard {
+                review_id: "review".into(),
+            },
+            "Your review is still being discarded.",
+        ),
+    ] {
+        let write = Write::from(&mutation);
+        assert!(write.sending.starts_with(named), "{}", write.sending);
+    }
+    assert!(UNCONFIRMED.contains(CHECKED_GITHUB));
 }
 
 /// A review with a write under way isn't left, and names what it is sending.

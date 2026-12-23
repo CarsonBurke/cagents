@@ -1545,7 +1545,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
         assert!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("checkout reconciliation"))
+                .any(|entry| entry.notice.message.contains("still being checked out"))
         );
     }
     app.workspace.request_close(card).unwrap();
@@ -1560,7 +1560,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(
         app.window_update_blocker()
             .unwrap()
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update_update_ui(update_ui::Action::StartApply));
     assert!(
@@ -1568,7 +1568,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
             .as_ref()
             .unwrap()
             .message
-            .contains("checkout reconciliation")
+            .contains("still being checked out")
     );
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());

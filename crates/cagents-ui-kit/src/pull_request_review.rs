@@ -780,7 +780,9 @@ pub struct State {
     cache_dirty: bool,
     cache_order: u64,
     cache_owner: String,
-    cache_save_error: bool,
+    /// Why the draft couldn't be saved, until a later save succeeds or is
+    /// tried.
+    cache_save_error: Option<String>,
     cache_loading: bool,
     cached_viewer: Option<String>,
     restore_selection: Option<RepoPath>,
@@ -1053,7 +1055,7 @@ impl State {
             cache_dirty: false,
             cache_order: 0,
             cache_owner: uuid::Uuid::new_v4().to_string(),
-            cache_save_error: false,
+            cache_save_error: None,
             cache_loading: false,
             cached_viewer: None,
             restore_selection: None,
@@ -1574,20 +1576,17 @@ impl State {
                 if generation == self.generation && order == self.cache_order {
                     match result {
                         Ok(()) => {
-                            self.cache_save_error = false;
+                            self.cache_save_error = None;
                             self.drafts_cache_saved(draft_version);
                         }
-                        Err(error) => {
-                            self.cache_save_error = true;
-                            self.notice = Some(format!("Could not save review draft: {error}"))
-                        }
+                        Err(error) => self.cache_save_error = Some(error),
                     }
                 }
                 ActionTask::none()
             }
             Action::RetryCacheSave => {
                 self.cache_dirty = true;
-                self.cache_save_error = false;
+                self.cache_save_error = None;
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -2484,7 +2483,7 @@ impl State {
         self.existing_checkout.reset();
         self.cache_loading = false;
         self.cache_dirty = false;
-        self.cache_save_error = false;
+        self.cache_save_error = None;
         self.cached_viewer = None;
         self.restore_selection = None;
         let discussion = std::mem::take(&mut self.discussion);
@@ -3226,7 +3225,7 @@ impl State {
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
         ];
-        if self.cache_save_error && self.drafts_need_save() {
+        if self.unsaved_draft_reason().is_some() {
             controls.insert(
                 0,
                 crate::ui_controls::button::secondary("Retry saving draft")
@@ -3339,13 +3338,17 @@ impl State {
     /// beneath it are named, and a notice that appeared as a new child would
     /// shift them by an index under a click already in flight.
     pub fn notice(&self, modal_open: bool) -> Element<'_, Action> {
-        let notice = self.pane_notice(modal_open);
-        match self.discussion_notice(modal_open) {
-            Some(discussion) => widget::column::with_children(vec![discussion, notice])
-                .width(Length::Fill)
-                .into(),
-            None => notice,
-        }
+        widget::column::with_capacity(3)
+            .push_maybe(self.discussion_notice(modal_open))
+            .push_maybe(self.unsaved_draft_reason().map(|reason| {
+                Self::notice_row(
+                    Cow::Owned(format!("Your review draft couldn't be saved. {reason}")),
+                    widget::Space::new(),
+                )
+            }))
+            .push(self.pane_notice(modal_open))
+            .width(Length::Fill)
+            .into()
     }
 
     /// What the pane's main area says of a pull request that is still

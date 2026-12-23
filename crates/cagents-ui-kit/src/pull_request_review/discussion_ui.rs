@@ -174,8 +174,11 @@ impl From<&Mutation> for Write {
     }
 }
 
-/// A write GitHub never answered; the button is the one its notice offers.
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” in the review.";
+/// The button that settles a write GitHub never answered.
+const CHECKED_GITHUB: &str = "I checked GitHub; continue";
+/// Why something else has to wait for [`CHECKED_GITHUB`]. The review's files
+/// can be hidden, and the button with them.
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” above the review's files.";
 
 pub(super) struct DiscussionState {
     revision: u64,
@@ -373,25 +376,33 @@ impl State {
     /// Why a draft not saved on this computer has to wait, and what saves it.
     fn unsaved_draft(&self) -> &'static str {
         if self.cache.is_none() {
-            "Your review draft can't be saved here. Post it or cancel it first."
-        } else if self.cache_save_error {
-            "Your review draft couldn't be saved. Press Retry saving draft in the review, then try again."
+            "A review draft can't be saved here. Post it or clear its text first."
+        } else if self.unsaved_draft_reason().is_some() {
+            // Trying again doesn't always help, and the reason says what does.
+            "Your review draft couldn't be saved. The reason is above the review's files."
         } else {
             "Your review draft is still being saved. Try again in a moment."
         }
     }
 
+    /// What kept the draft from being saved, while it still isn't.
+    pub(super) fn unsaved_draft_reason(&self) -> Option<&str> {
+        self.cache_save_error
+            .as_deref()
+            .filter(|_| self.drafts_need_save())
+    }
+
     pub(super) fn block_discussion_navigation(&mut self) -> bool {
         if self.existing_checkout.busy() {
-            self.notice = Some("This pull request is still being checked out. Try again once it's done, or press Cancel checkout above its files.".into());
+            self.notice = Some("This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files.".into());
             return true;
         }
-        let message = if self.cache.is_some() && !self.discussion.drafts_saved {
-            Some(self.unsaved_draft())
-        } else if self.discussion.busy {
+        let message = if self.discussion.busy {
             Some(self.discussion.write.sending)
         } else if self.discussion.unknown.is_some() {
             Some(UNCONFIRMED)
+        } else if self.cache.is_some() && !self.discussion.drafts_saved {
+            Some(self.unsaved_draft())
         } else {
             None
         };
@@ -1551,7 +1562,7 @@ impl State {
             .wrapping(iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
             .into(),
-            crate::ui_controls::button::quiet("I checked GitHub; continue")
+            crate::ui_controls::button::quiet(CHECKED_GITHUB)
                 .on_press_maybe(
                     (!modal_open && !self.discussion.busy).then_some(Action::AcknowledgeUnknown),
                 )
