@@ -1153,3 +1153,122 @@ fn retained_shared_and_passive_columns_mount_scroll_evict_and_skip_unchanged_row
     assert!(!placeholders2.0.contains_key(&Id::from("mounted-0")));
     assert!(placeholders2.0.contains_key(&Id::from("mounted-250")));
 }
+
+/// A row focused with Tab and scrolled out of view, though still mounted
+/// near it, hears of a press elsewhere and gives up the keyboard, as a row
+/// in view does. The press isn't its own, even where it lands on the place
+/// the row would have past the edge of the list (#8794).
+#[test]
+fn a_press_elsewhere_takes_the_keyboard_from_a_row_out_of_view() {
+    use iced::advanced::clipboard;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    const ROW: f32 = 40.0;
+    #[derive(Clone, Debug, PartialEq)]
+    struct Pressed(u64);
+    fn list(shared: bool, scroll: Id, first: Id) -> Element<'static, Pressed> {
+        let button = move |index: u64| -> Element<'static, Pressed> {
+            let mut button = widget::button::custom(widget::Space::new().width(100.0).height(ROW))
+                .padding(0)
+                .on_press(Pressed(index));
+            if index == 0 {
+                button = button.id(first.clone());
+            }
+            button.into()
+        };
+        let rows: Element<'static, Pressed> = if shared {
+            let descriptors = (0..20u64)
+                .map(|index| Descriptor {
+                    key: index + 1,
+                    revision: index,
+                    estimate: ROW,
+                    aliases: Rc::from([]),
+                    anchor: false,
+                    logical: None,
+                    descendants: LogicalRanges::default(),
+                    space: false,
+                })
+                .collect();
+            let stamp = DescriptorStamp {
+                shape: next_revision(),
+                revision: next_revision(),
+                transition: None,
+            };
+            observed_retained_shared_column(
+                Rc::new(descriptors),
+                stamp,
+                Default::default(),
+                move |index, revision| {
+                    let button = button.clone();
+                    BuiltRow::Retained {
+                        fingerprint: revision,
+                        build: Box::new(move || button(index as u64)),
+                    }
+                },
+                || {},
+                None,
+                |_| {},
+            )
+        } else {
+            column(
+                (0..20u64)
+                    .map(|index| {
+                        let button = button.clone();
+                        Row::new(index + 1, 1, ROW, None, move || button(index))
+                    })
+                    .collect(),
+                Default::default(),
+            )
+        };
+        widget::scrollable(rows)
+            .id(scroll)
+            .width(200.0)
+            .height(200.0)
+            .into()
+    }
+
+    let button = mouse::Button::Left;
+    let mut renderer = crate::tests::headless_renderer();
+    for shared in [false, true] {
+        let (scroll, first) = (Id::unique(), Id::new("first row"));
+        let mut ui = UserInterface::build(
+            list(shared, scroll.clone(), first.clone()),
+            Size::new(200.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let focused = |ui: &mut UserInterface<'_, Pressed, cosmic::Theme, cosmic::Renderer>,
+                       renderer: &cosmic::Renderer| {
+            let mut find = operation::focusable::find_focused();
+            ui.operate(renderer, &mut operation::black_box(&mut find));
+            matches!(find.finish(), operation::Outcome::Some(_))
+        };
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(first));
+        // The first row's place is then above the list, where a header
+        // would be; it stays mounted.
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to::<()>(
+                scroll,
+                operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(3.0 * ROW),
+                },
+            ),
+        );
+        assert!(focused(&mut ui, &renderer), "shared: {shared}");
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::ButtonPressed(button)),
+                Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ],
+            mouse::Cursor::Available(Point::new(50.0, 300.0)),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(!focused(&mut ui, &renderer), "shared: {shared}");
+        assert_eq!(messages, [], "shared: {shared}");
+    }
+}

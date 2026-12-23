@@ -1795,6 +1795,43 @@ fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
     assert!(state.subagents.last().unwrap().last_seen_running());
 }
 
+/// An older subagent of a fleet keeps only the start of its task. A code
+/// span that start ends within stays one, rather than opening with a
+/// backtick nothing closes (#8816).
+#[test]
+fn the_start_of_a_trimmed_task_leaves_no_marker_open() {
+    let events = (0..40)
+        .flat_map(|index| {
+            let id = format!("child-{index}");
+            [
+                Event::Subagent {
+                    id: id.clone(),
+                    kind: String::new(),
+                    description: format!("Run `cargo test {}` now", "--quiet ".repeat(100)),
+                    model: None,
+                    status: Some(ToolStatus::Succeeded),
+                    waiting: None,
+                    detail: None,
+                    background: None,
+                },
+                Event::SubagentItem {
+                    id,
+                    item: text(&format!("step-{index}"), "Checked the diff"),
+                },
+            ]
+        })
+        .collect();
+    let mut state = Snapshot::default();
+    project_events_for_test(&mut state, events);
+    let (oldest, newest) = (&state.subagents[0], &state.subagents[39]);
+    assert!(oldest.items.is_empty());
+    // The 512 bytes kept of it, and the backtick that closes them.
+    assert_eq!(oldest.description.len(), 513);
+    assert!(oldest.description.starts_with("Run `cargo test --quiet"));
+    assert!(oldest.description.ends_with('`'), "{}", oldest.description);
+    assert!(newest.description.starts_with("Run `cargo test"));
+}
+
 /// A fleet's finished subagents stay listed, and counted, though only the
 /// newest keep their transcripts. Past that, a provider can still say more
 /// of one it trimmed: a late step, its final status, a late merge. Each

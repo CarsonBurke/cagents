@@ -901,13 +901,16 @@ pub(super) fn trim_subagents(state: &mut Snapshot, retired: &mut Retired) {
 /// task without its transcript, so that a fleet's rows stay small.
 fn compact(agent: &mut Subagent) {
     const DESCRIPTION: usize = 512;
+    /// Room for the marker that closes code cut short, so that a task already
+    /// cut isn't cut again at every later trim.
+    const CLOSING: usize = 8;
     agent.items.clear();
-    if agent.description.len() > DESCRIPTION {
+    if agent.description.len() > DESCRIPTION + CLOSING {
         let mut end = DESCRIPTION;
         while !agent.description.is_char_boundary(end) {
             end -= 1;
         }
-        agent.description.truncate(end);
+        agent.description = crate::chat::cut_markdown::cut(&agent.description, end).into_owned();
     }
 }
 
