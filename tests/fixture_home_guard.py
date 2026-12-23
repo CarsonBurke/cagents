@@ -81,6 +81,7 @@ CASES = (
     Case("omp-child-errors.py", "HOME"),
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
+    Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
     Case("claude-steered-history.py", "HOME", "steered-history"),
@@ -415,6 +416,12 @@ class Home(unittest.TestCase):
                                "commit", "--quiet", "--allow-empty", "--message", "Fixture project")):
                 result = self.run_command(["git", *arguments], cwd=self.home / "project")
                 self.assertEqual(result.returncode, 0, result.stderr)
+        elif mode == "day-work":
+            # What each offline agent runs, before it was given a task.
+            (self.home / "ledger.jsonl").touch()
+            history = self.home / "conversation.jsonl"
+            history.touch()
+            command.extend(("work", str(history), "1", "1"))
         elif mode == "continuity":
             command = [sys.executable, "-I", "-B", str(self.install_claude_continuity()), "--version"]
         elif mode == "acp-queue-custody":
