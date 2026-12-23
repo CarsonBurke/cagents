@@ -379,7 +379,7 @@ mod tests {
                 name: "Build".into(),
                 input: String::new(),
                 output: output.into(),
-                status: ToolStatus::Completed,
+                status: ToolStatus::Succeeded,
             },
             ..text(id, "")
         }

@@ -7841,7 +7841,7 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
 
 fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
     crate::chat::find::Request {
-        chat: client.id(),
+        chat: client.inner.session.id,
         query: "linker".into(),
         from: crate::chat::find::Start::Newest,
         directory: "/project".into(),
