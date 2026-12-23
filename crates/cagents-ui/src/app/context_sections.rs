@@ -79,7 +79,24 @@ impl WorkspaceView {
 
 impl Section {
     /// Every section, in the order they stack until the reader moves one.
+    /// The workspace is a summary of two lines until it is unfolded and the
+    /// lists of a chat's work have no limit, so it comes before them: the
+    /// changes to commit are never beneath every pull request of a long chat.
     pub const ALL: [Self; 8] = [
+        Self::Environment,
+        Self::Workspace,
+        Self::Work,
+        Self::Agents,
+        Self::Scheduled,
+        Self::Mentioned,
+        Self::Problems,
+        Self::Locations,
+    ];
+
+    /// The order [`Self::ALL`] was while a worktree's changes sat beneath its
+    /// row in Work. A window saves its order whether or not the reader moved
+    /// anything, so one that saved this had the default, and gets today's.
+    const FORMER_DEFAULT: [Self; 8] = [
         Self::Environment,
         Self::Work,
         Self::Agents,
@@ -178,6 +195,9 @@ impl Order {
             order.insert(at, section);
         }
         lead_with_environment(&mut order);
+        if order == Section::FORMER_DEFAULT {
+            return Self::default();
+        }
         Self(order.try_into().unwrap_or(Section::ALL))
     }
 }
@@ -1846,9 +1866,9 @@ pub(super) mod tests {
     #[test]
     fn the_section_order_is_saved_by_name_and_survives_sections_added_or_dropped_since() {
         let mut order = Order::default();
-        order.place(Section::Workspace, Some(Section::Work), &Section::ALL);
+        order.place(Section::Agents, Some(Section::Workspace), &Section::ALL);
         let saved = serde_json::to_value(order).unwrap();
-        assert_eq!(saved[1], "Workspace");
+        assert_eq!(saved[1], "Agents");
         assert_eq!(serde_json::from_value::<Order>(saved).unwrap(), order);
         // A name this build doesn't know is skipped, and a section the save
         // lacks goes back after the section it follows by default.
@@ -1892,42 +1912,59 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_window_that_saved_the_former_order_unmoved_gets_todays() {
+        let former = serde_json::to_value(Order(Section::FORMER_DEFAULT)).unwrap();
+        let restored: Order = serde_json::from_value(former).unwrap();
+        assert_eq!(restored, Order::default());
+        assert_eq!(
+            restored.0[..3],
+            [Section::Environment, Section::Workspace, Section::Work],
+            "the changes come before a list of any length"
+        );
+        // One the reader arranged stays as it was left.
+        let mut moved = Order(Section::FORMER_DEFAULT);
+        moved.place(Section::Agents, Some(Section::Work), &Section::ALL);
+        let saved = serde_json::to_value(moved).unwrap();
+        assert_eq!(serde_json::from_value::<Order>(saved).unwrap(), moved);
+    }
+
+    #[test]
     fn a_section_dropped_after_the_last_one_shown_lands_there_not_after_hidden_ones() {
-        let shown = [Section::Environment, Section::Work, Section::Workspace];
+        let shown = [Section::Environment, Section::Workspace, Section::Agents];
         let mut order = Order::default();
-        order.place(Section::Work, None, &shown);
-        // Problems and Locations, which this pane doesn't show, stay after
-        // it, so it shows last here and where it was dropped elsewhere.
+        order.place(Section::Workspace, None, &shown);
+        // The sections this pane doesn't show stay after it, so it shows last
+        // here and where it was dropped elsewhere.
         assert_eq!(
             order.0,
             [
                 Section::Environment,
+                Section::Work,
                 Section::Agents,
+                Section::Workspace,
                 Section::Scheduled,
                 Section::Mentioned,
-                Section::Workspace,
-                Section::Work,
                 Section::Problems,
                 Section::Locations,
             ]
         );
         let mut again = order;
-        again.place(Section::Work, None, &shown);
+        again.place(Section::Workspace, None, &shown);
         assert_eq!(again, order, "dropping it where it is moves nothing");
-        order.place(Section::Work, Some(Section::Agents), &shown);
+        order.place(Section::Workspace, Some(Section::Work), &shown);
         assert_eq!(order, Order::default());
     }
 
     #[test]
     fn environment_always_heads_the_inspector() {
-        let shown = [Section::Environment, Section::Work, Section::Workspace];
+        let shown = [Section::Environment, Section::Workspace, Section::Work];
         let mut order = Order::default();
         order.place(Section::Environment, None, &shown);
         assert_eq!(order, Order::default(), "Environment doesn't move");
-        order.place(Section::Workspace, Some(Section::Environment), &shown);
+        order.place(Section::Work, Some(Section::Environment), &shown);
         assert_eq!(
             order.0[..3],
-            [Section::Environment, Section::Workspace, Section::Work],
+            [Section::Environment, Section::Work, Section::Workspace],
             "a section put before Environment goes just after it"
         );
     }
@@ -1948,12 +1985,12 @@ pub(super) mod tests {
         // A move made in another pane, which shows Work, is the window's.
         drop(app.handle_context_section(Action::Move {
             card,
-            section: Section::Workspace,
-            before: Some(Section::Work),
+            section: Section::Work,
+            before: Some(Section::Workspace),
         }));
         assert_eq!(
             app.context_sections.order.0[..3],
-            [Section::Environment, Section::Workspace, Section::Work]
+            [Section::Environment, Section::Work, Section::Workspace]
         );
         assert_eq!(app.context_section_order(card), shown);
         // The order is kept with the window, and a restart restores it.

@@ -1639,7 +1639,7 @@ mod tests {
         let before = inspector(&app);
         assert_eq!(
             before.1,
-            [Section::Environment, Section::Work, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Work]
         );
         assert!(marked(&app).is_empty());
 
@@ -2114,7 +2114,7 @@ mod tests {
             [Section::Environment, Section::Workspace],
             "a chat that has done no work has no Work section"
         );
-        // Collapsed while absent, it comes back collapsed, and ahead of the
+        // Collapsed while absent, it comes back collapsed, and beneath the
         // workspace as it always stands.
         app.context_sections.set_open(Section::Work, false);
         drop(app.handle_pull_request_ui(listed(
@@ -2125,7 +2125,7 @@ mod tests {
         )));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Environment, Section::Work, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Work]
         );
         assert!(!app.context_sections.is_open(Section::Work));
         app.context_sections.set_open(Section::Work, true);
@@ -2143,9 +2143,9 @@ mod tests {
             app.context_section_order(chat),
             [
                 Section::Environment,
+                Section::Workspace,
                 Section::Work,
-                Section::Mentioned,
-                Section::Workspace
+                Section::Mentioned
             ]
         );
         // With two sections to order beneath Environment, each has a grip.
@@ -2169,7 +2169,7 @@ mod tests {
         assert_eq!((summary.count, summary.mentioned), (0, 1));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Environment, Section::Mentioned, Section::Workspace]
+            [Section::Environment, Section::Workspace, Section::Mentioned]
         );
         app.settings.show_mentioned_pull_requests = false;
         assert!(!app.tracks_mentions(chat));
