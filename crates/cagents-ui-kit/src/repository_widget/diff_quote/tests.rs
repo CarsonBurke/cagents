@@ -138,6 +138,26 @@ fn files_that_come_and_go_say_so() {
     );
 }
 
+/// A script that can be run still can once its patch is applied.
+#[test]
+fn a_file_that_comes_or_goes_keeps_its_mode() {
+    let path = Path::new("run.sh");
+    let patch = |before: &str, after: &str, absent, executable| {
+        let mut model = build_diff(before, after);
+        model.absent = absent;
+        model.executable = executable;
+        Lines::new(&model, DiffMode::Inline, 0..1)
+            .patch(path, path)
+            .unwrap()
+    };
+    let new = |executable| patch("", "echo\n", [true, false], executable);
+    let deleted = |executable| patch("echo\n", "", [false, true], executable);
+    assert!(new([false, true]).contains("\nnew file mode 100755\n"));
+    assert!(new([false, false]).contains("\nnew file mode 100644\n"));
+    assert!(deleted([true, false]).contains("\ndeleted file mode 100755\n"));
+    assert!(deleted([false, false]).contains("\ndeleted file mode 100644\n"));
+}
+
 #[test]
 fn a_reference_names_the_new_lines_and_says_when_they_are_old() {
     let model = build_diff(BEFORE, AFTER);

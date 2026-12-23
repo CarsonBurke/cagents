@@ -1984,7 +1984,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 target: bytes_to_path(&bytes),
             });
         }
-        Ok(classify_bytes(bytes))
+        Ok(classify_bytes(bytes, mode))
     }
 
     /// Stages exactly these paths with one index write.

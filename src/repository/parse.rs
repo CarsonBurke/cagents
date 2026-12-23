@@ -1425,14 +1425,20 @@ impl SubmoduleCheck {
     }
 }
 
-/// Classifies raw bytes without ever decoding them lossily.
-pub(super) fn classify_bytes(bytes: Vec<u8>) -> DiffSide {
+/// Classifies raw bytes of a file with `mode` without ever decoding them
+/// lossily.
+pub(super) fn classify_bytes(bytes: Vec<u8>, mode: u32) -> DiffSide {
     let size = bytes.len() as u64;
     if bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0) {
         return DiffSide::Binary { bytes: size };
     }
     match String::from_utf8(bytes) {
-        Ok(text) => DiffSide::Text { text, bytes: size },
+        Ok(text) => DiffSide::Text {
+            text,
+            bytes: size,
+            // Git records only whether the owner may run a file.
+            executable: mode & 0o100 != 0,
+        },
         Err(_) => DiffSide::InvalidUtf8 { bytes: size },
     }
 }
@@ -1490,7 +1496,7 @@ pub(super) fn read_worktree_side(root: &fs_safety::Root, path: &RepoPath) -> Dif
         Ok(bytes) if bytes.len() as u64 > MAX_DIFF_SIDE_BYTES => DiffSide::Oversize {
             bytes: bytes.len() as u64,
         },
-        Ok(bytes) => classify_bytes(bytes),
+        Ok(bytes) => classify_bytes(bytes, std::os::unix::fs::MetadataExt::mode(&opened)),
         Err(error) => unreadable(&error),
     }
 }
