@@ -1120,7 +1120,7 @@ impl<'a> Attempt<'a> {
         let provider = source.launch.provider;
         let model = super::settings::normalize_recorded_model(provider, kept.model.clone());
         let (model, effort) = (model.as_deref(), kept.reasoning.as_deref());
-        let pinned = account_selection::hold(self.host, source)? == Hold::Pinned;
+        let reach = account_selection::reach(self.host, source)?;
         let seen = self.wait.waits_for.as_ref().map(|waits| waits.seen_ms);
         let since = seen.filter(|_| !self.begin.reread);
         let mut refreshed = None;
@@ -1137,13 +1137,13 @@ impl<'a> Attempt<'a> {
             if self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
                 return Ok(Go::Here);
             }
-            let others = current
+            let (others, barred) = current
                 .as_ref()
-                .map(|current| accounts.others(provider, &current.id()))
+                .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
             // One under an account cagents doesn't know has nothing to move
             // away from.
-            let own = pinned || others.is_empty();
+            let own = others.is_empty();
             let limit = self.begin.limit.as_ref();
             let own_back = limit
                 .and_then(|limit| limit.resets_at)
@@ -1155,6 +1155,7 @@ impl<'a> Attempt<'a> {
                 registry.accounts_left(self.wait.lineage, accounts.now())
             })?;
             left.extend(current.as_ref().map(Account::id));
+            left.extend(barred.iter().map(Account::id));
             if let Some(current) = current.as_ref().filter(|_| !own) {
                 let reservations = Arc::clone(self.host.account_reservations());
                 let mut routing = account_selection::Routing::lock(&reservations);

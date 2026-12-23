@@ -665,7 +665,8 @@ impl Cagents {
         if workspace_admitted
             && let Some((current, runtime)) = self.automatic_chat_source(target, mode)
         {
-            let note = self.no_alternate_note(&current, runtime.chosen_model().id);
+            let only = self.chat_account_limited_to(runtime);
+            let note = self.no_alternate_note(&current, only.as_ref(), runtime.chosen_model().id);
             return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         }
         let held_for_update = self.chat_held_for_update(target);

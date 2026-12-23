@@ -975,7 +975,7 @@ impl Runtime {
                                     "Chosen for this project, so this conversation stays on it. To use another account, start a new one and pick it there."
                                 }
                                 Some(HeldBy::ProjectElsewhere) => {
-                                    "This conversation stays on its account, because its project has one chosen for it. A new one starts on the project's account."
+                                    "If this account runs out, your next message moves to the one chosen for this project."
                                 }
                             }
                         },
