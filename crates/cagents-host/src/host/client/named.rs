@@ -8,11 +8,12 @@ use crate::terminal_ipc::named::{
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatUnfinished,
+    ChatUnfinishedReply, MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
+    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SessionListing, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -306,6 +307,30 @@ fn dispatch(
             let removed = super::super::workspace::remove_agent_name(host, client_id, target)?;
             crate::daemon::wake();
             reply::<RemoveAgentName>(frame, proof, removed, Vec::new())
+        }
+        Some(ChatUnfinished::CAPABILITY) => {
+            use crate::chat::unfinished::Request;
+            let ChatUnfinished(request) = payload::<ChatUnfinished>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Read as the window's notifications are, and settled as the
+            // person acknowledging one.
+            admit_shared_request(
+                host,
+                client_id,
+                &match request {
+                    Request::Read => ClientRequest::ReadNotifications,
+                    Request::Settle(_) => ClientRequest::AcknowledgeNotification {
+                        id: uuid::Uuid::nil(),
+                    },
+                },
+            )?;
+            let answer = host
+                .services()
+                .unfinished()
+                .map(|unfinished| unfinished.serve(host, request))
+                .unwrap_or_default();
+            reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
         }
         Some(ChatAccountRoute::CAPABILITY) => {
             let request = payload::<ChatAccountRoute>(frame)?;

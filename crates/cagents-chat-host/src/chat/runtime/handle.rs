@@ -104,8 +104,25 @@ impl Handle {
         Self,
         super::retained_actor::transport::scripted_helper::ScriptedHelper,
     ) {
+        Self::fixture_scripted_notifying(source, scope, |_| {})
+    }
+    /// [`Self::fixture_scripted`], telling `notify` of what each read of the
+    /// helper changed, as a live attachment does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_scripted_notifying(
+        source: &crate::chat::Session,
+        scope: Result<crate::account::scope::LaunchAccountScope, String>,
+        notify: impl Fn(Update) + Send + Sync + 'static,
+    ) -> (
+        Self,
+        super::retained_actor::transport::scripted_helper::ScriptedHelper,
+    ) {
         let (remote, helper) =
-            super::retained_actor::transport::scripted_helper::ScriptedHelper::start(source, scope);
+            super::retained_actor::transport::scripted_helper::ScriptedHelper::start(
+                source,
+                scope,
+                std::sync::Arc::new(notify),
+            );
         (Self(Owner::Remote(remote)), helper)
     }
     /// A retained attachment whose proxy already recorded a terminal failure.
@@ -641,14 +658,14 @@ impl Handle {
             Owner::Remote(remote) => remote.call("readiness", serde_json::Value::Null),
         }
     }
-    pub fn interrupt_run(&self, run: crate::model::RunId) -> Result<(), String> {
+    pub fn interrupt_run(&self, run: crate::model::RunId) -> Result<(), Rejection> {
         self.interrupt_owned(Some(run), false)
     }
     pub fn interrupt_owned(
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Rejection> {
         match &self.0 {
             Owner::Local(local) => local.interrupt_owned(run, including_subagents),
             Owner::Remote(remote) => remote.interrupt(run, including_subagents),
@@ -1336,6 +1353,41 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => Some(local.background_tasks()),
             Owner::Remote(remote) => remote.state().background_tasks,
+        }
+    }
+    /// See [`chat::Snapshot::background_commands`]. A helper that predates
+    /// reporting them reports none.
+    pub fn background_commands(&self) -> Vec<String> {
+        match &self.0 {
+            Owner::Local(local) => local.background_commands(),
+            Owner::Remote(remote) => remote.state().background_commands.clone(),
+        }
+    }
+    /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates
+    /// reporting it reports `None` of an ended provider too.
+    pub fn worked_at_exit(&self) -> Option<bool> {
+        match &self.0 {
+            Owner::Local(local) => local.worked_at_exit(),
+            Owner::Remote(remote) => remote.state().worked_at_exit,
+        }
+    }
+    /// Whether the provider has ended or is being taken down, so that its
+    /// activity no longer says what it was doing.
+    pub fn is_ending(&self) -> bool {
+        self.worked_at_exit().is_some() || self.is_completed()
+    }
+    /// Whether the helper process that ran the provider is gone without
+    /// saying how the provider ended.
+    pub fn lost_helper(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.state().helper_lost)
+    }
+    /// Model the death of the helper process, which a fixture shares with
+    /// the test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_lose_helper(&self) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.publish_lost("fixture", true),
+            Owner::Local(_) => panic!("only a retained actor has a helper"),
         }
     }
     /// Until when what the provider scheduled may still start a turn, if it

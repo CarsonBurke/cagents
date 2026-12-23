@@ -1403,12 +1403,7 @@ done
         .unwrap()
         .id();
     let handle = host.lock().unwrap().chats[&session_id].handle();
-    assert!(
-        handle
-            .interrupt_run(RunId::new())
-            .unwrap_err()
-            .contains("active turn")
-    );
+    assert!(String::from(handle.interrupt_run(RunId::new()).unwrap_err()).contains("active turn"));
     assert!(!path.parent().unwrap().join("interrupts").exists());
     cancel_agent_run(&host, &active).unwrap();
     let finished = settled(&host, active.id);

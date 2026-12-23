@@ -59,6 +59,7 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+mod unfinished;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]
@@ -1264,7 +1265,15 @@ fn initialize_serving_host(
     require_durable_workspace: bool,
     managed_candidate: bool,
     notification_application: crate::notifications::Application,
-) -> Result<(Option<notifications::Broker>, activity::Monitor, bool), HostError> {
+) -> Result<
+    (
+        Option<notifications::Broker>,
+        activity::Monitor,
+        Option<unfinished::Writer>,
+        bool,
+    ),
+    HostError,
+> {
     // Before anything is launched, so the epoch precedes every launch.
     let proof = host
         .lock()
@@ -1341,6 +1350,17 @@ fn initialize_serving_host(
         host.services().set_mobile_relay(broker.mobile_relay());
         host.services().set_notifications(Some(broker.handle()));
     }
+    // Before any chat is restored, which it learns from.
+    let chat_record = match unfinished::Handle::open() {
+        Ok((handle, writer)) => {
+            host.services().set_unfinished(Some(handle));
+            Some(writer)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "agents that were cut off cannot be marked");
+            None
+        }
+    };
     collect_transcript_caches(&paths.directory);
     if let Err(error) = daemon::codex_temp::sweep() {
         tracing::warn!(%error, "stale Codex temporary directories could not be swept");
@@ -1359,6 +1379,7 @@ fn initialize_serving_host(
     Ok((
         notification_broker,
         agent_activity,
+        chat_record,
         durable_deliveries && durable_model,
     ))
 }
@@ -1597,14 +1618,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let require_durable_workspace = false;
-    let (_notification_broker, _agent_activity, _durable_workspace) = initialize_serving_host(
-        &host,
-        &paths,
-        first_this_boot,
-        require_durable_workspace,
-        managed_candidate,
-        notification_application,
-    )?;
+    // Dropping the chat record's writer waits for its last change.
+    let (_notification_broker, _agent_activity, _chat_record, _durable_workspace) =
+        initialize_serving_host(
+            &host,
+            &paths,
+            first_this_boot,
+            require_durable_workspace,
+            managed_candidate,
+            notification_application,
+        )?;
     #[cfg(target_os = "linux")]
     let mut workspace_retry = if workspace_reopening(&host) {
         // Allocate the worker before adopting owners. It does not open or
@@ -1706,6 +1729,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             // A second daemon over the same data may have stamped panes of
             // chats this one serves with its own proof (#4118).
             workspace::adopt_foreign_panes(&host);
+            unfinished::restored(&host);
         }
         // An open agent's own ID is the daemon's record whatever restore
         // reached, so its pane learns it before any client reads the pane.

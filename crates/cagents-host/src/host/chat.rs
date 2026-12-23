@@ -102,6 +102,8 @@ mod startup_tests;
 #[cfg(test)]
 mod transcript_retention_tests;
 #[cfg(test)]
+mod unfinished_tests;
+#[cfg(test)]
 mod unserved_resume_tests;
 pub(super) mod upgrade_resolution;
 use super::delivery::Outbound;
@@ -823,10 +825,25 @@ fn changed_for_instance(
             return;
         }
         if matches!(update, Update::TurnStarted { .. }) {
+            if let Some(unfinished) = host.services().unfinished() {
+                unfinished.not_stopping(id);
+            }
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
             }
             return;
+        }
+        match &update {
+            Update::Activity { state, .. } if !stream.handle.is_ending() => {
+                super::unfinished::activity(&host, &stream.current_session(), *state);
+            }
+            Update::BackgroundCommands(commands) => {
+                if !stream.handle.is_ending() {
+                    super::unfinished::commands(&host, &stream.current_session(), commands);
+                }
+                return;
+            }
+            _ => {}
         }
         if matches!(update, Update::Activity { .. }) {
             host.tally_updates().notify_one();
@@ -884,6 +901,7 @@ fn changed_for_instance(
             host.watchers().mobile_sessions_changed();
         }
         if matches!(update, Update::ConversationNameChanged) {
+            super::unfinished::named(&host, id, stream.handle.session_id());
             if let Some(work) = host.services().work() {
                 work.conversation_identity_changed(id);
             }
@@ -1026,8 +1044,10 @@ fn changed_for_instance(
     // Check the exact current producer under HostState; a failed/retained owner
     // must not masquerade as released work. Remote proxies publish Resident
     // metadata before this callback, so this reads no helper or transcript.
-    let completed = record.handle().is_completed();
-    if completed && !record.handle().provider_running() {
+    let handle = record.handle();
+    let completed = handle.is_completed();
+    let provider_ended = completed && !handle.provider_running();
+    if provider_ended {
         claude_settings.unwatch(id);
     }
     let released = completed && !record.handle().owns_work();
@@ -1096,6 +1116,18 @@ fn changed_for_instance(
         if unsettled || waiting {
             stream.handle.observe_next_update();
         }
+    }
+    // Whatever closes a chat fences it first, so a provider that ends
+    // without that ended by itself. One goes with the helper that ran it.
+    if (provider_ended || handle.lost_helper())
+        && let Some(unfinished) = state.services.unfinished()
+        && unfinished.ended(
+            id,
+            state.chat_spawning.contains_key(&id) || state.native_closing.contains_key(&id),
+            super::unfinished::AtExit::of(&handle),
+        )
+    {
+        state.watchers_state.notifications_changed();
     }
     // The completion flag is published after the final Activity event.
     // An overview read triggered only by Activity can still see the old row.
