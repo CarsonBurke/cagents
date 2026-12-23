@@ -1119,6 +1119,12 @@ pub(super) mod tests {
                 span_secs: Some(7 * 24 * 3_600),
                 binding: false,
             };
+            // Each provider names a window its own way, and the name says what
+            // the window applies to.
+            let (whole, scoped) = match account.provider {
+                Provider::Claude => ("weekly_all", "weekly_scoped:spark"),
+                _ => ("codex:secondary", "spark:secondary"),
+            };
             let key = account.registry_key().unwrap();
             Cache::installation()
                 .unwrap()
@@ -1131,8 +1137,8 @@ pub(super) mod tests {
                         }),
                         snapshot: UsageSnapshot {
                             windows: vec![
-                                weekly("codex:secondary", WindowKind::Weekly, used),
-                                weekly("spark:secondary", WindowKind::Scoped, spark),
+                                weekly(whole, WindowKind::Weekly, used),
+                                weekly(scoped, WindowKind::Scoped, spark),
                             ],
                             ..UsageSnapshot::state(status, "", at)
                         },

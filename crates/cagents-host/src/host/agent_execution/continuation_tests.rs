@@ -284,9 +284,22 @@ impl Limited {
     /// Holds the move back, as a window does while it has a follow-up the
     /// person wrote.
     fn hold(&self, held: bool) {
-        self.host
-            .held_followups()
-            .set_held(self.chat.id, WINDOW, held);
+        process_request(
+            &self.host,
+            WINDOW,
+            ClientRequest::ChatHoldsFollowups {
+                chat_id: self.chat.id,
+                held,
+            },
+        )
+        .unwrap();
+    }
+
+    /// Shows the window the process the conversation moved to, as its pane
+    /// does once that names it.
+    fn show(&self, successor: TerminalId) {
+        let session = self.host.lock().unwrap().chats[&successor].current_session();
+        process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }).unwrap();
     }
 }
 
@@ -341,6 +354,7 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
     // Even where the first is thought to have room again.
     chat.accounts
         .keep(&chat.accounts.default, UsageStatus::Ok, 0.0);
+    chat.show(successor);
     chat.prompt(successor, "USAGE_LIMIT");
     eventually("the second account running out", || {
         handle
@@ -955,6 +969,7 @@ fn nothing_runs_in_the_launch_mode_where_the_one_it_had_is_refused() {
     assert_eq!(chat.prompts().len(), 1);
 
     // The provider can refuse that one too, after it was asked.
+    chat.show(successor);
     let choose = || {
         chat.command(
             successor,
