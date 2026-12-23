@@ -955,9 +955,16 @@ pub fn parse_working_files(output: &[u8]) -> Result<WorkingFiles, GitParseError>
         *tracked |= field[0] != b'?';
     }
     let tracked_count = tagged.values().filter(|tracked| **tracked).count();
+    let untracked = tagged
+        .values()
+        .enumerate()
+        .filter(|(_, tracked)| !**tracked)
+        .filter_map(|(index, _)| u32::try_from(index).ok())
+        .collect();
     Ok(WorkingFiles {
         paths: tagged.into_keys().collect(),
         tracked_count,
+        untracked,
         ..WorkingFiles::default()
     })
 }

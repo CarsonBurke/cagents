@@ -4965,6 +4965,10 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
         }),
+        Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
+            card: focused,
+            path: PathBuf::from("/worktree"),
+        }),
         Message::PullRequestUi(pull_request_ui::Action::OpenCheck(
             Url::parse("https://example.com").unwrap(),
         )),
@@ -18157,7 +18161,7 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
         candidate,
         (
             (project, worktree, "/repo/feature".into()),
-            worktree_deletion::Answer::clean().consent().unwrap(),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
         ),
     );
 
@@ -18219,7 +18223,7 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
         id,
         (
             (project, worktree, "/repo/feature".into()),
-            worktree_deletion::Answer::clean().consent().unwrap(),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
         ),
     );
     app.settings.set_candidates_enabled(false);
@@ -18319,7 +18323,7 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
         named,
         (
             (project, WorktreeId::new(), "/repo/feature".into()),
-            worktree_deletion::Answer::clean().consent().unwrap(),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
         ),
     );
     let _ =
@@ -18342,7 +18346,7 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
             id,
             (
                 (project, worktree, "/repo/feature".into()),
-                worktree_deletion::Answer::clean().consent().unwrap(),
+                worktree_deletion::Answer::clean().consent(false).unwrap(),
             ),
         );
     }
@@ -18364,7 +18368,7 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
         pending,
         (
             (project, worktree, "/repo/feature".into()),
-            worktree_deletion::Answer::clean().consent().unwrap(),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
         ),
     );
     let _ =

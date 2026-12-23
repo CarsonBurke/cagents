@@ -2327,13 +2327,15 @@ fn bounded_allocation() {
         self.assertTrue((slots / "slot-1/src/src/main.rs").exists())
 
     def test_a_build_of_a_running_train_says_so_to_the_build_host(self):
-        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
-                                                     register=False)
         for command in (["add", "--all"],
                         ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "crate"],
                         ["worktree", "add", "-q", "--detach", ".worktrees/merge-train"]):
             self.scope.run(["git", *command], cwd=self.crate, check=True)
-        with merge_train.only_train(self.crate / ".git/merge-train"):
+        # As a running train does; tests/merge_train.py checks that with the train's own lock.
+        held = self.crate / ".git/merge-train/lock"
+        held.parent.mkdir()
+        with open(held, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
             for checkout in (self.crate / ".worktrees/merge-train", self.crate):
                 result = self.scope.run([str(self.gate), "check"], cwd=checkout, env=self.remote_env(),
                                         capture_output=True, text=True, timeout=60)
@@ -3751,23 +3753,6 @@ class RemoteRun(unittest.TestCase):
             self.assertLess(train.since, short.since)
             for one in (long, short, train):
                 one.step_out()
-
-    def test_only_a_build_of_a_running_train_is_one(self):
-        merge_train = script_loader.load_repo_script(ROOT, "scripts/merge-train", name="merge_train",
-                                                     register=False)
-        with tempfile.TemporaryDirectory() as root:
-            root = os.path.realpath(root)
-            common, own = Path(root, ".git"), os.path.join(root, ".worktrees/merge-train")
-            common.mkdir()
-            os.makedirs(own)
-            build = offload.Offload("stand-in", None, {})
-            self.assertFalse(build.in_train(own))
-            build.common_directory = str(common)
-            self.assertFalse(build.in_train(own))
-            with merge_train.only_train(common / "merge-train"):
-                self.assertTrue(build.in_train(own))
-                self.assertFalse(build.in_train(root))
-            self.assertFalse(build.in_train(own))
 
     def places(self):
         """The agent's Place."""
