@@ -6221,7 +6221,6 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
         TranscriptWriter::start(
             linked_directory.join("terminal.log"),
             TerminalId::new(),
-            1,
             1 << 20
         )
         .is_err()
