@@ -223,19 +223,24 @@ impl Cagents {
         let before = self.new_chat_defaults();
         let explicit = match change {
             NewChatsAction::StartWith(start_with) => {
+                let fixes = start_with == StartWith::Fixed && !before.are_set();
                 self.settings.new_agents.start_with = start_with;
-                // The agent the settings mark is the one that is kept.
-                (start_with == StartWith::Fixed && before.chosen_harness().is_none())
-                    .then(|| self.new_chat_harness(None).provider)
-                    .flatten()
-                    .map(|provider| {
+                let mut kept = Vec::new();
+                if fixes {
+                    // The agent the settings mark is the one that is kept.
+                    if before.chosen_harness().is_none()
+                        && let Some(provider) = self.new_chat_harness(None).provider
+                    {
                         self.settings.set_new_agent_harness(Some(provider));
-                        ChatPreference::Harness
-                    })
+                        kept.push(ChatPreference::Harness);
+                    }
+                    kept.extend(self.leave_unchecked_modes_unset());
+                }
+                kept
             }
             NewChatsAction::Agent(provider) => {
                 self.settings.set_new_agent_harness(Some(provider));
-                Some(ChatPreference::Harness)
+                vec![ChatPreference::Harness]
             }
             NewChatsAction::Model(provider, model) => {
                 let effort = self.effort_kept_by(provider, model.as_deref());
@@ -243,7 +248,7 @@ impl Cagents {
                     .set_chat_model_preference(provider, model, effort);
                 // Chosen anew, it is tried again where a launch refused it.
                 self.chat_ui.rejected_draft_models.remove(&provider);
-                Some(ChatPreference::Model(provider))
+                vec![ChatPreference::Model(provider)]
             }
             NewChatsAction::Effort(provider, effort) => {
                 let Some(model) = self
@@ -255,7 +260,7 @@ impl Cagents {
                 };
                 self.settings
                     .set_chat_model_preference(provider, Some(model), effort);
-                Some(ChatPreference::Model(provider))
+                vec![ChatPreference::Model(provider)]
             }
             NewChatsAction::PermissionMode(provider, mode) => {
                 match mode {
@@ -268,11 +273,34 @@ impl Cagents {
                             .remove(provider.executable());
                     }
                 }
-                Some(ChatPreference::PermissionMode(provider))
+                vec![ChatPreference::PermissionMode(provider)]
             }
         };
         let changed = self.new_chat_defaults_changed(&before);
         Task::batch([self.save_new_chat_choices(explicit), changed])
+    }
+
+    /// Forgets the modes last used that skip approval checks, as fixed choices
+    /// are about to start from what was used last: those also reach the phone
+    /// and the command line, so such a mode has to be chosen for them.
+    fn leave_unchecked_modes_unset(&mut self) -> Vec<ChatPreference> {
+        let unchecked = Provider::ALL
+            .into_iter()
+            .filter(|provider| {
+                self.settings
+                    .chat_permission_mode(*provider)
+                    .is_some_and(permission_mode::skips_approvals)
+            })
+            .collect::<Vec<_>>();
+        unchecked
+            .into_iter()
+            .map(|provider| {
+                self.settings
+                    .chat_permission_modes
+                    .remove(provider.executable());
+                ChatPreference::PermissionMode(provider)
+            })
+            .collect()
     }
 
     /// The effort chosen for `provider`'s new chats, where `model` offers it

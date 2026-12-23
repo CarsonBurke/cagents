@@ -1251,6 +1251,37 @@ fn a_change_in_a_chat_leaves_set_defaults_alone() {
     assert_eq!(draft_mode(&app, next), both("acceptEdits"));
 }
 
+/// Fixed choices start from what was used last, except a mode that skips
+/// approval checks: they reach the phone and the command line, so it has to be
+/// chosen for them.
+#[test]
+fn fixing_the_choices_keeps_no_mode_that_skips_approvals() {
+    use cagents_ui_settings::NewChatsAction;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings
+        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    app.settings
+        .set_chat_permission_mode(Provider::Codex, "readOnly");
+    let fix = NewChatsAction::StartWith(crate::settings::StartWith::Fixed);
+    drop(app.change_new_chats(fix.clone()));
+    assert_eq!(app.settings.chat_permission_mode(Provider::Claude), None);
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Codex),
+        Some("readOnly")
+    );
+
+    // Chosen as a default, it stays one.
+    drop(app.change_new_chats(NewChatsAction::PermissionMode(
+        Provider::Claude,
+        Some("bypassPermissions".into()),
+    )));
+    drop(app.change_new_chats(fix));
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Claude),
+        Some("bypassPermissions")
+    );
+}
+
 /// Starting with what was used last, the agent a draft was moved to is the
 /// one a chat with no other open starts on.
 #[test]
