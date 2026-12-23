@@ -3396,6 +3396,27 @@ fn a_turn_held_open_by_background_commands_says_so() {
     // Its response over, the turn waits on the command alone.
     let step = acp.receive(usage(12644)).unwrap();
     assert_eq!(statuses(&step), [(true, chat::WAITING_ON_BACKGROUND_WORK)]);
+    // It says which, and says so once.
+    let left = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::LeftRunning(tasks) => Some(tasks.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let named = left(&step);
+    assert_eq!(named.len(), 1);
+    assert!(named[0].reports_back);
+    assert_eq!(
+        named[0].listed[0].label,
+        "sleep 60 && echo done-sleeping > slept.txt"
+    );
+    assert_eq!(
+        named[0].listed[0].item.as_deref(),
+        Some("tool:call_12809436142955883336")
+    );
     assert!(
         acp.receive(usage(12644))
             .unwrap()
@@ -3406,6 +3427,7 @@ fn a_turn_held_open_by_background_commands_says_so() {
     // The command ends and the agent is at work again.
     let step = acp.receive(with("tool_call_update", "completed")).unwrap();
     assert_eq!(statuses(&step), [(true, "Working")]);
+    assert_eq!(left(&step), [Tasks::default()]);
     let step = acp
         .receive(update(
             &session,

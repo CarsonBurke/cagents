@@ -636,9 +636,8 @@ impl Cagents {
         // Only an agent that carries on was answered. One that disconnects,
         // fails, or closes while waiting reports no state at all.
         if previous.is_some_and(crate::agent::ActivityState::waits_on_user)
-            && next.is_some_and(|next| {
-                next == crate::agent::ActivityState::Working || next.at_rest()
-            })
+            && next
+                .is_some_and(|next| next == crate::agent::ActivityState::Working || next.at_rest())
         {
             let listed = self.attention_listed_rows();
             let placement = self.attention_placement(card, &listed);

@@ -14,10 +14,8 @@ pub(super) struct Terminals {
     /// This server ran before the conversation joined it, so it can hold
     /// terminals no turn seen here started.
     pub(super) joined_server: bool,
-    /// The server keeps no such list.
-    unsupported: bool,
-    /// A turn ended while the list was being read, so the reading may be
-    /// from before it left anything.
+    /// A turn or a command ended while the list was being read, so the
+    /// reading may be from before that.
     stale: bool,
     /// Commands in `active_items` whose turn ended before they did.
     left: BTreeSet<String>,
@@ -43,9 +41,7 @@ impl Codex {
     /// without it, so they are held until Codex says which do; `stopped`
     /// shows them stopped meanwhile, as most of a stopped turn's are.
     pub(super) fn end_turn_items(&mut self, stopped: bool, step: &mut Step) {
-        let asks =
-            !self.is_child && !self.terminals.unsupported && self.pending.len() < MAX_PENDING;
-        if !asks {
+        if self.is_child || self.pending.len() >= MAX_PENDING {
             self.stop_active_items(step);
             return;
         }
@@ -74,12 +70,14 @@ impl Codex {
         }
     }
 
-    pub(super) fn list_terminals(&mut self, step: &mut Step) -> Result<(), String> {
-        if self
-            .pending
+    fn lists_terminals(&self) -> bool {
+        self.pending
             .values()
             .any(|pending| matches!(pending, Pending::Terminals))
-        {
+    }
+
+    pub(super) fn list_terminals(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.lists_terminals() {
             self.terminals.stale = true;
             return Ok(());
         }
@@ -98,8 +96,7 @@ impl Codex {
         listed: Option<&Value>,
         step: &mut Step,
     ) -> Result<(), String> {
-        self.terminals.unsupported = listed.is_none();
-        if std::mem::take(&mut self.terminals.stale) && !self.terminals.unsupported {
+        if std::mem::take(&mut self.terminals.stale) && listed.is_some() {
             return self.list_terminals(step);
         }
         let listed = listed
@@ -160,12 +157,22 @@ impl Codex {
     pub(super) fn terminal_ended(&mut self, item: &str, step: &mut Step) {
         self.terminals.left.retain(|id| provider_item(id) != item);
         self.terminals.running.retain(|(id, _)| id != item);
+        self.terminals.stale |= self.lists_terminals();
         self.publish_terminals(step);
     }
 
     /// The thread is gone from its server, and its terminals with it.
     pub(super) fn terminals_lost(&mut self, step: &mut Step) {
-        self.terminals.left.clear();
+        for id in std::mem::take(&mut self.terminals.left) {
+            self.output_streams.remove(&id);
+            self.output_windows.remove(&id);
+            if let Some(mut item) = self.active_items.remove(&id)
+                && let Some(status @ ToolStatus::Running) = item.content.status_mut()
+            {
+                *status = ToolStatus::Stopped;
+                step.events.push(Event::Item(item));
+            }
+        }
         self.terminals.running.clear();
         self.publish_terminals(step);
     }

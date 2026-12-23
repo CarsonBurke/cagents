@@ -1158,10 +1158,10 @@ impl Runtime {
             snapshot.activity(),
             crate::agent::ActivityState::Idle | crate::agent::ActivityState::Scheduled
         ) || (self.silently_parked()
-                && !snapshot.busy
-                && !snapshot.waiting
-                && snapshot.requests.is_empty()
-                && !snapshot.is_working());
+            && !snapshot.busy
+            && !snapshot.waiting
+            && snapshot.requests.is_empty()
+            && !snapshot.is_working());
         if snapshot.has_later
             || !idle
             || !snapshot.queued_messages.is_empty()

@@ -779,6 +779,18 @@ impl State {
             ));
         }
 
+        if topology.background_sessions > 0 {
+            chips.push(
+                design::caption(format!(
+                    "{} in the background",
+                    topology.background_sessions
+                ))
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            );
+        }
+
         if topology.idle_sessions > 0 {
             chips.push(
                 design::caption(format!("{} idle", topology.idle_sessions))
@@ -1050,17 +1062,16 @@ impl State {
                     AttentionState::Background,
                     design::ROW_ICON_SIZE,
                 ),
-                ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => match member
-                    .session
-                    .provider
-                {
-                    Some(provider) => widget::icon(crate::ui_controls::provider_icon(provider))
-                        .size(design::ROW_ICON_SIZE)
-                        .into(),
-                    None => widget::icon(Icon::Terminal.handle())
-                        .size(design::ROW_ICON_SIZE)
-                        .into(),
-                },
+                ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => {
+                    match member.session.provider {
+                        Some(provider) => widget::icon(crate::ui_controls::provider_icon(provider))
+                            .size(design::ROW_ICON_SIZE)
+                            .into(),
+                        None => widget::icon(Icon::Terminal.handle())
+                            .size(design::ROW_ICON_SIZE)
+                            .into(),
+                    }
+                }
             }
         };
 
@@ -1541,6 +1552,9 @@ fn format_scope_summary(rollup: &ScopeRollup, cost: Option<&CostRollup>) -> Stri
     }
     if rollup.waiting_sessions > 0 {
         parts.push(format!("{} waiting", rollup.waiting_sessions));
+    }
+    if rollup.background_sessions > 0 {
+        parts.push(format!("{} in the background", rollup.background_sessions));
     }
     if rollup.idle_sessions > 0 {
         parts.push(format!("{} idle", rollup.idle_sessions));

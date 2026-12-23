@@ -2330,7 +2330,10 @@ impl<'a> Leading<'a> {
             Self::Working
         } else if item.sessions.iter().any(|session| {
             session.state == ActivityState::Background
-                && session.background.as_ref().is_some_and(Background::is_awaited)
+                && session
+                    .background
+                    .as_ref()
+                    .is_some_and(Background::is_awaited)
         }) {
             Self::Background
         } else if let Some(pull_request) = &item.pull_request {

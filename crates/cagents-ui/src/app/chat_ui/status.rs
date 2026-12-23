@@ -101,7 +101,11 @@ impl SnapshotFacts {
             background: snapshot
                 .background()
                 .filter(|background| !background.tasks.is_empty())
-                .map(|background| background.sentence(chat::now_ms().unwrap_or_default()).into()),
+                .map(|background| {
+                    background
+                        .sentence(chat::now_ms().unwrap_or_default())
+                        .into()
+                }),
             ..Self::default()
         };
         // By the phase the Agents list groups them by, so the two never
@@ -133,10 +137,7 @@ pub(super) struct Memo {
 }
 
 impl Memo {
-    fn snapshot_facts(
-        &mut self,
-        snapshot: &Arc<Snapshot>,
-    ) -> &SnapshotFacts {
+    fn snapshot_facts(&mut self, snapshot: &Arc<Snapshot>) -> &SnapshotFacts {
         // A weak reference pins the identity without owning the transcript.
         // Arc::make_mut dissociates it even if the runtime is the sole owner.
         if self.source.as_ptr() != Arc::as_ptr(snapshot) {
@@ -179,7 +180,10 @@ impl Memo {
 
 impl Runtime {
     pub(super) fn status_children(&self) -> Children {
-        self.status.borrow_mut().snapshot_facts(&self.snapshot).children
+        self.status
+            .borrow_mut()
+            .snapshot_facts(&self.snapshot)
+            .children
     }
 
     pub(super) fn status_is_working(&self) -> bool {

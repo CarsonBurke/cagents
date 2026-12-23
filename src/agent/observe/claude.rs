@@ -441,16 +441,35 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_row_invalidates_partial_census() {
-        assert!(
-            parse(
-                br#"[
+    fn a_command_left_running_is_not_idle() {
+        let census =
+            parse(br#"[{"cwd":"/a","kind":"interactive","pid":42,"status":"shell"}]"#).unwrap();
+        assert_eq!(
+            activity(&census, 42, Path::new("/a")),
+            Some(ActivityState::Background)
+        );
+    }
+
+    /// A later Claude Code's status leaves only its own row unknown.
+    #[test]
+    fn an_unsupported_status_leaves_the_other_rows_known() {
+        let census = parse(
+            br#"[
             {"cwd":"/a","kind":"interactive","pid":42,"status":"busy"},
             {"cwd":"/a","kind":"interactive","pid":43,"status":"new-status"}
-        ]"#
-            )
-            .is_err()
+        ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            activity(&census, 42, Path::new("/a")),
+            Some(ActivityState::Working)
         );
+        assert_eq!(
+            activity(&census, 43, Path::new("/a")),
+            Some(ActivityState::Unknown)
+        );
+        // One that names no status is no census this can read.
+        assert!(parse(br#"[{"cwd":"/a","kind":"interactive","pid":42}]"#).is_err());
     }
 
     #[test]

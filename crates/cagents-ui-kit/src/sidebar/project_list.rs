@@ -2884,14 +2884,7 @@ fn compact_project<'a>(
         None
     };
     let header = context_controls_with_display(
-        compact_project_identity(
-            entity,
-            selected,
-            modal_open,
-            nav,
-            badge,
-            speaks_for,
-        ),
+        compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
         entity.id,
         None,
         modal_open,

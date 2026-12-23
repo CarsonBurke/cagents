@@ -1377,11 +1377,7 @@ impl TurnAttention {
             // earlier idle time, rather than merely reveal it again.
             return state.finished_at.take().is_some();
         }
-        if self.started
-            && self.settled
-            && state.has_finished()
-            && state.finished_at.is_none()
-        {
+        if self.started && self.settled && state.has_finished() && state.finished_at.is_none() {
             state.finished_at = at;
             return at.is_some();
         }

@@ -227,7 +227,10 @@ mod tests {
             running(tasks).sentence(0),
             "Waiting for 12 background commands: step 0, step 1 and 10 more"
         );
-        let mixed = Tasks::new([command("make"), Task::new(None, "watch the log", false)], true);
+        let mixed = Tasks::new(
+            [command("make"), Task::new(None, "watch the log", false)],
+            true,
+        );
         assert_eq!(
             running(mixed).sentence(0),
             "Waiting for 2 background tasks: make, watch the log"
@@ -237,7 +240,10 @@ mod tests {
     #[test]
     fn a_task_nobody_named_is_not_shown_blank() {
         let tasks = Tasks::new([command(" \n")], true);
-        assert_eq!(running(tasks).sentence(0), "Waiting for a background command");
+        assert_eq!(
+            running(tasks).sentence(0),
+            "Waiting for a background command"
+        );
     }
 
     #[test]

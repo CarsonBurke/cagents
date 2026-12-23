@@ -2840,7 +2840,7 @@ fn the_provider_exiting_closes_an_agent_waiting_on_its_background_work() {
 }
 
 #[test]
-fn a_waiting_agent_keeps_its_conversation_at_work_and_is_counted_as_background_work() {
+fn a_waiting_agent_keeps_its_conversation_open_and_is_counted_as_background_work() {
     let mut state = Snapshot::default();
     let mut indices = Default::default();
     apply_event(
@@ -2857,8 +2857,48 @@ fn a_waiting_agent_keeps_its_conversation_at_work_and_is_counted_as_background_w
             detail: None,
         },
     );
-    assert_eq!(state.activity(), ActivityState::Working);
+    assert_eq!(state.activity(), ActivityState::Background);
+    assert!(state.is_working() && !state.has_finished());
+    assert_eq!(state.background().unwrap().subagents, 1);
     assert!(state.subagents[0].status.is_live());
+}
+
+/// What an agent left running belongs to its provider: once that exits,
+/// nothing is said to run, whatever was last reported.
+#[test]
+fn the_provider_exiting_ends_what_it_left_running() {
+    use crate::agent::background::{Task, Tasks};
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let running = Tasks::new([Task::new(None, "cargo build", true)], true);
+    apply_event(&mut state, &mut indices, Event::LeftRunning(running));
+    assert_eq!(state.activity(), ActivityState::Background);
+    apply_event(&mut state, &mut indices, Event::Exited { code: None });
+    assert!(state.left_running.is_empty());
+    assert_eq!(state.background(), None);
+}
+
+/// Only an agent at work or asking for something is anything else.
+#[test]
+fn a_running_command_never_hides_work_or_a_request() {
+    use crate::agent::background::{Task, Tasks};
+    let mut state = Snapshot::default();
+    let mut indices = Default::default();
+    let running = Tasks::new([Task::new(None, "cargo build", true)], true);
+    apply_event(&mut state, &mut indices, Event::LeftRunning(running));
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        },
+    );
+    assert_eq!(state.activity(), ActivityState::Working);
+    assert_eq!(state.background(), None);
+    apply_event(&mut state, &mut indices, Event::Waiting(true));
+    assert!(state.activity().waits_on_user());
 }
 
 /// A conversation at rest says how its last turn ended in the words every

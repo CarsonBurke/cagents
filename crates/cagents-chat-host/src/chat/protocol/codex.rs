@@ -1500,8 +1500,8 @@ impl Codex {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
                 self.stop_active_items(step);
-                self.terminals_lost(step);
             }
+            self.terminals_lost(step);
             // Thread loss ends activity. An unanswered local start and an
             // exact managed outcome retain their own receipt lifetimes.
             self.activity.end_turn();
