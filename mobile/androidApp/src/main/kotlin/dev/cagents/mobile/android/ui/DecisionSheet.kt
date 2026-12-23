@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -995,6 +996,33 @@ private fun Fields(
             },
         )
         if (index < decision.fields.lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+    val addresses = remember(decision) { questionAddresses(decision) }
+    if (addresses.isNotEmpty()) OpenAddresses(addresses)
+}
+
+/**
+ * The web pages a question names in its words or its choices, to read before
+ * answering. One without fields is set as text whose addresses open.
+ */
+internal fun questionAddresses(decision: Decision): List<String> {
+    if (decision.kind != DecisionKind.Question || decision.fields.isEmpty()) return emptyList()
+    val said = listOfNotNull(decision.questionNote) + decision.fields.flatMap { field ->
+        listOf(field.label, field.description) + field.choices.flatMap { listOf(it.label, it.description) }
+    }
+    return said.flatMap { text -> webAddresses(text).map { text.substring(it) } }.distinct()
+}
+
+/** Opens each of [addresses], named in full, in the browser; the decision stays as it is. */
+@Composable
+private fun OpenAddresses(addresses: List<String>) {
+    val uris = LocalUriHandler.current
+    var unopened by remember { mutableStateOf(false) }
+    Column {
+        addresses.forEach { address ->
+            TextButton(onClick = { unopened = !uris.opened(address) }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open $address") }
+        }
+        if (unopened) Text(NO_BROWSER, style = MaterialTheme.typography.bodyMedium, color = LocalStatusColors.current.attention)
     }
 }
 
