@@ -6,6 +6,7 @@ use crate::chat::runtime::{
     OutboxEntry, RetainedWaiting, RetirementInspection, VerifiedRetirement,
 };
 use crate::daemon::owned_children::DetachedWork;
+use crate::host::agent_execution::continuation::{self, Turn};
 use crate::host::model::{ActorCensus, NativeActorEvent};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -861,6 +862,16 @@ fn commit_semantic_entry(
             &semantic,
             chat::now_ms().unwrap_or(0),
         )?;
+        if changed && let NativeActorEvent::Execution { run, update } = &semantic {
+            continuation::reported(
+                host,
+                &registry,
+                *run,
+                update,
+                target.source.id,
+                Turn::new(target.identity.instance, target.handle.turn_generation()),
+            );
+        }
         let automation = registry
             .agent_for_session(target.source.id)?
             .is_some_and(|agent| {

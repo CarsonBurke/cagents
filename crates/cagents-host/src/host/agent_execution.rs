@@ -4426,12 +4426,6 @@ fn console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-            if !answers_grant(&handle, agent.spec.provider, &command) {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .claim_agent_interaction(id, None)?;
-            }
             let mode = match &command {
                 Command::SetPermissionMode { mode } => Some(mode.clone()),
                 _ => None,
@@ -4445,6 +4439,19 @@ fn console(
                 .as_ref()
                 .map(|mode| continuation::choosing_mode(host, terminal.id, mode))
                 .transpose()?;
+            // Refused above, it changes nothing about whose agent this is.
+            if !answers_grant(&handle, agent.spec.provider, &command) {
+                let claimed = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .claim_agent_interaction(id, None);
+                if let Err(error) = claimed {
+                    if let Some(choosing) = choosing {
+                        choosing.refused(host);
+                    }
+                    return Err(error.into());
+                }
+            }
             if let Err(error) = handle.try_command(command) {
                 if let (chat::runtime::Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);

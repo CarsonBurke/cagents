@@ -2734,6 +2734,21 @@ impl LimitedAgent {
     }
 }
 
+/// A conversation on its way to `successor`, which has yet to be given the
+/// settings it had.
+fn moving_to(successor: TerminalId) -> Moving {
+    Moving {
+        source: TerminalId::new(),
+        turn: None,
+        successor: Some(successor),
+        closed: false,
+        ends: false,
+        wrote: false,
+        stopped: false,
+        done: Arc::default(),
+    }
+}
+
 fn follow_up(agent: AgentId, prompt: &str) -> Submit {
     Submit {
         name: None,
@@ -3097,6 +3112,136 @@ fn a_persons_own_turn_goes_on_after_the_run_they_took_over_ended() {
     agent.chat.assert_moved();
     let prompts = agent.chat.prompts();
     assert!(prompts[3].contains(chat::CARRY_ON), "{prompts:?}");
+}
+
+/// The owner is told that a run ended at the limit after a person had taken the
+/// agent over, and may give the work out again. The conversation doesn't go on
+/// with it as well.
+#[test]
+fn a_run_that_ran_out_after_a_takeover_leaves_its_conversation_where_it_is() {
+    if isolated("host::agent_execution::continuation::tests::a_run_that_ran_out_after_a_takeover_leaves_its_conversation_where_it_is").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.submit("USAGE_LIMIT LIMIT_ONCE_RELEASED");
+    eventually("the run being under way", || {
+        agent.chat.root.join("turn-open").exists()
+            && agent.registry(|registry| registry.agent_run(run).unwrap().state)
+                == RunState::Running
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    std::fs::write(agent.chat.root.join("limit-release"), "").unwrap();
+    agent.assert_failed_at_the_limit(run);
+    agent.chat.settled();
+    agent.chat.assert_stays(2);
+}
+
+/// What a person began after a run had stopped is theirs, however often they
+/// wrote before the daemon looked at that run.
+#[test]
+fn only_what_came_before_a_persons_first_message_was_the_runs() {
+    if isolated("host::agent_execution::continuation::tests::only_what_came_before_a_persons_first_message_was_the_runs").is_some() {
+        return;
+    }
+    let (host, _, _) = fixture();
+    let continuations = Continuations::default();
+    let chat = TerminalId::new();
+    let process = uuid::Uuid::new_v4();
+    let turn = |number| Turn::new(process, number);
+    let before = now();
+    continuations.write(chat, Some(turn(2)));
+    continuations.write(chat, Some(turn(3)));
+    assert_eq!(
+        continuations.last_turn_of_run(&host, chat, before),
+        Some(turn(2))
+    );
+    assert!(continuations.wrote_since(chat, &Stop::new(turn(2), before)));
+    assert!(continuations.wrote_since(chat, &Stop::new(turn(3), before)));
+    assert!(!continuations.wrote_since(chat, &Stop::new(turn(4), before)));
+    // They wrote before it stopped, so its own turn is the last one there.
+    assert_eq!(
+        continuations.last_turn_of_run(&host, chat, now() + 1),
+        None,
+        "nothing runs there"
+    );
+}
+
+/// Taking the agent over would end the run its conversation moves with.
+#[test]
+fn a_setting_refused_during_a_move_does_not_take_the_agent_over() {
+    if isolated("host::agent_execution::continuation::tests::a_setting_refused_during_a_move_does_not_take_the_agent_over").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    let courier = agent.chat.continuations();
+    courier.continuations().state().moving = Some(moving_to(chat));
+    let refused = process_request(
+        &agent.chat.host,
+        WINDOW,
+        ClientRequest::ChatCommand {
+            chat_id: chat,
+            command: Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+        },
+    )
+    .map(drop)
+    .unwrap_err();
+    courier.continuations().state().moving = None;
+    assert_eq!(refused.message, SETTINGS_ON_THE_WAY);
+    let taken = |registry: &crate::host::model::Registry| {
+        registry.agent_is_interactive(agent.agent).unwrap()
+    };
+    assert!(!agent.registry(taken));
+    agent.chat.choose_mode(chat, "plan");
+    assert!(agent.registry(taken));
+}
+
+/// A mode the conversation has back is owed no more, so that one it changes to
+/// next isn't undone. Only its own move keeps it owed.
+#[test]
+fn a_mode_given_back_is_forgotten_while_another_conversation_moves() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_given_back_is_forgotten_while_another_conversation_moves").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let chat = agent.chat.chat.id;
+    agent.chat.choose_mode(chat, "plan");
+    let handle = agent.chat.handle(chat);
+    let (owed, _) = conversation(&agent.chat.host, chat).unwrap();
+    let courier = agent.chat.continuations();
+    courier.continuations().state().moving = Some(moving_to(chat));
+    owed_modes::owe(&agent.chat.host, &owed, Some("plan")).unwrap();
+    let modes = agent.chat.host.services().owed_modes();
+    for (moves, still) in [(chat, Some("plan")), (TerminalId::new(), None)] {
+        courier.continuations().state().moving = Some(moving_to(moves));
+        assert_eq!(owed_mode(&agent.chat.host, chat, &handle), None);
+        assert_eq!(modes.get(&owed).as_deref(), still);
+    }
+    courier.continuations().state().moving = None;
+}
+
+/// A scheduled run that is due as usage comes back lets what the limit stopped
+/// go on first, though not for ever.
+#[test]
+fn a_conversation_about_to_go_on_comes_before_its_schedule() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_about_to_go_on_comes_before_its_schedule").is_some() {
+        return;
+    }
+    let chat = Limited::waiting();
+    chat.reset_passed(Duration::ZERO);
+    let lineage = Lineage(chat.chat.id);
+    let back = chat.wait().unwrap().until_ms().unwrap();
+    assert!(goes_on_soon(&chat.host, lineage, back));
+    assert!(goes_on_soon(&chat.host, lineage, after(back, RECENT)));
+    assert!(!goes_on_soon(&chat.host, lineage, after(back, RECENT) + 1));
+    assert!(!goes_on_soon(&chat.host, Lineage(TerminalId::new()), back));
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert!(!goes_on_soon(&chat.host, lineage, back));
 }
 
 /// The next daemon doesn't host the conversation. Where the last one hadn't

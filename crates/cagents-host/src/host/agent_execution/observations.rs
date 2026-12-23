@@ -1,6 +1,10 @@
 //! Pending observations from daemon-local native actors.
 
-use super::{IdentityPublication, announce, now, persist_confirmed_identity};
+use super::{
+    IdentityPublication, announce,
+    continuation::{self, Turn},
+    now, persist_confirmed_identity,
+};
 use crate::{
     agent_execution::Update,
     host::{automations, model::ExecutionError, service, state::SharedHost},
@@ -23,6 +27,8 @@ type Source = (TerminalId, Uuid);
 struct Observation {
     run: RunId,
     update: Update,
+    /// The turn the provider was in when it said so.
+    turn: Turn,
     at: u64,
 }
 
@@ -117,18 +123,20 @@ pub(in crate::host) fn observed(
     update: Update,
 ) {
     let source = (session, instance);
-    if !host
+    let Some((_, handle)) = host
         .chat_presentation()
-        .has_execution_instance(session, instance)
-    {
+        .observation_target(session, instance)
+    else {
         return;
-    }
+    };
+    let turn = Turn::new(instance, handle.turn_generation());
     let first = {
         let mut pending = host.native_execution_observations().lock();
         let queue = pending.queues.entry(source).or_default();
         queue.observations.push_back(Arc::new(Observation {
             run,
             update,
+            turn,
             at: now(),
         }));
         queue.observations.len() == 1
@@ -202,6 +210,16 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
             };
             if let Ok(recorded) = &result {
                 changed |= *recorded;
+                if *recorded && let Some(store) = store.as_deref() {
+                    continuation::reported(
+                        host,
+                        store,
+                        observation.run,
+                        &observation.update,
+                        session.id,
+                        observation.turn,
+                    );
+                }
             }
             let retry = {
                 if store.is_none() && host.services().execution_registry().is_some() {
