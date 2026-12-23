@@ -1791,9 +1791,8 @@ pub struct PendingRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Choice>,
     /// What an approval asks, taken apart. `description` still says all of it
-    /// in one text, and is the one with the command or the patch. A server
-    /// from before this leaves it out, and so does a request that authorizes
-    /// nothing.
+    /// in one text, and is the one with the patch. A server from before this
+    /// leaves it out, and so does a request that authorizes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<RequestParts>,
 }
@@ -1802,9 +1801,17 @@ pub struct PendingRequest {
 /// read back out of a text. Every string is plain text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestParts {
+    /// Who asks and what for, as `Codex wants to run a command`; empty for a
+    /// plan.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub heading: String,
     /// Why, in the agent's own words; empty when it gave no reason.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// The command to run, or a tool's input, exactly as asked; empty when the
+    /// request is about files or permissions alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub literal: String,
     /// The path of each file it would change, in the patch's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -1819,9 +1826,12 @@ pub struct RequestParts {
     /// empty when the rest is all of it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unshown: String,
-    /// The `actions` entry that allows the least, and the only one to draw as
-    /// the main answer. Absent when none is known to be that, or when
-    /// something is `unshown`.
+    /// The `actions` entry that allows the least, which comes first. Absent
+    /// when none is known to be that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows: Option<String>,
+    /// `allows` again, when it may be drawn as the main answer. Absent when
+    /// something is `unshown`, and then no answer may be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
     /// The `actions` entry that refuses this request and nothing more.

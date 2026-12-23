@@ -440,7 +440,9 @@ fn request_parts(request: &chat::Request) -> Option<api::RequestParts> {
             .into()
     };
     Some(api::RequestParts {
+        heading: plain(&subject.heading),
         reason: plain(&subject.reason),
+        literal: plain(&subject.literal),
         files: subject
             .changes
             .iter()
@@ -456,6 +458,7 @@ fn request_parts(request: &chat::Request) -> Option<api::RequestParts> {
             })
             .collect(),
         unshown,
+        allows: subject.allows.clone(),
         main: request.main_answer().map(|action| action.id.clone()),
         refuses: subject.refuses.clone(),
     })

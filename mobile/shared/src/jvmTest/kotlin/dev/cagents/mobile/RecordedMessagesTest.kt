@@ -1,5 +1,6 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.Allowance
@@ -729,6 +730,17 @@ class RecordedMessagesTest {
             encoded += recording.name
         }
         assertEquals(calls.keys + "hello", encoded, "every op the app sends has a recording")
+    }
+
+    @Test
+    fun aCommandApprovalInPartsKeepsItsReasonAndItsCommandApart() {
+        val request = event<Event.Conversation>("event conversation approval command parts").update.state.requests.single()
+        val decision = Decision(request)
+        assertEquals("Record where the build runs.\nIt has to be written by hand.", decision.prose)
+        assertEquals("printf 'Working directory: /tmp\\n' > NOTES.md\nWorking directory: /fake", decision.literal?.text)
+        assertEquals(listOf("Folder" to "/srv/app"), decision.details.map { it.label to it.value })
+        assertEquals("decision-0", decision.primary?.id)
+        assertTrue(decision.recommendsPrimary)
     }
 }
 
