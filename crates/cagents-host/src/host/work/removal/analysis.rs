@@ -1437,7 +1437,10 @@ fn analyze_with(
         if !here || landed_in.is_some() {
             continue;
         }
-        let commits = request.merged_head.as_deref() == Some(head.as_str())
+        // The pull request merged this head into its own base, which says
+        // nothing about the default branch when that is another one.
+        let commits = (request.merged_head.as_deref() == Some(head.as_str())
+            && request.targets.contains(&target))
             || git
                 .answer(["merge-base", "--is-ancestor", &head, &target_oid])?
                 .is_some()

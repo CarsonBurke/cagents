@@ -48,12 +48,16 @@
 #
 # With ACTIVITY_SCENE=steered it instead runs a shorter turn in the dark
 # theme, which the reader steers from the composer (Ctrl+Enter) right after
-# a word of narration, and shoots:
+# a word of narration, best in a viewport too short for the whole turn, such
+# as 1200x600, and shoots:
 #
 #   activity-dark-steered-live     the steered turn holding on a running
 #                                  command: the work before the steer, which
 #                                  the agent is still at, stays in view
 #   activity-dark-steered-finished the same turn answered, at its end
+#   activity-dark-steered-followed the same turn from its start, once two
+#                                  later messages have been answered and it
+#                                  has been out of view
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -61,6 +65,7 @@ require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.cla
 
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name a native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
@@ -81,9 +86,13 @@ shot() {
     evidence shot "activity-$label-$1"
 }
 
+# Waits up to SECONDS for a COUNTth record whose name starts with NAME.
 wait_recorded() {
+    local found
     for _ in $(seq "$2"); do
-        if rg -q "\"uuid\":\"$1" "$config/projects" 2>/dev/null; then return 0; fi
+        # Nothing recorded yet is no failure.
+        found=$({ rg -o --no-filename "\"uuid\":\"$1" "$config/projects" 2>/dev/null || :; } | wc -l)
+        if [ "$found" -ge "${3:-1}" ]; then return 0; fi
         sleep 1
     done
     printf 'activity-timeline-scene: %s never arrived\n' "$1" >&2
@@ -112,20 +121,21 @@ if found:
 ' "$1"
 }
 
-open_channel() {
-    local opened=false
-    for _ in 1 2 3; do
-        evidence drive key ctrl+shift+p >/dev/null
-        for words in 'Search commands' 'Open settings'; do
-            if evidence drive wait "$words" --timeout 3 >/dev/null 2>&1; then opened=true; fi
-        done
-        [ "$opened" = true ] && break
-        evidence drive key Escape >/dev/null
+# Where the composer's placeholder reads that sending steers. Only the screen
+# shows it, and reading that can miss the first letters.
+steering_composer() {
+    local at
+    for _ in 1 2 3 4 5; do
+        at=$(find_text 'er this turn')
+        [ -z "$at" ] || { printf '%s\n' "$at"; return 0; }
         sleep 1
     done
-    [ "$opened" = true ] || { printf '%s\n' 'activity-timeline-scene: command palette did not open' >&2; exit 1; }
-    evidence drive type "# $title" >/dev/null
-    evidence drive key Return >/dev/null
+    printf '%s\n' 'activity-timeline-scene: no steering composer' >&2
+    return 1
+}
+
+open_channel() {
+    palette "# $title"
     sleep 2
 }
 
@@ -230,16 +240,13 @@ if [ "$scene" = steered ]; then
     # step running; the reader steers it there.
     wait_recorded 'activity-steered-05-' 120
     sleep 2
-    # The composer's placeholder; reading it can drop the first letter, or
-    # join it to the Add button before it, so click well inside the words.
-    at=$(find_text 'teer this turn')
-    [ -n "$at" ] || { printf '%s\n' 'activity-timeline-scene: no steering composer' >&2; exit 1; }
-    evidence drive click "$((${at%,*} + 60)),${at#*,}" >/dev/null
+    at=$(steering_composer)
+    evidence drive click "$((${at%,*} + 30)),${at#*,}" >/dev/null
     evidence drive type 'Use the fonts the worker image already installs rather than bundling one.' >/dev/null
     evidence drive key ctrl+Return >/dev/null
     sleep 2
     # Sent, the words are in the transcript and the composer is empty again.
-    if [ -z "$(find_text 'worker image already')" ] || [ -z "$(find_text 'teer this turn')" ]; then
+    if [ -z "$(find_text 'worker image already')" ] || ! steering_composer >/dev/null; then
         printf '%s\n' 'activity-timeline-scene: the steer was not sent' >&2
         exit 1
     fi
@@ -253,7 +260,22 @@ if [ "$scene" = steered ]; then
     wait_recorded 'activity-steered-answer-' 120
     sleep 3
     shot steered-finished
-    rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold" "$config/fixture-release.activity-steer"
+    replies=0
+    for words in 'Open a pull request for it.' 'Did that push the last commit too?'; do
+        /usr/bin/python3 "$here/activity-timeline-scene/frames.py" --follow-up \
+            "$config/fixture-frames.jsonl.next" "$fixture/home/project"
+        mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+        evidence cli agent send "$agent" "$words" >/dev/null
+        replies=$((replies + 1))
+        wait_recorded 'activity-reply-answer-' 120 "$replies"
+        sleep 3
+        evidence drive scroll --at 400,300 v -- 60 >/dev/null
+        sleep 1
+    done
+    evidence drive scroll --at 400,300 v -- -60 >/dev/null
+    sleep 1
+    shot steered-followed
+    rm -f "$config/fixture-frames.jsonl" "$config"/fixture-release.activity-*
     exit 0
 fi
 

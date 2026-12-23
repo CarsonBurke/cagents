@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -83,6 +83,9 @@ pub const MAX_ATTACHED_URL: usize = 2 * 1024 * 1024;
 /// The longest title, reason or message a message carries.
 pub const MAX_TEXT: usize = 2 * 1024;
 
+/// The longest origin a dialog names.
+const MAX_ORIGIN: usize = 512;
+
 /// The most bytes of addresses, as JSON, an [`Event::History`] carries. The
 /// entries farthest from the current one are left out first.
 pub const MAX_HISTORY: usize = 40 * 1024;
@@ -123,6 +126,23 @@ pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
+
+impl PaneId {
+    /// The `number`th pane the host opened for a page. The UI numbers its
+    /// own from one, and never gets this far.
+    pub const fn opened(number: u64) -> Self {
+        Self(1 << 63 | number)
+    }
+}
+
+/// A pane the host opened for a page: see [`Event::Popup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opened {
+    pub pane: PaneId,
+    /// The page asked for a window of its own rather than a tab, as sign-ins
+    /// do, and most likely waits for its answer.
+    pub window: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
@@ -391,6 +411,27 @@ pub enum Request {
     Stop {
         pane: PaneId,
     },
+    /// Finds `text` in the page and selects its first match, answered with
+    /// [`Event::Found`].
+    Find {
+        pane: PaneId,
+        text: String,
+        match_case: bool,
+        forward: bool,
+        /// Go to the match after the selected one, or before it, rather than
+        /// search anew.
+        next: bool,
+    },
+    /// Forgets what [`Request::Find`] found, leaving the match selected.
+    StopFinding {
+        pane: PaneId,
+    },
+    /// Shows the page one step larger (`1`) or smaller (`-1`), or at its own
+    /// size (`0`), answered with [`Event::Zoomed`].
+    Zoom {
+        pane: PaneId,
+        step: i8,
+    },
     Resize {
         pane: PaneId,
         size: Size,
@@ -520,6 +561,19 @@ pub enum Request {
         pane: PaneId,
         id: u64,
         command: MenuCommand,
+    },
+    /// The person's answer to the dialog [`Event::Dialog`] named `id`. One the
+    /// page no longer waits on is ignored.
+    AnswerDialog {
+        pane: PaneId,
+        id: u64,
+        accept: bool,
+        /// What they typed for [`DialogKind::Prompt`], or none to give back
+        /// the text it offered.
+        text: Option<String>,
+        /// Dismiss the page's later dialogs unseen, until it has a new
+        /// document. Whether to leave it is still asked.
+        silence: bool,
     },
     /// Draws the page attached, in a sealed memfd of at most
     /// [`MAX_SNAPSHOT_PAGE`] bytes, offscreen and once, and answers with
@@ -763,6 +817,39 @@ pub struct EditFlags {
     pub select_all: bool,
 }
 
+/// A dialog a page's script opened, which the page waits on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dialog {
+    pub id: u64,
+    pub kind: DialogKind,
+    /// The origin of the frame that asks, if it has one.
+    pub origin: Option<String>,
+    /// The page around the frame that asks, where its origin is another.
+    pub embedder: Option<String>,
+    /// What the page says, clipped to [`MAX_TEXT`]; empty for
+    /// [`DialogKind::Leave`], where Chromium lets no page say anything.
+    pub message: String,
+    /// The page's document has opened one before, besides the question
+    /// before leaving it.
+    pub again: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    /// Asks for text, offering `text` to begin with, clipped to
+    /// [`MAX_IME_TEXT`].
+    Prompt {
+        text: String,
+    },
+    /// Whether to leave the page, or `reload` it, and lose what it holds.
+    Leave {
+        reload: bool,
+    },
+}
+
 /// How a new document came to a pane's main frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -918,6 +1005,21 @@ pub enum Event {
         pane: PaneId,
         title: Option<String>,
     },
+    /// Match `current` of `total` is selected in the page, counted from one;
+    /// none has been until `current` is. Counts grow as a long page is
+    /// searched.
+    Found {
+        pane: PaneId,
+        current: u32,
+        total: u32,
+    },
+    /// The page now shows at `percent` of its own size. Chromium keeps a size
+    /// for each site, so zooming one pane says so for every pane on the site,
+    /// and a pane that goes to another site may change size.
+    Zoomed {
+        pane: PaneId,
+        percent: u32,
+    },
     Loading {
         pane: PaneId,
         loading: bool,
@@ -981,6 +1083,14 @@ pub enum Event {
         origin: String,
         embedder: Option<String>,
     },
+    /// The page waits on this dialog, or on none any more. Each replaces the
+    /// one before; the UI shows it and answers with
+    /// [`Request::AnswerDialog`]. An agent answers the dialogs of a pane it
+    /// drives over DevTools instead, and the UI hears of none.
+    Dialog {
+        pane: PaneId,
+        dialog: Option<Dialog>,
+    },
     /// The person asked for a context menu over the page, which the page
     /// did not cancel: the UI shows its own and answers with
     /// [`Request::ContextMenu`]. `x` and `y` are where, in physical pixels
@@ -1006,10 +1116,15 @@ pub enum Event {
         pane: PaneId,
         id: u64,
     },
-    /// The page asked to open a window, which the host did not open.
+    /// The page asked to open a window. The person's page has it open
+    /// already, in a pane the host named with [`PaneId::opened`]: hidden,
+    /// with the opener's size, scale and frames, and reaching its opener as
+    /// `window.opener`. The UI shows that pane or closes it. An agent's page
+    /// has nothing open; its agent's daemon decides.
     Popup {
         pane: PaneId,
         url: Option<String>,
+        opened: Option<Opened>,
     },
     /// The person asked an agent's pane to go to, or open a window at, an
     /// address of `scheme` that it may not: by the address bar, or a press
@@ -1201,6 +1316,10 @@ impl Request {
                 clip(key, MAX_KEY_NAME);
                 clip(code, MAX_KEY_NAME);
             }
+            Self::Find { text, .. } => clip(text, MAX_TEXT),
+            Self::AnswerDialog {
+                text: Some(text), ..
+            } => clip(text, MAX_IME_TEXT),
             Self::Ime {
                 ime: Ime::Preedit { text, .. } | Ime::Commit { text },
                 ..
@@ -1276,6 +1395,21 @@ impl Event {
                     clip(text, MAX_TEXT);
                 }
             }
+            Self::Dialog {
+                dialog: Some(dialog),
+                ..
+            } => {
+                clip(&mut dialog.message, MAX_TEXT);
+                for origin in [&mut dialog.origin, &mut dialog.embedder]
+                    .into_iter()
+                    .flatten()
+                {
+                    clip(origin, MAX_ORIGIN);
+                }
+                if let DialogKind::Prompt { text } = &mut dialog.kind {
+                    clip(text, MAX_IME_TEXT);
+                }
+            }
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
             Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
             Self::Download { state, .. } => match state {
@@ -1306,6 +1440,8 @@ impl Event {
             | Self::Frame { pane, .. }
             | Self::Address { pane, .. }
             | Self::Title { pane, .. }
+            | Self::Found { pane, .. }
+            | Self::Zoomed { pane, .. }
             | Self::Loading { pane, .. }
             | Self::Document { pane, .. }
             | Self::History { pane, .. }
@@ -1320,6 +1456,7 @@ impl Event {
             | Self::ClipboardWrite { pane, .. }
             | Self::ClipboardRead { pane, .. }
             | Self::ClipboardPermission { pane, .. }
+            | Self::Dialog { pane, .. }
             | Self::Target { pane, .. }
             | Self::Terminated { pane, .. }
             | Self::SoftwareNeeded { pane, .. }
@@ -1741,6 +1878,7 @@ mod tests {
             Event::Popup {
                 pane: PaneId(1),
                 url: Some(huge.clone()),
+                opened: None,
             },
             Event::Failed {
                 pane: None,
@@ -1796,6 +1934,19 @@ mod tests {
                 pane: PaneId(1),
                 id: 1,
                 state: DownloadState::Refused { name: huge.clone() },
+            },
+            Event::Dialog {
+                pane: PaneId(1),
+                dialog: Some(Dialog {
+                    id: u64::MAX,
+                    kind: DialogKind::Prompt {
+                        text: "\u{1}".repeat(MAX_MESSAGE),
+                    },
+                    origin: Some(huge.clone()),
+                    embedder: Some(huge.clone()),
+                    message: "\u{1}".repeat(MAX_MESSAGE),
+                    again: false,
+                }),
             },
         ];
         for event in events {
@@ -1893,6 +2044,19 @@ mod tests {
                 origin: "https://editor.example".into(),
                 embedder: Some("https://example.com".into()),
             },
+            Event::Dialog {
+                pane: PaneId(3),
+                dialog: Some(Dialog {
+                    id: 11,
+                    kind: DialogKind::Prompt {
+                        text: "Untitled".into(),
+                    },
+                    origin: Some("https://editor.example".into()),
+                    embedder: Some("https://example.com".into()),
+                    message: "Name it".into(),
+                    again: false,
+                }),
+            },
         ];
         for event in events {
             let text = serde_json::to_string(&event).unwrap();
@@ -1924,7 +2088,14 @@ mod tests {
             },
             Request::Ime {
                 pane: PaneId(1),
-                ime: Ime::Commit { text: huge },
+                ime: Ime::Commit { text: huge.clone() },
+            },
+            Request::AnswerDialog {
+                pane: PaneId(1),
+                id: 1,
+                accept: true,
+                text: Some(huge),
+                silence: false,
             },
         ];
         for request in requests {

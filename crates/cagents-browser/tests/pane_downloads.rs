@@ -1,9 +1,10 @@
 //! Downloads in the person's pane, run for real against a local server: a
 //! file goes where the UI says, after redirects, form posts and sign-ins as
 //! the page's own requests would make them; a page's downloads after its
-//! first, without the person asking, are marked to be asked about; one
-//! interrupted stays until resumed or cancelled; and one the UI cancels, or a
-//! closing pane leaves, leaves nothing behind.
+//! first, without the person asking, are marked to be asked about, but not
+//! one whose address the person opened; one interrupted stays until resumed
+//! or cancelled; and one the UI cancels, or a closing pane leaves, leaves
+//! nothing behind.
 //!
 //! It needs the CEF runtime the build linked. Without a compositor the host
 //! draws offscreen, as `HEADLESS_ENV` asks, so it needs no display.
@@ -86,6 +87,21 @@ fn answer(mut stream: TcpStream) {
         ("POST", "/posted") if body.contains("rows=all") => {
             attachment("posted.csv", "text/csv", CSV.as_bytes())
         }
+        ("GET", "/script") => page("<script>location.href = '/report.zip'</script>", ""),
+        // A page and, posted by its own form, a file at one address.
+        ("GET", "/self") => page(
+            "<form method=post><input name=rows value=all></form>\
+             <script>document.forms[0].submit()</script>",
+            "",
+        ),
+        ("POST", "/self") => attachment("self.csv", "text/csv", CSV.as_bytes()),
+        // The same, once its address names a place in it.
+        ("GET", "/place") => page(
+            "<form method=post><input name=rows value=all></form>\
+             <script>addEventListener('hashchange', () => document.forms[0].submit())</script>",
+            "",
+        ),
+        ("POST", "/place") => attachment("place.csv", "text/csv", CSV.as_bytes()),
         ("GET", "/login") => page("signed in", "Set-Cookie: session=secret; Path=/\r\n"),
         ("GET", "/private.zip") if cookie.contains("session=secret") => {
             attachment("private.zip", "application/zip", ZIP)
@@ -264,6 +280,19 @@ impl Host {
         });
     }
 
+    /// Loads the page at `url`, and waits for it.
+    fn show(&self, url: &str) {
+        self.navigate(url.to_owned());
+        let mut there = false;
+        loop {
+            match self.next(Duration::from_secs(30)) {
+                Event::Address { url: shown, .. } if shown == url => there = true,
+                Event::Loading { loading: false, .. } if there => break,
+                _ => {}
+            }
+        }
+    }
+
     /// Loads `url` and saves the download it starts into `folder`, under
     /// the name the host suggests, which must be `name`, and whether the
     /// person is to be asked about it, which must be `unasked`.
@@ -353,8 +382,8 @@ fn downloads_follow_the_page_s_requests_into_the_folder_given() {
     let host = Host::start("save");
     let folder = tempfile::tempdir().unwrap();
 
-    // The pane's first download goes ahead; the rest, which nobody pressed
-    // anything for, are to be asked about.
+    // The pane's first download goes ahead; the next ones, which nobody
+    // pressed anything for, are to be asked about.
     let zip = host.save(
         format!("{base}/report.zip"),
         "report.zip",
@@ -370,16 +399,7 @@ fn downloads_follow_the_page_s_requests_into_the_folder_given() {
     assert_eq!(posted, CSV.as_bytes());
     // The page's sign-in carries over to the download, and one the person
     // asked for again goes ahead.
-    let login = format!("{base}/login");
-    host.navigate(login.clone());
-    let mut on_login = false;
-    loop {
-        match host.next(Duration::from_secs(30)) {
-            Event::Address { url, .. } if url == login => on_login = true,
-            Event::Loading { loading: false, .. } if on_login => break,
-            _ => {}
-        }
-    }
+    host.show(&format!("{base}/login"));
     host.send(Request::StartDownload {
         pane: PANE,
         retry: 1,
@@ -418,6 +438,35 @@ fn downloads_follow_the_page_s_requests_into_the_folder_given() {
             break;
         }
     }
+}
+
+/// A file at the address the person opened is one they asked for, however
+/// many the pane downloaded before. What the address leads to isn't: a
+/// redirect, or a page that starts a download, even at its own address.
+#[test]
+fn a_download_at_the_address_opened_goes_ahead_but_not_one_it_leads_to() {
+    let base = serve();
+    let host = Host::start("opened");
+    let folder = tempfile::tempdir().unwrap();
+    for (path, name, unasked) in [
+        ("report.zip", "report.zip", false),
+        ("report.zip", "report.zip", false),
+        ("export", "data.csv", true),
+        ("data.csv", "data.csv", false),
+        ("script", "report.zip", true),
+        ("self", "self.csv", true),
+        ("report.zip", "report.zip", false),
+    ] {
+        host.save(format!("{base}/{path}"), name, folder.path(), unasked);
+    }
+    // An address in the page already open loads no page of its own.
+    host.show(&format!("{base}/place"));
+    host.save(
+        format!("{base}/place#here"),
+        "place.csv",
+        folder.path(),
+        true,
+    );
 }
 
 #[test]

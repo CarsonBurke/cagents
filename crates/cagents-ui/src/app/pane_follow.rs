@@ -1,5 +1,5 @@
-//! A pane that another window or an agent moves out of the channel this
-//! window shows.
+//! A pane moved out of the channel this window shows, by the person here, by
+//! another window or by an agent.
 //!
 //! The shared model moves the pane, and this window applies the move as it
 //! applies any other client's edit. Left at that, a window reading the pane
@@ -7,7 +7,9 @@
 //! clue an unread mark in the sidebar. So a window that was showing the pane
 //! goes with it and says where it went, offering the way back; a window that
 //! showed the channel but was reading another pane stays where it is and
-//! offers to open the pane where it went.
+//! offers to open the pane where it went. So does the window the pane was moved
+//! from: the person sent it away, and may have sent it to a channel they can't
+//! see.
 use super::*;
 use crate::model::ChannelId;
 use crate::workspace_model::ModelEdit;
@@ -17,19 +19,22 @@ use crate::workspace_model::views::{Change, Scope};
 /// read and act on a move the person did not make.
 const LIFETIME: Duration = Duration::from_secs(15);
 
-/// The pane a peer's transfer took out of the channel this window shows.
+/// The pane a transfer took out of the channel this window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Departure {
     pub(super) card: CardId,
     pub(super) from: ChannelId,
     pub(super) to: ChannelId,
-    /// This window was showing that very pane, so it follows it.
+    /// This window was showing that very pane when someone else moved it, so
+    /// it follows it.
     pub(super) follow: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct Notice {
     departure: Departure,
+    /// The channel the window shows while the notice stands.
+    here: ChannelId,
     /// What the notice says, fixed when the pane moved so that a channel
     /// renamed later doesn't rewrite it under the reader.
     text: String,
@@ -86,9 +91,9 @@ impl Cagents {
     }
 
     /// The departure `edit` would make from the channel this window shows,
-    /// read before the edit is applied. Only another client's transfer
-    /// counts: this window's own move already shows the pane where the
-    /// person put it, and its late echo finds the pane gone from here.
+    /// read before the edit is applied. The registry answers this window's own
+    /// move twice, with its receipt and with the edge every client sees;
+    /// whichever comes second finds the pane gone from here.
     pub(super) fn pane_departure(&self, edit: &ModelEdit) -> Option<Departure> {
         let ModelEdit::ChangeView {
             scope: Scope::Channel(from),
@@ -106,7 +111,6 @@ impl Cagents {
         };
         if from == to
             || self.durable.active_channel != Some(*from)
-            || self.shared_views.is_requested_transfer(*operation)
             || self
                 .shared_views
                 .pending
@@ -125,7 +129,9 @@ impl Cagents {
             card: *card,
             from: *from,
             to: *to,
-            follow: self.workspace.focused() == Some(*card) && self.may_follow(),
+            follow: self.workspace.focused() == Some(*card)
+                && !self.shared_views.is_requested_transfer(*operation)
+                && self.may_follow(),
         })
     }
 
@@ -187,6 +193,11 @@ impl Cagents {
         };
         self.pane_follow = Some(Notice {
             departure,
+            here: if departure.follow {
+                departure.to
+            } else {
+                departure.from
+            },
             text,
             deadline: Instant::now() + LIFETIME,
         });
@@ -261,21 +272,26 @@ impl Cagents {
     /// Run after every update: the notice goes once it no longer describes
     /// this window. That is when the person goes to another channel, or,
     /// for a pane left elsewhere, when that pane leaves the channel the
-    /// notice names and Open would have nowhere true to go.
+    /// notice names and Open would have nowhere true to go. A pane that was
+    /// the last in its channel retires it, and the window goes on to another
+    /// channel by itself: that is when the notice is wanted most, so it
+    /// carries over.
     pub(super) fn retire_pane_follow_notice(&mut self) {
-        let Some(notice) = &self.pane_follow else {
+        let Some(notice) = &mut self.pane_follow else {
             return;
         };
         let Departure {
-            card,
-            from,
-            to,
-            follow,
+            card, to, follow, ..
         } = notice.departure;
-        let here = if follow { to } else { from };
-        let current = self.durable.active_channel == Some(here)
-            && (follow
-                || channels_holding(&self.durable.channels, card).any(|channel| channel.id == to));
+        let channels = &self.durable.channels;
+        let active = self.durable.active_channel;
+        if !follow && !channels.iter().any(|channel| channel.id == notice.here) {
+            notice.here = active.unwrap_or(notice.here);
+        } else if active != Some(notice.here) {
+            self.pane_follow = None;
+            return;
+        }
+        let current = follow || channels_holding(channels, card).any(|channel| channel.id == to);
         if !current {
             self.pane_follow = None;
         }

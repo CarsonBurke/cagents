@@ -1008,8 +1008,10 @@ class StandInHost(unittest.TestCase):
         """))
         (self.crate / "src/main.rs").write_text('fn main() { println!("probe"); }\n')
         (self.crate / ".gitignore").write_text("/target\n")
-        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR.
-        shutil.copy2(ROOT / "rust-toolchain.toml", self.crate)
+        # A host's default toolchain may predate CARGO_BUILD_BUILD_DIR. Only
+        # its channel: the stand-in host's rustup would download a component
+        # that is missing into the toolchain other tests are using.
+        (self.crate / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{TOOLCHAIN}"\n')
         self.scope.run(["git", "init", "-q"], cwd=self.crate, check=True)
         home = Path.home()
         # rustup's proxies, which find the toolchains through RUSTUP_HOME.
@@ -1841,6 +1843,17 @@ fn bounded_allocation() {
         result, leases = self.build_under_hold(True)
         self.assertEqual((result.returncode, leases), (78, 0), result.stderr)
         self.assertIn("could not take a turn in the build slot", result.stderr)
+        self.assertIn("`cargo-gate exec` without --hold", result.stderr)
+
+    def test_a_lease_asks_for_the_workspaces_the_host_is_to_keep(self):
+        log = self.root / "requests"
+        env = self.remote_env() | {"STAND_IN_LOG": str(log), "CAGENTS_BUILD_REMOTE_WORKSPACES": "7"}
+        result = self.gate_run("check", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = [offload.remote_payload(shlex.split(line)[-1])[1]
+                    for line in log.read_text().splitlines() if "cargo-offload" in line]
+        # The agent reads it as its fifteenth argument.
+        self.assertEqual([request[14] for request in requests if request[:1] == ["lease"]], ["7"])
 
     def test_a_hold_builds_another_checkout_in_its_slot(self):
         # On a host of one slot, a lease for the other checkout would wait
@@ -2745,6 +2758,9 @@ class RemoteRun(unittest.TestCase):
             cargo.write_text(f"#!/bin/sh\ntest \"$1\" = metadata\necho >>'{described}'\n"
                              f"printf '%s\\n' '{json.dumps(metadata)}'\n")
             cargo.chmod(0o755)
+            # The description depends on these homes, which others change.
+            homes = {"HOME": scope.name, "CARGO_HOME": str(Path(scope.name, "cargo-home")),
+                     "RUSTUP_HOME": str(Path(scope.name, "rustup-home"))}
             host = ("import json, os\n"
                     f"assert os.environ['CAGENTS_BUILD_OFFLOAD_BUILD_DIR'] == {str(target)!r}\n"
                     "assert json.loads(os.environ['CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS']) == "
@@ -2753,7 +2769,7 @@ class RemoteRun(unittest.TestCase):
             def run(manifests, environment=None):
                 agent = self.agent(scope, "run", str(slot), ".", str(cargo), "check",
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                request = {"environment": environment or {}, "tools": {"build-host": host},
+                request = {"environment": homes | (environment or {}), "tools": {"build-host": host},
                            "metadata": [[], []], "manifests": manifests, "report_directories": True}
                 agent.stdin.write(json.dumps(request).encode() + b"\n")
                 agent.stdin.flush()
@@ -2994,11 +3010,12 @@ class RemoteRun(unittest.TestCase):
             yield scope.name
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
-              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600, train=False):
+              tree=None, kind="", alongside=None, prelude="", place="key", limit=3600, train=False,
+              workspaces=0):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
-            compiles, encoded, place, str(limit), "train" if train else "",
+            compiles, encoded, place, str(limit), "train" if train else "", str(workspaces),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
             | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
@@ -3180,8 +3197,8 @@ class RemoteRun(unittest.TestCase):
         leased = time.time() - age
         os.utime(slot / "owner", (leased, leased))
 
-    def leased_slot(self, base, slots):
-        lease, lines = self.lease(base, slots=slots)
+    def leased_slot(self, base, slots, **options):
+        lease, lines = self.lease(base, slots=slots, **options)
         index = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"]
         lease.stdin.close()
         self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
@@ -3317,6 +3334,176 @@ class RemoteRun(unittest.TestCase):
             self.slot_leased(base, 1, "checkout-1", 10, built=False)
             self.assertEqual(self.leased_slot(base, 3), 1)
             self.assertFalse(Path(base, "slot-2").exists())
+            # It fills from now on, so its room is reserved.
+            self.assertTrue(Path(base, "slot-1/made").exists())
+
+    def test_a_checkout_without_a_slot_gets_a_further_one_rather_than_anothers(self):
+        with self.slots() as base:
+            for index in range(2):
+                self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+            # One build at a time, and still each checkout keeps its slot.
+            self.assertEqual(self.leased_slot(base, 1, workspaces=3), 2)
+            (Path(base, "slot-2") / "src/target").mkdir()
+            self.assertEqual(self.leased_slot(base, 1, workspaces=4), 2)
+            # A slot left empty comes before a new one.
+            Path(base, "slot-0/src/target").rmdir()
+            Path(base, "slot-2/owner").write_text("checkout-2\n")
+            self.assertEqual(self.leased_slot(base, 1, workspaces=4), 0)
+
+    def test_no_slot_is_added_beyond_the_workspaces_or_when_the_disk_is_short(self):
+        for workspaces, slot_disk in ((2, 0), (3, 2**62)):
+            with self.subTest(workspaces=workspaces), self.slots() as base:
+                for index in range(2):
+                    self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+                self.assertEqual(self.leased_slot(base, 1, workspaces=workspaces, slot_disk=slot_disk), 0)
+                self.assertFalse(Path(base, "slot-2").exists())
+
+    def test_a_slot_is_added_only_beyond_twice_the_floor_and_what_new_ones_will_take(self):
+        with self.slots() as base:
+            free = shutil.disk_usage(base).free
+            above = free - agent_scope()["pressure_floor"](base, 0)
+            if above < 2**32:
+                self.skipTest("too little free space to place a floor below it")
+            for floor, share, filling, added in (
+                    (0, 0.6, False, True), (0, 0.6, True, False), (free * 2 // 3 // 2**30, 0, False, False)):
+                with self.subTest(floor=floor, filling=filling), self.slots() as base:
+                    for index in range(2):
+                        self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+                    if filling:
+                        Path(base, "slot-1/made").touch()
+                    self.leased_slot(base, 1, workspaces=3, slot_disk=int(above * share), floor=floor)
+                    self.assertEqual(Path(base, "slot-2").exists(), added)
+
+    def test_more_workspaces_do_not_let_more_builds_run_at_once(self):
+        with self.slots() as base:
+            lock = self.hold(base, 0)
+            lease, lines = self.lease(base, slots=1, workspaces=8)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            with self.assertRaises(TimeoutError):
+                lines.next(1.5)
+            self.assertFalse(Path(base, "slot-1").exists())
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_a_short_disk_empties_the_slot_away_longest_and_never_a_held_one(self):
+        agent = agent_scope()
+        with self.slots() as base:
+            for index in range(4):
+                self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+                Path(base, f"slot-{index}/made").touch()
+            slots = [os.path.join(base, f"slot-{index}") for index in range(4)]
+            for index, name in ((0, "lock"), (1, "running")):
+                held = open(os.path.join(slots[index], name), "a")
+                self.addCleanup(held.close)
+                fcntl.flock(held, fcntl.LOCK_EX)
+            output = lambda: [os.path.isdir(os.path.join(slot, "src/target")) for slot in slots]
+            self.assertIsNone(agent["retire"](base, 4, None))
+            self.assertEqual(agent["retire"](base, 2, None), slots[2])
+            self.assertEqual(output(), [True, True, False, True])
+            # It is no checkout's now, and no longer counts as filling.
+            self.assertFalse(Path(slots[2], "owner").exists())
+            self.assertFalse(Path(slots[2], "made").exists())
+            # Until its space is back, no other is emptied for the same need.
+            self.assertEqual(agent["retire"](base, 2, None), slots[2])
+            self.assertEqual(output(), [True, True, False, True])
+            shutil.rmtree(os.path.join(slots[2], "evicted"))
+            # Nor is the slot of the lease that asks.
+            self.assertIsNone(agent["retire"](base, 2, slots[3]))
+            self.assertEqual(agent["retire"](base, 2, None), slots[3])
+            self.assertEqual(output(), [True, True, False, False])
+
+    def test_what_cannot_be_deleted_stops_neither_other_removals_nor_emptying_for_good(self):
+        agent = agent_scope()
+        with self.slots() as base:
+            for index in range(3):
+                self.slot_leased(base, index, f"checkout-{index}", 60 - index)
+            slots = [os.path.join(base, f"slot-{index}") for index in range(3)]
+            Path(slots[0], "src/target/kept").mkdir()
+            Path(slots[0], "src/target/kept/file").touch()
+            Path(slots[0], "src/target/kept").chmod(0o500)
+            self.assertEqual(agent["retire"](base, 1, None), slots[0])
+            stuck, = Path(slots[0], "evicted").iterdir()
+            self.addCleanup(lambda: [path.chmod(0o700) for path in Path(base).glob("slot-0/evicted/*/kept")])
+            for wait in (True, False):
+                Path(slots[1], "evicted/1-1-target").mkdir(parents=True)
+                agent["remove_evicted"](slots, wait=wait)
+                wait_until(lambda: not list(Path(slots[1], "evicted").iterdir()))
+                self.assertTrue(stuck.exists())
+            self.assertEqual(agent["retire"](base, 1, None), slots[0])
+            # Moved out longer ago than any removal takes.
+            stuck = stuck.rename(stuck.with_name(
+                f"{time.time_ns() - 2 * agent['SLOT_EMPTIES'] * 10**9}-1-target"))
+            self.assertEqual(agent["retire"](base, 1, None), slots[1])
+            (stuck / "kept").chmod(0o700)
+
+    def test_a_remover_ends_past_an_entry_it_cannot_even_examine(self):
+        # As a damaged file system answers for it.
+        damaged = textwrap.dedent("""
+            import errno, os
+            def failing(call):
+                def called(path, *arguments, **options):
+                    if os.path.basename(os.fspath(path)) == "1-1-damaged":
+                        raise OSError(errno.EIO, "damaged")
+                    return call(path, *arguments, **options)
+                return called
+            os.stat, os.lstat, os.unlink = map(failing, (os.stat, os.lstat, os.unlink))
+        """)
+        for turn in ("wait", "idle"):
+            with self.subTest(turn=turn), self.slots() as base:
+                slots = [Path(base, f"slot-{index}") for index in range(2)]
+                for slot, name in zip(slots, ("1-1-damaged", "1-1-target")):
+                    (slot / "evicted" / name).mkdir(parents=True)
+                subprocess.run([sys.executable, "-c", damaged + agent_scope()["REMOVER"], turn, *map(str, slots)],
+                               check=True, timeout=HANG_GUARD)
+                self.assertEqual([len(list((slot / "evicted").iterdir())) for slot in slots], [1, 0])
+
+    def test_a_checkout_whose_slot_was_emptied_takes_a_warm_one_on_a_short_disk(self):
+        with self.slots() as base:
+            for index, owner in enumerate(("key", "checkout-1", "checkout-2")):
+                self.slot_leased(base, index, owner, 60 - index)
+            emptied = agent_scope()["retire"](base, 2, None)
+            self.assertEqual(emptied, os.path.join(base, "slot-0"))
+            self.assertEqual(self.leased_slot(base, 1, workspaces=3, slot_disk=2**62), 1)
+
+    def test_a_short_disk_empties_no_slot_down_to_half_more_than_build_at_once(self):
+        free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
+        if free < 4:
+            self.skipTest("too little free space to place a floor below it")
+        for filled, emptied in ((3, 0), (4, 1)):
+            with self.subTest(filled=filled), self.slots() as base:
+                for index in range(filled):
+                    self.slot_leased(base, index, "key" if index == filled - 1 else f"checkout-{index}", 60 - index)
+                self.leased_slot(base, 2, floor=free * 2 // 3, alongside=0)
+                self.assertEqual(len(list(Path(base).glob("slot-*/src/target"))), filled - emptied)
+                # What it emptied is removed after.
+                wait_until(lambda: not list(Path(base).glob("slot-*/evicted/*")))
+
+    def test_a_lease_on_a_short_disk_trims_others_only_when_emptying_one_is_too_little(self):
+        free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
+        if free < 4:
+            self.skipTest("too little free space to place a floor below it")
+        # What a lease starts in a session of its own is done before it goes on.
+        prelude = textwrap.dedent("""
+            import subprocess
+            class Popen(subprocess.Popen):
+                def __init__(self, *arguments, **options):
+                    super().__init__(*arguments, **options)
+                    if options.get("start_new_session") and options.get("stdout") == subprocess.DEVNULL:
+                        self.wait()
+            subprocess.Popen = Popen
+        """)
+        for alongside, enough in ((0, True), (2**62, False)):
+            with self.subTest(enough=enough), self.slots() as base:
+                sessions = []
+                for index in range(3):
+                    sessions.append(incremental_session(Path(base, f"slot-{index}"), "one-1", age=60))
+                    self.slot_leased(base, index, "key" if index == 2 else f"checkout-{index}", 60 - index)
+                self.assertEqual(self.leased_slot(
+                    base, 1, floor=free * 2 // 3, budget=0, alongside=alongside, prelude=prelude), 2)
+                self.assertFalse(Path(base, "slot-0/src/target").exists())
+                self.assertEqual(sessions[1].exists(), enough)
 
     def test_a_further_slot_is_made_while_the_disk_holds_one(self):
         with self.slots() as base:

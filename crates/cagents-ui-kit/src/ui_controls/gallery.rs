@@ -19,10 +19,12 @@ use crate::{
 };
 
 use super::{
-    CheckState, CountTone, Icon, Segment, ViewTab, badge, button,
+    CheckState, CountTone, Icon, MarkSweep, Segment, ViewTab, badge, button,
     checkbox::tile::{self, Access, Look, Motion, Place, Pointer},
-    count_badge, field, option_row, segmented_compact, segmented_full_width, segmented_tabs,
-    view_tabs,
+    count_badge, field,
+    hover_reveal::{self, Region},
+    mark_sweep, option_row, option_row_style, row_mark, segmented_compact, segmented_full_width,
+    segmented_tabs, view_tabs,
 };
 
 const SORT_OPTIONS: [&str; 3] = ["Most usage left first", "Soonest reset first", "By name"];
@@ -76,6 +78,31 @@ const CHECKBOX_LABELS: [&str; 2] = [
     "Delete worktrees",
     "Remember this choice for every candidate in the project until it is turned off in Settings",
 ];
+/// The rows of a list that are selected by their marks: a row's own glyph, its
+/// title and the line under it.
+const MARKED_ROWS: [(Icon, &str, &str); 5] = [
+    (
+        Icon::PullRequest,
+        "Keep the reader's place when a diff reloads",
+        "Checks passing",
+    ),
+    (
+        Icon::Branch,
+        "Cache font metrics between frames",
+        "3 files changed",
+    ),
+    (
+        Icon::DraftPullRequest,
+        "Start a search with a slash",
+        "Draft",
+    ),
+    (
+        Icon::Branch,
+        "Read the settings once at startup",
+        "1 file changed",
+    ),
+    (Icon::MergedPullRequest, "Name every icon button", "Merged"),
+];
 
 /// Interactive state for the native component gallery.
 #[derive(Debug, Clone)]
@@ -93,6 +120,10 @@ pub struct GalleryState {
     pub view_tab: usize,
     pub checkbox_on: bool,
     pub checked: [bool; CHECKBOX_LABELS.len()],
+    pub marked: [bool; MARKED_ROWS.len()],
+    /// While a drag goes down the marks: the row it began on, whether it
+    /// marks rows or clears them, and how they were before it.
+    mark_drag: Option<(usize, bool, [bool; MARKED_ROWS.len()])>,
     pub toggle_on: bool,
 }
 
@@ -118,6 +149,8 @@ impl GalleryState {
             view_tab: 0,
             checkbox_on: true,
             checked: [true, false],
+            marked: [false, true, false, false, false],
+            mark_drag: None,
             toggle_on: true,
         }
     }
@@ -138,6 +171,21 @@ impl GalleryState {
             GalleryMessage::Checkbox(on) => self.checkbox_on = on,
             GalleryMessage::Check(index, on) => self.checked[index] = on,
             GalleryMessage::CheckAll(on) => self.checked = [on; CHECKBOX_LABELS.len()],
+            GalleryMessage::Mark(row) => {
+                let marks = !self.marked[row];
+                self.mark_drag = Some((row, marks, self.marked));
+                self.marked[row] = marks;
+            }
+            GalleryMessage::MarkTo(row) => {
+                if let Some((from, marks, before)) = self.mark_drag {
+                    self.marked = before;
+                    self.marked[from.min(row)..=from.max(row)].fill(marks);
+                }
+            }
+            GalleryMessage::MarksEnd => self.mark_drag = None,
+            GalleryMessage::MarkAll => {
+                self.marked = [self.marked.contains(&false); MARKED_ROWS.len()];
+            }
             GalleryMessage::Toggle(on) => self.toggle_on = on,
             GalleryMessage::Noop => {}
         }
@@ -195,6 +243,7 @@ impl GalleryState {
                     header.into(),
                     top_row.into(),
                     self.checkbox_specimen(),
+                    self.row_mark_specimen(),
                 ])
                 .spacing(space::XL)
                 .max_width(1360.0),
@@ -582,6 +631,87 @@ impl GalleryState {
                 .into(),
         )
     }
+
+    fn row_mark_specimen(&self) -> Element<'_, GalleryMessage> {
+        const ROW_INSET: f32 = space::XS + space::XXS;
+        const FIRST_LINE: f32 = ROW_INSET + design::LINE_BODY / 2.0;
+
+        let marked = self.marked.iter().filter(|marked| **marked).count();
+        let picture = widget::container(design::caption("C"))
+            .center(Length::Fixed(20.0))
+            .class(design::surface(
+                Some(design::accent_wash),
+                [design::RADIUS_XS; 4],
+                false,
+            ));
+        let header = widget::row::with_children(vec![
+            row_mark(
+                picture,
+                CheckState::of(marked, MARKED_ROWS.len()),
+                "Select the group",
+            )
+            .width(design::list::label_offset())
+            .on_press(GalleryMessage::MarkAll)
+            .into(),
+            design::body("A group").width(Length::Fill).into(),
+            design::caption(format!("{marked} of {}", MARKED_ROWS.len()))
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .padding(iced::Padding::ZERO.right(design::list::INSET))
+        .height(Length::Fixed(design::ROW_HEIGHT));
+
+        let sweep = MarkSweep::new();
+        let rows = MARKED_ROWS
+            .iter()
+            .enumerate()
+            .map(|(index, (glyph, title, line))| {
+                let region = Region::new();
+                let mark = row_mark(
+                    glyph.handle().icon().size(design::ROW_ICON_SIZE),
+                    self.marked[index],
+                    format!("Select {title}"),
+                )
+                .width(design::list::label_offset())
+                .line_center(FIRST_LINE)
+                .region(&region)
+                .on_press(GalleryMessage::Mark(index))
+                .sweep(&sweep, GalleryMessage::MarkTo(index));
+                let lines = widget::column::with_children(vec![
+                    design::body(*title).into(),
+                    design::caption(*line)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                ])
+                .padding([ROW_INSET, 0.0])
+                .width(Length::Fill);
+                let row = widget::button::custom(widget::row::with_children(vec![
+                    mark.into(),
+                    lines.into(),
+                ]))
+                .name(*title)
+                .class(option_row_style(self.marked[index]))
+                .padding(0)
+                .width(Length::Fill)
+                .height(Length::Fixed(design::PULL_REQUEST_BROWSER_ROW_HEIGHT))
+                .on_press(GalleryMessage::Noop);
+                hover_reveal::region(row, &region)
+            });
+        let list = widget::column::with_children(rows);
+
+        specimen(
+            "7. Row Marks",
+            widget::column::with_children(vec![
+                header.into(),
+                mark_sweep(list, &sweep)
+                    .on_end(GalleryMessage::MarksEnd)
+                    .into(),
+            ])
+            .width(Length::Fixed(360.0))
+            .into(),
+        )
+    }
 }
 
 /// A checkbox's tile held in one look, whatever the pointer and the keyboard
@@ -653,6 +783,11 @@ pub enum GalleryMessage {
     Checkbox(bool),
     Check(usize, bool),
     CheckAll(bool),
+    /// A press on a row's mark, and the row a drag from it has come to.
+    Mark(usize),
+    MarkTo(usize),
+    MarksEnd,
+    MarkAll,
     Toggle(bool),
     Noop,
 }
@@ -682,6 +817,17 @@ mod tests {
         state.update(GalleryMessage::CheckAll(true));
         state.update(GalleryMessage::Check(0, false));
         assert_eq!(state.checked, [false, true]);
+        // A drag back past where it began marks only what lies between.
+        state.update(GalleryMessage::Mark(2));
+        state.update(GalleryMessage::MarkTo(4));
+        assert_eq!(state.marked, [false, true, true, true, true]);
+        state.update(GalleryMessage::MarkTo(0));
+        assert_eq!(state.marked, [true, true, true, false, false]);
+        state.update(GalleryMessage::MarksEnd);
+        state.update(GalleryMessage::MarkTo(4));
+        assert_eq!(state.marked, [true, true, true, false, false]);
+        state.update(GalleryMessage::MarkAll);
+        assert_eq!(state.marked, [true; MARKED_ROWS.len()]);
 
         let renderer = headless_renderer();
         let mut element = state.view();

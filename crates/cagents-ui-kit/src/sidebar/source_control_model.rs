@@ -621,8 +621,9 @@ pub struct SourceControlModel {
     pub remotes: Vec<String>,
     /// The mutation currently in flight, which disables every command.
     pub mutation: Option<MutationKind>,
+    pub mutation_wait: MutationWait,
     /// The most recent mutation failure, retained until the next attempt.
-    pub error: Option<String>,
+    pub error: Option<MutationProblem>,
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,

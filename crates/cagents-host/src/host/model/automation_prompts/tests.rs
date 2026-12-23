@@ -138,18 +138,53 @@ fn opt_outs_decisions_and_settled_prompts_persist() {
         .unwrap();
     assert_eq!(
         registry.settled_prompts(1_500, retention).unwrap(),
-        vec![Settled {
-            session,
-            request: request("r1"),
-            at_ms: 1_500,
-        }]
+        (
+            vec![Settled {
+                session,
+                request: request("r1"),
+                at_ms: 1_500,
+            }],
+            true
+        )
     );
     assert!(
         registry
             .settled_prompts(1_500 + retention, retention)
             .unwrap()
+            .0
             .is_empty()
     );
+    // Reading with a shorter memory forgets nothing for one with a longer.
+    assert_eq!(
+        registry
+            .settled_prompts(1_500 + retention, 2 * retention)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn an_unreadable_settled_prompt_makes_the_list_incomplete() {
+    let (registry, _directory, _) = fixture();
+    let session = TerminalId::new();
+    for id in ["r1", "r2"] {
+        registry
+            .settle_prompt(session, &request(id), 1_000, 1_000)
+            .unwrap();
+    }
+    registry
+        .db
+        .execute(
+            "UPDATE automation_prompt_settled SET record = '{}' WHERE record LIKE '%r2%'",
+            [],
+        )
+        .unwrap();
+    let (settled, complete) = registry.settled_prompts(1_000, 1_000).unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].request, request("r1"));
+    assert!(!complete);
 }
 
 #[test]
@@ -193,7 +228,7 @@ fn a_builtin_is_added_once_with_what_it_kept_and_stays_removed() {
         .prompt_decisions(Some(automation.id), None, 10)
         .unwrap();
     assert_eq!(decisions.len(), 1, "its history is the built-in's");
-    assert_eq!(registry.settled_prompts(7, 1_000).unwrap().len(), 1);
+    assert_eq!(registry.settled_prompts(7, 1_000).unwrap().0.len(), 1);
 
     // One live automation per built-in.
     assert!(

@@ -185,7 +185,9 @@ impl cagents::process::ProcessExecutor for MentionExecutor<'_> {
     }
 }
 
-/// Bounds a request that waits on the network: a push, which holds the
+/// Bounds a request that waits on the network or on hooks: a commit, whose
+/// window would otherwise stop waiting before Git's own limit ends it and
+/// never learn what a hook said, a push, which holds the
 /// device's mutation lock across it and every reconciliation command, even
 /// those that deliberately use a fresh cancellation token, and gh's GitHub
 /// reads and pull request creation, which would otherwise outlive the
@@ -268,6 +270,11 @@ impl DeadlineExecutor {
         // follow-up check after one times out.
         let (budget, per_command) = match request {
             RepositoryRequest::Push(_) => (Duration::from_secs(45), Duration::from_secs(30)),
+            RepositoryRequest::Commit { .. }
+            | RepositoryRequest::Continue { .. }
+            | RepositoryRequest::Skip { .. } => {
+                (Duration::from_secs(110), Duration::from_secs(105))
+            }
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }

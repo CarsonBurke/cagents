@@ -63,7 +63,7 @@ fn read_undisturbed(
     disturbed
 }
 
-pub(super) struct Scope {
+pub(crate) struct Scope {
     path: PathBuf,
     identity: (u64, u64),
     /// Every directory from the worktree up to `/`, the worktree included.
@@ -97,13 +97,13 @@ impl Scope {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.contains(&other.path, &other.ancestors) || other.contains(&self.path, &self.ancestors)
+        self.holds(&other.path, &other.ancestors) || other.holds(&self.path, &self.ancestors)
     }
 
     /// Whether a directory with these physical ancestors, at this path, lies
     /// inside the worktree. Either view is enough: the inode chain follows a
     /// renamed worktree, the path covers a directory not yet created.
-    fn contains(&self, path: &Path, ancestors: &BTreeSet<(u64, u64)>) -> bool {
+    fn holds(&self, path: &Path, ancestors: &BTreeSet<(u64, u64)>) -> bool {
         path.starts_with(&self.path) || ancestors.contains(&self.identity)
     }
 }
@@ -124,6 +124,14 @@ pub(crate) struct Reservation {
     map: Reservations,
     token: uuid::Uuid,
     scope: Arc<Scope>,
+}
+
+impl std::ops::Deref for Reservation {
+    type Target = Scope;
+
+    fn deref(&self) -> &Scope {
+        &self.scope
+    }
 }
 
 impl Drop for Reservation {
@@ -183,7 +191,11 @@ impl Reservation {
                 .metadata()
                 .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.scope.identity)
     }
+}
 
+/// What uses the worktree now. Under a reservation nothing new can begin to;
+/// without one, it only says why a removal would be refused at this moment.
+impl Scope {
     /// Refuses while a terminal opened elsewhere has moved into the worktree.
     /// A deletion closes only what was opened there, so it checks this before
     /// it closes anything.
@@ -351,7 +363,7 @@ impl Reservation {
                 );
             }
         }
-        super::account_lifecycle::ensure_paths(host, [self.scope.path.clone()])
+        super::account_lifecycle::ensure_paths(host, [self.path.clone()])
             .map_err(|error| error.message)
     }
 
@@ -449,7 +461,7 @@ impl Reservation {
         #[cfg(target_os = "linux")]
         {
             let proc = Path::new("/proc");
-            let mut own = closing_processes(proc, std::process::id(), &self.scope.path)
+            let mut own = closing_processes(proc, std::process::id(), &self.path)
                 .map_err(|error| format!("Cannot check processes using the worktree: {error}"))?;
             own.extend(windows.iter().map(crate::instance::VerifiedWindow::pid));
             self.ensure_no_processes_but(&own, DELETION_GRACE)
@@ -477,7 +489,7 @@ impl Reservation {
         own: &[u32],
         grace: std::time::Duration,
     ) -> Result<(), String> {
-        let scan = || occupant(Path::new("/proc"), &self.scope.path, own);
+        let scan = || occupant(Path::new("/proc"), &self.path, own);
         let mut found = scan();
         // From here, so a scan slower than the grace still gets another.
         let deadline = std::time::Instant::now() + grace;
@@ -542,7 +554,7 @@ impl Reservation {
             return false;
         }
         let ancestors = existing_ancestors(directory).unwrap_or_default();
-        self.scope.contains(directory, &ancestors)
+        self.holds(directory, &ancestors)
     }
 }
 
@@ -569,6 +581,14 @@ fn existing_ancestors(path: &Path) -> Result<BTreeSet<(u64, u64)>, String> {
             Err(error) => return Err(format!("Cannot inspect {}: {error}", existing.display())),
         }
     }
+}
+
+/// Why the worktree at `path` could not be removed now, for a plan, which
+/// reserves nothing. The removal checks again under its reservation.
+pub(super) fn ensure_removable_now(host: &SharedHost, path: &Path) -> Result<(), String> {
+    let scope = Scope::capture(path)?;
+    scope.ensure_unoccupied(host)?;
+    scope.ensure_no_processes()
 }
 
 fn scopes(host: &SharedHost) -> Vec<Arc<Scope>> {
@@ -617,7 +637,7 @@ pub(super) fn ensure_outside(host: &SharedHost, cwd: &Path) -> Result<(), Protoc
         ));
     }
     let ancestors = existing_ancestors(cwd).map_err(refusal)?;
-    if scopes.iter().any(|scope| scope.contains(cwd, &ancestors)) {
+    if scopes.iter().any(|scope| scope.holds(cwd, &ancestors)) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             STARTING_INSIDE,

@@ -2873,6 +2873,11 @@ pub struct AccountSnapshot {
         crate::agent::Provider,
         crate::account::cache::CatalogObservation,
     >,
+    /// The list each account's own CLI gave, by cache key. An older device
+    /// sends none, and its provider's list stands in.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_catalogs:
+        std::collections::BTreeMap<String, crate::account::cache::CatalogObservation>,
     pub installed: std::collections::BTreeMap<crate::agent::Provider, bool>,
     /// Device accounts whose settings grant bypass for new Antigravity chats.
     /// An older device leaves this empty, so its unnamed drafts ask.
@@ -2972,6 +2977,10 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
         catalogs: cache
             .as_ref()
             .map(|cache| cache.catalog_observations(now))
+            .unwrap_or_default(),
+        account_catalogs: cache
+            .as_ref()
+            .map(|cache| cache.account_catalogs(now))
             .unwrap_or_default(),
         installed,
         antigravity_bypass_accounts: Default::default(),
@@ -3118,7 +3127,24 @@ fn probe_account(
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let outcome = runtime.block_on(crate::account::probe::run(account, cache, force));
+    let outcome = runtime.block_on(async {
+        use crate::account::probe::{self, Outcome};
+        let mut outcome = probe::run(account.clone(), cache.clone(), force).await;
+        if force {
+            return outcome;
+        }
+        // A device window reads the account's models this way too, and they
+        // go out of date separately from the figures.
+        if let Ok(listed) = probe::read_models(account.clone(), cache.clone()).await {
+            if matches!(outcome, Outcome::Busy) {
+                outcome = probe::run(account, cache, force).await;
+            }
+            if let Outcome::Answered { catalog, .. } = &mut outcome {
+                *catalog = Some(listed);
+            }
+        }
+        outcome
+    });
     serde_json::to_value(outcome)
         .map(Reply::AccountProbe)
         .map_err(|error| error.to_string())

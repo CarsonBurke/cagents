@@ -332,8 +332,20 @@ impl Cagents {
         }
     }
 
-    /// Switching a stopped terminal opens an inert fresh draft. Transfer the
-    /// archive once, and keep exact confirmed queues on their usual recovery path.
+    /// The draft of the ended terminal `card`, for the chat continuing its
+    /// conversation; see [`Self::reclaim_stopped_terminal_draft`].
+    pub(in crate::app) fn reclaim_ended_terminal_draft(&mut self, card: CardId) -> Option<CardId> {
+        let CardKind::Terminal(terminal) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        let (terminal, source) = (terminal.id, conversion(terminal).ok()?);
+        self.reclaim_stopped_terminal_draft(card, terminal, &source)
+    }
+
+    /// The draft kept from the chat a stopped terminal was switched from, for
+    /// the chat it is now switched to, whether that continues the conversation
+    /// or is empty. Transfer the archive once, and keep exact confirmed queues
+    /// on their usual recovery path.
     pub(super) fn reclaim_stopped_terminal_draft(
         &mut self,
         card: CardId,
@@ -1423,6 +1435,7 @@ mod tests {
                     path: String::new(),
                     description: "Previous attachment".into(),
                     reference: None,
+                    steered: false,
                 },
             }),
         ];

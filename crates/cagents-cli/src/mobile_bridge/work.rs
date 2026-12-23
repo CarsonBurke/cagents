@@ -17,7 +17,9 @@ use cagents_mobile_api as api;
 
 use cagents::{
     account::{
-        Account, AccountHome, AccountId, home::Homes, observations::CatalogObservation,
+        Account, AccountHome, AccountId,
+        home::Homes,
+        observations::{CatalogObservation, Entry},
         registry::Registry,
     },
     agent::Provider,
@@ -34,7 +36,7 @@ use cagents::{
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
 
-use super::translate;
+use super::{account_view::AccountView, translate};
 use cagents::new_agents::{Defaults, Model, Unavailable};
 
 /// The longest channel title the phone may give, in characters.
@@ -116,6 +118,7 @@ pub enum Request {
         permission_mode: Option<String>,
         model: Option<String>,
         reasoning: Option<String>,
+        account: Option<String>,
         prompt: String,
         idempotency_key: String,
     },
@@ -150,6 +153,7 @@ impl Request {
                 permission_mode,
                 model,
                 reasoning,
+                account,
                 prompt,
                 idempotency_key,
             } => (|| {
@@ -190,6 +194,7 @@ impl Request {
                     permission_mode,
                     model,
                     reasoning,
+                    account,
                     prompt,
                     idempotency_key,
                 })
@@ -259,6 +264,7 @@ impl Request {
                 permission_mode,
                 model,
                 reasoning,
+                account,
                 prompt,
                 idempotency_key,
             } => {
@@ -285,6 +291,7 @@ impl Request {
                         permission_mode,
                         model,
                         reasoning,
+                        account,
                     },
                     prompt,
                     idempotency_key,
@@ -308,33 +315,26 @@ pub enum Done {
 }
 
 impl Done {
-    pub fn reply(self, id: u64) -> api::ServerLine {
-        let mut start = None;
-        let mut worktree = None;
-        let mut channel = None;
-        let mut agent = None;
-        let mut session = None;
+    pub fn reply(self) -> api::Reply {
+        let nothing = api::Reply::default();
         match self {
-            Self::Options(options) => start = Some(Box::new(options)),
-            Self::Worktree(name) => worktree = Some(name),
-            Self::Channel(id) => channel = Some(id.to_string()),
-            Self::Started {
-                agent: started,
-                session: began,
-            } => {
-                agent = Some(started);
-                session = began;
-            }
-        }
-        api::ServerLine::Ok {
-            id,
-            page: None,
-            commands: None,
-            session,
-            start,
-            worktree,
-            channel,
-            agent,
+            Self::Options(options) => api::Reply {
+                start: Some(Box::new(options)),
+                ..nothing
+            },
+            Self::Worktree(name) => api::Reply {
+                worktree: Some(name),
+                ..nothing
+            },
+            Self::Channel(id) => api::Reply {
+                channel: Some(id.to_string()),
+                ..nothing
+            },
+            Self::Started { agent, session } => api::Reply {
+                agent: Some(agent),
+                session,
+                ..nothing
+            },
         }
     }
 }
@@ -496,6 +496,12 @@ struct Accounts {
     /// Where the daemon's provider CLIs keep their own login.
     system_homes: BTreeMap<Provider, PathBuf>,
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    /// What each account's own CLI listed, which its provider's latest list
+    /// stands in for where there is none.
+    account_catalogs: BTreeMap<AccountId, CatalogObservation>,
+    /// Each account's last reading: who it is signed in as and what it has
+    /// left.
+    entries: BTreeMap<AccountId, Entry>,
     /// The harnesses whose every account needs signing in again.
     signed_out: std::collections::BTreeSet<Provider>,
 }
@@ -517,6 +523,19 @@ impl Accounts {
         ) -> Option<T> {
             serde_json::from_value(snapshot.get(name)?.clone()).ok()
         }
+        let cache_keys: BTreeMap<AccountId, String> =
+            field(snapshot, "cache_keys").unwrap_or_default();
+        // Accounts that share a login share what is kept under its key.
+        fn keyed<T: Clone>(
+            cache_keys: &BTreeMap<AccountId, String>,
+            kept: Option<BTreeMap<String, T>>,
+        ) -> BTreeMap<AccountId, T> {
+            let kept = kept.unwrap_or_default();
+            cache_keys
+                .iter()
+                .filter_map(|(id, key)| Some((id.clone(), kept.get(key)?.clone())))
+                .collect()
+        }
         Self {
             installed: field(snapshot, "installed").unwrap_or_default(),
             registry: field::<Registry>(snapshot, "registry")
@@ -527,13 +546,29 @@ impl Accounts {
                 .zip(field::<Option<Homes>>(snapshot, "homes")),
             system_homes: field(snapshot, "system_homes").unwrap_or_default(),
             catalogs: field(snapshot, "catalogs").unwrap_or_default(),
+            account_catalogs: keyed(&cache_keys, field(snapshot, "account_catalogs")),
+            entries: keyed(&cache_keys, field(snapshot, "entries")),
             signed_out: field(snapshot, "signed_out").unwrap_or_default(),
         }
     }
 
+    /// The accounts of `provider` this computer has, in the order the
+    /// desktop lists them. None while the daemon can't say.
+    fn of_provider(&self, provider: Provider) -> Vec<Account> {
+        let Some((registry, homes)) = &self.registry else {
+            return Vec::new();
+        };
+        registry
+            .accounts(homes.as_ref())
+            .into_iter()
+            .filter(|account| account.provider == provider)
+            .map(|account| self.located(account))
+            .collect()
+    }
+
     /// Who a new agent of `provider` in `repository` runs as when the phone
-    /// names no account, which it can't: as the desktop's new conversation
-    /// chooses ([`Registry::fixed_account`]).
+    /// names no account: as the desktop's new conversation chooses
+    /// ([`Registry::fixed_account`]).
     fn runs_as(&self, repository: &std::path::Path, provider: Provider) -> RunsAs {
         let Some((registry, homes)) = &self.registry else {
             return RunsAs::Unknown;
@@ -542,8 +577,8 @@ impl Accounts {
         if let Some(account) = registry.fixed_account(repository, provider, homes) {
             return RunsAs::Fixed(self.located(account));
         }
-        // Automatic switching keeps the project's default until it runs
-        // out, and then moves to another of the provider's accounts.
+        // The launch keeps the preferred account until it runs out, and then
+        // takes another of the provider's accounts.
         let preferred = registry.project_default_account(repository, provider, homes);
         let preferred_id = preferred.id();
         let others = registry
@@ -555,6 +590,32 @@ impl Accounts {
                 .chain(others)
                 .map(|account| self.located(account))
                 .collect(),
+        )
+    }
+
+    /// The account the daemon picks for `runs_as` while it can take work:
+    /// the person's default for `provider`, where they have one.
+    fn preferred(&self, provider: Provider, runs_as: &RunsAs) -> Option<AccountId> {
+        let (registry, _) = self.registry.as_ref()?;
+        match runs_as {
+            RunsAs::Switched(accounts) if !registry.automatic(provider) => {
+                accounts.first().map(Account::id)
+            }
+            _ => None,
+        }
+    }
+
+    /// The models a new agent of `provider` running as `runs_as` can choose
+    /// from.
+    fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<&CatalogObservation> {
+        let account = match runs_as {
+            RunsAs::Fixed(account) => Some(account),
+            RunsAs::Switched(accounts) => accounts.first(),
+            RunsAs::Unknown => None,
+        };
+        CatalogObservation::for_account(
+            account.and_then(|account| self.account_catalogs.get(&account.id())),
+            self.catalogs.get(&provider),
         )
     }
 
@@ -574,7 +635,7 @@ impl Accounts {
 enum RunsAs {
     /// This account, settled before it launches, which the start names.
     Fixed(Account),
-    /// Whichever of these automatic switching picks when it launches.
+    /// Whichever of these the daemon picks when it launches.
     Switched(Vec<Account>),
     /// The daemon couldn't say, so the start leaves it to the daemon.
     Unknown,
@@ -714,6 +775,108 @@ fn remembered_model(
     )
 }
 
+/// What an agent of `provider` running as `runs_as` in `directory` can start
+/// with, and what the desktop would start it with.
+fn offer(
+    settings: &AppSettings,
+    accounts: &Accounts,
+    provider: Provider,
+    directory: &std::path::Path,
+    runs_as: &RunsAs,
+) -> api::StartOffer {
+    let modes = permission_modes(provider, directory, runs_as);
+    let catalog = accounts.catalog(provider, runs_as);
+    let (model, reasoning) = remembered_model(settings, catalog, provider);
+    let listed = catalog.map_or(&[][..], |catalog| &catalog.models);
+    let lists = |id: &&str| listed.iter().any(|model| model.id == **id);
+    api::StartOffer {
+        default_permission_mode: default_permission_mode(settings, provider, &modes),
+        permission_modes: modes
+            .into_iter()
+            .map(|mode| api::PermissionMode {
+                label: permission_mode::label(provider, &mode).into(),
+                description: permission_mode::description(provider, &mode).into(),
+                id: mode,
+            })
+            .collect(),
+        models: listed
+            .iter()
+            .map(|model| api::ModelChoice {
+                id: model.id.clone(),
+                label: model.label.clone(),
+                reasoning: model.reasoning.clone(),
+                default_reasoning: catalog
+                    .and_then(|catalog| catalog.reasoning_defaults.get(&model.id))
+                    .filter(|effort| model.reasoning.contains(effort))
+                    .cloned(),
+            })
+            .collect(),
+        default_model: catalog
+            .and_then(|catalog| catalog.default_model.as_deref())
+            .filter(lists)
+            // Claude lists its default as a model of its own.
+            .or_else(|| Some("default").filter(lists))
+            .map(str::to_owned),
+        model,
+        reasoning,
+    }
+}
+
+/// The accounts of `provider` the phone chooses among, where there is a
+/// choice: what each is called and has left, and what an agent on it can
+/// start with where that differs from `usual`.
+fn choosable_accounts(
+    settings: &AppSettings,
+    accounts: &Accounts,
+    provider: Provider,
+    directory: &std::path::Path,
+    runs_as: &RunsAs,
+    usual: &api::StartOffer,
+) -> Vec<api::StartAccount> {
+    let mut choosable = accounts.of_provider(provider);
+    // The desktop leaves out an account whose folder is gone. The one the
+    // project is set to, or the person's default, stays, as a start would
+    // still go to it.
+    let settled = runs_as
+        .account()
+        .or_else(|| accounts.preferred(provider, runs_as));
+    choosable.retain(|account| {
+        settled.as_ref() == Some(&account.id())
+            || account.resolved_home().is_some_and(|home| home.is_dir())
+    });
+    let Some((registry, _)) = accounts.registry.as_ref().filter(|_| choosable.len() > 1) else {
+        return Vec::new();
+    };
+    let view = AccountView {
+        registry,
+        entries: &accounts.entries,
+        now: cagents::chat::now_ms().unwrap_or_default(),
+    };
+    view.names(&choosable)
+        .into_iter()
+        .zip(choosable)
+        .map(|(label, account)| {
+            let standing = view.standing(&account);
+            api::StartAccount {
+                id: account.id().to_string(),
+                label,
+                plan: view.plan(&account),
+                allowance: standing.allowance,
+                limited: standing.limited,
+                signed_out: standing.signed_out,
+                offer: Some(offer(
+                    settings,
+                    accounts,
+                    provider,
+                    directory,
+                    &RunsAs::Fixed(account),
+                ))
+                .filter(|own| own != usual),
+            }
+        })
+        .collect()
+}
+
 /// What can start in `project`, with the permission modes allowed in
 /// `directory`, where the phone means to start it.
 fn options(
@@ -723,34 +886,32 @@ fn options(
     settings: &AppSettings,
     accounts: &Accounts,
 ) -> api::StartOptions {
-    let offered = offered(settings, accounts);
     let directory =
         directory.unwrap_or_else(|| workspace_model::primary_checkout(&project.repository));
     api::StartOptions {
-        providers: offered
-            .iter()
+        providers: offered(settings, accounts)
+            .into_iter()
             .map(|provider| {
-                let runs_as = accounts.runs_as(&project.repository, *provider);
-                let modes = permission_modes(*provider, directory, &runs_as);
-                let (model, reasoning) =
-                    remembered_model(settings, accounts.catalogs.get(provider), *provider);
+                let runs_as = accounts.runs_as(&project.repository, provider);
+                let offer = offer(settings, accounts, provider, directory, &runs_as);
+                let choosable =
+                    choosable_accounts(settings, accounts, provider, directory, &runs_as, &offer);
                 api::StartProvider {
-                    id: translate::provider_id(*provider).into(),
+                    id: translate::provider_id(provider).into(),
                     label: provider.label().into(),
                     // Every agent runs as a native conversation, which a
                     // terminal agent also shows in a terminal.
                     surfaces: vec![api::Surface::Chat, api::Surface::Terminal],
-                    default_permission_mode: default_permission_mode(settings, *provider, &modes),
-                    model,
-                    reasoning,
-                    permission_modes: modes
-                        .iter()
-                        .map(|mode| api::PermissionMode {
-                            id: mode.clone(),
-                            label: permission_mode::label(*provider, mode).into(),
-                            description: permission_mode::description(*provider, mode).into(),
-                        })
-                        .collect(),
+                    default_account: runs_as
+                        .account()
+                        .filter(|_| !choosable.is_empty())
+                        .map(|account| account.to_string()),
+                    preferred_account: accounts
+                        .preferred(provider, &runs_as)
+                        .filter(|_| !choosable.is_empty())
+                        .map(|account| account.to_string()),
+                    accounts: choosable,
+                    offer,
                 }
             })
             .collect(),
@@ -906,11 +1067,14 @@ pub struct Choices {
     pub permission_mode: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
+    /// By its ID.
+    pub account: Option<String>,
 }
 
 /// The agent the phone asks for, as `cagents agent spawn` asks for one,
 /// started by the person, placed in `channel` and working in `directory`,
-/// on the account the desktop would choose, with what the phone chose.
+/// with what the phone chose, on the account it named or else the one the
+/// desktop would choose.
 #[allow(clippy::too_many_arguments)]
 fn submission(
     settings: &AppSettings,
@@ -928,7 +1092,20 @@ fn submission(
         .into_iter()
         .find(|offered| translate::provider_id(*offered) == provider)
         .ok_or_else(|| bad_request("That provider can't start an agent on this computer."))?;
-    let runs_as = accounts.runs_as(&project.repository, provider);
+    let runs_as = match &choices.account {
+        None => accounts.runs_as(&project.repository, provider),
+        Some(id) => accounts
+            .of_provider(provider)
+            .into_iter()
+            .find(|account| account.id().as_str() == id)
+            .map(RunsAs::Fixed)
+            .ok_or_else(|| {
+                bad_request(&format!(
+                    "{} no longer has that account on this computer; choose another.",
+                    provider.label()
+                ))
+            })?,
+    };
     let permission_mode = match choices.permission_mode {
         None => None,
         // The phone names a mode as the desktop's draft does; the launch
@@ -950,7 +1127,7 @@ fn submission(
             )));
         }
     };
-    let catalog = accounts.catalogs.get(&provider);
+    let catalog = accounts.catalog(provider, &runs_as);
     // A model the provider lists, or, while the computer doesn't know its
     // list, the one the desktop would start on: as its picker offers.
     if let Some(model) = &choices.model

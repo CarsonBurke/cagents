@@ -1448,6 +1448,78 @@ fn device_configuration_accepts_extensions_and_keeps_the_existing_carrier() {
 }
 
 #[test]
+fn a_profile_for_another_carrier_is_kept_and_listed_but_never_dialled_over_ssh() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    // With the `host` a newer version leaves for older readers, without one,
+    // and with carriers that don't say what they are.
+    let devices = serde_json::json!([
+        {"name": "bare", "executable": "cagents", "carrier": {"kind": "link", "endpoint": "ab"}},
+        {"name": "legacy", "host": "elsewhere", "executable": "cagents", "carrier": {"kind": "link"}},
+        {"name": "odd", "host": "elsewhere", "executable": "cagents", "carrier": "ssh"},
+        {"name": "unnamed", "host": "elsewhere", "executable": "cagents", "carrier": {}},
+        {"name": "zed", "host": "fw16", "executable": "cagents", "carrier": {"kind": "ssh"}},
+    ]);
+    fs::write(&path, serde_json::json!({ "devices": devices }).to_string()).unwrap();
+
+    let names: Vec<_> = list_from_path(&path)
+        .unwrap()
+        .into_iter()
+        .map(|device| device.name)
+        .collect();
+    assert_eq!(names, ["bare", "legacy", "odd", "unnamed", "zed"]);
+
+    let registry = DeviceRegistry::new();
+    for name in ["bare", "legacy", "odd", "unnamed"] {
+        for refused in [
+            saved_from_path(&path, name).unwrap_err(),
+            registry.connect_saved_from(path.clone(), name).unwrap_err(),
+        ] {
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "{name}");
+            assert!(refused.to_string().contains("Update cagents"), "{refused}");
+        }
+        assert_eq!(registry.remote_by_name(name), None);
+    }
+    let zed = profile("zed", "fw16", "cagents");
+    assert_eq!(saved_from_path(&path, "zed").unwrap(), Some(zed.clone()));
+    assert_eq!(saved_from_path(&path, "absent").unwrap(), None);
+
+    // Saving SSH's reading of another carrier's profile is not that profile.
+    save_to_path(&path, profile("legacy", "elsewhere", "cagents")).unwrap_err();
+    save_to_path(&path, zed).unwrap();
+    save_to_path(&path, profile("zoo", "zoo-host", "cagents")).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        written["devices"].as_array().unwrap()[..5],
+        devices.as_array().unwrap()[..]
+    );
+    // An SSH profile stays readable to versions without carriers.
+    assert_eq!(
+        written["devices"][5],
+        serde_json::json!({"name": "zoo", "host": "zoo-host", "executable": "cagents"})
+    );
+}
+
+#[test]
+fn only_another_carrier_can_leave_out_the_host() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    for carrier in [
+        "",
+        r#", "carrier": null"#,
+        r#", "carrier": {"kind": "ssh"}"#,
+    ] {
+        fs::write(
+            &path,
+            format!(r#"{{"devices":[{{"name":"build"{carrier}}}]}}"#),
+        )
+        .unwrap();
+        let error = list_from_path(&path).unwrap_err().to_string();
+        assert!(error.contains("missing field `host`"), "{error}");
+    }
+}
+
+#[test]
 fn older_client_editing_devices_json_preserves_saved_bindings() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.json");
@@ -2424,7 +2496,13 @@ fn a_session_shares_a_master_that_persists_for_a_bounded_time() {
         }
     }
     let plain = arguments(plain_ssh());
-    let options = |command: Command| arguments(command)[plain.len()..].to_vec();
+    // What a session adds to those: compression, whatever its route, then
+    // how it shares a master.
+    let options = |command: Command| {
+        let added = arguments(command)[plain.len()..].to_vec();
+        assert_eq!(added[..2], ["-o", "Compression=yes"]);
+        added[2..].to_vec()
+    };
     assert_eq!(
         options(session_ssh(&lead)),
         [
