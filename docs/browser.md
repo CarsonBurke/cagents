@@ -294,11 +294,13 @@ Chromium's subprocesses.
   in folder; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person
-    presses a key or button in the pane. One the page starts by itself
-    after another waits, nothing written, until the person allows or blocks
-    it, as Chrome asks. The host decides this itself rather than rely on
-    Chrome's download limiter, which belongs to Chrome's own browser
-    windows, not to the Alloy-style windowless browsers the panes use.
+    presses a key or button in the pane, or one at the very address they
+    opened. After the first, one that address redirects to, or a page
+    starts by itself, waits, nothing written, until the person allows or
+    blocks it, as Chrome asks. The host decides this itself rather than
+    rely on Chrome's download limiter, which belongs to Chrome's own
+    browser windows, not to the Alloy-style windowless browsers the panes
+    use.
   - An interrupted download stays in the host, since Chromium resumes one
     interrupted for a transient reason by itself. Its row says why it
     stopped and offers Resume until it goes on or is cancelled.
