@@ -729,13 +729,10 @@ impl Connection {
                 if !self.current.send(|| {
                     self.outbox.send(api::ServerLine::Ok {
                         id,
-                        page: Some(page),
-                        commands: None,
-                        session: None,
-                        start: None,
-                        worktree: None,
-                        channel: None,
-                        agent: None,
+                        reply: api::Reply {
+                            page: Some(Box::new(page)),
+                            ..api::Reply::default()
+                        },
                     })
                 }) {
                     self.outbox.error(

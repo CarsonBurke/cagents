@@ -1,5 +1,8 @@
 name: Mobile app
 
+# scripts/land-pr reads the base from a run that replaced a cancelled one.
+run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) }}
+
 # The Android app's tests decode crates/mobile-api/fixtures/v1.jsonl, the
 # bridge's recording of every mobile API message, so a change to either side
 # that would break the app fails here.

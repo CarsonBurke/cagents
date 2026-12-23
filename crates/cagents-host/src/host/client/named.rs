@@ -983,6 +983,34 @@ fn dispatch(
             })?;
             reply::<Request>(frame, proof, outcome, Vec::new())
         }
+        Some(crate::work::PlanClearing::CAPABILITY) => {
+            let request = payload::<crate::work::PlanClearing>(frame)?;
+            {
+                let gate = control_gate(host);
+                let _shared = gate.shared();
+                admit_shared_request(
+                    host,
+                    client_id,
+                    &ClientRequest::Work(crate::work::Request::RemovalPlan {
+                        scope: request.scope.clone(),
+                        item: request.item.clone(),
+                        fetch: false,
+                    }),
+                )?;
+            }
+            // Reading the content can take minutes, which must not hold the
+            // fence that shutdown and upgrades take.
+            let invalid = |message: String| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+            };
+            let plan = host
+                .services()
+                .work()
+                .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+                .clearing_plan(host, &request)
+                .map_err(invalid)?;
+            reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
+        }
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             use device_service::file_upload::TerminalFilePart;
             let part = payload::<TerminalFilePart>(frame)?;
@@ -1120,6 +1148,11 @@ fn dispatch(
             let request = payload::<ArtifactShow>(frame)?;
             let shown = show_artifact(host, request)?;
             reply::<ArtifactShow>(frame, proof, shown, Vec::new())
+        }
+        Some(crate::mobile::access::Request::CAPABILITY) => {
+            let request = payload::<crate::mobile::access::Request>(frame)?;
+            let answer = super::super::phone_access::process(host, client_id, request)?;
+            reply::<crate::mobile::access::Request>(frame, proof, answer, Vec::new())
         }
         Some(PhoneWatching::CAPABILITY) => {
             let report = payload::<PhoneWatching>(frame)?;

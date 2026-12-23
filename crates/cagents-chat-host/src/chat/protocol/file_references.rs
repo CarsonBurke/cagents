@@ -186,6 +186,7 @@ pub(super) fn item(id: String, path: String, reference: Option<ImageReference>) 
             path,
             description,
             reference,
+            steered: false,
         },
         at: None,
     }

@@ -1273,7 +1273,11 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
         };
         assert_eq!(told, Some(id), "{op}");
         assert_eq!(error.code, api::ErrorCode::NotAllowed, "{op}");
-        assert!(error.message.contains("Pair it again"), "{}", error.message);
+        assert!(
+            error.message.contains("Allow it from the phone menu"),
+            "{}",
+            error.message
+        );
     }
     drop(bridge);
     assert!(main.join().unwrap().is_empty());

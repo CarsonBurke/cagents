@@ -120,47 +120,87 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("actions: read", admit)
         self.assertIn("prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}", admit)
         self.assertIn("prepared_macos: ${{ steps.prepared-macos.outputs.artifact_id }}", admit)
-        self.assertIn("needs: admit", linux_shard)
+        self.assertIn("needs: [admit, qualify]", linux_shard)
         self.assertIn("needs.admit.result == 'success'", linux_shard)
         self.assertIn("needs.admit.outputs.prepared_linux == ''", linux_shard)
         self.assertNotIn("RELEASE_SIGNING_KEY", linux_shard)
         for shard in ("full-ui", "core", "editor"):
             self.assertIn(f"shard: {shard}", linux_shard)
-        self.assertIn("needs: [admit, build-linux-shard]", build)
+        self.assertIn("needs: [admit, qualify, build-linux-shard]", build)
         self.assertIn("needs.admit.result == 'success'", build)
         self.assertIn("needs: [admit, build, build-macos, build-macos-fallback]", sign)
         self.assertIn("needs.admit.result == 'success'", sign)
         self.assertIn("needs.build.result == 'success'", sign)
         self.assertIn("(needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')", sign)
         self.assertIn("COMMIT: ${{ needs.admit.outputs.commit }}", sign)
-        self.assertIn("needs: admit", macos_shard)
+        self.assertIn("needs: [admit, qualify]", macos_shard)
         self.assertIn("runs-on: macos-15", macos_shard)
         self.assertIn("needs.admit.result == 'success'", macos_shard)
         self.assertIn("needs.admit.outputs.prepared_macos == ''", macos_shard)
         self.assertNotIn("RELEASE_SIGNING_KEY", macos_shard)
         for shard in ("ui", "core"):
             self.assertIn(f"shard: {shard}", macos_shard)
-        self.assertIn("needs: [admit, build-macos-shard]", macos)
+        self.assertIn("needs: [admit, qualify, build-macos-shard]", macos)
         self.assertIn("runs-on: macos-15", macos)
-        self.assertIn("ref: ${{ needs.admit.outputs.commit || github.sha }}", macos)
+        self.assertIn("ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}", macos)
         self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", macos)
-        self.assertIn("github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped'"
-                      " && inputs.verify_macos", macos)
-        self.assertIn("needs: [admit, build-macos-shard, build-macos]", macos_fallback)
+        self.assertIn("needs.qualify.result == 'success' && inputs.verify_macos", macos)
+        self.assertIn("needs: [admit, qualify, build-macos-shard, build-macos]", macos_fallback)
         self.assertIn("runs-on: macos-14", macos_fallback)
         self.assertIn("!cancelled()", macos_fallback)
         self.assertIn("(needs.build-macos-shard.result == 'cancelled' || needs.build-macos.result == 'cancelled')",
                       macos_fallback)
-        self.assertIn("ref: ${{ needs.admit.outputs.commit || github.sha }}", macos_fallback)
+        self.assertIn("ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}", macos_fallback)
         self.assertNotIn("RELEASE_SIGNING_KEY", macos_fallback)
         self.assertRegex(workflow(), r"(?m)^      verify_macos:\n        description: .+\n"
                                      r"        type: boolean\n        default: false$")
         self.assertIn("github.event_name == 'push'", sign)
         self.assertIn("needs: [admit, sign]", release_jobs["publish"])
-        self.assertIn(
-            "cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}",
-            workflow(),
-        )
+        self.assertIn("  cancel-in-progress: false\n", workflow())
+
+    def test_a_dispatched_run_builds_the_commit_it_names_and_only_once_it_is_admitted(self):
+        self.assertIn("\nrun-name: ${{ inputs.commit && format('Qualify {0}', inputs.commit) || '' }}\n", workflow())
+        release_jobs = jobs()
+        qualify = release_jobs["qualify"]
+        # Whole, since a condition, an environment or a shallow checkout could each let an unchecked commit by.
+        settings, *steps = qualify.split("      - name: ")
+        self.assertEqual(textwrap.dedent(settings), textwrap.dedent("""\
+            name: Choose the commit to qualify
+            if: github.event_name == 'workflow_dispatch'
+            runs-on: ubuntu-24.04
+            timeout-minutes: 10
+            permissions:
+              contents: read
+            outputs:
+              commit: ${{ steps.commit.outputs.commit }}
+            steps:
+            """))
+        checkout, check, choose = (re.sub(r"(?m)^ +", "", step).splitlines()[1:] for step in steps)
+        self.assertEqual(checkout[0], "if: inputs.commit != ''")
+        self.assertEqual(checkout[2:], ["with:", "fetch-depth: 0", "persist-credentials: false"])
+        self.assertEqual(check, ["if: inputs.commit != ''", "env:", "COMMIT: ${{ inputs.commit }}",
+                                 'run: scripts/release-actions require-qualifiable "$COMMIT"'])
+        self.assertEqual([line for line in choose if line],
+                         ["id: commit", "env:", "COMMIT: ${{ inputs.commit || github.sha }}",
+                          "run: printf 'commit=%s\\n' \"$COMMIT\" >> \"$GITHUB_OUTPUT\""])
+        # The commit chosen there is the only one a build may take: the run's own is a later one of main.
+        self.assertEqual(workflow().count("github.sha"), qualify.count("github.sha"))
+        self.assertNotIn("GITHUB_SHA", workflow())
+        chosen = "${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}"
+        for name, job in release_jobs.items():
+            if name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback"):
+                with self.subTest(job=name):
+                    self.assertRegex(job, r"(?m)^    needs: \[admit, qualify\b")
+                    self.assertIn("needs.qualify.result == 'success'", job)
+                    self.assertNotIn("needs.admit.result == 'skipped'", job)
+                    checkout = job.split("uses: actions/checkout@", 1)[1].split("      - name:", 1)[0]
+                    self.assertRegex(checkout, r"\n          ref: \$\{\{ .*needs\.qualify\.outputs\.commit \}\}\n")
+                    for key in re.findall(r"^ +key: (.*sccache.*)$", job, re.MULTILINE):
+                        self.assertTrue(key.endswith("-" + chosen), key)
+        self.assertIn(f"REF: {chosen}", release_jobs["build-linux-shard"])
+        self.assertIn(f"REF: {chosen}", release_jobs["build"])
+        for name in ("build-macos-shard", "build-macos", "build-macos-fallback"):
+            self.assertIn(f"COMMIT: {chosen}", release_jobs[name])
 
     def test_prepared_bundles_keep_signing_on_the_existing_tagged_run_path(self):
         build = jobs()["build"]
@@ -799,7 +839,7 @@ class ReleaseActions(unittest.TestCase):
             "id": run_id, "run_attempt": attempt, "path": ".github/workflows/release.yml",
             "head_branch": "main", "head_sha": sha, "event": "workflow_dispatch",
             "status": "completed", "conclusion": conclusion, "repository": {"id": 94},
-            "head_repository": {"id": 94},
+            "head_repository": {"id": 94}, "display_title": "Release",
         }
 
     def prepared_job(self, sha, run_id, attempt=1, platform="linux", conclusion="success", ran_in=None):
@@ -854,7 +894,7 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "102"})
         log = self.log_gh()
-        self.assertIn(f"release.yml/runs -f branch=main -f event=workflow_dispatch -f head_sha={sha}", log)
+        self.assertIn("release.yml/runs -f branch=main -f event=workflow_dispatch -F per_page=100", log)
         self.assertEqual(self.job_lists(), [("27", "2"), ("27", "1")])
         self.assertIn("/runs/27/artifacts -f name=qualified-linux-2", log)
         self.assertNotIn("qualified-linux-1", log)
@@ -954,7 +994,7 @@ class ReleaseActions(unittest.TestCase):
         self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101))
         for field, invalid in {
             "head_sha": "0" * 40, "head_branch": "feature", "event": "push", "path": ".github/workflows/other.yml",
-            "repository": {"id": 95}, "head_repository": {"id": 95},
+            "repository": {"id": 95}, "head_repository": {"id": 95}, "display_title": f"Qualify {sha[:12]}",
         }.items():
             with self.subTest(field=field):
                 self.write_prepared_runs(run | {field: invalid})
@@ -976,6 +1016,96 @@ class ReleaseActions(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outputs(), {})
                 self.assertNotIn("/artifacts", self.log_gh())
+
+    def test_a_run_named_for_a_commit_counts_for_it_and_not_for_the_one_it_ran_at(self):
+        sha, ran_at = "a" * 40, "b" * 40
+        platforms = ("linux", "macos")
+        named = self.write_qualified_run(ran_at, 27, platforms=platforms) | {"display_title": f"Qualify {sha}"}
+        self.write_prepared_artifacts(27, self.prepared_artifact(ran_at, 27, 101),
+                                      self.prepared_artifact(ran_at, 27, 201, platform="macos"))
+        # A completed success is trusted whole; any other run has its jobs read.
+        for conclusion in ("success", "failure"):
+            self.write_prepared_runs(named | {"conclusion": conclusion})
+            for platform, artifact in zip(platforms, ("101", "201")):
+                with self.subTest(conclusion=conclusion, platform=platform):
+                    result = self.find_bundle(sha, platform)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": artifact})
+                    self.assertIn(f"bundle for {sha} from release run 27", result.stdout)
+                    result = self.find_bundle(ran_at, platform)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.outputs(), {})
+                    self.assertNotIn("/jobs", self.log_gh())
+            with self.subTest(conclusion=conclusion):
+                listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                self.assertEqual(listed.stdout.splitlines(), [f"{sha}\ttrue"])
+
+        # Another run at the same tip, naming nothing, counts for the tip alone.
+        tip = self.write_qualified_run(ran_at, 28)
+        self.write_prepared_artifacts(28, self.prepared_artifact(ran_at, 28, 102))
+        self.write_prepared_runs(named, tip)
+        for commit, run, artifact in ((sha, "27", "101"), (ran_at, "28", "102")):
+            with self.subTest(commit=commit[0]):
+                self.assertEqual(self.find_bundle(commit).returncode, 0)
+                self.assertEqual(self.outputs(), {"run_id": run, "artifact_id": artifact})
+        listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(listed.stdout.splitlines(), [f"{ran_at}\tfalse", f"{sha}\ttrue"], listed.stderr)
+
+    def test_a_run_whose_name_says_no_commit_qualifies_nothing(self):
+        sha = "a" * 40
+        run = self.write_qualified_run(sha, 27)
+        self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101))
+        for title in ("", None, "Qualify", f"Qualify {sha[:39]}", f"Qualify {sha} ", f"Qualify {sha}0", f"qualify {sha}",
+                      f"Qualify {sha}\nRelease", "release", f"Release {sha}"):
+            with self.subTest(title=title):
+                self.write_prepared_runs(run | {"display_title": title})
+                self.assertEqual(self.find_bundle(sha).returncode, 0)
+                self.assertEqual(self.outputs(), {})
+                listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+                self.assertEqual((listed.returncode, listed.stdout), (0, ""), listed.stderr)
+
+    def test_only_a_commit_a_release_could_still_use_is_qualified(self):
+        self.install_release_workflow()
+        released = self.tag("0.2.5", "security", "actions")
+        candidate = self.release_commit("0.2.6", "security", "actions")
+        tip = self.release_commit("0.2.7", "security", "actions")
+        self.git("checkout", "-q", "-b", "side", candidate)
+        side = self.release_commit("0.2.8", "security", "actions")
+        self.git("checkout", "-q", "main")
+
+        def qualify(commit, ref="refs/heads/main", running=tip):
+            result = self.run_actions("require-qualifiable", commit, env={"GITHUB_REF": ref, "GITHUB_SHA": running})
+            return result.returncode, result.stderr
+
+        for commit in (candidate, tip):
+            self.assertEqual(qualify(commit), (0, ""))
+        for commit, reason in ((released, f"{released} is in v0.2.5 already"), (side, "is not on main"),
+                               ("0" * 40, "is not on main"), (candidate[:12], "needs a full commit SHA"),
+                               ("main", "needs a full commit SHA")):
+            with self.subTest(reason=reason):
+                code, error = qualify(commit)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, error)
+        self.assertIn("only a run on main", qualify(candidate, ref="refs/heads/side")[1])
+
+        # The newest release is the highest version, not the last name, and only a version's tag is a release.
+        self.git("tag", "v0.2.10", candidate)
+        self.git("tag", "v0.2.9", released)
+        self.git("tag", "v9-preview", tip)
+        code, error = qualify(candidate)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{candidate} is in v0.2.10 already", error)
+        self.assertEqual(qualify(tip), (0, ""))
+
+        path = self.repo / ".github/workflows/release.yml"
+        path.write_text(path.read_text() + "# changed\n")
+        self.git("commit", "-qam", "change the release workflow")
+        changed = self.git("rev-parse", "HEAD")
+        code, error = qualify(tip, running=changed)
+        self.assertEqual(code, 1)
+        self.assertIn("is not the workflow running", error)
+        self.assertEqual(qualify(changed, running=changed), (0, ""))
 
     def test_prepared_bundle_skips_expired_wrong_attempt_and_wrong_origin_artifacts(self):
         sha = self.git("rev-parse", "HEAD")
