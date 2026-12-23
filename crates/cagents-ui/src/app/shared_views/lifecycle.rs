@@ -352,11 +352,11 @@ impl Cagents {
         let guidance = change.blocker.guidance();
         let message = match change.source {
             RetainedEditorChangeSource::Replacement(_) => {
-                format!("Another client changed this pane. {guidance}")
+                format!("This pane changed in another window. {guidance}")
             }
             RetainedEditorChangeSource::Removal { retired: true } => {
                 format!(
-                    "A pane was closed in another client. The editor stays open here. {guidance}"
+                    "This file's pane was closed in another window. It stays open here. {guidance}"
                 )
             }
             RetainedEditorChangeSource::Removal { retired: false } => {
@@ -561,7 +561,7 @@ impl Cagents {
                     self.status = Some(TransientNotice::warning(
                         Raised::Background,
                         if view.retired.contains(&id) {
-                            "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_owned()
+                            "A pane was closed in another window. Your unsaved edits are still here; save or discard them before closing it.".to_owned()
                         } else {
                             self.kept_here_notice(id, "Its unsaved edits stay here.")
                         },

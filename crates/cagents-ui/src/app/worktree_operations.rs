@@ -192,14 +192,14 @@ impl Cagents {
         {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "The owning PR changed. Prepare checkout again.",
+                "The pull request changed, so nothing was checked out. Start the checkout again.",
             ));
             return Task::none();
         }
         let Some(session) = self.session.as_ref() else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "Worktree creation requires an available durable journal. No Git mutation was started.",
+                "This window can't save what it does right now, so no worktree was made. Restart Cagents, then try again.",
             ));
             return Task::none();
         };

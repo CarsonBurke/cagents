@@ -839,7 +839,7 @@ impl Cagents {
                             self.status = Some(TransientNotice::warning(
                                 Raised::Background,
                                 format!(
-                                    "{pane} has a new identity in the shared workspace. Finish or discard its unsent work there, and the rest of its view opens."
+                                    "{pane} was replaced in another window, and holds back the panes beside it. Send or discard what you wrote there, and they open."
                                 ),
                             ));
                         }

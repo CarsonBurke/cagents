@@ -2754,7 +2754,7 @@ impl Cagents {
                         crate::device_service::Operation::AccountLogin { account },
                     )? {
                         crate::device_service::Reply::Login(recipe) => Ok(recipe),
-                        _ => Err("The device did not prepare its provider login".into()),
+                        _ => Err("The device didn't start the sign-in.".into()),
                     }
                 })
                 .await
@@ -2817,7 +2817,11 @@ impl Cagents {
         let program = match program {
             Ok(program) => Some(program),
             Err(error) => {
-                self.status = Some(TransientNotice::warning(Raised::Asked, error));
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't start the sign-in.",
+                    error,
+                ));
                 return Task::none();
             }
         };
@@ -3233,7 +3237,7 @@ impl Cagents {
         let Some(homes) = self.account_ui.homes.clone() else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "Accounts cannot be added: this system offers no data directory.",
+                "Can't add accounts: Cagents found no folder on this computer to keep them in.",
             ));
             return Task::none();
         };
@@ -3265,7 +3269,7 @@ impl Cagents {
             self.status = Some(
                 TransientNotice::error(
                     Raised::Asked,
-                    "Accounts cannot be added: this system offers no data directory.",
+                    "Can't add accounts: Cagents found no folder on this computer to keep them in.",
                 )
                 .with_key(NoticeKey::SignIn(key)),
             );
@@ -3740,7 +3744,7 @@ impl Cagents {
                                 .map_err(|error| RequestError::Failed(error.to_string()))
                         }
                         _ => Err(RequestError::Failed(
-                            "The device did not verify its provider login".into(),
+                            "The device didn't confirm the sign-in.".into(),
                         )),
                     }
                 })
@@ -3774,7 +3778,7 @@ impl Cagents {
                 // The CLI can retain an identity after its credentials have
                 // expired. Keep the configured home pending and retry rather
                 // than register it or mistake this for a cancelled sign-in.
-                Outcome::Failed("The provider needs this account to sign in again".into())
+                Outcome::Failed("This account's sign-in expired. Sign in again.".into())
             }
             outcome => outcome,
         };

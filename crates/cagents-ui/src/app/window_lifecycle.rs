@@ -771,7 +771,7 @@ impl Cagents {
         if crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery) {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "Finish or resolve retained file operations before closing this window.",
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before closing this window.",
             ));
             return Task::none();
         }
@@ -1143,7 +1143,9 @@ impl Cagents {
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
-            return Some("Finish or resolve the retained file operations.");
+            return Some(
+                "A file change didn't finish. Wait for it, or choose Retry file recovery.",
+            );
         }
 
         if let Some(blocker) = self.automation_ui.draft_close_blocker() {

@@ -1245,9 +1245,10 @@ impl Cagents {
             }
             BrowserEvent::Error(error) => {
                 tracing::warn!(card = ?id, %error, "browser operation failed");
-                self.status = Some(TransientNotice::error(
+                self.status = Some(TransientNotice::failure(
                     Raised::Background,
-                    "A browser operation failed".to_owned(),
+                    BROWSER_ACTION_FAILED,
+                    error,
                 ));
             }
             BrowserEvent::Crashed { reason, .. } => {

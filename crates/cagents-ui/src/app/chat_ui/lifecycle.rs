@@ -2839,7 +2839,7 @@ impl Cagents {
                     && crate::model::agent_recovery::fresh_recipe(&session.launch.recipe).is_none()
                 {
                     Some(Cow::Borrowed(
-                        "This terminal's launch options cannot be reused for a native conversation.",
+                        "This terminal was started with options chat can't use, so it stays a terminal.",
                     ))
                 } else {
                     None

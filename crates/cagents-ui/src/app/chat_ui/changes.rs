@@ -1372,7 +1372,7 @@ impl Cagents {
         if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "The reported file path is invalid.",
+                "That isn't a file's full path, so it can't be opened.",
             ));
             return Task::none();
         }

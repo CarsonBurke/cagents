@@ -1007,7 +1007,10 @@ impl Cagents {
             Ok(ChatCloseOutcome::Missing) => {
                 return self.background_close_finished(
                     target,
-                    Err("The daemon has no receipt confirming it accepted this stop.".into()),
+                    Err(
+                        "Cagents' background service has no record of being asked to stop it."
+                            .into(),
+                    ),
                 );
             }
             Ok(ChatCloseOutcome::Pending) => {

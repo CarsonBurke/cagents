@@ -1641,9 +1641,10 @@ impl Cagents {
                 }
                 Err(error) => {
                     tracing::warn!(?card, %error, "browser command failed");
-                    self.status = Some(TransientNotice::error(
+                    self.status = Some(TransientNotice::failure(
                         Raised::Asked,
-                        "A browser operation failed".to_owned(),
+                        BROWSER_ACTION_FAILED,
+                        error,
                     ));
                 }
             }
@@ -1671,9 +1672,10 @@ impl Cagents {
                 }
                 Err(error) => {
                     tracing::warn!(?card, %error, "browser command failed");
-                    self.status = Some(TransientNotice::error(
+                    self.status = Some(TransientNotice::failure(
                         Raised::Asked,
-                        "A browser operation failed".to_owned(),
+                        BROWSER_ACTION_FAILED,
+                        error,
                     ));
                 }
             }

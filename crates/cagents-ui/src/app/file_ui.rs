@@ -273,7 +273,7 @@ impl Cagents {
                 .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
         {
             Err(format!(
-                "Cannot open {target:?}: this source has no verified working directory. Ask for an absolute file link."
+                "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
             ))
         } else {
             document_link::resolve(document.unwrap_or(Path::new("/")), target)
@@ -385,7 +385,7 @@ impl Cagents {
         let Ok(url) = Url::from_file_path(path) else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "The link does not name a local file",
+                "That link doesn't lead to a file on this computer.",
             ));
             return Task::none();
         };
@@ -598,7 +598,7 @@ impl Cagents {
         if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "The reported file path is invalid.",
+                "That isn't a file's full path, so it can't be opened.",
             ));
             return Task::none();
         }
@@ -622,7 +622,7 @@ impl Cagents {
         let Some((directory, name)) = path.parent().zip(path.file_name()) else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "The link does not name a file",
+                "That link doesn't lead to a file.",
             ));
             return Task::none();
         };

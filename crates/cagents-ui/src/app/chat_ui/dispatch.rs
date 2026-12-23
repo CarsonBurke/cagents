@@ -856,7 +856,7 @@ impl Cagents {
                         // it is the conversation the card still names: it is
                         // let go, not closed, and a retry reconnects to it.
                         drop(ready.fail(format!(
-                            "The upgraded conversation was not saved: {failure}. Its saved identity is retained; retry to reconnect."
+                            "This conversation's new place couldn't be saved: {failure}. The conversation itself is safe; retry to reconnect."
                         )));
                     }
                 }
@@ -886,7 +886,7 @@ impl Cagents {
                         // rebind in fact committed, the card reopens the closed
                         // successor from its saved history.
                         let started = ready.fail(format!(
-                            "The reopened conversation was not saved: {failure}. Its saved identity is retained; retry to reopen it."
+                            "The reopened conversation couldn't be saved: {failure}. The one you had is untouched; retry to reopen it."
                         ));
                         let retire = started.map_or_else(Task::none, |handle| {
                             self.retire_chat(target.card, Some(handle), None)

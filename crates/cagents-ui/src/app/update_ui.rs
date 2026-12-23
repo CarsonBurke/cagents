@@ -1282,7 +1282,9 @@ impl Cagents {
         }
 
         if self.operation_recovery_pending() {
-            return Some("Finish or resolve retained file operations before updating this window.");
+            return Some(
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window.",
+            );
         }
 
         if self.other_modal_is_open()

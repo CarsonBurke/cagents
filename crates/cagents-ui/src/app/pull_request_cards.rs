@@ -535,7 +535,7 @@ impl Cagents {
         {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "GitHub identity is stale. Refresh and reopen Create pull request.",
+                "Your GitHub sign-in may have changed. Refresh, then open Create pull request again.",
             ));
             self.dialogs.pull_request = Some(dialog);
             return Task::none();

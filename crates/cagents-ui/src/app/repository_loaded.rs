@@ -690,7 +690,11 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
-                self.status = Some(TransientNotice::error(Raised::Background, error.clone()));
+                self.status = Some(TransientNotice::failure(
+                    Raised::Background,
+                    "Couldn't read one of your projects. It stays in the sidebar.",
+                    &error,
+                ));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 task = self.apply_closed_project_tombstones();
             }

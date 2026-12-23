@@ -3686,7 +3686,7 @@ impl Cagents {
                 self.settle_project_reopen(&repository, &reopen);
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
-                    "The replacement registry has this project closed. Open it again.",
+                    "This project was closed in another window while it was opening. Open it again.",
                 ));
             } else if self.workspace_model.project(&repository).is_some() {
                 self.settle_project_reopen(&repository, &reopen);

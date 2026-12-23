@@ -1121,7 +1121,7 @@ impl Cagents {
                 if self.notification_ui.lifecycle_read.is_some() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Another automation receipt is still loading. Try again in a moment, or find this automation in Automations.",
+                        "Another automation's notification is still opening. Try again in a moment, or find this one in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }

@@ -166,7 +166,7 @@ fn comparison_refused(
             }
             Some(RetainedEditorBlocker::Durability) => {
                 format!(
-                    "The last save of {name} isn't confirmed. Choose Retry save or Reload in its pane, then open this comparison again"
+                    "The last save of {name} isn't confirmed. Retry it or reload the file, then open this comparison again"
                 )
             }
             Some(RetainedEditorBlocker::PendingWork) => {
@@ -661,7 +661,7 @@ mod tests {
                 ),
                 (
                     Blocker::Durability,
-                    "The last save of notes.md isn't confirmed. Choose Retry save or Reload in its pane, then open this comparison again",
+                    "The last save of notes.md isn't confirmed. Retry it or reload the file, then open this comparison again",
                 ),
                 (
                     Blocker::PendingWork,

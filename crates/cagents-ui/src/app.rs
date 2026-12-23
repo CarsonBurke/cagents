@@ -2739,6 +2739,10 @@ fn spawn_browser(
         .map_err(|error| error.to_string())
 }
 
+/// What someone reads when a page refused what was asked of it.
+#[cfg(target_os = "linux")]
+const BROWSER_ACTION_FAILED: &str = "Couldn't do that on this page. Try again.";
+
 #[cfg(target_os = "linux")]
 fn browser_command(
     cards: &HashMap<CardId, CardRuntime>,
@@ -2750,9 +2754,10 @@ fn browser_command(
         && let Err(error) = command(&browser.handle)
     {
         tracing::warn!(?card, %error, "browser command failed");
-        *status = Some(TransientNotice::error(
+        *status = Some(TransientNotice::failure(
             Raised::Asked,
-            "A browser operation failed".to_owned(),
+            BROWSER_ACTION_FAILED,
+            error,
         ));
     }
     Task::none()

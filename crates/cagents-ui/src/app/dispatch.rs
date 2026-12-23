@@ -534,7 +534,11 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserError { card, message } => {
                 tracing::warn!(?card, %message, "browser widget operation failed");
-                self.status = Some(TransientNotice::error(Raised::Background, "A browser operation failed".to_owned()));
+                self.status = Some(TransientNotice::failure(
+                    Raised::Background,
+                    BROWSER_ACTION_FAILED,
+                    message,
+                ));
                 Task::none()
             }
             Message::ExternalUrlOpened(result) => {
@@ -544,8 +548,13 @@ impl Cagents {
                     }
                     // The person closed the desktop's chooser: nothing to report.
                     Ok(file_manager::Opened::Dismissed) => {}
-                    Err(error) => self.status = Some(TransientNotice::error(
-                Raised::Asked, error)),
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't open that link in your system browser.",
+                            error,
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -568,16 +577,21 @@ impl Cagents {
                     )
                     .with_details(reason.to_string()),
                     Err(error) => TransientNotice::error(
-                Raised::Asked, error).with_details(reason.to_string()),
+                        Raised::Asked,
+                        "This page didn't open: the integrated browser isn't available, and your system browser didn't take it.",
+                    )
+                    .with_details(format!("{reason}\n{error}")),
                 });
                 Task::none()
             }
             Message::FileRevealed(result) => {
                 self.status = Some(match result {
-                    Ok(outcome) => TransientNotice::success(
-                    Raised::Asked, outcome.notice()),
-                    Err(error) => TransientNotice::error(
-                Raised::Asked, error),
+                    Ok(outcome) => TransientNotice::success(Raised::Asked, outcome.notice()),
+                    Err(error) => TransientNotice::failure(
+                        Raised::Asked,
+                        "Couldn't show that in your file manager.",
+                        error,
+                    ),
                 });
                 Task::none()
             }
@@ -588,7 +602,7 @@ impl Cagents {
                         .url()
                         .to_file_path()
                         .map(Some)
-                        .map_err(|()| "selected folder is not a local path".into()),
+                        .map_err(|()| "It isn't on this computer.".into()),
                     Err(file_chooser::Error::Cancelled) => Ok(None),
                     Err(error) => Err(error.to_string()),
                 };
@@ -598,7 +612,11 @@ impl Cagents {
                 Ok(Some(path)) => self.repository_load_task(path, None, true),
                 Ok(None) => Task::none(),
                 Err(error) => {
-                    self.status = Some(TransientNotice::error(Raised::Asked, error));
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        "Couldn't open that folder as a project.",
+                        error,
+                    ));
                     Task::none()
                 }
             },
@@ -1492,7 +1510,7 @@ impl Cagents {
                             self.window_exit.update_prepared = false;
                             self.status = Some(TransientNotice::warning(
                                 Raised::Background,
-                                "Updater disconnected; window is ready.",
+                                "The update stopped waiting for this window, so nothing was updated. You can keep working.",
                             ));
                             return Task::none();
                         }
@@ -1503,7 +1521,11 @@ impl Cagents {
                     }
                     Err(error) => {
                         self.window_exit.update_prepared = false;
-                        self.status = Some(TransientNotice::error(Raised::Background, error.clone()));
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Background,
+                            "This window wasn't ready for the update, so nothing was updated.",
+                            &error,
+                        ));
                         let _ = response.try_send(format!("error: {error}").replace('\n', " "));
                     }
                 }
@@ -2247,7 +2269,11 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserDocumentOpened(result) => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(Raised::Asked, error));
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        "Couldn't open that file in its default app.",
+                        error,
+                    ));
                 }
                 Task::none()
             }
@@ -2290,7 +2316,7 @@ impl Cagents {
                         ])
                     }
                     Err(_) => {
-                        self.status = Some(TransientNotice::error(Raised::Asked, "invalid browser location"));
+                        self.status = Some(TransientNotice::error(Raised::Asked, "That isn't a web address the browser can open."));
                         Task::none()
                     }
                 }
@@ -2436,7 +2462,7 @@ impl Cagents {
             } => {
                 if !self.pr_creation_origin_is_current(&origin) {
                     self.status = Some(TransientNotice::warning(Raised::Asked, format!(
-                        "The PR checkout was created after its owning review changed. Its journal result is retained; inspect {} before opening.",
+                        "The checkout is ready, but the pull request changed while it was being made. Look it over before you use it: {}",
                         worktree.path.display()
                     )));
                     return Task::none();

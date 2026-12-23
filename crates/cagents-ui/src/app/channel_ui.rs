@@ -137,7 +137,7 @@ fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), 
         || source.native_continuity.retains_provider()
     {
         return Err(
-            "Reconnect the daemon to confirm the retained native provider has stopped".into(),
+            "Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into(),
         );
     }
     Ok(())
@@ -483,7 +483,7 @@ fn no_daemon_close_result(sessions: &[CardKind]) -> Result<(), String> {
         .iter()
         .any(|kind| matches!(kind, CardKind::Chat(session) if may_have_retained_owner(session)))
     {
-        Err("Reconnect the daemon to confirm the retained native provider has stopped".into())
+        Err("Its agent may still be running, and only Cagents' background service can tell. Try again once it answers".into())
     } else {
         Ok(())
     }
@@ -3312,7 +3312,7 @@ impl Cagents {
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,
-                "A channel was deleted in another client. Your unsaved work and running conversations stay in its worktree.",
+                "A channel was deleted in another window. Your unsaved work and running conversations stay in its worktree.",
             ));
         }
         Some(if was_active {

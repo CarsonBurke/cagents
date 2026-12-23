@@ -553,11 +553,11 @@ impl Cagents {
                     Raised::Asked,
                     match refusal {
                         repository_widget::RevealRefusal::NotInBuffer => format!(
-                            "line {} is not in this file any more",
+                            "Line {} isn't in this file any more.",
                             at.line.saturating_add(1)
                         ),
                         repository_widget::RevealRefusal::Busy => format!(
-                            "line {} can be shown once the file finishes saving or comparing",
+                            "Line {} can be shown once the file finishes saving or comparing.",
                             at.line.saturating_add(1)
                         ),
                     },
@@ -686,7 +686,7 @@ impl Cagents {
                 {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "these diagnostics describe an earlier version of the file",
+                        "These problems are from an earlier version of the file. They update in a moment.",
                     ));
                     return Task::none();
                 }
@@ -803,7 +803,7 @@ impl Cagents {
         let Ok(relative) = path.strip_prefix(&worktree) else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "that definition is outside this worktree",
+                "That definition is outside this worktree.",
             ));
             return Task::none();
         };
@@ -819,7 +819,7 @@ impl Cagents {
         if !openable {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                format!("{} is not in this worktree's file list", relative.display()),
+                format!("{} isn't in this worktree's file list.", relative.display()),
             ));
             return Task::none();
         }
@@ -860,17 +860,14 @@ impl Cagents {
                 // edits the user chose. A label can be reused with different edits.
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
-                    "the completion list changed; nothing was applied",
+                    "The suggestions changed, so nothing was inserted.",
                 ));
                 Task::none()
             }
             editor_assistance::CompletionApplyOutcome::Rejected => {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
-                    format!(
-                        "`{}` could not be applied to this buffer",
-                        target.item().label
-                    ),
+                    format!("“{}” couldn't be inserted here.", target.item().label),
                 ));
                 Task::none()
             }

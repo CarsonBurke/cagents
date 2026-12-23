@@ -4583,11 +4583,11 @@ pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, Str
         .agent_resume_recipe()
         .or_else(|| observed_launch(session))
         .ok_or_else(|| {
-            "No supported foreground agent is known. Focus the running agent terminal and retry."
+            "No agent that chat supports is running in this terminal. Start one, then switch to chat again."
                 .to_owned()
         })?;
     let provider = Provider::from_program(&recipe.program)
-        .ok_or("This terminal is not a supported agent session.")?;
+        .ok_or("This terminal isn't running an agent that chat supports.")?;
     if !provider.has_native_chat() {
         return Err(provider.native_chat_refusal());
     }
@@ -4625,7 +4625,7 @@ fn succession_root(session: &chat::Session) -> TerminalId {
 }
 
 fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
-    session.launch.session_id.as_ref().ok_or_else(|| "Waiting for the provider's exact conversation identity. Return is unavailable until it is known.".to_owned())?;
+    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which conversation to resume. Try again in a moment.".to_owned())?;
     if session.launch.provider == Provider::Codex
         && let Some(source) = &session.terminal
         && source.continuity.live_proof().is_some()

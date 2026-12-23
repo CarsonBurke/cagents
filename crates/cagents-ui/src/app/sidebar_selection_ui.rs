@@ -681,7 +681,7 @@ pub(in crate::app) mod tests {
         );
         assert_eq!(
             app.selected_project_removal_blocker(project).as_deref(),
-            Some("Save or close this project's unsaved editor buffers first.")
+            Some("Save or close the files with unsaved changes in this project first.")
         );
         let review_blocker = app
             .selected_project_removal_blocker(reviewing)

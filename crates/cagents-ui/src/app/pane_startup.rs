@@ -1097,7 +1097,7 @@ impl Cagents {
                     else {
                         self.status = Some(TransientNotice::error(
                             Raised::Asked,
-                            "Cannot clone this agent's launch options safely.",
+                            "Can't duplicate this agent: it was started with options that can't be used twice.",
                         ));
                         return Task::none();
                     };
@@ -1124,7 +1124,7 @@ impl Cagents {
                 else {
                     self.status = Some(TransientNotice::error(
                         Raised::Asked,
-                        "Cannot clone this conversation's launch options safely.",
+                        "Can't duplicate this conversation: it was started with options that can't be used twice.",
                     ));
                     return Task::none();
                 };

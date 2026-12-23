@@ -11246,7 +11246,9 @@ fn dismissing_open_project_folder_keeps_the_notice_and_opens_nothing() {
         "open dialog failed".into(),
     ))));
     assert_eq!(app.notices.entries.len(), notices + 1);
-    assert_eq!(latest_notice(&app).message, "open dialog failed");
+    let notice = latest_notice(&app);
+    assert_eq!(notice.message, "Couldn't open that folder as a project.");
+    assert_eq!(notice.details.as_deref(), Some("open dialog failed"));
 }
 
 /// A card is closed far more often than a file is. Leaving its document
@@ -11790,7 +11792,7 @@ fn a_jump_into_stale_diagnostics_is_refused() {
     });
     assert_eq!(
         notice(&app),
-        Some("these diagnostics describe an earlier version of the file")
+        Some("These problems are from an earlier version of the file. They update in a moment.")
     );
 }
 
@@ -12371,7 +12373,7 @@ fn a_completion_whose_label_moved_is_not_applied() {
         choose_completion(&mut app, card, held);
         assert_eq!(
             notice(&app),
-            Some("the completion list changed; nothing was applied")
+            Some("The suggestions changed, so nothing was inserted.")
         );
         assert_eq!(shown_completions(&app, card).len(), 1);
         let runtime = repository_runtime(&app, card);
@@ -12931,7 +12933,7 @@ fn a_jump_outside_the_worktree_opens_nothing() {
 
     assert_eq!(
         notice(&app),
-        Some("that definition is outside this worktree")
+        Some("That definition is outside this worktree.")
     );
     assert!(!app.lsp_ui.pending_jumps.contains_key(&card));
 }
@@ -14020,7 +14022,7 @@ fn a_jump_into_a_file_the_card_cannot_open_says_so() {
 
     assert_eq!(
         notice(&app),
-        Some("target/generated.rs is not in this worktree's file list")
+        Some("target/generated.rs isn't in this worktree's file list.")
     );
     assert!(!app.lsp_ui.pending_jumps.contains_key(&card));
 }

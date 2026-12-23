@@ -69,7 +69,7 @@ impl Cagents {
                     else {
                         self.status = Some(TransientNotice::error(
                             Raised::Asked,
-                            "This terminal's launch options cannot be reused for a native conversation.",
+                            "This terminal was started with options chat can't use, so it stays a terminal.",
                         ));
                         return Task::none();
                     };

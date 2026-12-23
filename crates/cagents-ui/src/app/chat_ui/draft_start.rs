@@ -3408,7 +3408,7 @@ impl Cagents {
             _ => {
                 self.status = Some(TransientNotice::error(
                     Raised::Asked,
-                    "Only explicit HTTP, HTTPS, and local file links can be opened from chat.",
+                    "Chat can only open web links and files.",
                 ));
                 Task::none()
             }

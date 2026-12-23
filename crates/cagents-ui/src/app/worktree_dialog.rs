@@ -593,7 +593,7 @@ impl Cagents {
         if self.session.is_none() {
             if let Some(dialog) = &mut self.dialogs.worktree {
                 dialog.error = Some(WorktreeInputError::general(
-                    "Worktree creation requires an available durable journal.",
+                    "This window can't save what it does right now, so it can't make a worktree. Restart Cagents, then try again.",
                 ));
             }
             return Task::none();
@@ -607,7 +607,7 @@ impl Cagents {
         {
             return self.dialogs.worktree.as_mut().unwrap().show_error(
                 WorktreeInputError::general(
-                    "The owning PR changed or closed. Prepare checkout again from its review.",
+                    "The pull request changed or closed. Start the checkout again from its page.",
                 ),
             );
         }
@@ -697,7 +697,7 @@ impl Cagents {
             let dialog = self.dialogs.worktree.as_mut().unwrap();
             dialog.resolving = None;
             return dialog.show_error(WorktreeInputError::general(
-                "The owning PR changed while resolving. Prepare checkout again from its review.",
+                "The pull request changed while this was being prepared. Start the checkout again from its page.",
             ));
         }
         let Some(dialog) = self.dialogs.worktree.as_mut().filter(|dialog| {
@@ -1483,7 +1483,7 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .message
-                        .contains("journal result is retained")
+                        .contains("changed while it was being made")
                 );
             }
             if matches!(boundary, "submit" | "resolved") {

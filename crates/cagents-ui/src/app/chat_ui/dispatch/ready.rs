@@ -195,7 +195,7 @@ impl Cagents {
                 {
                     self.status = Some(TransientNotice::error(
                         Raised::Background,
-                        "The shared conversation did not confirm its saved upgrade lineage.",
+                        "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
                     ));
                     return Task::none();
                 }
@@ -211,7 +211,7 @@ impl Cagents {
                     {
                         self.status = Some(TransientNotice::error(
                             Raised::Background,
-                            "The provider did not confirm the exact upgraded conversation. Its saved identity is retained.",
+                            "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
                         ));
                         return Task::none();
                     }
@@ -256,7 +256,7 @@ impl Cagents {
                     {
                         self.status = Some(TransientNotice::error(
                             Raised::Background,
-                            "The reopened conversation did not match the saved one. Its saved identity is retained.",
+                            "This chat didn't reopen: what came back wasn't your saved conversation. The saved one is untouched.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
                     }
@@ -291,7 +291,7 @@ impl Cagents {
                     {
                         self.status = Some(TransientNotice::error(
                             Raised::Background,
-                            "The provider did not confirm the saved conversation. Its original account and identity are retained.",
+                            "This chat didn't continue on the other account: what came back wasn't your saved conversation. It stays on its own account.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
                     }

@@ -797,7 +797,7 @@ impl Cagents {
             return Some("Project removal is already in progress.".into());
         }
         self.project_has_unsaved_editors(project)
-            .then(|| "Save or close this project's unsaved editor buffers first.".into())
+            .then(|| "Save or close the files with unsaved changes in this project first.".into())
             .or_else(|| self.project_review_checkout_blocker(project))
     }
 
@@ -1557,7 +1557,13 @@ impl Cagents {
                     self.project_ui.editors = editors;
                 }
                 Err(error) => {
-                    self.status = Some(TransientNotice::warning(Raised::Background, error))
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Background,
+                            "Couldn't look up the editors installed on this computer.",
+                        )
+                        .with_details(error),
+                    )
                 }
             },
             Action::AvatarLoaded {
@@ -1835,7 +1841,7 @@ impl Cagents {
                 if self.project_has_unsaved_editors(project_id) {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Save or close this project's unsaved editor buffers before removing it.",
+                        "Save or close the files with unsaved changes in this project before removing it.",
                     ));
                     return self.project_dialog_closed();
                 }
@@ -2251,7 +2257,11 @@ impl Cagents {
             }
             Action::Finished(result) => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(Raised::Asked, error));
+                    self.status = Some(TransientNotice::failure(
+                        Raised::Asked,
+                        "Couldn't open that app.",
+                        error,
+                    ));
                 }
             }
         }

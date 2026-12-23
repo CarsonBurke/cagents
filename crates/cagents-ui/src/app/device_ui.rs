@@ -2128,7 +2128,7 @@ impl Cagents {
                 let Some((directory, file)) = path.parent().zip(path.file_name()) else {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "The link does not name a device file",
+                        "That link doesn't lead to a file on the device.",
                     ));
                     return Task::none();
                 };
@@ -3365,7 +3365,7 @@ impl Cagents {
         if !path.is_absolute() {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
-                "The image needs an absolute device path.",
+                "That isn't the image's full path on the device, so it can't be opened.",
             ));
             return Task::none();
         }
