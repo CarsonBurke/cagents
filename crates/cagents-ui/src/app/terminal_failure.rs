@@ -1,6 +1,7 @@
 //! Bounded terminal diagnostics and current, descriptor-authorized folder actions.
 use super::*;
 use crate::{control::ControlClient, model::TranscriptMetadata, transcript_location};
+use cosmic::iced::futures::StreamExt;
 use std::borrow::Cow;
 use std::ops::Deref;
 
@@ -714,6 +715,9 @@ pub enum Action {
         operation: uuid::Uuid,
         result: Result<(), transcript_location::Unavailable>,
     },
+    /// The desktop took a transcript's folder and then failed to show it,
+    /// maybe long after, since it can ask which application to use.
+    RevealFailed(CardId, transcript_location::Unavailable),
     RetryFinished {
         card: CardId,
         operation: uuid::Uuid,
@@ -735,6 +739,34 @@ impl Action {
     pub(super) fn is_user_action(&self) -> bool {
         matches!(self, Self::Copy(_) | Self::Reveal(_) | Self::NewTerminal(_))
     }
+}
+/// Reveals `transcript`, reporting it handed over as soon as the desktop takes
+/// it and a failure to show it whenever that comes.
+fn reveal(
+    card: CardId,
+    operation: uuid::Uuid,
+    transcript: transcript_location::ValidatedTranscript,
+) -> impl cosmic::iced::futures::Stream<Item = Action> {
+    use cosmic::iced::futures::SinkExt;
+    cosmic::iced::stream::channel(1, async move |mut output| {
+        let (result, handoff) = match crate::file_manager::reveal_transcript(transcript).await {
+            Ok(handoff) => (Ok(()), Some(handoff)),
+            Err(error) => (Err(error), None),
+        };
+        let revealed = Action::Revealed {
+            card,
+            operation,
+            result,
+        };
+        if output.send(revealed).await.is_err() {
+            return;
+        }
+        if let Some(handoff) = handoff
+            && let Err(error) = handoff.settled().await
+        {
+            let _ = output.send(Action::RevealFailed(card, error)).await;
+        }
+    })
 }
 /// Probes are retried by the update tail, which runs only for messages that
 /// may change what it reads; this message brings it at the retry time.
@@ -1469,13 +1501,11 @@ impl Cagents {
                                 return Task::batch([revealed, self.browse_device_folder(folder)]);
                             }
                         };
-                        cosmic::task::future(async move {
-                            Message::TerminalFailure(Action::Revealed {
-                                card,
-                                operation,
-                                result: crate::file_manager::reveal_transcript(transcript).await,
-                            })
-                        })
+                        Task::stream(
+                            reveal(card, operation, transcript).map(|action| {
+                                cosmic::Action::App(Message::TerminalFailure(action))
+                            }),
+                        )
                     }
                     Err(error) => self.update_terminal_failure(Action::Revealed {
                         card,
@@ -1508,6 +1538,17 @@ impl Cagents {
                     }
                 }
                 retry
+            }
+            Action::RevealFailed(card, error) => {
+                // The folder was handed over, so the action is already usable
+                // again and the transcript still there.
+                if self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+                {
+                    self.status = Some(TransientNotice::warning(error.to_string()));
+                }
+                Task::none()
             }
             Action::RetryFinished {
                 card,

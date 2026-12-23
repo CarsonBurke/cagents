@@ -3028,10 +3028,14 @@ async fn collected_quota_interleaving(provider: Provider, case: CollectedProbeCa
         },
         "fixture-known-model",
     );
-    assert!(
-        app.account_ui
-            .take_catalog(provider, known_catalog.clone(), now)
-    );
+    assert!(app.account_ui.take_catalog(
+        provider,
+        CatalogObservation {
+            probed: true,
+            ..known_catalog.clone().into()
+        },
+        now,
+    ));
     let other_provider = if provider == Provider::Claude {
         Provider::Codex
     } else {
@@ -4093,6 +4097,7 @@ fn model_catalog_clock_rollback_recovers_through_each_admitted_source() {
                     registry: Ok(app.account_ui.registry.clone()),
                     restored: Vec::new(),
                     catalogs: BTreeMap::from([(provider, catalog(now, "current").into())]),
+                    account_catalogs: BTreeMap::new(),
                     installed: BTreeMap::new(),
                     provisional: false,
                 })))),
@@ -4194,6 +4199,7 @@ fn listed_models_are_kept_newest_first_and_shared() {
         registry: Ok(app.account_ui.registry.clone()),
         restored: Vec::new(),
         catalogs: BTreeMap::from([(Provider::Codex, catalog(now - 10_000, "cached").into())]),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: false,
     }))));
@@ -4486,6 +4492,7 @@ fn an_account_found_on_the_shells_path_gets_its_cached_figures_late() {
         registry: Ok(Registry::default()),
         restored: judged(false),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: true,
     }))));
@@ -4540,6 +4547,7 @@ fn a_cli_is_missing_only_once_the_shells_path_answers() {
         registry: Ok(Registry::default()),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: absent.clone(),
         provisional: true,
     }))));
@@ -4572,6 +4580,7 @@ fn an_account_the_shells_path_rules_out_loses_its_popover() {
         registry: Ok(Registry::default()),
         restored: judged(true),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: true,
     }))));
@@ -4598,6 +4607,7 @@ fn a_changed_login_reported_live_is_checked_at_once() {
             registry: Ok(Registry::default()),
             restored: Vec::new(),
             catalogs: BTreeMap::new(),
+            account_catalogs: BTreeMap::new(),
             installed: BTreeMap::new(),
             provisional: false,
         })))),
@@ -4928,6 +4938,7 @@ fn first_account_load_migrates_a_saved_project_choice_before_new_work_starts() {
         registry: Ok(registry),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::new(),
         provisional: false,
     }))));
@@ -7243,6 +7254,7 @@ fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
         entries: BTreeMap::new(),
         cache_keys: BTreeMap::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
         antigravity_bypass_accounts: Default::default(),
         supports_antigravity_resume_policy: true,
@@ -7301,6 +7313,7 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
         registry: Ok(stale_registry),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::from([(Provider::Codex, false)]),
         provisional: false,
     }))));
@@ -7369,6 +7382,7 @@ fn stale_startup_and_replaced_home_discovery_cannot_reverse_current_presence() {
         registry: Ok(old_registry),
         restored: Vec::new(),
         catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
         installed: BTreeMap::from([(Provider::Codex, false)]),
         provisional: false,
     }))));

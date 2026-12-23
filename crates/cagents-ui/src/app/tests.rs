@@ -4915,6 +4915,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             repository: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
+            changes: false,
         }),
         Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
             card: focused,
@@ -14592,6 +14593,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
+        automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),

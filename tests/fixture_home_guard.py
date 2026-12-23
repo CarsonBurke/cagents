@@ -120,6 +120,7 @@ NOT_APPLICABLE = {
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",
     "chat-footer-scene.sh": "all writes go through native-evidence env/cli",
     "chat-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
+    "ended-terminal-to-chat.sh": "all writes go through native-evidence env/cli",
     "codex-terminal-roundtrip.sh": "all writes go through native-evidence env/cli",
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",

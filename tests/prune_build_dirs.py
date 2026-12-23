@@ -747,14 +747,21 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
     def test_units_that_cannot_be_removed_are_reported_and_left_for_the_next_run(self):
         target, keep = self.in_use()
         self.builds(target, 3.5)
-        stale = self.unit(target, "stale-0b", 4)
-        stale[-1].parent.chmod(0o500)
-        output = self.prune(*keep, "--units", "remove", status=1)
-        self.assertFalse(any(path.exists() for path in stale))
-        (left,) = target.glob(".units.cagents-pruned-*")
-        next(left.glob("*/out")).chmod(0o700)
+        cross = target / "aarch64-apple-darwin"
+        stale = [self.unit(target, "stale-0b", 4), self.unit(cross, "stale-0c", 4)]
+        (cross / "debug/.cargo-lock").write_text("")
+        for unit in stale:
+            unit[-1].parent.chmod(0o500)
+        # The next run says so again, and neither leaves part of a unit behind.
+        for _ in range(2):
+            self.prune(*keep, "--units", "remove", status=1)
+            self.assertFalse(any(path.exists() for unit in stale for path in unit))
+            left = list(target.glob(".units-*.cagents-pruned-*"))
+            self.assertEqual(len(left), 2)
+        for aside in left:
+            next(aside.glob("*/out")).chmod(0o700)
         self.prune(*keep, "--units", "remove")
-        self.assertFalse(left.exists())
+        self.assertFalse(any(aside.exists() for aside in left))
 
     def test_units_in_a_profile_without_a_build_lock_stay(self):
         target, keep = self.in_use()
@@ -787,8 +794,8 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
     def test_an_interrupted_removal_of_units_is_finished(self):
         target, keep = self.in_use()
         self.builds(target, 3.5)
-        ended = target / ".units.cagents-pruned-999999999"
-        running = target / f".units.cagents-pruned-{os.getpid()}"
+        ended = target / ".units-0.cagents-pruned-999999999"
+        running = target / f".units-0.cagents-pruned-{os.getpid()}"
         for aside in (ended, running):
             aside.mkdir()
             (aside / "0").write_text("")

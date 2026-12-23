@@ -759,7 +759,10 @@ mod tests {
             .iter()
             .any(|node| node.node().label() == Some(control))
         };
+        let directory = tempfile::tempdir().unwrap();
         let (mut app, _) = pull_request_test_app(&[7]);
+        app.settings_path = Some(directory.path().join("settings.toml"));
+        app.settings_write_blocked = false;
         let (chosen, other) = (open_review(&mut app), open_review(&mut app));
         assert!(offers(&app, chosen, "Expand all sections"));
         let saves = app.settings_persistence.save_generation;
