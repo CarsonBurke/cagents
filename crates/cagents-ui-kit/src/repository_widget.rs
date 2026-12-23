@@ -699,6 +699,12 @@ pub enum RepositoryAction {
     NewTerminal {
         card: CardId,
     },
+    /// Puts `text`, which quotes the selected lines of a comparison, in the
+    /// message box of a chat for the person to ask about.
+    AskAboutLines {
+        card: CardId,
+        text: String,
+    },
     FilesLoaded {
         identity: AsyncIdentity,
         result: Result<Vec<RepositoryFile>, String>,
@@ -1145,6 +1151,7 @@ pub enum DiffTextCommand {
     CopyPatch,
     CopyReference,
     OpenInEditor,
+    AskAgent,
     SelectAll,
     Find,
 }
@@ -1181,6 +1188,7 @@ impl RepositoryAction {
             | Self::SearchDirectory { card, .. }
             | Self::DirectorySearchLoaded { card, .. }
             | Self::NewTerminal { card }
+            | Self::AskAboutLines { card, .. }
             | Self::OpenFile { card, .. }
             | Self::OpenFileFromBrowser { card, .. }
             | Self::OpenWorkingDiff { card, .. }
