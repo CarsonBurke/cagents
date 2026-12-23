@@ -665,6 +665,17 @@ impl SourceControlModel {
         Some(ReviewPosition { files, at })
     }
 
+    /// Whether the branch and its upstream each have commits the other
+    /// doesn't, which an agent can settle while the question is open.
+    pub fn can_ask_how_to_pull(&self) -> bool {
+        self.operation.is_none()
+            && self.upstream_replaced == 0
+            && matches!(
+                self.tracking,
+                TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0
+            )
+    }
+
     /// True while a mutation is running, which disables every command so two
     /// index-touching operations can never be launched from one surface.
     pub fn busy(&self) -> bool {

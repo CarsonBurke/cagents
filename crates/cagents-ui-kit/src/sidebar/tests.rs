@@ -6559,6 +6559,13 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     assert_eq!(pulls, 0);
     assert!(names.contains("would bring them back"), "{names}");
     assert!(names.contains("--force-if-includes"), "{names}");
+    assert!(names.contains("deletes 1 commit there too"), "{names}");
+    // Without an upstream there is nothing to pull from, only words.
+    let mut unpublished = clean("main", 0);
+    unpublished.upstream = None;
+    let (pulls, names) = shows(refused(unpublished, true));
+    assert_eq!(pulls, 0);
+    assert!(names.contains("Publish it under another name"), "{names}");
     // Nor would replacing them be safe with someone else's on top, which the
     // branch has to take up first.
     let mut shared = clean("main", 1);
