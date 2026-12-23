@@ -1174,6 +1174,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         } else {
             *viewport
         };
+        let mut over_action = false;
         for (index, ((child, tree), layout)) in self
             .children
             .iter_mut()
@@ -1199,12 +1200,32 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             } else {
                 cursor
             };
+            // Over one of the actions the pointer is off the row beneath, or
+            // both would show a tooltip. Presses still reach the row, which
+            // a control that is unavailable leaves them to.
+            let cursor = if over_action && index == 0 {
+                mouse::Cursor::Unavailable
+            } else {
+                cursor
+            };
             child.as_widget_mut().update(
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
             );
             if shell.is_event_captured() {
                 break;
             }
+            over_action = index == 1
+                && matches!(self.kind, Kind::Actions { .. })
+                && cursor.is_over(layout.bounds())
+                && matches!(
+                    event,
+                    Event::Mouse(mouse::Event::CursorMoved { .. })
+                        | Event::Window(window::Event::RedrawRequested(_))
+                )
+                && child
+                    .as_widget()
+                    .mouse_interaction(tree, layout, cursor, viewport, renderer)
+                    != mouse::Interaction::None;
         }
         if !routine {
             let focused = tree.state.downcast_ref::<State>().focused;

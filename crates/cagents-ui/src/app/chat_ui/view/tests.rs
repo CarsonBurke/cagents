@@ -3692,8 +3692,7 @@ fn cold_child_find_acceptance_changes_retained_revision_without_another_query_ed
     handle.publish_snapshot_for_test(snapshot);
     app.chat_runtime_mut(target).unwrap().refresh();
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
-    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
-    let mut task = app.resume_current_find(target, false);
+    let mut task = app.handle_chat_ui(Action::Find(target, "needle".into()));
     // The admitted raw snapshot predates reader preparation. Its first
     // accepted Pattern cannot authorize uncapping a later ready reader.
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -3993,18 +3992,22 @@ fn actual_find_navigation_keeps_its_thirty_second_expiry() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    let mut stream = iced::runtime::task::into_stream(app.begin_find_navigation(target, None))
-        .expect("navigation owns its production deadline");
+    let mut stream = iced::runtime::task::into_stream(app.begin_find_navigation(
+        target,
+        "answer".into(),
+        "answer".into(),
+    ))
+    .expect("navigation owns its production deadline");
     executor.block_on(async {
         // Iced tasks yield before polling their futures. Receiving the
         // actual resume proves both batched timers have started.
         let started = tokio::time::Instant::now();
-        assert!(matches!(
-            stream.next().await,
-            Some(iced::runtime::Action::Output(cosmic::Action::App(
-                Message::ChatUi(Action::FindResume(..))
+        while !matches!(
+            stream.next().await.expect("navigation resumes"),
+            iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                Action::FindResume(..)
             )))
-        ));
+        ) {}
         tokio::time::advance(started + Duration::from_secs(29) - tokio::time::Instant::now()).await;
         assert!(stream.next().now_or_never().is_none());
         assert!(
@@ -4235,7 +4238,10 @@ fn drive_deep_find(append_target: bool) {
             preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
         }
         let mut streams = Vec::new();
-        let mut availability = Box::pin(flow_layout::availability_stream());
+        let mut availability = Box::pin(iced::futures::stream::select(
+            flow_layout::availability_stream(),
+            find_navigation::availability_stream(),
+        ));
         push(
             &mut streams,
             app.handle_chat_ui(Action::Find(target, needle.into())),
@@ -4258,6 +4264,7 @@ fn drive_deep_find(append_target: bool) {
                 .expect("real request from an evicted unrelated leaf")
         });
         let mut stalled_locations = 0;
+        let mut navigated = false;
         let mut tree = Tree::empty();
         let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 500.0));
         let limits = layout::Limits::new(iced::Size::ZERO, viewport.size());
@@ -4321,7 +4328,7 @@ fn drive_deep_find(append_target: bool) {
                 }
                 // Drive the same coalesced current-state/change stream as
                 // the native subscription, after actual permit release.
-                if let Some(Some(message)) = availability.next().now_or_never() {
+                while let Some(Some(message)) = availability.next().now_or_never() {
                     effects.push(iced::runtime::Action::Output(cosmic::Action::App(message)));
                 }
                 // A native redraw is paced by the event loop. Keep this
@@ -4391,6 +4398,7 @@ fn drive_deep_find(append_target: bool) {
                 },
             );
             let pending = runtime.find_navigation.pending();
+            navigated |= pending;
             if visible.sample.is_some() {
                 last_geometry = visible.sample;
             }
@@ -4422,12 +4430,14 @@ fn drive_deep_find(append_target: bool) {
                 push(&mut streams, app.update(message));
             }
             if release.is_some() {
+                let corrections = app
+                    .chat_runtime_mut(target)
+                    .unwrap()
+                    .find_navigation
+                    .correction_count();
+                navigated |= corrections.is_some();
                 assert!(
-                    app.chat_runtime_mut(target)
-                        .unwrap()
-                        .find_navigation
-                        .correction_count()
-                        .is_some_and(|count| count < 16),
+                    !navigated || corrections.is_some_and(|count| count < 16),
                     "delayed current geometry keeps Find pending without spending its correction budget"
                 );
                 if stalled_locations >= 24 {
@@ -4529,7 +4539,11 @@ fn drive_deep_find(append_target: bool) {
                 // handoff to the process-owned std reclaimer.
                 preparation::retirement_barrier();
             }
-            if !pending && visible.found && (!append_target || accepted_publications == 24) {
+            if navigated
+                && !pending
+                && visible.found
+                && (!append_target || accepted_publications == 24)
+            {
                 seen = true;
                 break;
             }
@@ -10701,6 +10715,27 @@ fn reasoning_reads_its_end_from_its_own_position() {
         "only the last item ends with the turn"
     );
     assert_eq!(reasoning_elapsed(&items, 4, true, Some(90_000)), None);
+}
+
+/// A sent message is drawn again when one of its chips opens another quote.
+#[test]
+fn an_opened_quote_redraws_its_message() {
+    let quote =
+        |file| format!("About {file}:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n");
+    let asked = format!("{}{}Why two?", quote("src/a.rs"), quote("src/b.rs"));
+    let sent = message("sent", chat::Role::User, &asked, false, 1_000);
+    let (mut runtime, _handle) = prepared_runtime_for_test(&[sent]);
+    let item = runtime.snapshot.items[0].clone();
+    let mut drawn = vec![fingerprints(&runtime, true)];
+    for index in 0..2 {
+        let key = runtime.fold_key(&item, &crate::app::chat_ui::prompt::quote_part(index));
+        runtime.unfolded.edit().clear();
+        runtime.unfolded.edit().insert(key);
+        assert_eq!(runtime.open_quote(&item), Some(index));
+        let now = fingerprints(&runtime, true);
+        assert!(!drawn.contains(&now), "quote {index}");
+        drawn.push(now);
+    }
 }
 
 #[test]
