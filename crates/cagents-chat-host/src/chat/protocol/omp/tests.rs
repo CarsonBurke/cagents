@@ -64,8 +64,7 @@ fn an_unlabeled_image_keeps_its_place_in_the_caption_list() {
             ItemContent::Image {
                 reference: None,
                 description,
-                path,
-            } if description.is_empty() && path.starts_with("data:image/")
+                path, .. } if description.is_empty() && path.starts_with("data:image/")
         ));
     });
 }
@@ -219,7 +218,7 @@ fn stored_images_past_the_list_go_by_path_and_keep_their_numbers() {
             restored[0]
         );
         assert!(restored.iter().any(|item| matches!(&item.content,
-            ItemContent::Image { path: shown, reference: Some(restored), description }
+            ItemContent::Image { path: shown, reference: Some(restored), description, .. }
                 if restored == reference
                     && description == &reference.label()
                     && std::path::Path::new(shown) == path)));
@@ -237,7 +236,7 @@ fn stored_images_past_the_list_go_by_path_and_keep_their_numbers() {
         let history = json!({"role":"user","id":"omp-forged","content":content});
         let restored = adapter.message_items(&history, "user");
         assert!(restored.iter().any(|item| matches!(&item.content,
-            ItemContent::Image { path: shown, reference: None, description }
+            ItemContent::Image { path: shown, reference: None, description, .. }
                 if shown.is_empty() && description.starts_with("Image 999999 is unavailable"))));
     });
 }

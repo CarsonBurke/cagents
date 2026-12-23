@@ -13,10 +13,9 @@ pub(super) fn execute(
     command: Option<WorkCommentsCommand>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    let mut daemon = Daemon::connect(context, command.is_some())?;
     let (name, id, records, human) = match command {
         None => {
-            let records = daemon.commented(context)?;
+            let records = Daemon::connect(context, false)?.commented(context)?;
             let human = human(&records, cagents::chat::now_ms().unwrap_or_default());
             return Ok(CommandOutput {
                 command: "work.comments",
@@ -30,6 +29,7 @@ pub(super) fn execute(
             project,
         }) => {
             let text = read(message)?;
+            let mut daemon = Daemon::connect(context, true)?;
             let request = Request::Board {
                 scope: daemon.scope(project)?,
                 fresh: false,
@@ -55,6 +55,7 @@ pub(super) fn execute(
         }
         Some(WorkCommentsCommand::Edit { id, message }) => {
             let text = read(message)?;
+            let mut daemon = Daemon::connect(context, true)?;
             let (item, comment) = one(daemon.commented(context)?, &id)?;
             let request = ItemRequest::Reword {
                 item,
@@ -70,6 +71,7 @@ pub(super) fn execute(
             )
         }
         Some(WorkCommentsCommand::Remove { id }) => {
+            let mut daemon = Daemon::connect(context, true)?;
             let (item, comment) = one(daemon.commented(context)?, &id)?;
             let request = ItemRequest::Remove {
                 item,
@@ -246,7 +248,10 @@ fn one(records: Vec<ItemRecord>, id: &str) -> Result<(ItemRef, Comment), AppErro
 }
 
 fn human(records: &[ItemRecord], now_ms: u64) -> String {
-    use super::super::format::{abbreviation, plain, prefix, relative_time, visible};
+    use super::super::{
+        format::{abbreviation, plain, prefix, relative_time},
+        messages::printable,
+    };
 
     let ids: Vec<_> = records
         .iter()
@@ -271,7 +276,7 @@ fn human(records: &[ItemRecord], now_ms: u64) -> String {
             }
             out.push('\n');
             for line in comment.text.lines() {
-                let _ = writeln!(out, "    {}", visible(line));
+                let _ = writeln!(out, "    {}", printable(line));
             }
         }
     }
@@ -354,7 +359,7 @@ mod tests {
                 item: Some(item("fix", Some("https://github.com/me/app/pull/7"))),
                 seen: None,
                 comments: vec![
-                    comment(1 << 120, "Why?\nIt was fine", lines(3, 4)),
+                    comment(1 << 120, "Why?\n    if  quota {", lines(3, 4)),
                     comment(2 << 120, "\u{1b}[31mred", lines(5, 5)),
                 ],
             },
@@ -373,7 +378,7 @@ mod tests {
         assert_eq!(lines[0], "fix  https://github.com/me/app/pull/7");
         assert!(lines[1].starts_with("  01"), "{shown}");
         assert!(lines[1].ends_with("  src/a.rs:3-4"), "{shown}");
-        assert_eq!(lines[2..4], ["    Why?", "    It was fine"]);
+        assert_eq!(lines[2..4], ["    Why?", "        if  quota {"]);
         assert!(lines[4].ends_with("  src/a.rs:5"), "{shown}");
         assert!(!shown.contains('\u{1b}'), "{shown}");
         assert_eq!(lines[7], "other  /app/.git");
@@ -401,7 +406,7 @@ mod tests {
         };
         assert_eq!(
             says(&joined[0]),
-            ["Why?\nIt was fine", "\u{1b}[31mred", "Newest"]
+            ["Why?\n    if  quota {", "\u{1b}[31mred", "Newest"]
         );
         assert_eq!(joined.len(), 3, "a branch without one is only itself");
     }
@@ -411,7 +416,7 @@ mod tests {
         let found = |id: &str| one(records(), id).map(|(item, comment)| (item.key, comment.text));
         let (key, text) = found("01").unwrap();
         assert_eq!(key, ItemKey::Branch("fix".into()));
-        assert_eq!(text, "Why?\nIt was fine");
+        assert_eq!(text, "Why?\n    if  quota {");
         assert!(found("02").is_err(), "two start with it");
         let whole = Uuid::from_u128((2 << 120) + 1).to_string();
         assert_eq!(found(&whole.to_uppercase()).unwrap().1, "Later");

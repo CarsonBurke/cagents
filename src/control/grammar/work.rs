@@ -72,7 +72,6 @@ pub enum WorkCommand {
 #[derive(Debug, Subcommand)]
 pub enum WorkCommentsCommand {
     /// Keep a comment on a card's work.
-    #[command(group(clap::ArgGroup::new("body").required(true).args(["text", "file"])))]
     Add {
         /// The card's branch, its worktree's path, or its pull request's
         /// number or address.
@@ -85,7 +84,6 @@ pub enum WorkCommentsCommand {
         project: Option<PathBuf>,
     },
     /// Change what a comment that waits says.
-    #[command(group(clap::ArgGroup::new("body").required(true).args(["text", "file"])))]
     Edit {
         /// The comment's ID, or the start of it, from `cagents work comments`.
         id: String,

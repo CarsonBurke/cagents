@@ -835,6 +835,7 @@ pub(super) fn image_content(block: &Value) -> ItemContent {
         reference: None,
         path,
         description: String::new(),
+        steered: false,
     }
 }
 pub(super) fn content_text(value: &Value) -> String {

@@ -173,6 +173,10 @@ shift
 [ -n "$host" ] || die 'name the host with --remote or CAGENTS_EVIDENCE_REMOTE' 2
 [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]] || die "unsupported host name: $host" 2
 [ -n "$task" ] || die 'name a task directory with --task or CAGENTS_EVIDENCE_TASK' 2
+# Refused here before anything is built; stop and cancel work whatever it says.
+case $command in
+    start | pair | status) /usr/bin/python3 -I "$tool_root/scripts/native_slots.py" count >/dev/null || exit 2 ;;
+esac
 case $task in
     '~') task=$HOME ;;
     '~/'*) task=$HOME/${task#'~/'} ;;
@@ -653,10 +657,11 @@ $(app_settings)"'
 # The caller's settings native-evidence passes to the app, such as
 # WGPU_BACKEND=gl for the OpenGL fallback, or CAGENTS_BROWSER_FRAMES=software
 # for the CEF browser's software frames, or CAGENTS_BROWSER_SANDBOX=off for
-# its pages outside Chromium's sandbox.
+# its pages outside Chromium's sandbox. And how many of the host's native slots
+# a session may wait for.
 app_settings() {
     local name
-    for name in WGPU_BACKEND CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX; do
+    for name in WGPU_BACKEND CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX CAGENTS_EVIDENCE_NATIVE_SLOTS; do
         [ -z "${!name+x}" ] || printf 'export %s=%q\n' "$name" "${!name}"
     done
 }

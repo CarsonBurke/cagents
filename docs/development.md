@@ -3221,42 +3221,96 @@ slot; this is not enforcement of an account-wide GitHub quota.
 
 ### Testing ready pull requests together
 
-When several pull requests are ready, test them as one instead of queueing
-every lane for each:
+When a reviewer has approved a pull request, you can queue the exact commit they
+read, and have its full lanes run together with the others that are ready:
+
+```sh
+scripts/merge-train add 1234 --reviewed FULL_SHA
+```
+
+Take the SHA from the review, not from your checkout: a push made since then
+isn't reviewed. `add` follows the pull request until it lands or leaves the
+queue, and says why. It lands it with `scripts/land-pr --expect-head` once every
+lane it reaches has passed, so one that builds no Rust lands as soon as its CI
+is green, without waiting for the build host. `add` can take hours for the rest.
+Run it in the background with the longest timeout your tool allows, and run it
+again if that ends it.
+
+Full lanes run once for all the pull requests that are ready, not once for
+each. Whoever follows also runs the train when nobody else does, so there is
+nothing to start or keep running. The train merges what is queued onto the
+current `origin/main`, checks that union out in `.worktrees/merge-train` and
+runs `mise run test:LANE` once for every lane the changes need, as `land-pr`
+works those out. Those lanes go ahead of other builds that wait for a slot, up
+to [a limit](#building-on-another-host). The union is never pushed. A lane that
+GitHub CI runs on the pull request counts only from there, and a change that
+waits only for its CI waits for no union. If CI never ran a lane the change
+needs, the change leaves the queue: close and reopen the pull request to start
+it, then add the change again with `--retry`.
+
+`--reviewed` is your claim, recorded with your worktree's name or `--by NAME`;
+it is refused when the pull request is at another commit. A change to an
+interface, the mobile apps or the website also needs its before and after
+screenshots in the description, or `--nothing-visible REASON`, before it rides.
+
+A pull request that contains commits of another open one is refused until that
+one has landed, because it would take those commits to `main` even if the other
+fails or is dropped. `add` says which has to land first. The queue looks again
+just before it lands anything.
+
+Stopping `add`, or losing the machine it runs on, loses nothing. The queue, the
+union, each finished lane and what tracing a failure has found are in
+`.git/merge-train/queue.json`. The next `add` that is waiting carries on from
+there, and running yours again rejoins. If nobody follows a group any more once
+part of it has landed, adding a landed one again names what is still queued, and
+`run` lands it. One train runs at a time. `scripts/merge-train run` runs it
+until the queue is empty, `list` shows it, and `drop PR` takes one out.
+
+When a lane fails, only its failing tests run again, on the same union. One that
+passes then is reported as flaky. For the rest, the train looks for the first
+merge they fail with, starting at the change that edits the test's file, and the
+change it finds leaves the queue. A compiler error or warning is traced by
+building what the lane builds. The tests that ran beside a warning say only
+which tests to trace: the lane still has to pass without that change. A test
+that fails on `main` too is nobody's fault here. The others ride the next union,
+which runs only what they still need. Only Cargo's complete account of a failure
+counts. A crashed test binary, a lost build host or a commit that doesn't
+compile says nothing about a test. A lane that ends without a verdict runs once
+more, then the changes that still need it leave without blame.
+
+A change that left stays out until its head moves and you add the new one, or
+`--retry` queues the same head again. One that conflicts with `main` leaves
+at once; one that conflicts only with another queued change waits for the next
+union.
+
+A change can reach a lane only beside another, as when it edits a file that the
+other moved. It then needs that lane too for as long as they land together. A
+lane that passes on a union counts for each head in it that reaches the lane,
+for as long as the others that do have landed or are still queued. If one leaves
+or gets a new head, the lane runs again without it, whatever took it out.
+Changes tested together land one after another, once all of them have passed and
+`land-pr --dry-run` would let each of them. If one is refused even then, `add`
+says which changes `main` now holds without it, and the rest run its lanes
+again. `main` may also have moved since the union was made. Its [test
+sentinel](#watching-main-after-merges) reports what breaks either way. A push
+after review needs a new review and `add`; `main` moving does not.
+
+If `add` itself is broken, or a fix for a `main` that doesn't compile can't pass
+because a test fails there too, run the lanes with the form below and land the
+change with [`scripts/land-pr`](#landing-a-pull-request).
+
+To test a set without landing it, name pull requests or local branches:
 
 ```sh
 scripts/merge-train 1234 1240 my-local-branch --evidence ~/.local/state/cev/train
 ```
 
-`scripts/merge-train` merges each one's pushed head, or a local branch's, in
-the order given onto the current `origin/main`, checks the union out in
-`.worktrees/merge-train`, and starts `mise run test:LANE` once for every lane
-the changes reach. They go ahead of other builds that wait for a slot, up to
-[a limit](#building-on-another-host). The build host may still run them one after
-another, in the slot that already holds this checkout's output. It works out the lanes as
-`scripts/land-pr` does. The union is never pushed. A change that conflicts is
-left out, naming the files and which of the others edit them, and the rest go
-on. `--merge-only` stops there, which takes seconds and compiles nothing. Leave
-the worktree alone while lanes run: a lane reads its sources when its turn
-comes, and none counts if they changed.
-
-The report lists the exact head tested for each change and the result of each
-lane it reaches. For a failed lane it names the compiler errors and failing
-tests, with the changes that edit those files. Treat that as a place to look:
-one change can break another's test, and `main` may fail the same test, which
-its [test sentinel](#watching-main-after-merges) or a rerun of that one test
-tells you. Tell the owner, leave the change out and run the train again rather
-than wait for a fix.
-
-A lane that passes on the union counts as that lane for every head in the
-report, as long as they all land. One may pass only because another is there,
-so if you drop one, check whether the rest use anything it adds. Say in the PR
-that the lane ran on the integration, then land each change by itself with
-`scripts/land-pr NUMBER --expect-head SHA`. A push after the train
-needs only what its own difference calls for: nothing for a comment or a
-script, the module's tests for a contained edit, another train for the rest.
-`main` moves as they land, so build the next train rather than adding to this
-one.
+One that conflicts is left out, naming the files and which of the others edit
+them. `--merge-only` stops there, which takes seconds and compiles nothing. The
+report lists the exact head tested for each change, the result of each lane it
+reaches and, for a failure, which of the changes edit the files concerned. That
+is a place to look, not a verdict. Leave the worktree alone while lanes run: a
+lane reads its sources when its turn comes, and none counts if they changed.
 
 `--evidence TASK` also builds the union as that task's after side. One command
 then captures [every change's pictures](#pictures-for-several-changes) from it:
@@ -3265,13 +3319,14 @@ then captures [every change's pictures](#pictures-for-several-changes) from it:
 scripts/evidence-batch run b7 1234 1240 --after UNION --after-from train
 ```
 
-One train runs at a time per repository, and a full one can take hours in the
-queue, so start it in the background. Its logs stay in
-`.git/merge-train/`. Offline coverage: `python3 -I -B tests/merge_train.py`.
+Logs stay in `.git/merge-train/UNION/`. Offline coverage:
+`python3 -I -B tests/merge_train.py`.
 
 ### Landing a pull request
 
-Once CI is green and the reviewer is satisfied, land the PR with:
+Once CI is green and the reviewer is satisfied, land the PR with the command
+below. [`scripts/merge-train add`](#testing-ready-pull-requests-together) runs it
+for you once the PR's lanes have passed.
 
 ```sh
 scripts/land-pr 1234 -R CarsonBurke/cagents
@@ -3600,12 +3655,19 @@ harness, it provides:
 - **A few sessions at once.** Sessions from different tasks run side by side:
   each has its own compositor, runtime directory, harness state and fixture,
   so nothing in one can reach another. `start` waits for one of the host's
-  native slots, `CAGENTS_EVIDENCE_NATIVE_SLOTS` of them (default 3, at most 8):
+  native slots, `CAGENTS_EVIDENCE_NATIVE_SLOTS` of them (default 5, at most 8; `--remote` passes it on):
   slot 0 is `/var/tmp/cagents-fw16-native.lock` (override with
   `CAGENTS_EVIDENCE_NATIVE_LOCK`) and slot N is that path with `.N` added.
   Waiters take slots in about the order they arrived, through `LOCK.queue`; update
   rehearsals' desktops take the same slots, and tools from before slots wait
-  for slot 0 alone. `status` shows which slots are held.
+  for slot 0 alone. Older checkouts, which know only slots 0 to 2, wait in the
+  same line, and newer ones take slots 3 and up from anywhere in it. `status`
+  shows which slots are held, of those its checkout knows. Set a lower number
+  only for a private lock: at the head of the shared line, such a waiter keeps
+  the slots it won't take from those behind it.
+  Sessions share the processors with each other and with builds, so a
+  measurement of time should record what else was running: the slots `status`
+  shows held and `uptime`, before and after. Compare sides taken under a similar load.
 - **Short sessions.** A session releases its slot `--limit` seconds after
   taking it, 900 by default, even if its owner has gone, and `start` refuses a limit over
   1800 seconds, so no session keeps the others waiting for long. Stop as soon

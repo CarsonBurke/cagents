@@ -10,6 +10,10 @@ among plain `flock` waiters there, and polls the other slots meanwhile. The
 order is not strict: a release wakes every blocked waiter, so one arriving at
 that moment can take the queue or slot 0 ahead of them.
 
+Checkouts from when there were three slots share the line but not the slots
+added since, which one of them at the head would leave idle. So any waiter
+takes one of those as it frees, from wherever it is in the line.
+
 With `acquire`, the caller opens every descriptor and owns the open files: a
 lock taken here is the caller's, and stays after this exits. Only the chosen
 slot remains locked; the queue and every other slot are released before this
@@ -30,7 +34,9 @@ import subprocess
 import sys
 import time
 
-DEFAULT_SLOTS = 3
+DEFAULT_SLOTS = 5
+# The slots every checkout with a line knows; see above.
+LINED_SLOTS = 3
 MAXIMUM_SLOTS = 8
 POLL_SECONDS = 0.2
 
@@ -141,16 +147,23 @@ def acquire(queue, slots, budget, cancelled):
     def expired():
         return deadline is not None and time.monotonic() >= deadline
 
+    def taken(start):
+        return next((index for index in range(start, len(slots)) if try_lock(slots[index])), None)
+
     try:
         cancelled()
-        # The queue first: only its head takes a slot, so a slot that frees
+        # The queue first: only its head takes a lined slot, so one that frees
         # goes to whoever has waited longest.
         if queue is not None and not try_lock(queue):
-            if budget == 0:
-                return None
+            chosen = taken(LINED_SLOTS)
+            if chosen is not None or budget == 0:
+                return chosen
             waiter = Waiter(queue)
             waiters.append(waiter)
             while not waiter.granted():
+                chosen = taken(LINED_SLOTS)
+                if chosen is not None:
+                    return chosen
                 cancelled()
                 if expired():
                     return None
@@ -171,10 +184,9 @@ def acquire(queue, slots, budget, cancelled):
             elif first.granted():
                 chosen = 0
                 return chosen
-            for index in range(1, len(slots)):
-                if try_lock(slots[index]):
-                    chosen = index
-                    return chosen
+            chosen = taken(1)
+            if chosen is not None:
+                return chosen
             cancelled()
             if budget == 0 or expired():
                 return None

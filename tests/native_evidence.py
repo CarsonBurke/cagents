@@ -4716,6 +4716,20 @@ class RemoteEvidence(unittest.TestCase):
         remote_env = (self.logs / "remote-env").read_text()
         self.assertNotIn("RUSTFLAGS", remote_env)
 
+    def test_the_callers_slot_count_reaches_the_host_once_it_is_valid(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        self.run_tool("build", "after", str(checkout))
+        name = "CAGENTS_EVIDENCE_NATIVE_SLOTS"
+        for command in (("start", "after"), ("status",)):
+            self.run_tool(*command, extra={name: "4"})
+            self.assertIn(f"{name}=4", (self.logs / "remote-env").read_text().splitlines())
+            self.run_tool(*command)
+            self.assertNotIn(name, (self.logs / "remote-env").read_text())
+        refused = self.run_tool("status", extra={name: "9"}, check=False)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn(f"{name} must be a whole number from 1 to 8", refused.stderr)
+        self.run_tool("stop", extra={name: "9"})
+
     def test_shots_come_back_with_their_manifest(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))
