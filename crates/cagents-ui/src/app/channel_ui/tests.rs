@@ -297,13 +297,20 @@ fn primary_channel_guard_and_selection_share_git_directory_fallback() {
 
 #[test]
 fn missing_daemon_is_not_close_proof_for_a_retained_native_card() {
+    let no_daemon = |session: &crate::chat::Session, open_agents| {
+        no_daemon_close_result(&[CardKind::Chat(session.clone())], open_agents)
+    };
     let mut session = chat_session();
-    assert!(no_daemon_close_result(&[CardKind::Chat(session.clone())]).is_ok());
+    assert!(no_daemon(&session, OpenAgents::Retire).is_ok());
+    session.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    assert!(no_daemon(&session, OpenAgents::Retire).is_err());
+    // Its own close already confirmed that it stopped.
+    assert!(no_daemon(&session, OpenAgents::RetireStopped).is_ok());
     session.launch.provider = crate::agent::Provider::Codex;
     session.native_continuity = crate::chat::NativeContinuity::Durable {
         provider_version: "0.157.1".into(),
     };
-    assert!(no_daemon_close_result(&[CardKind::Chat(session)]).is_err());
+    assert!(no_daemon(&session, OpenAgents::Retire).is_err());
     let mut unnamed = chat_session();
     unnamed.launch.provider = crate::agent::Provider::Codex;
     unnamed.owned_codex_listener = Some(crate::chat::OwnedCodexListener {
@@ -314,7 +321,7 @@ fn missing_daemon_is_not_close_proof_for_a_retained_native_card() {
             boot_id: "boot".into(),
         },
     });
-    assert!(no_daemon_close_result(&[CardKind::Chat(unnamed)]).is_err());
+    assert!(no_daemon(&unnamed, OpenAgents::Retire).is_err());
 }
 
 #[test]

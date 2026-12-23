@@ -4722,10 +4722,9 @@ fn close_conversation(
         super::channel_ui::close_sessions_retiring_agents,
     )?;
     match session {
-        Some(session) if live => super::channel_ui::close_sessions_retiring_agents(
-            endpoint,
-            vec![CardKind::Chat(session)],
-        ),
+        Some(session) if live => {
+            super::channel_ui::retire_agents_of_stopped(endpoint, vec![CardKind::Chat(session)])
+        }
         _ => Ok(()),
     }
 }
