@@ -255,7 +255,6 @@ impl Cagents {
         let wanted: Vec<_> = self
             .workspace
             .mounted_visibility()
-            .into_iter()
             .filter(|(card, visibility)| {
                 *visibility == VisibilityClass::Visible
                     && matches!(self.cards.get(card), Some(CardRuntime::Chat(runtime))
