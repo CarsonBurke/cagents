@@ -363,6 +363,11 @@ impl Cagents {
             return Task::none();
         };
         runtime.scope_picker = Some(ScopePicker { kind, query });
+        // Without a search, a click leaves the keyboard alone, and no choice
+        // is ringed for a reader who isn't on it.
+        if !searches && crate::interaction::pointer_pressed_last() {
+            return Task::none();
+        }
         runtime.picker_keyboard = true;
         // The search leads; without one the keyboard starts on the choice in
         // use, so Enter straight away changes nothing.
