@@ -2351,6 +2351,32 @@ fn omp_write_gives_edits_and_takes_a_lead_where_nothing_asks() {
 }
 
 #[test]
+fn a_draft_mode_allows_no_more_than_itself_and_the_freer_ones() {
+    for (provider, freest_first) in [
+        (
+            Provider::Claude,
+            &["bypassPermissions", "auto", "acceptEdits", "manual"][..],
+        ),
+        (Provider::Codex, &["yolo", "workspaceWrite", "readOnly"][..]),
+    ] {
+        for (index, chosen) in freest_first.iter().enumerate() {
+            for (other, mode) in freest_first.iter().enumerate() {
+                assert_eq!(
+                    allows_no_more(provider, chosen, mode),
+                    other >= index,
+                    "{chosen} {mode}"
+                );
+            }
+            assert!(!allows_no_more(provider, "future", chosen));
+            assert!(!allows_no_more(provider, chosen, "future"));
+        }
+    }
+    assert!(allows_no_more(Provider::Claude, "future", "future"));
+    // An older name for the same mode.
+    assert!(allows_no_more(Provider::Claude, "default", "manual"));
+}
+
+#[test]
 fn within_picks_stricter_mode_within_the_same_tier() {
     let default = Ceiling::confirmed(Provider::Claude, Some("default"));
     let dont_ask = Ceiling::confirmed(Provider::Claude, Some("dontAsk"));

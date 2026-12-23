@@ -5,22 +5,40 @@ use crate::chat::{
     Launch,
     claude_metadata::{Lines, Names},
 };
-use crate::fs_watch::{FileWatch, FileWatches};
 use std::{
-    fs::{File, Metadata},
-    os::{fd::AsFd, unix::fs::MetadataExt},
-    path::{Path, PathBuf},
+    fs::File,
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
-const WATCH_RETRY: Duration = Duration::from_secs(10);
+/// An idle chat's transcript is checked on a timer: soon after a turn, when
+/// Claude appends the title it generated, then half as often each time until
+/// something is appended. A file watch would report it at once, but needs an
+/// inotify instance in each chat's process, held for as long as the chat is
+/// open, and the user has few of those for all their apps.
+const SOON: Duration = Duration::from_secs(1);
+/// Longest pause while the chat is on screen. It is also checked as it comes
+/// on screen.
+const ON_SCREEN: Duration = Duration::from_secs(5);
+/// Longest pause out of sight, until the chat has been idle for
+/// [`IDLE_SHARE`] times as long. From then on it is that share of the time
+/// idle, so that hundreds of chats left open wake rarely.
+const LATER: Duration = Duration::from_secs(30);
+const IDLE_SHARE: u32 = 60;
+const LONGEST: Duration = Duration::from_secs(600);
 
 pub(super) struct ClaudeTitles {
     config: PathBuf,
     cwd: PathBuf,
     previous: Option<(String, String)>,
     transcript: Option<Transcript>,
-    retry_at: Option<Instant>,
+    check_at: Option<Instant>,
+    /// The next check comes within this long of the last.
+    pause: Duration,
+    /// When a turn last ended or the transcript was last found changed.
+    active_at: Instant,
+    on_screen: bool,
 }
 
 struct Transcript {
@@ -33,7 +51,6 @@ struct Transcript {
     changed: (i64, i64, i64, i64),
     lines: Lines,
     names: Names,
-    watch: Option<FileWatch>,
 }
 
 impl ClaudeTitles {
@@ -48,43 +65,76 @@ impl ClaudeTitles {
             cwd: recipe.working_directory.clone(),
             previous: None,
             transcript: None,
-            retry_at: None,
+            check_at: None,
+            pause: SOON,
+            active_at: Instant::now(),
+            on_screen: false,
         })
     }
 
-    pub(super) fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
-        let retry_at = self.retry_at?;
-        let watch = self
-            .transcript
-            .as_ref()
-            .and_then(|saved| saved.watch.as_ref());
-        Some(MetadataWake {
-            watches: [watch.map(AsFd::as_fd), None],
-            retry_at: watch.is_none().then_some(retry_at),
+    pub(super) fn metadata_wake(&self) -> Option<MetadataWake> {
+        self.check_at.map(|at| MetadataWake {
+            at,
+            slack: self.pause / 3,
         })
     }
 
     pub(super) fn reset(&mut self) {
-        self.retry_at = None;
+        self.check_at = None;
         self.previous = None;
         self.transcript = None;
     }
 
-    pub(super) fn refresh(&mut self, id: &str) -> Option<String> {
-        // Dropping the subscription discards coalesced events and re-arms the
-        // watch on the current inode, including after a rename or replacement.
-        if let Some(saved) = &mut self.transcript {
-            saved.watch = None;
+    /// Check now as the chat comes on screen, and keep its name current there.
+    pub(super) fn set_visible(&mut self, visible: bool) {
+        self.on_screen = visible;
+        // Until a session is confirmed there is no title to check.
+        if visible && self.check_at.is_some() {
+            self.check_at = Some(Instant::now());
         }
-        self.update(id)
     }
 
+    fn longest_pause(&self) -> Duration {
+        if self.on_screen {
+            ON_SCREEN
+        } else {
+            (self.active_at.elapsed() / IDLE_SHARE).clamp(LATER, LONGEST)
+        }
+    }
+
+    /// Check again within `pause`, the last third of it as slack.
+    fn check_within(&mut self, pause: Duration) {
+        self.pause = pause;
+        self.check_at = Some(Instant::now() + pause * 2 / 3);
+    }
+
+    /// Read what an idle chat's transcript gained since the last check.
+    pub(super) fn refresh(&mut self, id: &str) -> Option<String> {
+        let seen = |titles: &Self| {
+            titles
+                .transcript
+                .as_ref()
+                .map(|saved| (saved.device, saved.inode, saved.len, saved.changed))
+        };
+        let before = seen(self);
+        let title = self.read(id);
+        if seen(self) == before {
+            self.check_within((self.pause * 2).min(self.longest_pause()));
+        } else {
+            self.active_at = Instant::now();
+            self.check_within(SOON);
+        }
+        title
+    }
+
+    /// Read the title as a turn ends, and check again soon.
     pub(super) fn update(&mut self, id: &str) -> Option<String> {
-        self.retry_at = Some(Instant::now() + WATCH_RETRY);
-        let watch = self
-            .transcript
-            .as_mut()
-            .and_then(|saved| saved.watch.take());
+        self.active_at = Instant::now();
+        self.check_within(SOON);
+        self.read(id)
+    }
+
+    fn read(&mut self, id: &str) -> Option<String> {
         let cwd = self.cwd.canonicalize().unwrap_or_else(|_| self.cwd.clone());
         if !cwd.is_absolute() {
             return None;
@@ -100,18 +150,6 @@ impl ClaudeTitles {
         if !metadata.is_file() {
             return None;
         }
-        let watch = watch
-            .filter(|_| {
-                self.transcript.as_ref().is_some_and(|saved| {
-                    saved.path == path
-                        && saved.device == metadata.dev()
-                        && saved.inode == metadata.ino()
-                })
-            })
-            .or_else(|| watch_transcript(&file, &path, &metadata));
-        // Read the end after installing the watch, so a concurrent append
-        // is covered by this scan or wakes the worker for the next one.
-        let metadata = file.metadata().ok()?;
         let changed = (
             metadata.mtime(),
             metadata.mtime_nsec(),
@@ -138,7 +176,6 @@ impl ClaudeTitles {
                 changed,
                 lines: Lines::default(),
                 names: Names::default(),
-                watch: None,
             });
         }
         let saved = self.transcript.as_mut()?;
@@ -154,7 +191,6 @@ impl ClaudeTitles {
             .ok()?;
         saved.len = metadata.len();
         saved.changed = changed;
-        saved.watch = watch;
         // Do not publish an inferior partial first-pass result on an IO error
         // or interrupted coverage. Subsequent results only read new bytes.
         let title = complete.then(|| saved.names.title()).flatten()?.to_owned();
@@ -168,14 +204,6 @@ impl ClaudeTitles {
         self.previous = Some((id.to_owned(), title.clone()));
         Some(title)
     }
-}
-
-fn watch_transcript(file: &File, path: &Path, metadata: &Metadata) -> Option<FileWatch> {
-    let watch = FileWatches::shared()?.watch(file)?;
-    // If the path was already replaced when we attached the watch, no event
-    // for that replacement is pending. Let the ordinary retry resolve it.
-    let visible = path.symlink_metadata().ok()?;
-    (visible.dev() == metadata.dev() && visible.ino() == metadata.ino()).then_some(watch)
 }
 
 #[cfg(test)]
@@ -488,6 +516,59 @@ mod tests {
             live.transcript.as_ref().unwrap().lines.offset,
             file.metadata().unwrap().len()
         );
+    }
+
+    #[test]
+    fn an_idle_title_is_checked_less_often_until_something_is_appended() {
+        let (_directory, launch, id, path) = live_fixture();
+        history(&path, &id, &launch.recipe.working_directory, "First");
+        let mut live = ClaudeTitles::new(&launch).unwrap();
+        live.set_visible(true);
+        assert!(live.metadata_wake().is_none(), "nothing is known to check");
+        live.set_visible(false);
+        assert_eq!(live.update(&id).as_deref(), Some("First"));
+        let mut pauses = vec![live.pause];
+        for _ in 0..7 {
+            assert_eq!(live.refresh(&id), None);
+            pauses.push(live.pause);
+        }
+        assert_eq!(
+            pauses,
+            [1, 2, 4, 8, 16, 30, 30, 30].map(Duration::from_secs)
+        );
+        let wake = live.metadata_wake().unwrap();
+        assert!(wake.at > Instant::now() + LATER / 2);
+        assert!(wake.at + wake.slack <= Instant::now() + LATER);
+        // One left for hours is checked less often still, up to a limit.
+        for (idle, longest) in [(20, 30), (60, 60), (300, 300), (6000, 600)] {
+            let Some(active_at) = Instant::now().checked_sub(Duration::from_secs(idle * 60)) else {
+                continue; // The machine started since.
+            };
+            live.active_at = active_at;
+            live.pause = LONGEST;
+            live.refresh(&id);
+            assert_eq!(live.pause.as_secs(), longest, "idle for {idle} minutes");
+        }
+        // On screen it is checked at once, and stays current.
+        live.set_visible(true);
+        assert!(live.metadata_wake().unwrap().at <= Instant::now());
+        live.refresh(&id);
+        assert_eq!(live.pause, ON_SCREEN);
+        live.set_visible(false);
+        live.active_at = Instant::now();
+        let mut file = File::options().append(true).open(&path).unwrap();
+        let named = json!({"type":"custom-title","sessionId":id,"customTitle":"Second"});
+        writeln!(file, "{named}").unwrap();
+        assert_eq!(live.refresh(&id).as_deref(), Some("Second"));
+        assert_eq!(live.pause, SOON, "more may follow");
+        live.refresh(&id);
+        assert_eq!(live.pause, SOON * 2);
+        live.update(&id);
+        assert_eq!(live.pause, SOON, "a turn ended");
+        // A transcript that is gone is looked for less often too.
+        std::fs::remove_file(&path).unwrap();
+        live.refresh(&id);
+        assert_eq!(live.pause, SOON * 2);
     }
 
     #[test]

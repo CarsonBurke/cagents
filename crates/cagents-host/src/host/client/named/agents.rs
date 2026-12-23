@@ -57,6 +57,65 @@ pub(super) fn chat_children(
     reply::<ChatChildren>(frame, proof, children, Vec::new())
 }
 
+/// Starts a new agent on the defaults the person set for new chats, wherever
+/// the request leaves something out.
+pub(super) fn start(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let StartAgent {
+        mut authority,
+        request,
+    } = payload::<StartAgent>(frame)?;
+    // Tells the person typing in a shell from the agent whose terminal it
+    // is, whose own mode bounds what it starts.
+    if authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        authority.presented_by(presenter);
+    }
+    let crate::agent_execution::Destination::New(spec) = &request.destination else {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "Only a new agent can be started this way",
+            false,
+        ));
+    };
+    // Admitted as `Submit` is, and again after a usage read.
+    let baseline = ClientRequest::Agent {
+        authority: authority.clone(),
+        operation: crate::agent_execution::Operation::Submit(request.clone()),
+    };
+    let gate = control_gate(host);
+    let mut shared = Some(gate.shared());
+    admit_shared_request(host, client_id, &baseline)?;
+    let started = own_admission::spawn_agent(
+        host,
+        client_id,
+        &gate,
+        &mut shared,
+        &baseline,
+        &authority,
+        &request,
+        spec,
+        crate::host::agent_execution::Unnamed::Chosen,
+        Some(stream),
+    )
+    .map_err(WireFailure::reply)?;
+    reply::<StartAgent>(
+        frame,
+        proof,
+        StartAgentReply {
+            accepted: started.accepted,
+            replaced: started.replaced,
+        },
+        Vec::new(),
+    )
+}
+
 pub(super) fn schedule(
     host: &SharedHost,
     client_id: ClientId,

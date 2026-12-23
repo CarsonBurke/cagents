@@ -432,6 +432,7 @@ impl LocalHandle {
                     receipt_retries,
                     store,
                     visible,
+                    adapter_visible: false,
                     observe_next,
                     record_observer,
                     stop,

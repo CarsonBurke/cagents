@@ -33,6 +33,7 @@ mod request_answer;
 mod request_summary;
 pub mod running_commands;
 pub mod schedule;
+pub mod sent;
 pub(crate) mod shell;
 pub mod step_title;
 pub mod tool_title;

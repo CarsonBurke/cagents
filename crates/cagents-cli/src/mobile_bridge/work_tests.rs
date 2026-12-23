@@ -506,10 +506,8 @@ fn options_offer_what_a_new_conversation_on_the_desktop_offers() {
         .collect();
     // Policy in the project forbids bypassing permissions.
     assert_eq!(modes, ["manual", "acceptEdits", "auto", "plan", "dontAsk"]);
-    assert_eq!(
-        claude.offer.default_permission_mode.as_deref(),
-        Some("acceptEdits")
-    );
+    // Accepting edits unasked was only used last, in a chat on the computer.
+    assert_eq!(claude.offer.default_permission_mode, None);
     // The model and effort last chosen, while no list says otherwise.
     assert_eq!(claude.offer.model.as_deref(), Some("opus"));
     assert_eq!(claude.offer.reasoning.as_deref(), Some("high"));
@@ -552,14 +550,84 @@ fn options_preselect_the_harness_new_agents_start_on() {
         let Done::Options(options) = done.unwrap() else {
             panic!("options");
         };
-        options.default_provider
+        (options.default_provider, options.default_provider_replaced)
     };
     computer
         .settings
         .set_new_agent_harness(Some(Provider::Claude));
-    assert_eq!(default_provider(&computer).as_deref(), Some("claude"));
+    assert_eq!(default_provider(&computer), (Some("claude".into()), None));
     computer.accounts["signed_out"] = json!(["Claude"]);
-    assert_eq!(default_provider(&computer).as_deref(), Some("codex"));
+    assert_eq!(
+        default_provider(&computer),
+        (
+            Some("codex".into()),
+            Some("Claude Code is signed out, so this chat starts on Codex.".into())
+        )
+    );
+}
+
+/// A permission mode the computer can no longer start in gives way to a
+/// stricter one, never a freer one, and the phone is told (#7755).
+#[test]
+fn options_say_when_a_stricter_mode_stands_in_and_when_one_must_be_chosen() {
+    let mut computer = Computer::new();
+    forbid_bypass(&computer.checkout.main);
+    let claude = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        options.providers.into_iter().next().unwrap().offer
+    };
+    // Loose modes that were only used last aren't offered to start in, nor
+    // said to be replaced.
+    for loose in ["acceptEdits", "auto", "bypassPermissions"] {
+        computer
+            .settings
+            .set_chat_permission_mode(Provider::Claude, loose);
+        let left_out = claude(&computer);
+        assert_eq!(left_out.default_permission_mode, None, "{loose}");
+        assert_eq!(left_out.permission_mode_replaced, None, "{loose}");
+        assert!(!left_out.must_choose_permission_mode, "{loose}");
+    }
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "manual");
+    assert_eq!(
+        claude(&computer).default_permission_mode.as_deref(),
+        Some("manual")
+    );
+
+    // Set as the default, one is.
+    computer.settings.new_agents.start_with = cagents::settings::StartWith::Fixed;
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "acceptEdits");
+    let kept = claude(&computer);
+    assert_eq!(kept.default_permission_mode.as_deref(), Some("acceptEdits"));
+    assert_eq!(kept.permission_mode_replaced, None);
+    assert!(!kept.must_choose_permission_mode);
+
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    let stricter = claude(&computer);
+    let mode = stricter.default_permission_mode.as_deref().unwrap();
+    assert_ne!(mode, "bypassPermissions");
+    assert!(stricter.permission_modes.iter().any(|m| m.id == mode));
+    assert!(!stricter.must_choose_permission_mode);
+    let said = stricter.permission_mode_replaced.unwrap();
+    assert!(said.contains("which is stricter"), "{said}");
+
+    // One this build can't place has nothing known to be stricter.
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "future");
+    let unknown = claude(&computer);
+    assert_eq!(unknown.default_permission_mode, None);
+    assert!(unknown.must_choose_permission_mode);
+    let said = unknown.permission_mode_replaced.unwrap();
+    assert!(said.contains("Choose its permissions to start"), "{said}");
 }
 
 #[test]
@@ -1467,6 +1535,7 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
         (offered.model.as_deref(), offered.reasoning.as_deref()),
         (Some("opus"), Some("high"))
     );
+    assert_eq!(offered.model_replaced, None);
     // A model that no longer takes the effort keeps the model alone.
     computer.accounts = claude_accounts(
         &registry,
@@ -1486,6 +1555,8 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
     );
     let offered = claude(&computer);
     assert_eq!((offered.model, offered.reasoning), (None, None));
+    let said = offered.model_replaced.unwrap();
+    assert!(said.contains("no longer offers opus"), "{said}");
 }
 
 /// The phone offers what the account it would start on lists, not whichever

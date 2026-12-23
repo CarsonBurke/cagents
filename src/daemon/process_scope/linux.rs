@@ -757,7 +757,7 @@ fn session_scope(membership: &str) -> Option<&str> {
     scope
         .rsplit('/')
         .next()
-        .is_some_and(|unit| unit.starts_with("cagents-session-") && unit.ends_with(".scope"))
+        .is_some_and(manager::is_session_scope)
         .then_some(scope)
 }
 

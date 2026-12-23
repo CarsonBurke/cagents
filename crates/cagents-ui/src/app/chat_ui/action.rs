@@ -284,11 +284,12 @@ pub enum Action {
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
     ProviderParkedBeforeSend(Target, u64),
-    /// The message the command carried was refused, with why, and nothing
-    /// sent under its key before reached the provider either.
-    MessageRefused(Target, u64, String),
-    /// Sends again the message whose outcome was never confirmed under its
-    /// key, which delivers it at most once.
+    /// The daemon's answers about messages whose outcome was never confirmed.
+    UnconfirmedBecame(Target, Vec<(chat::DeliveryKey, chat::sent::Became)>),
+    /// Asks the daemon again about those still being delivered.
+    AskDeliveringAgain(Target),
+    /// Sends again the message whose outcome was never confirmed under this
+    /// key, as a copy: the reader was told that it could arrive twice.
     RetryUnconfirmed(Target, chat::DeliveryKey),
     /// Stops showing a message whose outcome was never confirmed.
     DismissUnconfirmed(Target, chat::DeliveryKey),
@@ -622,6 +623,12 @@ pub enum Action {
     PermissionRetry(Target, String),
     PermissionDismiss(Target, String),
     PermissionPage(Target, permissions::Page),
+    /// Starts new chats with this one's choices, from the menu they were
+    /// made in.
+    MakeDefault(Target, DefaultPart),
+    UndoDefault(Target),
+    /// Opens Settings at what new chats start with.
+    OpenNewChatsSettings,
     PermissionRuleText(Target, String),
     PermissionBehavior(Target, chat::PermissionBehavior),
     PermissionEnvironmentText(Target, String),
@@ -934,7 +941,8 @@ impl Action {
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
-            Self::MessageRefused(..) => "MessageRefused",
+            Self::UnconfirmedBecame(..) => "UnconfirmedBecame",
+            Self::AskDeliveringAgain(..) => "AskDeliveringAgain",
             Self::RetryUnconfirmed(..) => "RetryUnconfirmed",
             Self::DismissUnconfirmed(..) => "DismissUnconfirmed",
             Self::CommandsDue(..) => "CommandsDue",
@@ -1079,6 +1087,9 @@ impl Action {
             Self::PermissionRetry(..) => "PermissionRetry",
             Self::PermissionDismiss(..) => "PermissionDismiss",
             Self::PermissionPage(..) => "PermissionPage",
+            Self::MakeDefault(..) => "MakeDefault",
+            Self::UndoDefault(..) => "UndoDefault",
+            Self::OpenNewChatsSettings => "OpenNewChatsSettings",
             Self::PermissionRuleText(..) => "PermissionRuleText",
             Self::PermissionBehavior(..) => "PermissionBehavior",
             Self::PermissionEnvironmentText(..) => "PermissionEnvironmentText",
@@ -1168,7 +1179,8 @@ impl Action {
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
                 | Self::ProviderParkedBeforeSend(..)
-                | Self::MessageRefused(..)
+                | Self::UnconfirmedBecame(..)
+                | Self::AskDeliveringAgain(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
                 | Self::ChangesRecoloured(..)
@@ -1318,6 +1330,8 @@ impl Action {
             | Self::PermissionRetry(target, _)
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
+            | Self::MakeDefault(target, _)
+            | Self::UndoDefault(target)
             | Self::PermissionRuleText(target, _)
             | Self::PermissionBehavior(target, _)
             | Self::PermissionEnvironmentText(target, _)

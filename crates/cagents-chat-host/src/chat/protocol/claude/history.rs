@@ -773,19 +773,13 @@ impl History {
                 shown: false,
                 retry_at: None,
                 retry_delay: TRANSCRIPT_WRITE_GRACE,
-                watch: None,
             };
-            // Watch before sampling the end, so an append after the sample
-            // can wake the adapter even if it happens before its first poll.
-            tail.arm(&file);
             let now = Instant::now();
             if file.metadata().is_ok_and(|metadata| metadata.len() != end) {
                 tail.retry_at = Some(now);
             } else if old_unterminated_tail(&file, end, read_started) {
                 tail.shown = visible;
-                if tail.watch.is_none() {
-                    tail.retry_with_backoff();
-                }
+                tail.retry_with_backoff();
             } else {
                 tail.retry_at = Some(now + TRANSCRIPT_WRITE_GRACE);
             }
@@ -1420,8 +1414,6 @@ impl History {
             return Ok(None);
         };
         let unavailable = |error: std::io::Error| SetupError::Unavailable(error.to_string());
-        // Re-arm before reading so a write racing this check wakes us again.
-        tail.arm(&self.file);
         let retry_at = tail.retry_at.take();
         let read_started = SystemTime::now();
         let len = self.file.metadata().map_err(unavailable)?.len();
@@ -1466,12 +1458,10 @@ impl History {
                         .filter(|at| line.is_empty() && *at > now)
                         .unwrap_or(now + TRANSCRIPT_WRITE_GRACE),
                 );
-            } else if tail.watch.is_none() {
-                if let Some(at) = retry_at.filter(|at| *at > Instant::now()) {
-                    tail.retry_at = Some(at);
-                } else {
-                    tail.retry_with_backoff();
-                }
+            } else if let Some(at) = retry_at.filter(|at| *at > Instant::now()) {
+                tail.retry_at = Some(at);
+            } else {
+                tail.retry_with_backoff();
             }
             return Ok(None);
         }

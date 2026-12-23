@@ -525,8 +525,7 @@ impl Cagents {
                 // The reader can accept the first message before its
                 // command callback reaches the UI. Preserve that
                 // execution across EOF, as the command-error path does.
-                let awaiting_first_receipt = runtime.session.launch.provider == Provider::Omp
-                    && runtime.commands.first_prompt_awaits_receipt();
+                let awaiting_first_receipt = runtime.commands.first_prompt_awaits_receipt();
                 if runtime.queued.is_some()
                     && !handle.has_accepted_user_input()
                     && !awaiting_first_receipt
