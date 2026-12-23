@@ -82,6 +82,7 @@ impl Claude {
         wire.remove("_cagents_automatic");
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
+        wire.remove("_cagents_hold");
         Ok(Step {
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
             ..Step::default()
@@ -324,6 +325,13 @@ impl Claude {
     /// as soon as the stopped turn ends. One it has already started on stays
     /// the turn it became, which the Stop ends.
     fn hold_queue(&mut self) -> Result<Vec<Value>, String> {
+        // One an earlier Stop is still getting back waits for this one too,
+        // whatever the reader has written in between.
+        for submission in self.submissions.values_mut() {
+            if submission.hold.is_some() {
+                submission.hold = Some(Hold::ForReader);
+            }
+        }
         let mut writes = Vec::new();
         for id in self
             .queued
@@ -333,19 +341,46 @@ impl Claude {
             .collect::<Vec<_>>()
         {
             // One per queued message, which the queue itself bounds.
-            let request =
-                self.write_control(json!({"subtype":"cancel_async_message", "message_uuid":id}))?;
+            let request = self.write_control(json!({
+                "subtype":"cancel_async_message", "message_uuid":id, "_cagents_hold":true
+            }))?;
             writes.extend(request.writes);
             if let Some(submission) = self.submissions.get_mut(&id) {
-                submission.hold = true;
+                submission.hold = Some(Hold::ForReader);
             }
         }
         Ok(writes)
     }
 
+    /// The reader asks for a message a Stop is taking out of the queue. It
+    /// leaves rather than being held, and the withdrawal already written
+    /// answers for them.
+    pub(super) fn take_back_from_stop(&mut self, id: &str) -> bool {
+        let stopping = self
+            .submissions
+            .get_mut(id)
+            .is_some_and(|submission| submission.hold.take().is_some());
+        if stopping {
+            for request in self.controls.values_mut() {
+                if request["message_uuid"] == id
+                    && let Some(request) = request.as_object_mut()
+                {
+                    request.remove("_cagents_hold");
+                }
+            }
+        }
+        stopping
+    }
+
     /// Gives Claude Code what a Stop left held, to run after the turn under
-    /// way. One it can't be given stays held, and says why.
+    /// way, and what the Stop has yet to get back once it does. One it can't
+    /// be given stays held, and says why.
     pub(super) fn release_held(&mut self, step: &mut Step) {
+        for submission in self.submissions.values_mut() {
+            if submission.hold.is_some() {
+                submission.hold = Some(Hold::Released);
+            }
+        }
         if self.held.is_empty() {
             return;
         }
@@ -1064,7 +1099,7 @@ impl Claude {
             self.retired.pop_front();
         }
     }
-    pub(super) fn interrupt(&mut self, reader: bool) -> Result<Step, String> {
+    pub(super) fn interrupt(&mut self, by: StopBy) -> Result<Step, String> {
         let generation = self.attention_generation;
         // Either of two attempts can confirm Stop. Further presses
         // leave room for other controls if Claude never answers.
@@ -1076,11 +1111,20 @@ impl Claude {
                 .nth(1)
                 .is_some()
         {
-            return Ok(Step::default());
+            // What was queued since the last Stop still waits.
+            let writes = if by.holds_queue() {
+                self.hold_queue()?
+            } else {
+                Vec::new()
+            };
+            return Ok(Step {
+                writes,
+                ..Step::default()
+            });
         }
         let mut step = self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
         let stop = string(&step.writes[0], "request_id").to_owned();
-        if reader {
+        if by.holds_queue() {
             let withdrawn = self.hold_queue()?;
             step.writes.splice(0..0, withdrawn);
         }
@@ -1096,7 +1140,7 @@ impl Claude {
         self.stop_requests.push_back(StopRequest {
             request_id: stop,
             generation,
-            reader,
+            reader: by == StopBy::Reader,
             in_courier_gap,
             held_message,
         });

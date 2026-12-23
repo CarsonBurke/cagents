@@ -3463,7 +3463,7 @@ fn suspend_for_update(
     if run.is_none() && handle.is_idle() {
         return Ok(());
     }
-    let Err(refusal) = handle.interrupt_owned(run, false) else {
+    let Err(refusal) = handle.interrupt_for_daemon(run) else {
         return Ok(());
     };
     // The turn already ended, perhaps at an earlier request of this update,

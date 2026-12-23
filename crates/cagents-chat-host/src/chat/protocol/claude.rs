@@ -887,13 +887,21 @@ struct Submission {
     /// the conversation busy, though it is still shown should Claude Code
     /// say it started.
     released: bool,
-    /// The reader's Stop is taking this message out of Claude Code's queue,
-    /// which would otherwise start it once the turn ends. It is then
-    /// [held](Held) here.
-    hold: bool,
+    /// A Stop is taking this message out of Claude Code's queue, which would
+    /// otherwise start it once the turn ends. It is then [held](Held) here.
+    hold: Option<Hold>,
 }
 
-/// A message the reader's Stop took out of Claude Code's queue. It stays
+/// What becomes of a message a Stop is taking out of Claude Code's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// It waits for the reader.
+    ForReader,
+    /// The reader has written since, so it goes again.
+    Released,
+}
+
+/// A message a Stop took out of Claude Code's queue. It stays
 /// listed, and goes only once the reader sends something or says so.
 struct Held {
     input: QueuedInput,
@@ -1310,7 +1318,7 @@ struct Claude {
     hand_over: Option<String>,
     submissions: HashMap<String, Submission>,
     queued: Vec<chat::QueuedMessage>,
-    /// What the reader's Stop took out of `queued`, in the order it waited.
+    /// What a Stop took out of `queued`, in the order it waited.
     held: Vec<Held>,
     /// What became of the courier's last steer, once Claude Code said:
     /// taken as it starts the message, refused as it drops it.

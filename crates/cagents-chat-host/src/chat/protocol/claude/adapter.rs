@@ -1,5 +1,7 @@
 use super::*;
 
+const READ_ONLY: &str = "This saved conversation is read-only; no provider was started";
+
 impl Adapter for Claude {
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Claude {
@@ -35,7 +37,17 @@ impl Adapter for Claude {
         {
             return Err("A correlated Claude prompt requires an idle conversation".into());
         }
-        let mut step = self.command(command)?;
+        let Command::Prompt {
+            text, attachments, ..
+        } = command
+        else {
+            unreachable!("only a prompt is correlated");
+        };
+        if self.history_only {
+            return Err(READ_ONLY.into());
+        }
+        // The run is not the reader's word: what a Stop left stays held.
+        let mut step = self.send_prompt(text, attachments, PromptMode::Send)?;
         let key = step
             .writes
             .iter()
@@ -506,7 +518,15 @@ impl Adapter for Claude {
         if self.history_only {
             self.command(Command::Interrupt)
         } else {
-            self.interrupt(true)
+            self.interrupt(StopBy::Reader)
+        }
+    }
+
+    fn interrupt_by_owner(&mut self, _run: Option<crate::model::RunId>) -> Result<Step, String> {
+        if self.history_only {
+            self.command(Command::Interrupt)
+        } else {
+            self.interrupt(StopBy::Owner)
         }
     }
 
@@ -516,9 +536,7 @@ impl Adapter for Claude {
                 Command::LoadEarlier => {}
                 Command::Refresh => return Ok(Step::default()),
                 _ => {
-                    return Err(
-                        "This saved conversation is read-only; no provider was started".into(),
-                    );
+                    return Err(READ_ONLY.into());
                 }
             }
         }
@@ -530,10 +548,15 @@ impl Adapter for Claude {
             } => {
                 // A command may replace the conversation, so what a Stop left
                 // held waits for a message.
-                let resumes = mode == PromptMode::Send && !text.trim_start().starts_with('/');
+                let resumes = !text.trim_start().starts_with('/');
                 let mut step = self.send_prompt(text, attachments, mode)?;
                 if resumes {
+                    let written = step.writes.len();
                     self.release_held(&mut step);
+                    if mode == PromptMode::Queue {
+                        // They have waited longer than what is queued now.
+                        step.writes.rotate_left(written);
+                    }
                 }
                 Ok(step)
             }
@@ -557,9 +580,7 @@ impl Adapter for Claude {
                 }
                 // A Stop is taking it out of the queue already: it leaves
                 // rather than being held.
-                if let Some(submission) = self.submissions.get_mut(&id)
-                    && std::mem::take(&mut submission.hold)
-                {
+                if self.take_back_from_stop(&id) {
                     return Ok(Step::default());
                 }
                 self.control(json!({"subtype":"cancel_async_message", "message_uuid":id}))
@@ -603,7 +624,7 @@ impl Adapter for Claude {
                     .ok_or("Claude has not reported a task for this subagent yet")?;
                 self.control(json!({"subtype":"stop_task", "task_id":task}))
             }
-            Command::Interrupt => self.interrupt(false),
+            Command::Interrupt => self.interrupt(StopBy::Daemon),
             Command::SetModel { model, reasoning } => {
                 if !self.ready {
                     return Err("Claude is still initializing".into());

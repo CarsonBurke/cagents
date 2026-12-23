@@ -461,7 +461,7 @@ impl Claude {
                     admitted: false,
                     courier,
                     released: false,
-                    hold: false,
+                    hold: None,
                 },
             );
         }

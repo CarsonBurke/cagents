@@ -649,16 +649,30 @@ impl Handle {
         }
     }
     pub fn interrupt_run(&self, run: crate::model::RunId) -> Result<(), String> {
-        self.interrupt_owned(Some(run), false)
+        self.interrupt_for_daemon(Some(run))
     }
+    /// Stops the turn for the daemon's own ends, such as an update: what the
+    /// person queued is not told to wait for them.
+    pub fn interrupt_for_daemon(&self, run: Option<crate::model::RunId>) -> Result<(), String> {
+        self.interrupt(run, false, false)
+    }
+    /// Stops the turn as someone asked, from outside the conversation.
     pub fn interrupt_owned(
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
     ) -> Result<(), String> {
+        self.interrupt(run, including_subagents, true)
+    }
+    fn interrupt(
+        &self,
+        run: Option<crate::model::RunId>,
+        including_subagents: bool,
+        by_owner: bool,
+    ) -> Result<(), String> {
         match &self.0 {
-            Owner::Local(local) => local.interrupt_owned(run, including_subagents),
-            Owner::Remote(remote) => remote.interrupt(run, including_subagents),
+            Owner::Local(local) => local.interrupt_owned(run, including_subagents, by_owner),
+            Owner::Remote(remote) => remote.interrupt(run, including_subagents, by_owner),
         }
     }
     pub fn interactive_turn(&self) -> Option<InteractiveTurn> {

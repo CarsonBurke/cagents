@@ -2305,6 +2305,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
             ActorCommand::Interrupt {
                 run: None,
                 including_subagents: false,
+                by_owner: true,
             },
             reply,
         ))
