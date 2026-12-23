@@ -487,6 +487,7 @@ impl Cagents {
             None => match self.workspace.focused() {
                 Some(card) => {
                     self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                    self.rest_composer_of(card);
                     Some(self.card_keyboard_focus(card))
                 }
                 // A button, which is ringed only for someone on the keyboard.
@@ -503,7 +504,7 @@ impl Cagents {
         })
     }
 
-    fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
+    pub(super) fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
         match layer {
             // The restart question moves its own focus: see
             // `focus_daemon_health_after_cover`.
@@ -527,7 +528,7 @@ impl Cagents {
                 .map(|close| dirty_close_control_id(close.card, close.focused)),
             ModalLayer::AutomationDraft => Some(crate::automation_ui::draft_dialog_focus_id()),
             #[cfg(target_os = "linux")]
-            ModalLayer::BrowserImport => Some(widget::Id::new("dialog.browser-import.cancel")),
+            ModalLayer::BrowserImport => Some(self.browser_import.focus()),
             ModalLayer::ChatClose => Some(self.chat_close_focus()),
             ModalLayer::TerminalClose => self.terminal_close_focus(),
             ModalLayer::SettingsResetConfirm => {

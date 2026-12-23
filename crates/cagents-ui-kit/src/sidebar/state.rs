@@ -1959,6 +1959,56 @@ impl SidebarState {
         }
     }
 
+    /// The commit messages the person wrote and has not committed, for the
+    /// window to save. One still as Git prepared it is read from Git again.
+    pub fn unsent_commits(&self) -> BTreeMap<PathBuf, UnsentCommit> {
+        self.active_worktree
+            .iter()
+            .map(|key| (&key.canonical_path, &self.commit_draft))
+            .chain(&self.parked_commit_drafts)
+            // JSON, which keeps them, can't name any other path.
+            .filter(|(path, draft)| path.to_str().is_some() && draft.is_written())
+            .map(|(path, draft)| {
+                let unsent = UnsentCommit {
+                    message: draft.message.clone(),
+                    amend: draft.amend,
+                    amends: draft.amended.as_ref().map(|amended| amended.head.clone()),
+                    prepared: draft.adopted.as_ref().map(|(message, _)| message.clone()),
+                };
+                (path.clone(), unsent)
+            })
+            .collect()
+    }
+
+    /// Puts back the commit messages a window saved, as it starts.
+    pub fn restore_unsent_commits(&mut self, unsent: BTreeMap<PathBuf, UnsentCommit>) {
+        for (path, unsent) in unsent {
+            self.commit_generation = self.commit_generation.wrapping_add(1);
+            let mut draft = CommitDraft {
+                amend: unsent.amend,
+                revision: self.commit_generation,
+                // Edited since, so at no revision of this draft.
+                adopted: unsent.prepared.map(|message| (message, 0)),
+                amended: unsent.amends.map(|head| AmendedCommit {
+                    head,
+                    revision: None,
+                    unread: false,
+                }),
+                ..CommitDraft::default()
+            };
+            fill_commit_draft_entry(&mut draft, &unsent.message);
+            if self
+                .active_worktree
+                .as_ref()
+                .is_some_and(|key| key.canonical_path == path)
+            {
+                self.commit_draft = draft;
+            } else {
+                self.parked_commit_drafts.insert(path, draft);
+            }
+        }
+    }
+
     pub(super) fn revise_commit_draft(&mut self) {
         self.commit_generation = self.commit_generation.wrapping_add(1);
         self.commit_draft.revision = self.commit_generation;
@@ -2531,9 +2581,9 @@ impl SidebarState {
             SidebarAction::ConfirmDiscard { .. } | SidebarAction::CancelDiscard => {
                 self.discard = None;
             }
-            SidebarAction::DismissDiscardUndo { key } => {
+            SidebarAction::DismissDiscardUndo { key, recovery } => {
                 if let Some(undos) = self.discard_undos.get_mut(key) {
-                    undos.pop();
+                    undos.retain(|undo| undo.recovery != *recovery);
                 }
             }
             SidebarAction::RequestStageConflictMarkers {

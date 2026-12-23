@@ -4272,6 +4272,9 @@ pub(super) struct Runtime {
     send_refused: bool,
     /// Whether a Send waits for the usage of other accounts to be read.
     send_waits: bool,
+    /// Whether a look at messages waiting for usage is already scheduled:
+    /// see [`Self::followups_wait_for_usage`].
+    usage_rechecking: bool,
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,
@@ -4734,6 +4737,8 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
+/// The way from the fork chooser back to the `+` menu.
+const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
@@ -5242,6 +5247,10 @@ mod peer_draft_tests;
 #[cfg(test)]
 #[path = "chat_ui/remembered_mode_tests.rs"]
 mod remembered_mode_tests;
+
+#[cfg(test)]
+#[path = "chat_ui/menu_keyboard_tests.rs"]
+mod menu_keyboard_tests;
 
 #[cfg(test)]
 #[path = "chat_ui/draft_images_tests.rs"]

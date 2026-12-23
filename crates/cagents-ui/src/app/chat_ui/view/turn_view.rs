@@ -1770,6 +1770,8 @@ impl Runtime {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if self.followups_wait_for_usage(&self.snapshot) {
+                    QueueTiming::WithUsage
                 } else {
                     QueueTiming::NextTurn
                 },
@@ -1940,7 +1942,7 @@ impl Runtime {
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
-                Some(QueueTiming::AfterUpdate | QueueTiming::Held) => {
+                Some(QueueTiming::AfterUpdate | QueueTiming::WithUsage | QueueTiming::Held) => {
                     send_now != Some(chat::SendNow::Declined)
                 }
                 _ => {

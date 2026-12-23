@@ -315,6 +315,62 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
     assert_eq!(in_view(true, true, false, None, &[tab]), None);
 }
 
+/// The runtime never hears of a Tab the window answers itself, so the window
+/// reports that one, and only that one.
+#[test]
+fn a_tab_that_continues_from_an_opener_is_reported() {
+    use cosmic::iced::advanced::{clipboard, widget::Id};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, keyboard, mouse};
+
+    let opener = Id::new("opener");
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tab = || {
+        let control = |id: Id| {
+            cosmic::widget::button::custom(crate::design::caption("Control"))
+                .id(id)
+                .on_press("pressed")
+                .into()
+        };
+        let mut ui = UserInterface::build(
+            super::window_input_reporting_steps(
+                cosmic::widget::row::with_children(vec![
+                    control(opener.clone()),
+                    control(Id::new("next")),
+                ]),
+                true,
+                "stepped",
+            ),
+            Size::new(600.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let key = keyboard::Key::Named(keyboard::key::Named::Tab);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
+    };
+    super::continue_tab_from(opener.clone());
+    assert_eq!(tab(), ["stepped"]);
+    assert!(tab().is_empty(), "the runtime's own Tab");
+}
+
 #[test]
 fn latin_key_reads_latin_layouts_by_character_and_others_by_position() {
     use cosmic::iced::keyboard::{
@@ -3435,6 +3491,7 @@ fn a_front_taking_the_keyboard_closes_the_popups_raised_beneath() {
         let composer = composer_popover(
             widget::button::text("+"),
             popups_open.then(content),
+            Id::new("raised.composer"),
             Seen::ComposerClosed,
         );
         // One opened while the front is up, as a dialog's over it would be.
@@ -4096,4 +4153,94 @@ fn hosted_live_tooltip_diffs_tree_after_skipped_surface_claim() {
             ..
         }))
     ));
+}
+
+/// A key is taken from a control that is cut off, whether by the scrollable
+/// it is in or by what is around that, and from no other.
+#[test]
+fn a_key_is_taken_from_a_named_control_that_is_cut_off() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::{Point, keyboard};
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let wide = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+    let narrow = Rectangle::new(Point::ORIGIN, Size::new(220.0, 200.0));
+    let named = Id::new("answer");
+    let taken = |above: f32, scrolled: f32, viewport: Rectangle, focused: Id| {
+        let button = |id: &Id| {
+            crate::ui_controls::button::secondary("Allow this command")
+                .id(id.clone())
+                .on_press(false)
+        };
+        let list = Id::new("list");
+        let mut content = key_out_of_view(
+            widget::scrollable(
+                widget::column::with_capacity(4)
+                    .push(widget::Space::new().height(above))
+                    .push(
+                        widget::row::with_capacity(2)
+                            .push(widget::Space::new().width(200))
+                            .push(button(&named)),
+                    )
+                    .push(
+                        widget::row::with_capacity(2)
+                            .push(widget::Space::new().width(200))
+                            .push(button(&Id::new("other"))),
+                    )
+                    .push(widget::Space::new().height(600)),
+            )
+            .id(list.clone())
+            .width(Length::Fill)
+            .height(Length::Fill),
+            vec![named.clone()],
+            |event| matches!(event, keyboard::Event::KeyPressed { .. }).then_some(true),
+        );
+        let mut tree = Tree::new(&content);
+        let node = content.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, wide.size()),
+        );
+        let mut scroll = operation::scrollable::scroll_to::<()>(
+            list,
+            operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(scrolled),
+            },
+        );
+        content
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut scroll);
+        let mut focus = operation::focusable::focus::<()>(focused);
+        content
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+        let mut messages = Vec::new();
+        content.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        messages.contains(&true)
+    };
+    assert!(!taken(0.0, 0.0, wide, named.clone()), "all of it shows");
+    assert!(taken(400.0, 0.0, wide, named.clone()), "below the list");
+    assert!(!taken(400.0, 390.0, wide, named.clone()), "scrolled to");
+    assert!(taken(0.0, 0.0, narrow, named.clone()), "past the pane");
+    assert!(!taken(0.0, 0.0, narrow, Id::new("other")), "not asked for");
 }

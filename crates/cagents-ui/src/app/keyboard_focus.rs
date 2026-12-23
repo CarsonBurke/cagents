@@ -297,6 +297,49 @@ impl Cagents {
         workspace_widget::focus_if_unheld(self.card_keyboard_focus(card)).map(cosmic::Action::App)
     }
 
+    /// Keeps the keyboard in reach once an Enter that a control took has been
+    /// answered, where the answer took the control away: a menu's item, or a
+    /// step of a menu or dialog that another replaces. It goes to the dialog
+    /// open now, or else to the menu the key was pressed in, and once that
+    /// has closed back to where it was opened from. See
+    /// [`crate::ui_controls::keep_keyboard`].
+    ///
+    /// The press reaches the window after its control's own message, so
+    /// whatever that opened or closed is settled by now. A handler that moves
+    /// the keyboard itself, or an answer that comes later, needs to do so
+    /// still.
+    pub(super) fn keep_keyboard(&mut self) -> Task<Message> {
+        if let Some(layer) = self.top_modal() {
+            return self
+                .modal_focus_target(layer)
+                .map_or_else(Task::none, |target| {
+                    workspace_widget::focus_if_unheld(target).map(cosmic::Action::App)
+                });
+        }
+        let Some(opener) = crate::interaction::key_popover() else {
+            return Task::none();
+        };
+        let fallback = match self.workspace.focused() {
+            Some(card) if self.card_holds_keyboard(card) => {
+                self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+                self.rest_composer_of(card);
+                self.card_keyboard_focus(card)
+            }
+            Some(card) => self.card_header_widget_id(card),
+            None => widget::Id::new(TOOLBAR_FOCUS_ID),
+        };
+        crate::ui_controls::keep_keyboard(opener, fallback).map(cosmic::Action::App)
+    }
+
+    /// Has the message box of `card`, if it is a chat, ignore a second press of
+    /// the key that closed a menu or dialog over it: the keyboard may be there
+    /// by now, and an Enter meant for the menu must not send a draft.
+    pub(super) fn rest_composer_of(&self, card: CardId) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            runtime.rest_composer_keys();
+        }
+    }
+
     /// Pays a debt [`Self::focus_pane_keyboard`] recorded once the chat's
     /// input is drawn. The pane's title held the keyboard in its place, so a
     /// control the person chose meanwhile keeps it. A debt for a pane that is
@@ -318,6 +361,51 @@ impl Cagents {
             self.card_keyboard_focus(card),
         )
         .map(cosmic::Action::App)
+    }
+
+    /// Scrolls the control with the keyboard into view, whichever list or pane
+    /// holds it, for a key that led to it.
+    pub(super) fn show_keyboard(&self) -> Task<Message> {
+        Task::batch([
+            crate::interaction::reveal_focused(),
+            self.find_keyboard_pane(),
+        ])
+    }
+
+    /// Asks which pane Tab moved the keyboard into, for
+    /// [`Self::follow_keyboard`] to answer. Only a pane near the view is
+    /// drawn, so only one there can hold it.
+    pub(super) fn find_keyboard_pane(&self) -> Task<Message> {
+        let generation = self.workspace_view_generation;
+        let panes = self
+            .workspace
+            .mounted_visibility()
+            .map(|(card, _)| (card, self.card_container_id(card)))
+            .collect();
+        workspace_widget::keyboard_pane(panes)
+            .map(move |event| cosmic::Action::App(Message::Viewport { generation, event }))
+    }
+
+    /// The view follows the keyboard: the pane Tab moved it into takes the
+    /// focus, as a press in it does, and the strip brings all of it into
+    /// view. See [`crate::workspace::Workspace::follow_keyboard`].
+    ///
+    /// `None` when that changes nothing, as for most Tabs within a pane.
+    pub(super) fn follow_keyboard(
+        &mut self,
+        card: CardId,
+        control: std::ops::Range<f32>,
+    ) -> Option<Task<Message>> {
+        let arrives = self.workspace.focused() != Some(card);
+        let target = self.workspace.camera().target();
+        // A pane that is closing takes no focus, and shows nothing new.
+        let update = self.workspace.follow_keyboard(card, control).ok()?;
+        if !arrives {
+            return (self.workspace.camera().target() != target).then(Task::none);
+        }
+        let claim = self.claim_automation_pane(card);
+        let view = self.apply_viewport(update, false, DurableChange::None);
+        Some(Task::batch([claim, view, self.note_chosen(card)]))
     }
 
     /// Typing in the pane the pointer focused chooses it: from then on it is
@@ -690,6 +778,7 @@ impl Cagents {
         {
             return (
                 self.workspace.focused().map_or_else(Task::none, |card| {
+                    self.rest_composer_of(card);
                     iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                         .map(cosmic::Action::App)
                 }),
