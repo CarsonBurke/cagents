@@ -61,6 +61,10 @@ use cagents::{
 /// How many reads of what can start one phone may have under way at once.
 const MAX_OPTIONS_READS: usize = 4;
 
+/// How many of those that wait for provider CLIs, which are counted apart so
+/// that they never keep the phone from an answer the computer already has.
+const MAX_FRESH_READS: usize = 2;
+
 /// How many reads of branches and pull requests one phone may have under way
 /// at once: enough to open files while a page is still being read.
 const MAX_BOARD_READS: usize = 4;
@@ -733,6 +737,8 @@ struct Bridge {
     /// the phone asks again as the person changes checkout, without waiting
     /// for the read it no longer needs.
     options_slots: Arc<()>,
+    /// [`Self::options_slots`] for the reads that wait for provider CLIs.
+    fresh_slots: Arc<()>,
     /// Held by each read of a branch or pull request.
     board_slots: Arc<()>,
     searches: Arc<Mutex<Searches>>,
@@ -802,6 +808,7 @@ impl Bridge {
             answer_slot: Arc::new(()),
             work_slot: Arc::new(()),
             options_slots: Arc::new(()),
+            fresh_slots: Arc::new(()),
             board_slots: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
@@ -1287,6 +1294,12 @@ impl Bridge {
                 &self.work_slot,
                 1,
                 "Something else is still being started; try again shortly.",
+            )
+        } else if request.waits_for_providers() {
+            Slot::take(
+                &self.fresh_slots,
+                MAX_FRESH_READS,
+                "The computer is still reading the current models; try again shortly.",
             )
         } else {
             Slot::take(

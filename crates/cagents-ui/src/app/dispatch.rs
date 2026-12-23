@@ -2819,7 +2819,11 @@ impl Cagents {
             Message::SidebarSelection(action) => self.update_sidebar_selection(action),
             Message::CandidatesSelection(action) => self.update_candidates_selection(action),
             Message::BranchUi(action) => self.update_branch_ui(action),
-            Message::AccountUi(action) => self.update_account_ui(action),
+            Message::AccountUi(action) => {
+                let task = self.update_account_ui(action);
+                self.note_unlisted_models(None);
+                task
+            }
             Message::ResumeConversation(action) => {
                 // The picker's search, its scope, the row under the pointer
                 // and how far its list is scrolled are its own: the pointer

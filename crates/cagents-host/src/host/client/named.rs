@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
+    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, CandidateSteward, CandidateStewardReply, ChatAccountRoute,
     ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
@@ -170,6 +170,7 @@ fn dispatch(
             device::update_interruption(host, client_id, frame, proof)
         }
         Some(AccountsHistory::CAPABILITY) => accounts::history(host, client_id, frame, proof),
+        Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             workspace::arrange(host, client_id, frame, proof)

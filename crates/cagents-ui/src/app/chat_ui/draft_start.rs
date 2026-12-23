@@ -3443,8 +3443,13 @@ impl Cagents {
         {
             return open;
         }
+        let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
         self.unfold_emptied_queues();
+        // Its account may be pinned now, or what it says keep it there.
+        if let Some(target) = changed {
+            self.note_unlisted_models(Some(target.card));
+        }
         task
     }
 

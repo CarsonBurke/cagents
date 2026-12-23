@@ -1,13 +1,21 @@
 use super::*;
-use std::{os::unix::net::UnixStream, path::Path, sync::Arc, thread, time::Duration};
+use std::{
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use cagents::{
     agent_execution::{Accepted, Agent, Origin, Run, State, Submitted},
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, capabilities::Capabilities, read_frame,
-        write_frame,
+        ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
+        capabilities::Capabilities,
+        named::{AccountModels, Frame, ListedModels, NamedEnvelope, Operation as _},
+        read_frame, write_frame,
     },
     workspace_model::{CheckoutFixture, ModelChannel},
 };
@@ -84,6 +92,11 @@ struct Computer {
     settings: AppSettings,
     /// What the daemon's Accounts says.
     accounts: serde_json::Value,
+    /// What its accounts list when asked, what Accounts says from then on
+    /// where that changes it, and which were asked.
+    models: ListedModels,
+    accounts_renewed: Option<serde_json::Value>,
+    models_asked: Arc<Mutex<Vec<AccountId>>>,
     start: Start,
     make_worktree: MakeWorktree,
     /// A channel creation the daemon keeps out of the model, as it does
@@ -135,6 +148,9 @@ impl Computer {
                 "registry": cagents::account::registry::Registry::default(),
                 "homes": null,
             }),
+            models: ListedModels::new(),
+            accounts_renewed: None,
+            models_asked: Arc::default(),
             start: Start::Accept,
             make_worktree: MakeWorktree::Make,
             deleted: None,
@@ -191,7 +207,10 @@ impl Computer {
 
     fn daemon(&self, stream: UnixStream) -> thread::JoinHandle<Vec<ClientRequest>> {
         let mut model = self.model.clone();
-        let accounts = self.accounts.clone();
+        let mut accounts = self.accounts.clone();
+        let models = self.models.clone();
+        let accounts_renewed = self.accounts_renewed.clone();
+        let models_asked = Arc::clone(&self.models_asked);
         let start = self.start;
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
@@ -218,7 +237,27 @@ impl Computer {
             );
             write_frame(&mut writer, &Capabilities::supported().with_frame(welcome)).unwrap();
             let mut asked = Vec::new();
-            while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut reader) {
+            while let Ok(Some(frame)) =
+                FrameCodec::new(MAX_FRAME_BYTES).read_decoding(&mut reader, Frame::decode)
+            {
+                let request: ClientEnvelope = match frame {
+                    Frame::Baseline(request) => request,
+                    Frame::Named(named) => {
+                        let AccountModels { accounts: asked } = named.decode_payload().unwrap();
+                        models_asked.lock().unwrap().extend(asked);
+                        accounts = accounts_renewed.clone().unwrap_or(accounts);
+                        let listed = NamedEnvelope::new(
+                            PROTOCOL_VERSION,
+                            named.request_id,
+                            proof(),
+                            AccountModels::CAPABILITY,
+                            serde_json::to_string(&models).unwrap(),
+                        )
+                        .unwrap();
+                        write_frame(&mut writer, &listed.wire()).unwrap();
+                        continue;
+                    }
+                };
                 asked.push(request.request.clone());
                 let message = match request.request {
                     ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
@@ -1253,6 +1292,49 @@ fn a_channel_repeated_after_its_worktree_went_is_still_made_but_not_elsewhere() 
     assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
 }
 
+/// Reading the providers' current models can take most of a minute, so it
+/// never keeps the phone from what the computer already knows, or waits for
+/// that.
+#[test]
+fn reading_current_models_and_known_ones_do_not_wait_for_each_other() {
+    use super::super::{Bridge, MAX_FRESH_READS, MAX_OPTIONS_READS, Outbox, Outgoing};
+    let computer = Computer::new();
+    let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
+    let main = computer.daemon(daemon_end);
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    let (outbox, lines) = Outbox::new();
+    let root = tempfile::tempdir().unwrap();
+    let mut bridge = Bridge::new(root.path().join("daemon"), ALL, control, outbox, None);
+    let refused_as_busy = |bridge: &mut Bridge, fresh: bool| {
+        let line = json!({
+            "type": "request",
+            "id": 9,
+            "op": "work.options",
+            "params": {"project": computer.project_id(), "fresh": fresh},
+        })
+        .to_string();
+        assert_eq!(bridge.handle(line.as_bytes()), None);
+        // Nothing listens at the socket, so one that isn't busy fails too.
+        let Outgoing::Line(api::ServerLine::Error { error, .. }) = lines
+            .outgoing
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+        else {
+            panic!("expected an error for the phone");
+        };
+        error.message.contains("The computer is still ")
+    };
+    let slow = vec![bridge.fresh_slots.clone(); MAX_FRESH_READS];
+    assert!(refused_as_busy(&mut bridge, true));
+    assert!(!refused_as_busy(&mut bridge, false));
+    drop(slow);
+    let _quick = vec![bridge.options_slots.clone(); MAX_OPTIONS_READS];
+    assert!(refused_as_busy(&mut bridge, false));
+    assert!(!refused_as_busy(&mut bridge, true));
+    drop(bridge);
+    assert!(main.join().unwrap().is_empty());
+}
+
 #[test]
 fn a_start_while_another_is_under_way_waits_its_turn() {
     use super::super::{Bridge, Outbox, Outgoing};
@@ -1434,6 +1516,82 @@ fn options_offer_the_models_of_the_account_a_start_runs_as() {
         panic!("options");
     };
     assert_eq!(options.providers[0].offer.model.as_deref(), Some("opus"));
+}
+
+/// Asked for the current models, the computer reads those of every account the
+/// person can choose, not only the one a start would run as, and offers what
+/// they list now. Asked again without, or by a daemon that can't read them, it
+/// offers what it last knew.
+#[test]
+fn fresh_options_read_the_accounts_models_first() {
+    let mut computer = Computer::new();
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (mut registry, linked) = two_claude_accounts(own.path(), work.path());
+    let system = cagents::account::Account::system(Provider::Claude);
+    registry.set_project_default(&computer.checkout.repository, &system);
+    computer.accounts = claude_accounts(
+        &registry,
+        own.path(),
+        json!([{"id": "sonnet", "label": "Sonnet", "reasoning": []}]),
+    );
+    computer.accounts["installed"]["Omp"] = true.into();
+    // The model it starts on, and those of the account it doesn't start on
+    // where they are its own.
+    let choices = |computer: &Computer, params| {
+        let (done, _) = computer.ask("work.options", params);
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        let claude = &options.providers[0];
+        let [_, other] = claude.accounts.as_slice() else {
+            panic!("{:?}", claude.accounts);
+        };
+        let listed = other.offer.as_ref().map_or_else(Vec::new, |offer| {
+            offer.models.iter().map(|model| model.id.clone()).collect()
+        });
+        (claude.offer.model.clone(), listed)
+    };
+    let known = (None, Vec::new());
+    let project = computer.project_id();
+    let fresh = json!({"project": project, "fresh": true});
+    assert_eq!(choices(&computer, fresh.clone()), known);
+    let mut readable = [
+        system.id(),
+        linked.clone(),
+        cagents::account::Account::system(Provider::Codex).id(),
+        cagents::account::Account::system(Provider::Omp).id(),
+    ];
+    readable.sort();
+    assert_eq!(*computer.models_asked.lock().unwrap(), readable);
+    let lists = |id: &str| {
+        serde_json::from_value(json!({
+            "models": [{"id": id, "label": id, "reasoning": ["high"]}],
+            "observed_at": 2,
+            "probed": true,
+        }))
+        .unwrap()
+    };
+    computer.models = [(system.id(), lists("opus")), (linked, lists("haiku"))].into();
+    assert_eq!(
+        choices(&computer, fresh.clone()),
+        (Some("opus".into()), vec!["haiku".into()])
+    );
+    // An account it couldn't read takes the provider's latest list, as a
+    // start does, and not the one from before the others were read.
+    computer.models.remove(&system.id());
+    computer.accounts_renewed = Some(claude_accounts(
+        &registry,
+        own.path(),
+        json!([{"id": "opus", "label": "Opus", "reasoning": ["high"]}]),
+    ));
+    assert_eq!(
+        choices(&computer, fresh),
+        (Some("opus".into()), vec!["haiku".into()])
+    );
+    computer.models_asked.lock().unwrap().clear();
+    assert_eq!(choices(&computer, json!({"project": project})), known);
+    assert!(computer.models_asked.lock().unwrap().is_empty());
 }
 
 #[test]
