@@ -1130,6 +1130,27 @@ pub fn running_local_window_database_paths() -> io::Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// The window of this computer that window `scoped` of `device` stands in
+/// for, by the name they share: this computer's primary window, or another
+/// open now.
+#[cfg(feature = "ui")]
+pub fn window_beside(device: &str, scoped: &str) -> io::Result<Option<String>> {
+    window_beside_in(&runtime_directory()?, device, scoped)
+}
+
+#[cfg(feature = "ui")]
+fn window_beside_in(runtime: &Path, device: &str, scoped: &str) -> io::Result<Option<String>> {
+    let shares_name = |slot: &String| crate::device::scoped_window_slot(device, slot) == scoped;
+    let primary = PRIMARY_WINDOW.to_owned();
+    if shares_name(&primary) {
+        return Ok(Some(primary));
+    }
+    Ok(running_window_slots(runtime)?
+        .into_iter()
+        .filter(|slot| !slot.starts_with("device-"))
+        .find(shares_name))
+}
+
 fn window_database_paths_at(primary: PathBuf, include_devices: bool) -> io::Result<Vec<PathBuf>> {
     // Old inactive snapshots are retained for ordinary reopening/migration.
     // Bound enumeration before allocating paths or opening SQLite stores.
