@@ -736,7 +736,7 @@ pub fn checkouts_toggle_focus_id() -> Id {
 }
 
 /// The checkouts toggle's accessible name, whatever its state.
-const CHECKOUTS_TOGGLE_NAME: &str = "Show checkouts";
+const CHECKOUTS_TOGGLE_NAME: &str = "Show worktrees";
 
 /// Shows or hides every project's checkouts, which start hidden. It is lit
 /// and pressed while they show, like any toggle that turns something on;
@@ -772,10 +772,10 @@ fn checkouts_toggle(
 pub(super) fn checkouts_toggle_tooltip(state: &SidebarState) -> &'static str {
     let shown = state.nav.sidebar_worktrees.shows_checkouts();
     match (shown, state.nav.filter == SidebarFilter::All) {
-        (false, true) => "Show checkouts in every project",
-        (true, true) => "Hide checkouts",
-        (false, false) => "Show checkouts in the All view",
-        (true, false) => "Hide checkouts in the All view",
+        (false, true) => "Show worktrees in every project",
+        (true, true) => "Hide worktrees",
+        (false, false) => "Show worktrees in the All view",
+        (true, false) => "Hide worktrees in the All view",
     }
 }
 

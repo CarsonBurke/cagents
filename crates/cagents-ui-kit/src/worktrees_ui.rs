@@ -930,7 +930,7 @@ impl<'a> View<'a> {
         if self.projects.is_empty() {
             return placeholder("No projects are open")
                 .icon(Icon::Worktree.handle())
-                .detail("Open a Git project and its checkouts appear here.")
+                .detail("Open a Git project and its worktrees appear here.")
                 .action(crate::ui_controls::open_folder(
                     self.sidebar(SidebarAction::OpenRepositoryPicker),
                 ))
@@ -1034,8 +1034,8 @@ impl<'a> View<'a> {
                         Some(crate::sidebar::StandIn::Waiting(device)) => {
                             format!("This project loads once {device} is back.")
                         }
-                        None if p.reloading => "Reading checkouts…".to_owned(),
-                        None => "No checkouts listed yet.".to_owned(),
+                        None if p.reloading => "Reading worktrees…".to_owned(),
+                        None => "No worktrees listed yet.".to_owned(),
                     })
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .width(Length::Fill),
@@ -1118,7 +1118,7 @@ impl<'a> View<'a> {
                 ])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center),
-                format!("{working} working in this project's checkouts"),
+                format!("{working} working in this project's worktrees"),
             ));
         }
         if waiting > 0 {
@@ -1127,7 +1127,7 @@ impl<'a> View<'a> {
                     format!("{waiting} waiting"),
                     Tone::Themed(design::warning_color),
                 ),
-                "Agents waiting for you in this project's checkouts",
+                "Agents waiting for you in this project's worktrees",
             ));
         }
         // Its pull requests open as a pane listing them, from which any can be
@@ -1506,7 +1506,7 @@ impl<'a> View<'a> {
         if current {
             title.push(crate::interaction::tooltip(
                 badge("Current", Tone::Themed(design::accent_color)),
-                "The checkout of the pane you were last in",
+                "The worktree of the pane you were last in",
             ));
         }
         if worktree.detached {
@@ -1919,14 +1919,14 @@ impl<'a> View<'a> {
                 popover_item(
                     Icon::Chat.handle(),
                     "New chat here",
-                    "A chat working in this checkout",
+                    "A chat working in this worktree",
                     command(ProjectCommand::NewChannel),
                 )
                 .into(),
                 popover_item(
                     Icon::Terminal.handle(),
                     "New terminal here",
-                    "A shell in this checkout",
+                    "A shell in this worktree",
                     command(ProjectCommand::NewTerminal),
                 )
                 .into(),

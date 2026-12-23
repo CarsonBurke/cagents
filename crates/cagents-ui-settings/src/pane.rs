@@ -2384,6 +2384,7 @@ fn former_shortcut_words(field: SettingsField) -> &'static str {
     match field {
         SettingsField::ShortcutNewThread => "thread conversation",
         SettingsField::ShortcutChatPermissions => "permission mode conversation",
+        SettingsField::ShortcutToggleCheckouts => "checkouts",
         _ => "",
     }
 }
@@ -3174,7 +3175,7 @@ mod keyboard_table_tests {
             settings.set_experiment(settings::Experiment::SidebarCheckouts, enabled);
             for (category, name) in [
                 (SettingsCategory::Projects, "Worktrees in the sidebar"),
-                (SettingsCategory::Keyboard, "Show or hide checkouts"),
+                (SettingsCategory::Keyboard, "Show or hide worktrees"),
             ] {
                 let controls =
                     announced_from(&settings, category, "", DictationSettings::default());
@@ -3507,7 +3508,7 @@ mod keyboard_table_tests {
             ),
             ("Default worktree pane", SettingsField::DefaultWorktreePane),
             ("Default channel pane", SettingsField::DefaultChannelPane),
-            ("Checkouts in sidebar", SettingsField::SidebarWorktrees),
+            ("Worktrees in the sidebar", SettingsField::SidebarWorktrees),
             ("Worktree order", SettingsField::WorktreeSort),
             ("Focus follows mouse", SettingsField::FocusFollowsMouse),
             ("Pane focus", SettingsField::FocusFollowsMouse),
