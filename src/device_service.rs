@@ -2181,6 +2181,35 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
     )
 }
 
+/// Why a worktree review or deletion gave no answer.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeDeletionError {
+    /// The daemon's own refusal, worded for the person deleting.
+    Refused(String),
+    /// The daemon could not be reached, so nothing was asked.
+    Unreachable(String),
+    /// The answer was lost, so a deletion may have gone ahead.
+    Unanswered(String),
+}
+
+/// Reviews or deletes a worktree of the computer this window shows. `None`
+/// from a daemon that predates [`crate::worktree_deletion`].
+#[cfg(feature = "ui")]
+pub fn request_worktree_deletion(
+    request: crate::worktree_deletion::Request,
+) -> Result<Option<crate::worktree_deletion::Reply>, WorktreeDeletionError> {
+    editor_client()
+        .map_err(WorktreeDeletionError::Unreachable)?
+        .worktree_deletion(request)
+        .map_err(|error| match error {
+            crate::control::ControlError::Remote { message, .. } => {
+                WorktreeDeletionError::Refused(message)
+            }
+            error => WorktreeDeletionError::Unanswered(error.to_string()),
+        })
+}
+
 /// Asks the selected device whether its worktree `name` under `root` can be
 /// removed without changing anything. Daemons that support bound confirmation
 /// return the inspected checkout and Git registration identity; older daemons
