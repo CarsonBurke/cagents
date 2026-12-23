@@ -217,8 +217,8 @@ type ByParent = BTreeMap<Lineage, Vec<News>>;
 /// What one message tells its conversation.
 struct Batch<'a> {
     news: &'a [News],
-    /// How many more agents it started are still at work.
-    at_work: usize,
+    /// How many more agents it started have not finished.
+    unfinished: usize,
 }
 
 /// The chat of a conversation that may be told.
@@ -302,7 +302,7 @@ impl Watcher {
         let mut again = |wait: Duration| {
             next = Some(next.map_or(wait, |next: Duration| next.min(wait)));
         };
-        let (at_work, left_out) = keep_settled(host, &registry, &mut news, now_unix_ms)?;
+        let (unfinished, left_out) = keep_settled(host, &registry, &mut news, now_unix_ms)?;
         if left_out {
             again(AGAIN);
         }
@@ -310,9 +310,15 @@ impl Watcher {
             if work.0.agents_done.signal.observe().is_none() {
                 return Ok(None);
             }
+            let asking: HashSet<_> = news
+                .iter()
+                .filter(|news| news.outcome == Outcome::Asks)
+                .map(|news| news.agent.id)
+                .collect();
+            let unfinished = unfinished.get(parent).copied().unwrap_or_default();
             let news = Batch {
                 news,
-                at_work: at_work.get(parent).copied().unwrap_or_default(),
+                unfinished: unfinished.saturating_sub(asking.len()),
             };
             again(self.consider(work, host, &registry, &chats, *parent, &news, now_unix_ms)?);
         }
@@ -577,7 +583,7 @@ fn leave_out_told(
 /// Leaves out the agents that finished and are at work again or about to be,
 /// for they have a message to read, or started an agent that is at work or that
 /// they are to be told of. What failed or asks waits for none of that. Returns
-/// how many agents of each conversation are still at work, those left out among
+/// how many agents of each conversation have not finished, those left out among
 /// them, and whether it left out any.
 fn keep_settled(
     host: &SharedHost,
@@ -585,10 +591,10 @@ fn keep_settled(
     news: &mut ByParent,
     now_unix_ms: u64,
 ) -> Result<(BTreeMap<Lineage, usize>, bool), String> {
-    let (mut working, mut at_work) = {
+    let (mut unfinished, mut at_work) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let working = registry.agents_at_work()?;
-        let mut at_work: HashSet<_> = working.keys().chain(news.keys()).copied().collect();
+        let unfinished = registry.unfinished_children()?;
+        let mut at_work: HashSet<_> = unfinished.keys().chain(news.keys()).copied().collect();
         at_work.extend(registry.pending_message_lineages_including_exact()?);
         let mut agents = HashSet::new();
         for news in news.values().flatten() {
@@ -601,7 +607,7 @@ fn keep_settled(
                 }
             }
         }
-        (working, agents)
+        (unfinished, agents)
     };
     for news in news.values().flatten() {
         let works = |session: &HostedSession| {
@@ -626,13 +632,13 @@ fn keep_settled(
                     .is_none_or(|ended| ended.saturating_add(SETTLES) <= now_unix_ms);
             if !settled {
                 left_out = true;
-                *working.entry(*parent).or_default() += 1;
+                *unfinished.entry(*parent).or_default() += 1;
             }
             settled
         });
         !news.is_empty()
     });
-    Ok((working, left_out))
+    Ok((unfinished, left_out))
 }
 
 /// The chat of `lineage`, if it may be told something: one the person has
@@ -754,7 +760,7 @@ fn rests(
 }
 
 /// The message about `batch`: what happened to each agent, the command that
-/// reads more, and how many are still at work. It repeats nothing an agent or
+/// reads more, and how many have not finished. It repeats nothing an agent or
 /// its provider said but the agents' names.
 fn body(registry: &Registry, batch: &Batch<'_>) -> Result<String, String> {
     let mut told = BTreeSet::new();
@@ -789,11 +795,12 @@ fn body(registry: &Registry, batch: &Batch<'_>) -> Result<String, String> {
         write!(lines, "\n- {unnamed} more: `cagents agent list`")
             .map_err(|error| error.to_string())?;
     }
-    match batch.at_work {
+    match batch.unfinished {
         0 => {}
-        1 => lines.push_str("\nOne more is still at work."),
-        more => write!(lines, "\n{more} more are still at work.")
-            .map_err(|error| error.to_string())?,
+        1 => lines.push_str("\nOne more has not finished."),
+        more => {
+            write!(lines, "\n{more} more have not finished.").map_err(|error| error.to_string())?
+        }
     }
     Ok(format!("{HEADING}{lines}"))
 }

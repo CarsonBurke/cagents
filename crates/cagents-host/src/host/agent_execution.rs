@@ -5,6 +5,7 @@ use super::{
     control_gate::OwnedShared,
     model::Registry,
     state::{ClientId, HostState, SharedHost},
+    unfinished::Who,
 };
 use crate::{
     agent_execution::{

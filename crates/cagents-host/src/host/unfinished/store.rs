@@ -114,10 +114,8 @@ impl Store {
             .and_then(|mut statement| statement.exists([]))
             .map_err(failed)?
         {
-            tx.execute_batch(
-                "ALTER TABLE halted ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;",
-            )
-            .map_err(failed)?;
+            tx.execute_batch("ALTER TABLE halted ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;")
+                .map_err(failed)?;
         }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -206,11 +204,7 @@ impl Store {
             .map_err(failed)?;
         let rows = statement
             .query_map([], |row| {
-                let who = if row.get(1)? {
-                    Who::Owner
-                } else {
-                    Who::Person
-                };
+                let who = if row.get(1)? { Who::Owner } else { Who::Person };
                 Ok(row.get::<_, String>(0)?.parse().ok().map(|id| (id, who)))
             })
             .map_err(failed)?;

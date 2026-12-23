@@ -1219,7 +1219,9 @@ fn writes(
         _ => return Ok(None),
     };
     let newest = registry.lineage_succession(to)?.first().copied();
-    let bound = agent.and_then(|agent| agent.session).map(|session| session.id());
+    let bound = agent
+        .and_then(|agent| agent.session)
+        .map(|session| session.id());
     Ok(Some((bound.or(newest).unwrap_or(to.0), who)))
 }
 

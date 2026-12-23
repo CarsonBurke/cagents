@@ -155,17 +155,15 @@ impl Registry {
     }
 
     /// The lineages that started an open agent which has work left, and how
-    /// many of those agents wait for no answer.
-    pub(in crate::host) fn agents_at_work(&self) -> Result<BTreeMap<Lineage, usize>, String> {
+    /// many such agents each has.
+    pub(in crate::host) fn unfinished_children(&self) -> Result<BTreeMap<Lineage, usize>, String> {
         let mut statement = self
             .db
             .prepare_cached(&format!(
-                "SELECT origin, sum(NOT waits) FROM (
-                     SELECT a.origin AS origin, max(r.state = 'waiting') AS waits
-                     FROM agent_runs r JOIN live_agents a ON a.id = r.agent
-                     WHERE r.state IN ('accepted', 'running', 'waiting') AND {STARTED_BY_SESSION}
-                     GROUP BY a.id)
-                 GROUP BY origin"
+                "SELECT a.origin, count(DISTINCT a.id)
+                 FROM agent_runs r JOIN live_agents a ON a.id = r.agent
+                 WHERE r.state IN ('accepted', 'running', 'waiting') AND {STARTED_BY_SESSION}
+                 GROUP BY a.origin"
             ))
             .map_err(|error| error.to_string())?;
         let origins = statement
@@ -173,9 +171,9 @@ impl Registry {
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         let mut parents = BTreeMap::new();
-        for (origin, working) in origins {
+        for (origin, agents) in origins {
             if let Origin::Child { parent } = decode(&origin)? {
-                parents.insert(parent, working);
+                parents.insert(parent, agents);
             }
         }
         Ok(parents)

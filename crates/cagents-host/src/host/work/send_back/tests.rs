@@ -513,8 +513,7 @@ fn an_agent_the_person_stopped_is_left_alone_after_a_restart_too() {
     assert_eq!(fixture.row(7), Some(SendBack::AgentStopped));
 
     // The person writes to it, and it works again.
-    let chats = fixture.daemon.host.services().unfinished().unwrap();
-    let _ = chats.turn_started(session, 1, &BTreeSet::new());
+    unfinished::wrote(&fixture.daemon.host, session, unfinished::Who::Person);
     fixture.look(73);
     assert!(fixture.message(7, Problem::Conflict).is_some());
 }
@@ -531,8 +530,7 @@ fn a_message_the_person_stopped_the_agent_before_is_never_given() {
     let session = fixture.stops(agent);
     assert_eq!(state(&fixture), MessageState::Read);
 
-    let chats = fixture.daemon.host.services().unfinished().unwrap();
-    let _ = chats.turn_started(session, 1, &BTreeSet::new());
+    unfinished::wrote(&fixture.daemon.host, session, unfinished::Who::Person);
     fixture.list(70);
     fixture.look(71);
     assert_eq!(state(&fixture), MessageState::Read);
@@ -562,8 +560,7 @@ fn an_agent_whose_lead_the_person_stopped_is_left_alone() {
     assert_eq!(fixture.message(7, Problem::Conflict), None);
     assert_eq!(fixture.row(7), Some(SendBack::AgentStopped));
 
-    let chats = fixture.daemon.host.services().unfinished().unwrap();
-    let _ = chats.turn_started(above, 1, &BTreeSet::new());
+    unfinished::wrote(&fixture.daemon.host, above, unfinished::Who::Person);
     fixture.look(63);
     let message = fixture.message(7, Problem::Conflict).unwrap();
     assert_eq!(message.to.lineage, Some(Lineage(session)));

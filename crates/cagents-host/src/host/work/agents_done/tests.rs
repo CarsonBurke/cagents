@@ -136,6 +136,27 @@ impl Fixture {
         self.starts(child);
     }
 
+    /// `from` leaves `to` a message. Returns its ID.
+    fn writes(&self, from: TerminalId, to: TerminalId, now_unix_ms: u64) -> MessageId {
+        let party = |session| Party {
+            lineage: Some(Lineage(session)),
+            session: Some(session),
+            ..Party::user()
+        };
+        let message = Message {
+            id: MessageId::new(),
+            from: party(from),
+            to: party(to),
+            reply_to: None,
+            body: "Check it again".into(),
+            wait_until_ms: None,
+            state: MessageState::Pending,
+            created_ms: now_unix_ms,
+        };
+        self.registry(|registry| registry.post_message(&message).unwrap());
+        message.id
+    }
+
     fn starts(&self, child: &mut Child) {
         let provider_key = child.run.id.to_string();
         self.update(child, Update::Started { provider_key }, at(START));
@@ -174,7 +195,7 @@ impl Fixture {
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(messages[0].from.is_cagents());
         let mut lines = messages[0].body.lines();
-        assert_eq!(lines.next(), Some("News of agents you started:"));
+        assert_eq!(lines.next(), Some(HEADING));
         lines.map(str::to_owned).collect()
     }
 }
@@ -307,6 +328,116 @@ fn an_answer_to_a_message_sets_nothing_off() {
 }
 
 #[test]
+fn work_its_owner_gives_it_in_a_message_is_told_of() {
+    let mut fixture = Fixture::new();
+    let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    fixture.ends(&mut child, State::Succeeded, at(61));
+    fixture.look(62);
+    assert_eq!(fixture.news(fixture.parent).len(), 1);
+
+    let message = fixture.writes(fixture.parent, child.session, at(63));
+    assert_eq!(fixture.reads(child.session).len(), 1);
+    fixture.goes_on(&mut child, &format!("{MESSAGE_RUN_KEY}{message}"));
+    fixture.ends(&mut child, State::Succeeded, at(64));
+    fixture.look(65);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [line(&child, "Fix the login", "finished", "status")]
+    );
+}
+
+#[test]
+fn an_agent_that_wrote_how_it_ended_is_told_of_only_if_it_failed() {
+    for (state, told) in [(State::Succeeded, 0), (State::Failed, 1)] {
+        let mut fixture = Fixture::new();
+        let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+        fixture.writes(child.session, fixture.parent, at(61));
+        assert_eq!(fixture.reads(fixture.parent).len(), 1);
+        fixture.ends(&mut child, state, at(61) + 30_000);
+        fixture.look(62);
+        assert_eq!(fixture.reads(fixture.parent).len(), told);
+    }
+}
+
+#[test]
+fn a_failure_waits_for_no_other_agent_and_says_how_many_go_on() {
+    let mut fixture = Fixture::new();
+    let mut login = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    let mut tests = fixture.child("Check the tests", Chat::fixture_ended_remote());
+    let _docs = fixture.child("Check the docs", Chat::fixture_ended_remote());
+    // It left an agent of its own at work.
+    let parent = Lineage(login.session);
+    fixture.agent(
+        "Check the login",
+        Origin::Child { parent },
+        Chat::fixture_ended_remote(),
+    );
+    fixture.ends(&mut login, State::Failed, at(61));
+    fixture.look(62);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [
+            line(&login, "Fix the login", "failed", "status"),
+            "2 more have not finished.".into(),
+        ]
+    );
+    fixture.ends(&mut tests, State::Succeeded, at(63));
+    fixture.look(64);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [
+            line(&tests, "Check the tests", "finished", "status"),
+            "One more has not finished.".into(),
+        ]
+    );
+}
+
+/// What a Stop kept from being said is told once the person writes, and not
+/// because something else starts a turn.
+#[test]
+fn news_a_stop_caught_waits_until_the_person_writes() {
+    let mut fixture = Fixture::new();
+    let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    fixture.ends(&mut child, State::Succeeded, at(61));
+    fixture.look(62);
+    let host = fixture.daemon.host.clone();
+    agent_execution::continuation::interrupted(&host, fixture.parent);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    unfinished::turn_started(&host, fixture.parent, 1);
+    fixture.look(63);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    unfinished::wrote(&host, fixture.parent, unfinished::Who::Person);
+    fixture.look(64);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [line(&child, "Fix the login", "finished", "status")]
+    );
+    fixture.look(65);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+#[test]
+fn a_message_is_not_given_once_its_conversation_read_all_of_it() {
+    let mut fixture = Fixture::new();
+    let mut login = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    let mut tests = fixture.child("Check the tests", Chat::fixture_ended_remote());
+    fixture.ends(&mut login, State::Succeeded, at(61));
+    fixture.ends(&mut tests, State::Succeeded, at(61));
+    fixture.look(62);
+    let message = fixture.registry(|registry| {
+        let waiting = registry.deliverable_to(Lineage(fixture.parent), at(63));
+        waiting.unwrap()[0].id
+    });
+    let work = &fixture.daemon.work;
+    work.owner_read_end(login.run.id);
+    assert!(!work.news_is_read(message));
+    work.owner_read_end(tests.run.id);
+    assert!(work.news_is_read(message));
+}
+
+#[test]
 fn an_agent_stopped_on_purpose_is_no_news_but_one_an_update_stopped_is() {
     let mut fixture = Fixture::new();
     let mut stopped = fixture.child("Fix the login", Chat::fixture_ended_remote());
@@ -400,7 +531,7 @@ fn a_message_cut_short_by_a_restart_is_sent_once() {
             ended_unix_ms: child.run.finished_ms,
         }];
         let telling = Telling {
-            message: message_id(parent, &news),
+            message: MessageId::new(),
             parent,
             news: BTreeSet::from([news[0].key.clone()]),
             at_unix_ms: at(61),
@@ -420,7 +551,14 @@ fn a_message_cut_short_by_a_restart_is_sent_once() {
                         ..Party::user()
                     },
                     reply_to: None,
-                    body: body(registry, &news).unwrap(),
+                    body: body(
+                        registry,
+                        &Batch {
+                            news: &news,
+                            unfinished: 0,
+                        },
+                    )
+                    .unwrap(),
                     wait_until_ms: None,
                     state: MessageState::Pending,
                     created_ms: at(61),

@@ -630,19 +630,16 @@ fn the_latest_exchange_outlives_the_daemon() {
 }
 
 /// A chat told to stop is not set to work again by itself, whichever daemon
-/// looks, until it goes on.
+/// looks, until whoever stopped it writes to it.
 #[test]
-fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
+fn a_stop_outlives_the_daemon_until_whoever_did_it_writes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("chats.sqlite3");
     let (chat, successor) = (session(None), session(None));
-    let none = BTreeSet::new();
     let halted = |handle: &Handle, id| handle.is_halted(&[id].into());
     {
         let (handle, writer) = Handle::at(&path).unwrap();
-        handle.halt(chat.id, Some(3));
-        // The start of the turn that was stopped can be told late.
-        let _ = handle.turn_started(chat.id, 3, &none);
+        handle.halt(chat.id, Who::Person);
         // The person's exit of cagents, and the chat's leaving it, are no
         // reason to go on.
         handle.exit_confirmed();
@@ -653,17 +650,24 @@ fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
     {
         let (handle, _writer) = Handle::at(&path).unwrap();
         assert!(halted(&handle, chat.id));
-        // Another provider counts its turns from one again.
-        let _ = handle.turn_started(chat.id, 1, &none);
-        assert!(!halted(&handle, chat.id));
-        handle.halt(chat.id, Some(1));
+        // Neither a turn something else starts there nor what its owner says
+        // or stops changes that.
+        let _ = handle.turn_started(chat.id, 1);
+        handle.not_halted(&[chat.id].into(), Who::Owner);
+        handle.halt(chat.id, Who::Owner);
     }
     {
         let (handle, _writer) = Handle::at(&path).unwrap();
         assert!(halted(&handle, chat.id));
-        // Its conversation goes on in the session that succeeded it.
-        let _ = handle.turn_started(successor.id, 1, &[chat.id].into());
+        // Its conversation is in the session that succeeded it.
+        handle.not_halted(&[chat.id, successor.id].into(), Who::Person);
         assert!(!halted(&handle, chat.id));
+        handle.halt(chat.id, Who::Owner);
+    }
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        assert!(halted(&handle, chat.id));
+        handle.not_halted(&[chat.id].into(), Who::Owner);
     }
     let (handle, _writer) = Handle::at(&path).unwrap();
     assert!(!halted(&handle, chat.id));
