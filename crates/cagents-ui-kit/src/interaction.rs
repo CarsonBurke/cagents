@@ -47,7 +47,7 @@ pub(crate) use reveal_focus::revealing_focused;
 pub use reveal_focus::{focus_group, holds_place, reveal_focus, reveal_focused};
 mod row_focus;
 pub use row_focus::retain_row_focus;
-pub(crate) use row_focus::{RowKind, RowMark, focus_row};
+pub(crate) use row_focus::{Passing, RowKind, RowMark, focus_row, passing_control};
 mod focus_fallback;
 pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
 mod attended;
@@ -2907,6 +2907,8 @@ enum Kind {
     },
     KeyboardModal,
     UnclaimedKey(Focus),
+    /// Says where the keyboard goes when the control goes away.
+    Passing(Passing),
     KeyOutOfView {
         /// The controls that take no key unseen.
         controls: Vec<Id>,
@@ -3074,6 +3076,7 @@ struct KeyboardListTag;
 struct FocusedKeyTag;
 struct UnclaimedKeyTag;
 struct KeyOutOfViewTag;
+struct PassingTag;
 struct ListRowTag;
 struct FadeTag;
 struct TooltipTag;
@@ -3465,6 +3468,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::UnclaimedKey(_) => tree::Tag::of::<UnclaimedKeyTag>(),
             Kind::KeyOutOfView { .. } => tree::Tag::of::<KeyOutOfViewTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
+            Kind::Passing(_) => tree::Tag::of::<PassingTag>(),
             Kind::TabHistory(_) => tree::Tag::of::<TabHistoryTag>(),
             Kind::Hover => tree::Tag::of::<HoverTag>(),
             Kind::Fade(_) => tree::Tag::of::<FadeTag>(),
@@ -3560,6 +3564,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     entry: matches!(self.kind, Kind::ListEntry),
                 },
             );
+        }
+        if let Kind::Passing(passing) = &mut self.kind {
+            operation.custom(None, layout.bounds(), passing);
         }
         if matches!(self.kind, Kind::Tooltip) {
             operation.custom(

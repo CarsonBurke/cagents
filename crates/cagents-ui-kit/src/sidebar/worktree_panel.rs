@@ -1,5 +1,5 @@
 use super::*;
-use crate::interaction::{RowKind, RowMark, focus_row};
+use crate::interaction::{Passing, RowKind, RowMark, focus_row, passing_control};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -125,6 +125,7 @@ pub fn worktree_sidebar_with_body<'a, M: 'a>(
         view,
         FileMenus::of(model).file_management,
     );
+    let tab = selected_tab_id(source, view, navigation);
     let navigation = panel_navigation(
         source,
         modal_open,
@@ -141,11 +142,15 @@ pub fn worktree_sidebar_with_body<'a, M: 'a>(
     let map_navigation = map.clone();
     let map_notices = map.clone();
     let pane = widget::column::with_children(vec![
-        widget::container(worktree_panel_chrome(
-            header.map(move |action| map_header(action)),
-            navigation.map(|navigation| navigation.map(move |action| map_navigation(action))),
-            notices.map(move |action| map_notices(action)),
-            Some(body),
+        widget::container(crate::interaction::retain_row_focus(
+            worktree_panel_chrome(
+                header.map(move |action| map_header(action)),
+                navigation.map(|navigation| navigation.map(move |action| map_navigation(action))),
+                notices.map(move |action| map_notices(action)),
+                Some(body),
+            ),
+            !modal_open,
+            tab,
         ))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -746,33 +751,52 @@ fn discard_undo_offer<'a>(
         ),
         paths => format!("Discarded {} files.", paths.len()),
     };
+    // Each offer is a control of its own, so an Enter pressed twice doesn't
+    // answer the one behind it too.
+    let about = mark_hash(&undo.recovery);
     widget::row::with_children(vec![
         design::caption(said)
             .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
             .width(Length::Fill)
             .into(),
-        crate::ui_controls::button::secondary("Undo")
-            .compact()
-            .name("Undo discard")
-            .id(discard_undo_id(scope, key))
-            .on_press_maybe(
-                (!source.busy())
-                    .then(|| SidebarAction::UndoDiscard { key: key.clone() })
-                    .and_then(|action| gated(action, modal_open)),
-            )
-            .into(),
-        icon_action(
-            Icon::Close,
-            "Dismiss",
-            gated(
-                SidebarAction::DismissDiscardUndo { key: key.clone() },
-                modal_open,
+        passing_control(
+            crate::ui_controls::button::secondary("Undo")
+                .compact()
+                .name("Undo discard")
+                .id(discard_undo_id(scope, key))
+                .focus_stop(!modal_open)
+                .on_press_maybe(
+                    (!source.busy())
+                        .then(|| SidebarAction::UndoDiscard { key: key.clone() })
+                        .and_then(|action| gated(action, modal_open)),
+                ),
+            Passing {
+                about,
+                wanted: undo
+                    .paths
+                    .first()
+                    .map(|path| restored_rows(key, path))
+                    .unwrap_or_default(),
+            },
+        ),
+        passing_control(
+            icon_action(
+                Icon::Close,
+                "Dismiss",
+                gated(
+                    SidebarAction::DismissDiscardUndo { key: key.clone() },
+                    modal_open,
+                ),
+                scope.id(
+                    &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
+                    "panel.discard-undo.dismiss",
+                    key.worktree_id,
+                ),
             ),
-            scope.id(
-                &Id::new(format!("panel.discard-undo.dismiss.{}", key.worktree_id)),
-                "panel.discard-undo.dismiss",
-                key.worktree_id,
-            ),
+            Passing {
+                about,
+                wanted: Vec::new(),
+            },
         ),
     ])
     .spacing(space::XS)
@@ -813,7 +837,7 @@ fn running_mutation<'a>(
             .align_y(Alignment::Center)
             .push(design::caption(label).width(Length::Fill))
             .push_maybe(cancellable.then(|| {
-                crate::ui_controls::button::secondary("Cancel")
+                let cancel = crate::ui_controls::button::secondary("Cancel")
                     .compact()
                     .name(match kind {
                         MutationKind::Push => "Cancel the push",
@@ -823,10 +847,18 @@ fn running_mutation<'a>(
                         _ => "Cancel the Git operation",
                     })
                     .id(scope.entity("panel.mutation.cancel", key.worktree_id))
+                    .focus_stop(!modal_open)
                     .on_press_maybe(gated(
                         SidebarAction::CancelMutation { key: key.clone() },
                         modal_open || cancelling,
-                    ))
+                    ));
+                passing_control(
+                    cancel,
+                    Passing {
+                        about: 0,
+                        wanted: Vec::new(),
+                    },
+                )
             }))
             .into(),
     )
@@ -1066,7 +1098,7 @@ fn source_control_panel<'a>(
         PanelScope::Standalone,
     );
     let notices = parts.notices.into();
-    match parts.content {
+    let panel = match parts.content {
         PanelContent::None => worktree_panel_chrome(header, tabs, notices, None),
         PanelContent::Files(files) => {
             worktree_panel_chrome(header, tabs, notices, Some(files.scrolled(&source.key)))
@@ -1079,20 +1111,17 @@ fn source_control_panel<'a>(
             // they fade into the pane there rather than being cut at either
             // edge.
             Some(crate::interaction::keyboard_list(
-                crate::interaction::retain_row_focus(
-                    crate::interaction::overflow_fade_y(
-                        widget::scrollable(
-                            widget::container(body)
-                                .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
-                                .width(Length::Fill),
-                        )
-                        .direction(sidebar_scroll_direction())
-                        .class(cosmic::style::iced::Scrollable::Minimal)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                        design::base,
-                    ),
-                    !modal_open,
+                crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::container(body)
+                            .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
+                            .width(Length::Fill),
+                    )
+                    .direction(sidebar_scroll_direction())
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                    design::base,
                 ),
                 !modal_open,
             )),
@@ -1103,7 +1132,13 @@ fn source_control_panel<'a>(
                     .into()
             }),
         ),
-    }
+    };
+    // Around the notices too, whose controls hand the keyboard to the rows.
+    crate::interaction::retain_row_focus(
+        panel,
+        !modal_open,
+        selected_tab_id(source, view, navigation),
+    )
 }
 
 /// A source-control section of the context inspector's floating card, in
@@ -1404,6 +1439,21 @@ fn git_view_tabs<'a>(
             ),
         })
         .collect()
+}
+
+/// The tab of [`panel_navigation`] that is open.
+fn selected_tab_id(
+    source: &SourceControlModel,
+    view: PanelView,
+    navigation: PanelNavigation,
+) -> Option<Id> {
+    match (navigation, view) {
+        (PanelNavigation::GitViews, PanelView::Git(tab)) => {
+            Some(source.chrome.changes_tab_id(tab).clone())
+        }
+        (PanelNavigation::Panels, view) => Some(source.chrome.panel_tab_id(view.panel()).clone()),
+        (PanelNavigation::GitViews | PanelNavigation::None, _) => None,
+    }
 }
 
 /// The pane's one row of navigation, or `None` where there is nothing to
@@ -3006,6 +3056,30 @@ pub(super) fn change_row_mark(
         key: mark_hash(path),
         control: 0,
     }
+}
+
+/// The rows that may list a discarded file at `path` once it is back, the most
+/// likely first, and then the folders around it, which may be collapsed.
+fn restored_rows(key: &ActiveWorktreeKey, path: &RepoPath) -> Vec<RowMark> {
+    let mut rows: Vec<RowMark> = [
+        PanelSection::Unstaged,
+        PanelSection::Untracked,
+        PanelSection::Conflicts,
+        PanelSection::Staged,
+    ]
+    .map(|section| change_row_mark(key, section, RowKind::Item, path))
+    .into();
+    rows.extend(
+        path.as_path()
+            .ancestors()
+            .skip(1)
+            .filter_map(|folder| RepoPath::parse(folder).ok())
+            .flat_map(|folder| {
+                [PanelSection::Unstaged, PanelSection::Untracked]
+                    .map(|section| change_row_mark(key, section, RowKind::Folder, &folder))
+            }),
+    );
+    rows
 }
 
 fn mark_hash(value: impl std::hash::Hash) -> u64 {

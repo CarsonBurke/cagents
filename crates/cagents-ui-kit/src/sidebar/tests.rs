@@ -7076,6 +7076,160 @@ fn staging_goes_on_from_the_changed_files_to_the_new_ones() {
     assert_eq!(panel.space(&source(&[])), Some(("stage", "new.rs".into())));
 }
 
+/// The control with the keyboard, by its ID.
+#[derive(Default)]
+struct FocusedId(Option<Id>);
+
+impl cosmic::iced::advanced::widget::Operation for FocusedId {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: cosmic::iced::Rectangle,
+        state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.0 = id.cloned();
+        }
+    }
+}
+
+impl PanelKeys {
+    /// Puts the keyboard on the control named `id`.
+    fn focus_control(&mut self, source: &SourceControlModel, id: &Id) {
+        use cosmic::iced::advanced::widget::operation::focusable;
+        self.show(source, Some(&mut focusable::focus::<()>(id.clone())), &[]);
+        assert_eq!(self.focused_id(source).as_ref(), Some(id));
+    }
+
+    fn focused_id(&mut self, source: &SourceControlModel) -> Option<Id> {
+        let mut found = FocusedId::default();
+        self.show(source, Some(&mut found), &[]);
+        found.0
+    }
+
+    /// Offers to undo the discard of `path`.
+    fn offer_undo(&mut self, path: &str) {
+        self.state.offer_discard_undo(
+            &main_key(),
+            SavedDiscard {
+                recovery: path.into(),
+                paths: vec![repo_path(path)],
+            },
+        );
+    }
+
+    /// The file in `area` whose row has the keyboard is `path`.
+    fn assert_on(&mut self, source: &SourceControlModel, area: ChangeArea, path: &str) {
+        let expected = change_row_mark(
+            &source.key,
+            PanelSection::for_area(area),
+            crate::interaction::RowKind::Item,
+            repo_path(path),
+        );
+        let focused = self.focused(source).map(|row| row.mark);
+        assert_eq!(focused, Some(expected), "{path}");
+    }
+}
+
+fn undo_control() -> Id {
+    worktree_panel::discard_undo_id(PanelScope::Standalone, &main_key())
+}
+
+/// Undo keeps the keyboard while the file is put back, and the file's row has
+/// it once the list shows it, which is after the offer has gone.
+#[test]
+fn undoing_a_discard_puts_the_keyboard_on_the_restored_file() {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    for (moves, ends_on) in [(false, "b.rs"), (true, "a.rs")] {
+        let mut source = changed_files(&[], &["a.rs", "c.rs"]);
+        let mut panel = PanelKeys::new();
+        panel.offer_undo("b.rs");
+        panel.focus_control(&source, &undo_control());
+        let asked = panel.press(&source, Key::Named(Named::Enter));
+        assert!(
+            matches!(&*asked, [SidebarAction::UndoDiscard { .. }]),
+            "{asked:?}"
+        );
+        source.set_mutation(Some(MutationKind::RestoreDiscarded));
+        assert_eq!(panel.focused_id(&source), Some(undo_control()));
+
+        panel
+            .state
+            .apply(&SidebarAction::DismissDiscardUndo { key: main_key() });
+        source.set_mutation(None);
+        panel.assert_on(&source, ChangeArea::Unstaged, "a.rs");
+        if moves {
+            // A key of the reader's own: they are on this row now.
+            panel.press(&source, Key::Character("x".into()));
+        }
+        let source = changed_files(&[], &["a.rs", "b.rs", "c.rs"]);
+        panel.assert_on(&source, ChangeArea::Unstaged, ends_on);
+    }
+}
+
+#[test]
+fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    let dismiss = Id::new(format!(
+        "panel.discard-undo.dismiss.{}",
+        main_key().worktree_id
+    ));
+    let source = changed_files(&["s.rs"], &["a.rs", "c.rs"]);
+    let mut panel = PanelKeys::new();
+    panel.offer_undo("older.rs");
+    panel.offer_undo("b.rs");
+    panel.focus(&source, ChangeArea::Unstaged, "c.rs", 0);
+    panel.focus_control(&source, &dismiss);
+    for action in panel.press(&source, Key::Named(Named::Enter)) {
+        panel.state.apply(&action);
+    }
+    // The offer behind it is another one, which the same key pressed twice
+    // must not dismiss.
+    assert!(panel.state.discard_undo(&main_key()).is_some());
+    panel.assert_on(&source, ChangeArea::Unstaged, "c.rs");
+
+    // With no file listed, the open view's tab stands in.
+    let clean = changed_files(&[], &[]);
+    let mut panel = PanelKeys::new();
+    panel.offer_undo("b.rs");
+    panel.focus_control(&clean, &dismiss);
+    panel
+        .state
+        .apply(&SidebarAction::DismissDiscardUndo { key: main_key() });
+    assert_eq!(
+        panel.focused_id(&clean).as_ref(),
+        Some(clean.chrome.changes_tab_id(ChangesTab::Changes))
+    );
+}
+
+#[test]
+fn a_cancelled_command_hands_the_keyboard_back_to_the_rows_as_it_ends() {
+    let cancel = PanelScope::Standalone.entity("panel.mutation.cancel", main_key().worktree_id);
+    let idle = changed_files(&["s.rs"], &["a.rs", "c.rs"]);
+    for moves in [false, true] {
+        let mut source = idle.clone();
+        source.set_mutation(Some(MutationKind::Fetch));
+        source.set_mutation_wait(MutationWait::Long { cancellable: true });
+        let mut panel = PanelKeys::new();
+        panel.focus(&source, ChangeArea::Unstaged, "a.rs", 0);
+        panel.focus_control(&source, &cancel);
+        source.set_mutation_wait(MutationWait::Cancelling);
+        assert_eq!(panel.focused_id(&source).as_ref(), Some(&cancel));
+        if moves {
+            panel.focus(&source, ChangeArea::Staged, "s.rs", 0);
+            panel.assert_on(&idle, ChangeArea::Staged, "s.rs");
+        } else {
+            panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
+        }
+    }
+}
+
 #[test]
 fn space_unstages_one_file_after_another() {
     let source = changed_files(&["a.rs", "b.rs"], &["c.rs"]);
