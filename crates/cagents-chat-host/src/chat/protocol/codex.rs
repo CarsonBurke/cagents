@@ -335,8 +335,11 @@ pub fn thread_writer_lock(launch: &Launch, thread: &str) -> Option<PathBuf> {
     )
 }
 
+/// Reads the conversation's rollout, without starting or connecting to an
+/// app-server. `reason` says why it is read-only.
 pub(super) fn create_history_for_start(
     launch: &Launch,
+    reason: &str,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     struct SavedHistory(Step);
     impl Adapter for SavedHistory {
@@ -374,7 +377,7 @@ pub(super) fn create_history_for_start(
         events.push(Event::Plan { steps });
     }
     events.push(Event::ReadOnlyHistory {
-        reason: "This automation run has finished.".into(),
+        reason: reason.into(),
     });
     events.push(Event::Exited { code: None });
     let initial = Step {
