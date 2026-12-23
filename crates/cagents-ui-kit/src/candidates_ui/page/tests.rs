@@ -202,3 +202,39 @@ fn a_collapsed_file_stays_collapsed_when_another_is_listed_before_it() {
     );
     assert_eq!(page.collapsed, HashSet::from([1]));
 }
+
+#[test]
+fn turning_to_another_line_keeps_the_comment_being_written() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 1), true);
+    write(&mut page, "Rename this");
+    // The same line's button goes on with it.
+    page.update(Action::Comment(0, 1), true);
+    page.update(Action::Comment(0, 3), true);
+    assert_eq!(drafts(&page), [("src/lib.rs", 1, "Rename this")]);
+    assert_eq!(editor_beneath(&page), Some(("src/lib.rs".into(), 3)));
+
+    // An empty comment leaves nothing behind, and so does a draft cleared
+    // of its text. The draft asked for is the one that opens.
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Split this");
+    page.update(Action::EditDraft(0), true);
+    assert_eq!(
+        drafts(&page),
+        [
+            ("src/lib.rs", 1, "Rename this"),
+            ("src/lib.rs", 2, "Split this")
+        ]
+    );
+    page.update(Action::Draft(text_editor::Action::SelectAll), true);
+    page.update(
+        Action::Draft(text_editor::Action::Edit(text_editor::Edit::Delete)),
+        true,
+    );
+    page.update(Action::EditDraft(1), true);
+    assert_eq!(drafts(&page), [("src/lib.rs", 2, "Split this")]);
+    assert_eq!(editor_beneath(&page), Some(("src/lib.rs".into(), 2)));
+    write(&mut page, "Please: ");
+    page.update(Action::SaveDraft, true);
+    assert_eq!(drafts(&page), [("src/lib.rs", 2, "Please: Split this")]);
+}

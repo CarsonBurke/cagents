@@ -922,24 +922,40 @@ impl Page {
                 }
                 let path = comparison.files[file].path.as_path().to_path_buf();
                 let commit = comparison.head.clone();
-                let replaces = self
-                    .drafts
-                    .iter()
-                    .position(|draft| draft.file == path && draft.line == line);
-                let text =
-                    replaces.map_or_else(String::new, |index| self.drafts[index].text.clone());
-                self.editing = Some(Editing {
-                    file: path,
-                    line,
-                    commit,
-                    content: text_editor::Content::with_text(&text),
-                    replaces,
-                });
-                self.relines();
+                // Pressing the line again goes on with what is written there.
+                if !self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|editing| editing.file == path && editing.line == line)
+                {
+                    self.keep_comment();
+                    let replaces = self
+                        .drafts
+                        .iter()
+                        .position(|draft| draft.file == path && draft.line == line);
+                    let text =
+                        replaces.map_or_else(String::new, |index| self.drafts[index].text.clone());
+                    self.editing = Some(Editing {
+                        file: path,
+                        line,
+                        commit,
+                        content: text_editor::Content::with_text(&text),
+                        replaces,
+                    });
+                    self.relines();
+                }
                 vec![Effect::Focus(widget::Id::new(DRAFT_ID))]
             }
             Action::EditDraft(index) => {
+                if index >= self.drafts.len() {
+                    return Vec::new();
+                }
+                let index = match self.keep_comment() {
+                    Some(removed) if removed < index => index - 1,
+                    _ => index,
+                };
                 let Some(draft) = self.drafts.get(index) else {
+                    self.relines();
                     return Vec::new();
                 };
                 self.editing = Some(Editing {
@@ -959,27 +975,10 @@ impl Page {
                 Vec::new()
             }
             Action::SaveDraft => {
-                let Some(editing) = self.editing.take() else {
+                if self.editing.is_none() {
                     return Vec::new();
-                };
-                let text = editing.content.text().trim().to_owned();
-                match (editing.replaces, text.is_empty()) {
-                    (Some(index), true) if index < self.drafts.len() => {
-                        self.drafts.remove(index);
-                    }
-                    (Some(index), false) if index < self.drafts.len() => {
-                        self.drafts[index].text = text;
-                    }
-                    (_, true) => {}
-                    // The draft it edited was sent meanwhile: this is a new
-                    // one.
-                    (_, false) => self.drafts.push(Draft {
-                        file: editing.file,
-                        line: editing.line,
-                        commit: editing.commit,
-                        text,
-                    }),
                 }
+                self.keep_comment();
                 self.relines();
                 self.load_tab(local, false)
             }
@@ -1085,6 +1084,32 @@ impl Page {
                 Vec::new()
             }
         }
+    }
+
+    /// Closes the comment being written, keeping what it says as a draft: as
+    /// Save does, and as turning to another line does. One cleared of its
+    /// text takes its draft with it, whose place is returned.
+    fn keep_comment(&mut self) -> Option<usize> {
+        let editing = self.editing.take()?;
+        let text = editing.content.text().trim().to_owned();
+        match (editing.replaces, text.is_empty()) {
+            (Some(index), true) if index < self.drafts.len() => {
+                self.drafts.remove(index);
+                return Some(index);
+            }
+            (Some(index), false) if index < self.drafts.len() => {
+                self.drafts[index].text = text;
+            }
+            (_, true) => {}
+            // The draft it edited was sent meanwhile: this is a new one.
+            (_, false) => self.drafts.push(Draft {
+                file: editing.file,
+                line: editing.line,
+                commit: editing.commit,
+                text,
+            }),
+        }
+        None
     }
 
     /// Whether the changes shown stay as they are while a comment is written
@@ -1337,7 +1362,7 @@ impl Page {
     /// is not kept: its answer may still record it, and keeping it would
     /// send it twice.
     pub(super) fn take_unsent(&mut self) -> Option<Unsent> {
-        self.update(Action::SaveDraft, false);
+        self.keep_comment();
         let mut composer = self.composer.text().trim().to_owned();
         let mut drafts = std::mem::take(&mut self.drafts);
         match self.sending.as_ref().map(|outgoing| &outgoing.feedback) {
