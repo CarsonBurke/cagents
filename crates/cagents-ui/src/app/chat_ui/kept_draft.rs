@@ -826,6 +826,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(_)) = self.cards.get(&closed) {
             self.stash_unsent_chat(closed);
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&closed) {
+                runtime.followups.clear();
                 runtime.replace_draft(text_editor::Content::new());
                 runtime.replace_attachments(Vec::new());
                 runtime.commands.forget_unconfirmed();

@@ -128,11 +128,7 @@ impl Runtime {
         let mut now = None;
         let mut held = Vec::new();
         for followup in &self.followups {
-            if !self.saved_as_held(followup, holds)
-                || self
-                    .commands
-                    .followup_left_unconfirmed(followup.id, commands::Leaving::Window)
-            {
+            if !self.held_on_leaving(followup, holds) {
                 continue;
             }
             let (anchor, unsent) = match followup.restored {
@@ -161,6 +157,23 @@ impl Runtime {
             });
         }
         held
+    }
+
+    /// Takes what is held here for the runtime this conversation reopens in,
+    /// as the next window would get it. What is on its way stays.
+    pub(super) fn take_held_prompts(&mut self) -> Vec<UpdateHeldPrompt> {
+        let held = self.update_held_prompts(false);
+        let mut followups = std::mem::take(&mut self.followups);
+        followups.retain(|followup| !self.held_on_leaving(followup, false));
+        self.followups = followups;
+        held
+    }
+
+    fn held_on_leaving(&self, followup: &Followup, holds: bool) -> bool {
+        self.saved_as_held(followup, holds)
+            && !self
+                .commands
+                .followup_left_unconfirmed(followup.id, commands::Leaving::Window)
     }
 
     /// Whether [`Self::update_held_prompts`] saves `followup`, rather than

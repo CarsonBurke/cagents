@@ -39865,6 +39865,108 @@ fn a_waiting_queue_closes_with_its_window_and_waits_again() {
     );
 }
 
+/// A window opens each shared chat from its saved copy, and connects it once
+/// the workspace lists it. The queue waits through that too, and stays with
+/// its own conversation where the pane has another by then.
+#[test]
+fn a_waiting_queue_comes_back_through_shared_startup() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Listed {
+        Same,
+        Reissued,
+        Another,
+    }
+    for listed in [Listed::Same, Listed::Reissued, Listed::Another] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+            snapshot.busy = true;
+        });
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.followups.push(followup(1, "first", &[]));
+        runtime
+            .followups
+            .push(followup(2, "second", &["/project/a.txt"]));
+        write(&mut app, card, "still writing");
+        Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
+        let saved = app.persistent_workspace();
+        let held = saved.chat_update_held[&card].clone();
+        assert_eq!(held.len(), 2);
+
+        let mut next = reload_draft_model_workspace(&saved);
+        assert!(next.chat_awaiting_admission(card), "{listed:?}");
+        assert_eq!(
+            next.persistent_workspace().chat_update_held[&card],
+            held,
+            "{listed:?}: a window closed before it connects keeps it too"
+        );
+        let mut pane = crate::workspace_model::views::Pane::from_card(
+            next.card_state(card).unwrap(),
+            next.durable.card_scopes.get(&card).cloned(),
+        )
+        .unwrap();
+        let CardKind::Chat(session) = &mut pane.kind else {
+            unreachable!()
+        };
+        match listed {
+            Listed::Same => {}
+            Listed::Reissued => session.proof = Some(daemon_proof("restarted")),
+            Listed::Another => {
+                session.id = TerminalId::new();
+                session.launch.session_id = Some("another-thread".into());
+            }
+        }
+        let session = session.clone();
+        let (task, copy) = next.admit_shared_chat(&pane);
+        drop(task);
+        if listed == Listed::Another {
+            let copy = copy.expect("the old conversation's text has a pane of its own");
+            let runtime = chat_runtime(&next, copy);
+            assert_eq!(
+                runtime.unsent_text().trim_end(),
+                "first\nsecond\nstill writing"
+            );
+            assert_eq!(
+                runtime.unsent_attachments(),
+                [Attachment::file("/project/a.txt")]
+            );
+            let saved = next.persistent_workspace();
+            assert!(saved.chat_update_held.is_empty(), "nor sent to another");
+            continue;
+        }
+        assert_eq!(copy, None, "{listed:?}");
+        assert_eq!(
+            next.persistent_workspace().chat_update_held[&card],
+            held,
+            "{listed:?}: while it connects"
+        );
+        let target = next.chat_ui.attempt(card).expect("it connects").target;
+        let handle = Arc::new(ClientHandle::fixture(
+            session,
+            Snapshot {
+                session_id: Some(KNOWN_THREAD.into()),
+                ready: true,
+                busy: true,
+                ..Snapshot::default()
+            },
+        ));
+        answer_start(&mut next, target, Ok(handle));
+        let runtime = chat_runtime(&next, card);
+        assert_eq!(
+            runtime
+                .followups
+                .iter()
+                .map(|followup| followup.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"],
+            "{listed:?}"
+        );
+        assert_eq!(runtime.unsent_text().trim_end(), "still writing");
+        assert!(runtime.commands.in_flight().is_none(), "the turn runs");
+        assert_eq!(next.persistent_workspace().chat_update_held[&card], held);
+    }
+}
+
 /// What a stop left to the reader still waits for the reader in the next
 /// window, also after an update.
 #[test]
