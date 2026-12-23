@@ -1218,9 +1218,9 @@ impl Cagents {
         if matches!(
             message,
             Message::RunCommand(Command::NextDecision | Command::PreviousDecision)
-        ) && self.decision_queue().stop_count() == 0
+        ) && self.agents_to_look_at().stop_count() == 0
         {
-            self.status = Some(super::decision_inbox::none_waiting_notice());
+            self.status = Some(super::decision_inbox::none_to_look_at_notice());
             self.refuse_in_palette();
             return Task::none();
         }
@@ -2254,7 +2254,7 @@ impl Cagents {
         if let Some(pick) = self.palette.slot_pick {
             return self.slot_pick_palette_entries(pick, live_status);
         }
-        let to_look_at = self.decision_queue().stop_count();
+        let to_look_at = self.agents_to_look_at().stop_count();
         let mut entries: Vec<_> = workspace_widget::GLOBAL_SHORTCUT_DESCRIPTORS
             .iter()
             // The palette is open already, and lists the saved commands
