@@ -8031,6 +8031,7 @@ fn busy_inspector() -> (Cagents, CardId) {
 
     let (mut app, card) = inspector_chat_fixture(1600.0);
     app.sidebar_model = crate::sidebar::test_support::panel_model();
+    app.sidebar_state = crate::sidebar::test_support::panel_state(&app.sidebar_model);
     let CardKind::Chat(session) = &mut app.card_state_mut(card).unwrap().kind else {
         unreachable!("the fixture's pane is a chat")
     };
@@ -8082,7 +8083,7 @@ fn busy_inspector() -> (Cagents, CardId) {
         number,
         relation,
         by_subagent: false,
-        current_branch: false,
+        current_branch: number == 4021,
         pull_request: Some(PullRequest {
             number,
             title: title.into(),

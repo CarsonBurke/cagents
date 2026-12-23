@@ -1842,9 +1842,8 @@ impl Cagents {
         let mut actions: Vec<Element<'_, Message>> = Vec::with_capacity(1);
         if let Some(url) = url {
             actions.push(
-                crate::ui_controls::button::secondary("Open pull request")
+                crate::ui_controls::button::secondary(format!("Open #{number}"))
                     .icon(Icon::PopOut.handle())
-                    .name(format!("Open #{number}"))
                     .on_press_maybe((!self.modal_is_open()).then(|| {
                         Message::PullRequestUi(pull_request_ui::Action::Open {
                             repository,
