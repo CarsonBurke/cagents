@@ -531,13 +531,12 @@ for name in ("waits", "fails", "crashes"):
                 mock.patch.object(ci, "REPEATING", 0.5), contextlib.redirect_stdout(mock.Mock(buffer=io.BytesIO())):
             # It fails the first time, and hangs the second.
             program = Path(home, "hangs")
-            program.write_text("#!/bin/sh\n[ -e ran ] && exec sleep 60\n: > ran\nexit 101\n")
+            program.write_text("#!/bin/sh\n[ -e \"$0.ran\" ] && exec sleep 60\n: > \"$0.ran\"\nexit 101\n")
             Path(home, "cargo").write_text(f"#!{sys.executable}\n" + cargo % (ci.RUNNER, str(program)))
             for name in ("cargo", "hangs"):
                 Path(home, name).chmod(0o755)
             log = Path(home, "test.log")
-            with contextlib.chdir(home):
-                self.assertEqual(ci.side_by_side([f"{home}/cargo"], log, dict(os.environ)), 101)
+            self.assertEqual(ci.side_by_side([f"{home}/cargo"], log, dict(os.environ)), 101)
             self.assertEqual((ci.ended(Path(home), "test"), ci.repeats(Path(home))),
                              (101, [{"program": "hangs", "test": None, "says": "failed beside others, did not end alone"}]))
 
