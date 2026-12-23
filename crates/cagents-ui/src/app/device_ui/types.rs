@@ -71,6 +71,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::RetryUnavailableProject(_)
         | SidebarAction::RemoveUnavailableProject(_)
         | SidebarAction::ToggleProjects
+        | SidebarAction::SetProjectsCollapsed(_)
         | SidebarAction::ToggleProject(_)
         | SidebarAction::ToggleWorktrees(_)
         | SidebarAction::SetWorktreeDisplay { .. }
@@ -82,6 +83,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::OpenAutomations
         | SidebarAction::OpenWork
         | SidebarAction::NextDecision
+        | SidebarAction::NextFailed
         | SidebarAction::OpenRepositoryPicker
         | SidebarAction::NewChannel { .. }
         | SidebarAction::RenameChannel(_)
@@ -135,6 +137,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::AmendedMessageRead { .. }
         | SidebarAction::Commit { .. }
         | SidebarAction::Push { .. }
+        | SidebarAction::Fetch { .. }
+        | SidebarAction::TogglePullChoice { .. }
+        | SidebarAction::Pull { .. }
         | SidebarAction::CancelMutation { .. }
         | SidebarAction::ToggleGitOutput { .. }
         | SidebarAction::CopyGitOutput { .. }

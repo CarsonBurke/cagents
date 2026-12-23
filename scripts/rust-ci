@@ -25,7 +25,11 @@
         what `mise run test:LANE` runs, in two steps and with this machine's
         Cargo in place of the build gate: compile every target through Clippy,
         then run the tests. A warning from the workspace's crates fails the
-        second step, once the tests have run
+        second step, once the tests have run. The program that takes most of the
+        `host` lane's time runs beside the others, which run one after another
+  scripts/rust-ci program longest|others NAME PROGRAM...
+        what Cargo runs in place of each test program, for `test`: PROGRAM, if it
+        belongs to that part
   scripts/rust-ci verdict LANE
         write verdict.json from what the two steps left, and the same as the
         job's summary. Exits 0 whatever the verdict
@@ -46,10 +50,11 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  that crashed without naming a test
   skipped_tests  [{test, says}]: each test that passed without checking what it is
                  for, by what it printed, as when a tool it needs is missing.
-                 A lane may still pass, but these tests need the build host
+                 The lane still passes, but a run of main fails on one
   hidden_scripts what `hide-scripts` took away and a failed lane's log names
 
-Only the lanes in LANES run here. The rest still need the build host.
+Only the lanes in LANES run here, and on main nowhere else. The rest need the
+build host.
 """
 import argparse
 import json
@@ -57,6 +62,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import signal
 import subprocess
 import sys
 import time
@@ -92,6 +98,11 @@ TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
 # before it runs any, and names to them in this variable.
 HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
+# The test program that takes more than half of a lane's time, most of it waiting.
+# It runs beside the lane's others.
+LONGEST = {"host": "cagents_host"}
+# What makes Cargo start a test program through another.
+RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # The tests run in a unit of the user's own systemd manager, as the build gate
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
@@ -292,21 +303,62 @@ def lane_environment(lane):
             "TMPDIR": str(TEMPORARY)}
 
 
+def open_files():
+    """Lets this process open as many files as its user may."""
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+
+
 def run(command, log, environment, answer=None):
     """Runs COMMAND, copying its output to LOG; returns its exit status, which
     it leaves beside LOG for the verdict. With ANSWER, that file gets what the
     command answers, and LOG, after what it holds, the rest."""
-    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     with open(log, "ab" if answer else "wb") as copy, open(answer or os.devnull, "wb") as answered, subprocess.Popen(
             command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=answered if answer else subprocess.PIPE,
-            stderr=subprocess.PIPE if answer else subprocess.STDOUT,
-            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))) as process:
+            stderr=subprocess.PIPE if answer else subprocess.STDOUT, preexec_fn=open_files) as process:
         for line in process.stderr if answer else process.stdout:
             copy.write(line)
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
     log.with_suffix(".exit").write_text(f"{process.returncode}\n")
     return process.returncode
+
+
+def program(part, longest, command):
+    """Becomes COMMAND, a test program as Cargo starts it, if PART of the lane
+    has it: `longest` has the program LONGEST, and `others` every other."""
+    if (Path(command[0]).name.rpartition("-")[0] == longest) != (part == "longest"):
+        print("rust-ci: runs in the other part of this lane", flush=True)
+        return 0
+    # Python ignores these, and Cargo's programs start with them as usual.
+    for ignored in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(ignored, signal.SIG_DFL)
+    os.execve(command[0], command, {name: value for name, value in os.environ.items() if name != RUNNER})
+
+
+def run_in_two(command, out, environment, longest):
+    """Runs COMMAND, a `cargo test`, twice at once: for the test program LONGEST,
+    and for the others. Each has its own log and exit status, and the job's
+    output has the others' once both have ended."""
+    def part(name):
+        return {**environment, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
+
+    log = out / "test-others.log"
+    with open(log, "wb") as copy, subprocess.Popen(
+            command, cwd=ROOT, env=part("others"), stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT,
+            preexec_fn=open_files) as others:
+        status = run(command, out / "test.log", part("longest"))
+    log.with_suffix(".exit").write_text(f"{others.returncode}\n")
+    sys.stdout.buffer.write(log.read_bytes())
+    sys.stdout.buffer.flush()
+    return worst([status, others.returncode])
+
+
+def worst(statuses):
+    """The one of a step's exit STATUSES that decides it; None if a part never ended."""
+    if None in statuses:
+        return None
+    return next((status for status in statuses if status not in (0, 1, CARGO_FAILED)), max(statuses))
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
@@ -400,9 +452,12 @@ def missed_scripts(hidden, log):
 
 
 def verdict(sha, lane, out):
-    build_log, test_log = read(out / "build.log"), read(out / "test.log")
-    result, step = judge(ended(out, "build"), ended(out, "test"), build_log, test_log)
-    tests, targets = failures(test_log)
+    parts = ["test", "test-others"] if lane in LONGEST else ["test"]
+    build_log, test_logs = read(out / "build.log"), [read(out / f"{part}.log") for part in parts]
+    test_log = "\n".join(test_logs)
+    result, step = judge(ended(out, "build"), worst([ended(out, part) for part in parts]), build_log, test_log)
+    # Cargo's closing list pairs only with the results in its own log.
+    tests, targets = (sum(found, []) for found in zip(*map(failures, test_logs)))
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
             "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
@@ -417,7 +472,7 @@ def summary(found):
               for entry in found["failed_tests"]]
     named = {entry["target"] for entry in found["failed_tests"]}
     lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
-    lines += [f"- skipped `{entry['test']}`, which still needs the build host: {entry['says']}"
+    lines += [f"- skipped `{entry['test']}`, which nothing else runs, so main's run fails: {entry['says']}"
               for entry in found["skipped_tests"]]
     lines += [f"- the log names `{script}`, which this checkout lacks because the lane was not known to use it; if a "
               "test needs it, see scripts/script_reads.py" for script in found["hidden_scripts"]]
@@ -437,7 +492,13 @@ def main(arguments=None):
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
+    command = commands.add_parser("program")
+    command.add_argument("part", choices=("longest", "others"))
+    command.add_argument("longest")
+    command.add_argument("words", nargs=argparse.REMAINDER)
     options = parser.parse_args(arguments)
+    if options.command == "program":
+        return program(options.part, options.longest, options.words)
     try:
         if options.command == "request":
             request(ROOT, options.target, options.lanes)
@@ -470,6 +531,8 @@ def main(arguments=None):
                     raise Refused(f"no daemon for the tests to start: {helper!r}")
             # A passing test that skipped what it is for says so only in its own output.
             command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
+            if options.lane in LONGEST:
+                return run_in_two(command, out, environment, LONGEST[options.lane])
             return run(command, out / "test.log", environment)
         found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
@@ -477,7 +540,8 @@ def main(arguments=None):
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
                 page.write(summary(found))
-        return 0
+        # Nothing else tests main in these lanes, so a check lost here is lost.
+        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") == "push")
     except Refused as error:
         print(f"rust-ci: {error}", file=sys.stderr)
         return 2

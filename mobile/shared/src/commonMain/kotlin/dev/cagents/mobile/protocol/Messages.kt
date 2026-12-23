@@ -89,6 +89,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** [Work]: the branches and pull requests in progress, and what each says and changes. */
     Work("work"),
+
+    /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
+    History("history"),
 }
 
 /**
@@ -120,6 +123,9 @@ enum class ErrorCode(override val wire: String) : WireEnum {
 
     /** The computer may or may not have done it; a change made with the same IDs can be asked for again. */
     OutcomeUnknown("outcome_unknown"),
+
+    /** The agent was accepted but couldn't start, for the reason in the message; starting again takes a new key. */
+    StartFailed("start_failed"),
     Unknown("");
 
     object Serializer : WireEnumSerializer<ErrorCode>("ErrorCode", entries, Unknown)
@@ -1101,3 +1107,46 @@ enum class NoticeKind(override val wire: String) : WireEnum {
 
     object Serializer : WireEnumSerializer<NoticeKind>("NoticeKind", entries, Unknown)
 }
+
+// ---------------------------------------------------------------------------
+// Saved conversations
+// ---------------------------------------------------------------------------
+
+/**
+ * What [Call.SearchHistory] found, the best match first, or the newest.
+ * [more] matched than these and those skipped. While [reading], the computer
+ * hasn't read all its histories yet, and asking again may find more.
+ */
+@Serializable
+data class SavedConversations(
+    val conversations: List<SavedConversation> = emptyList(),
+    val more: Boolean = false,
+    val reading: Boolean = false,
+)
+
+/** A conversation a provider keeps in its history on the computer. */
+@Serializable
+data class SavedConversation(
+    /** Names it to [Call.ResumeConversation]. */
+    val id: String,
+    val provider: String,
+    @SerialName("provider_label") val providerLabel: String,
+    val title: String = "",
+    /** The open project it ran in, by name and by [Project.id]. */
+    val project: String = "",
+    @SerialName("project_id") val projectId: String = "",
+    val worktree: String? = null,
+    /** The Git branch it was last on. */
+    val branch: String? = null,
+    @SerialName("updated_at") val updatedAt: Long = 0,
+    /** Messages the person wrote and replies the provider gave. */
+    val messages: Int = 0,
+    @SerialName("last_prompt") val lastPrompt: String? = null,
+    @SerialName("last_reply") val lastReply: String? = null,
+    /** What was said around a word searched for that the title and place don't show. */
+    val passage: String? = null,
+    /** The session that has it open. One the computer doesn't list has stopped; [Call.ReopenConversation] reopens it, unless [unavailable] says why not. */
+    val session: String? = null,
+    /** Why it can't go on; with [session], why it can't once that session has stopped. */
+    val unavailable: String? = null,
+)

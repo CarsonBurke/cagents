@@ -184,6 +184,8 @@ pub(super) struct WindowView {
     pub(super) projects_sidebar_collapsed: bool,
     pub(super) sidebar_width: f32,
     pub(super) inspector_width: f32,
+    #[serde(default)]
+    pub(super) inspector_fit: crate::settings::InspectorFit,
     /// Whether the window's one inspector was open, from before each pane
     /// had its own; still written, for an older version reading this back.
     #[serde(default)]

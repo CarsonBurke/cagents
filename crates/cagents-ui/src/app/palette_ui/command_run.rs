@@ -127,6 +127,12 @@ pub(in crate::app) struct Flow {
     /// The request in flight, or last sent, with its idempotency key.
     last: Option<RunRequest>,
     stage: Stage,
+    /// The last request, when nobody knows whether it was recorded: sent
+    /// again unchanged, it runs at most once.
+    unconfirmed: Option<RunRequest>,
+    /// Refused for want of a project, so the one chosen next is where it
+    /// runs.
+    seeks_project: bool,
     /// Why Open agent did nothing yet.
     note: Option<&'static str>,
 }
@@ -145,21 +151,58 @@ impl Flow {
         }
     }
 
-    /// Whether it asks for what it needs and something has been typed there,
-    /// which leaving the palette must not lose.
+    /// Whether something was typed for it and it has not started, so that
+    /// leaving the palette must not lose what was typed.
     fn typed(&self) -> bool {
-        matches!(self.stage, Stage::Asking(_))
+        !matches!(self.stage, Stage::Done(..))
             && (!self.input.is_empty()
                 || self.subject != Self::first_subject(&self.command, &self.context))
+    }
+
+    /// Whether it waits for the answer to the request `key` names.
+    fn awaits(&self, key: Uuid) -> bool {
+        matches!(self.stage, Stage::Running)
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|last| last.idempotency_key == key)
+    }
+
+    /// Goes back to what was typed for it, to run afresh: the account or
+    /// project chosen to get past a refusal was for that attempt.
+    fn ask_again(&mut self) {
+        match &self.stage {
+            Stage::Failed(_) | Stage::Refused(RunError::Unavailable(_)) => {
+                self.unconfirmed = self.last.clone();
+            }
+            Stage::Refused(
+                RunError::NoFocusedProject
+                | RunError::ProjectClosed { .. }
+                | RunError::UnknownRepository { .. },
+            ) => self.seeks_project = true,
+            _ => {}
+        }
+        self.account = None;
+        self.project = None;
+        self.stage = Stage::Asking(None);
+    }
+
+    /// Where the keyboard goes as it comes on screen.
+    fn focus(&self) -> &'static str {
+        match self.stage {
+            Stage::Asking(_) => self.field(),
+            _ => PRIMARY,
+        }
     }
 
     /// Whether it still asks what it did in `now`: from the same project
     /// and, for a command on a pull request, with the same one at hand,
     /// whatever else, such as the worktree's label, changed since.
     fn still_applies(&self, now: &Context) -> bool {
-        self.context.project == now.project
-            && (self.command.accepts != Accepts::PullRequest
-                || self.context.pull_request == now.pull_request)
+        self.seeks_project
+            || self.context.project == now.project
+                && (self.command.accepts != Accepts::PullRequest
+                    || self.context.pull_request == now.pull_request)
     }
 
     fn new(command: Chosen, context: Context) -> Self {
@@ -175,6 +218,8 @@ impl Flow {
             project: None,
             last: None,
             stage: Stage::Asking(None),
+            unconfirmed: None,
+            seeks_project: false,
             note: None,
         }
     }
@@ -497,14 +542,19 @@ impl Cagents {
         Task::batch([next, save])
     }
 
-    /// Leaves the run on screen, if any: one whose argument was being typed
-    /// is set aside for the commands' page to open on again, as Ctrl+P
-    /// closing the palette, or Ctrl+Shift+P going to its other page, would
-    /// otherwise drop what was typed.
+    /// Leaves the run on screen, if any: one with something typed for it
+    /// that has not started is set aside for the commands' page to open on
+    /// again, as Ctrl+P closing the palette, Ctrl+Shift+P going to its other
+    /// page, or leaving to settle why it was refused, would otherwise drop
+    /// what was typed.
     pub(super) fn set_command_run_aside(&mut self) {
-        if let Some(flow) = self.palette.command_run.take()
+        if let Some(mut flow) = self.palette.command_run.take()
             && flow.typed()
         {
+            // What refused it may be settled by then.
+            if matches!(flow.stage, Stage::Refused(_)) {
+                flow.ask_again();
+            }
             self.palette.run_aside = Some(flow);
         }
     }
@@ -522,12 +572,16 @@ impl Cagents {
         if !current || !flow.still_applies(&context) {
             return None;
         }
+        // A pull request filled in for it was the old worktree's.
+        if flow.subject == Flow::first_subject(&flow.command, &flow.context) {
+            flow.subject = Flow::first_subject(&flow.command, &context);
+        }
         flow.context = context;
         self.chrome_ui.close();
         self.palette.open_page("/".into());
         self.palette.reset_mode();
         self.refresh_palette();
-        let field = widget::Id::new(flow.field());
+        let field = widget::Id::new(flow.focus());
         self.palette.command_run = Some(flow);
         Some(
             iced::widget::operation::focus(field.clone())
@@ -574,7 +628,20 @@ impl Cagents {
             return Task::none();
         }
         match flow.request() {
-            Ok(request) => {
+            Ok(mut request) => {
+                if matches!(flow.stage, Stage::Refused(RunError::IdempotencyConflict)) {
+                    flow.unconfirmed = None;
+                }
+                if let Some(unconfirmed) = &flow.unconfirmed {
+                    let key = std::mem::replace(
+                        &mut request.idempotency_key,
+                        unconfirmed.idempotency_key,
+                    );
+                    if request != *unconfirmed {
+                        request.idempotency_key = key;
+                    }
+                }
+                flow.seeks_project = false;
                 flow.last = Some(request.clone());
                 flow.stage = Stage::Running;
                 self.send_command_run(request)
@@ -699,6 +766,21 @@ impl Cagents {
                 })
             }
             Action::Reread { key, result } => {
+                // Closed meanwhile: what was typed waits to be run again.
+                if let Some(flow) = &mut self.palette.run_aside
+                    && flow.awaits(key)
+                {
+                    flow.ask_again();
+                    return Task::none();
+                }
+                // Nothing starts while an update is being prepared.
+                if self.window_exit.update_prepared
+                    && let Some(flow) = &mut self.palette.command_run
+                    && flow.awaits(key)
+                {
+                    flow.ask_again();
+                    return Task::none();
+                }
                 let Some(flow) = &mut self.palette.command_run else {
                     return Task::none();
                 };
@@ -727,6 +809,16 @@ impl Cagents {
                 }
             }
             Action::Back => {
+                // From an answer, back is what was typed for it; from there,
+                // the list.
+                if let Some(flow) = &mut self.palette.command_run
+                    && matches!(flow.stage, Stage::Refused(_) | Stage::Failed(_))
+                    && flow.typed()
+                {
+                    flow.ask_again();
+                    let field = widget::Id::new(flow.field());
+                    return iced::widget::operation::focus(field).map(cosmic::Action::App);
+                }
                 self.palette.command_run = None;
                 self.refresh_palette();
                 self.capture_first_palette_entry();
@@ -794,7 +886,7 @@ impl Cagents {
     }
 
     fn close_command_palette(&mut self) {
-        self.palette.command_run = None;
+        self.set_command_run_aside();
         self.palette.query = None;
         self.palette.reset_mode();
         self.palette.selected = None;
@@ -820,15 +912,33 @@ impl Cagents {
         result: &Result<Response, Failure>,
         accounts: &[crate::automation_ui::AccountChoice],
     ) -> Task<Message> {
-        let current = self.palette.command_run.as_mut().filter(|flow| {
-            matches!(flow.stage, Stage::Running)
-                && flow
-                    .last
-                    .as_ref()
-                    .is_some_and(|last| last.idempotency_key == key)
-        });
+        let current = self
+            .palette
+            .command_run
+            .as_mut()
+            .filter(|flow| flow.awaits(key));
         let Some(flow) = current else {
-            // The palette closed while it started: say how it went instead.
+            // The palette closed while it started: say how it went instead,
+            // and keep what was typed for one that didn't.
+            if let Some(mut flow) = self.palette.run_aside.take_if(|flow| flow.awaits(key)) {
+                match result {
+                    Ok(Response::Run(_)) => {}
+                    Ok(Response::Refused(error)) => {
+                        flow.stage = Stage::Refused(error.clone());
+                        flow.ask_again();
+                        self.palette.run_aside = Some(flow);
+                    }
+                    Ok(_) => {
+                        flow.stage =
+                            Stage::Failed("The daemon answered with something unexpected.".into());
+                        self.palette.run_aside = Some(flow);
+                    }
+                    Err(error) => {
+                        flow.stage = Stage::Failed(error.clone());
+                        self.palette.run_aside = Some(flow);
+                    }
+                }
+            }
             self.status = Some(match result {
                 Ok(Response::Run(_)) => TransientNotice::success("Command started."),
                 Ok(Response::Refused(error)) => {

@@ -9,6 +9,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
 use cagents::process;
@@ -160,6 +161,22 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::Skip { worktree, kind } => {
             RepositoryReply::Mutation(history.skip_operation(&worktree, kind, cancellation)?)
         }
+        RepositoryRequest::Fetch { worktree, remote } => {
+            RepositoryReply::Mutation(upstream::fetch(service, &worktree, &remote, cancellation)?)
+        }
+        RepositoryRequest::Pull {
+            worktree,
+            remote,
+            branch,
+            how,
+        } => RepositoryReply::Mutation(upstream::pull(
+            service,
+            &worktree,
+            &remote,
+            &branch,
+            how,
+            cancellation,
+        )?),
         RepositoryRequest::GitHub {
             worktree,
             revalidate,

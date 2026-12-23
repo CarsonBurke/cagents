@@ -249,6 +249,7 @@ pub(crate) fn seed_store(
         projects_sidebar_collapsed: false,
         sidebar_width: crate::layout_metrics::NAVIGATION_DEFAULT_WIDTH,
         inspector_width: crate::layout_metrics::INSPECTOR_DEFAULT_WIDTH,
+        inspector_fit: crate::settings::InspectorFit::default(),
         context_inspector_open: false,
         open_inspectors: Some(Vec::new()),
         inspector_choices: None,

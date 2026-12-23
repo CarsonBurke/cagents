@@ -172,6 +172,48 @@ fn crashed(detail: Option<&str>) -> [(String, Option<String>); 1] {
     [("crashed".to_owned(), detail.map(str::to_owned))]
 }
 
+/// Every listing the daemon serves tells one status of an agent whose build
+/// runs on after its turn, and names the build, until its provider says the
+/// build is gone. It lost nothing meanwhile, so nothing is marked.
+#[test]
+fn a_command_left_running_is_listed_until_its_provider_drops_it() {
+    use crate::{
+        agent::background::{Background, Task, Tasks},
+        host::agent_execution,
+    };
+    let chat = Helped::new();
+    let listed = || {
+        let live = agent_execution::live_sessions(&chat.host);
+        assert_eq!(live.len(), 1);
+        let state = live[0].state;
+        let background = live[0].background.as_ref();
+        let says = background.map(|left| left.sentence(state, 0));
+        (state, says, live[0].holds_work())
+    };
+    chat.works();
+    assert_eq!(listed(), (ActivityState::Working, None, true));
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Idle);
+        script.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+            ..Default::default()
+        });
+    });
+    assert_eq!(
+        listed(),
+        (
+            ActivityState::LeftRunning,
+            Some("A background command is still running: cargo build".into()),
+            false
+        )
+    );
+    let tally = agent_execution::tally(&chat.host);
+    assert_eq!((tally.working, tally.waiting), (0, 0));
+    chat.reports(|script| script.background = None);
+    assert_eq!(listed(), (ActivityState::Idle, None, false));
+    assert_eq!(chat.left(), []);
+}
+
 /// A helper from before it recorded what its provider was doing at the end
 /// leaves what the daemon last heard.
 #[test]
@@ -301,7 +343,7 @@ fn a_stop_that_was_refused_was_none() {
         chat.works();
         let id = Some(chat.source.id);
         assert_eq!(
-            crate::host::unfinished::stopping(&chat.host, id, || outcome.clone()),
+            crate::host::unfinished::stopping(&chat.host, id, &chat.handle, || outcome.clone()),
             outcome
         );
         chat.reports(|script| script.exited = true);

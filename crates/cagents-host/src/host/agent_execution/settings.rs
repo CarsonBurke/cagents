@@ -4,7 +4,7 @@
 
 use super::{
     HostedSession, NEW_WORK_HELD, NO_LIVE_PROVIDER, Provider, SharedHost, agent_gate, announce,
-    live_chat, mailbox, provider, registry, resume, start_gate, status,
+    live_chat, mailbox, no_live_provider, provider, registry, resume, start_gate, status,
 };
 use crate::{
     agent_execution::{AppliedSettings, Authority, Settings},
@@ -305,7 +305,8 @@ pub(in crate::host) fn change(
         ),
         _ => (session.clone(), false),
     };
-    let handle = live_chat(host, &session).ok_or_else(|| transient(NO_LIVE_PROVIDER))?;
+    let handle =
+        live_chat(host, &session).ok_or_else(|| transient(no_live_provider(host, &session)))?;
     let snapshot = ready_snapshot(&handle)?;
     let commands = commands(agent.spec.provider, &snapshot, &settings).map_err(invalid)?;
     let mut applied_model: Option<(String, Option<String>)> = None;

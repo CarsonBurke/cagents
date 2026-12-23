@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 mod diagnostics_and_launch;
 mod types;
 use diagnostics_and_launch::*;
-pub(super) use diagnostics_and_launch::{cli_json, diagnose};
+pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
 use types::*;
 pub use types::{Action, OpenFailure, OpenedSwitch, Panel, SwitchPlacement};
 pub(super) use types::{
@@ -82,10 +82,14 @@ fn entry_row_id(name: &str) -> widget::Id {
     widget::Id::new(format!("device.entry-row.{name}"))
 }
 
-/// How a device is named to the person: this computer is "This device",
-/// a saved one goes by its own name.
+/// How a device is named to the person: this computer is just that, a saved
+/// one goes by its own name.
 pub(super) fn device_label(name: &str) -> &str {
-    if name == "local" { "This device" } else { name }
+    if name == "local" {
+        "This computer"
+    } else {
+        name
+    }
 }
 
 pub(super) fn file_editor_id() -> widget::Id {
@@ -152,6 +156,8 @@ pub(super) struct State {
     pub(super) notice: Option<String>,
     pub devices: Vec<String>,
     device_hosts: BTreeMap<String, String>,
+    /// The new chat a device is being added for, which goes there once it is.
+    pub(super) connecting_for: Option<chat_ui::Target>,
     /// Current mail-relay state for linked remote devices, refreshed from this
     /// computer's daemon when the device menu opens.
     relay_statuses: BTreeMap<String, crate::device_trust::RelayState>,
@@ -549,6 +555,7 @@ impl Default for State {
             devices: std::iter::once("local".to_owned())
                 .chain(devices.iter().map(|device| device.name.clone()))
                 .collect(),
+            connecting_for: None,
             device_hosts: devices
                 .into_iter()
                 .map(|device| (device.name, device.host))
@@ -1229,8 +1236,12 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&entry.path) {
             return Task::none();
         }
-        self.open_checkout(entry.path, true, DurableChange::Content)
-            .1
+        if entry.kind == ProjectEntryKind::CreatedWorktree {
+            return self
+                .open_checkout(entry.path, true, DurableChange::Content)
+                .1;
+        }
+        self.open_chosen_project(entry.path)
     }
 
     /// Enters the device project held back by a dialog or a save, now that
@@ -1649,7 +1660,9 @@ impl Cagents {
         })
     }
 
-    fn switch_activation_token(window: Option<window::Id>) -> iced::Task<Option<String>> {
+    pub(super) fn switch_activation_token(
+        window: Option<window::Id>,
+    ) -> iced::Task<Option<String>> {
         #[cfg(target_os = "linux")]
         if cosmic::app::cosmic::windowing_system()
             == Some(cosmic::app::cosmic::WindowingSystem::Wayland)
@@ -1903,6 +1916,7 @@ impl Cagents {
                 return self.open_chrome_popup(chrome_ui::Popup::Notices);
             }
             Action::Configure => {
+                self.device_ui.connecting_for = None;
                 self.device_ui.open = true;
                 self.device_ui.configure = true;
                 self.device_ui.notice = None;
@@ -1962,6 +1976,10 @@ impl Cagents {
                             }
                         }
                         self.device_ui.open = false;
+                        if let Some(chat) = self.device_ui.connecting_for.take() {
+                            let device = self.device_ui.config_name.clone();
+                            return self.place_new_chat_on_device(chat, device);
+                        }
                         if let Some(index) = self
                             .device_ui
                             .devices
@@ -2253,6 +2271,8 @@ impl Cagents {
             Action::Close => {
                 let was_open = self.device_ui.open;
                 self.device_ui.choosing = false;
+                self.chat_ui.awaiting_folder = None;
+                self.device_ui.connecting_for = None;
                 let abandon = self.device_ui.busy && self.device_ui.can_close();
                 if let Some(image) = self.device_ui.image.take() {
                     image.task.abort();
@@ -3463,7 +3483,7 @@ impl Cagents {
                 let label = device_label(name);
                 let current = name == selected;
                 let (icon, detail, relay_note, relay_tip) = if name == "local" {
-                    (Icon::Display, "This computer".to_owned(), None, None)
+                    (Icon::Display, None, None, None)
                 } else {
                     let host = self
                         .device_ui
@@ -3479,7 +3499,7 @@ impl Cagents {
                         Some(note) => format!("{note} · {host}"),
                         None => host.to_owned(),
                     };
-                    (Icon::Server, detail, relay_note, relay_tip)
+                    (Icon::Server, Some(detail), relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.
@@ -3489,8 +3509,11 @@ impl Cagents {
                     (false, Some(note)) => format!("Switch this window to {label}, {note}"),
                     (false, None) => format!("Switch this window to {label}"),
                 };
-                let mut row = crate::ui_controls::list_row(Some(icon), label)
-                    .caption(detail)
+                let mut row = crate::ui_controls::list_row(Some(icon), label);
+                if let Some(detail) = detail {
+                    row = row.caption(detail);
+                }
+                let mut row = row
                     .menu()
                     .selected(current)
                     .name(row_name)
@@ -3529,6 +3552,9 @@ impl Cagents {
             widget::container(design::heading("Devices"))
                 .padding(Padding::from([space::XXS, design::list::INSET]))
                 .into(),
+            // How loaded the one this window works on is. A narrow window's
+            // status bar has room only for a figure that is high.
+            self.device_load_figures(),
         ];
         if !enabled {
             rows.push(
@@ -3609,7 +3635,7 @@ impl Cagents {
                 widget::column::with_children(vec![
                     design::heading("Opening image").into(),
                     design::body(image.path.display().to_string()).into(),
-                    design::caption(image.device.as_deref().unwrap_or("This device")).into(),
+                    design::caption(image.device.as_deref().unwrap_or("This computer")).into(),
                 ])
                 .spacing(space::M),
                 crate::ui_controls::button::secondary("Cancel")

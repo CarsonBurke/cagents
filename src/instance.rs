@@ -31,6 +31,8 @@ use std::{
 };
 
 mod daemon_admission;
+#[cfg(feature = "ui")]
+pub mod new_chat;
 mod ui_update_guard;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use ui_update_guard::reserve_standby_legacy_fence;

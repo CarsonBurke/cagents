@@ -87,6 +87,9 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::AmendedMessageRead { key, .. }
         | A::Commit { key, .. }
         | A::Push { key, .. }
+        | A::Fetch { key, .. }
+        | A::TogglePullChoice { key }
+        | A::Pull { key, .. }
         | A::CancelMutation { key }
         | A::ToggleGitOutput { key }
         | A::CopyGitOutput { key }
@@ -157,6 +160,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::FocusFirstSearchResult
         | A::ScrollProjects(_)
         | A::ToggleProjects
+        | A::SetProjectsCollapsed(_)
         | A::SelectRows { .. }
         | A::ClearRowSelection
         | A::DragWindow
@@ -200,6 +204,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenAutomations
         | A::OpenWork
         | A::NextDecision
+        | A::NextFailed
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
         | A::DismissDiscardUndo { .. }

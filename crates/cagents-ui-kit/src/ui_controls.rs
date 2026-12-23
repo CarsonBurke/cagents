@@ -19,6 +19,8 @@ mod fade_text;
 pub use fade_text::{FadeEdge, FadeText, Stretch, fade_text, file_label};
 pub mod field;
 mod find_options;
+mod first_fit;
+pub use first_fit::first_fit;
 pub mod gallery;
 pub mod search_toggle;
 pub use find_options::{FindOption, find_options};
@@ -76,7 +78,7 @@ pub use gauge::{
 };
 pub use icon::{
     APPLICATION_ICON_SIZE, Icon, application_window_icon, ceditor_icon, ceditor_window_icon,
-    passive_icon, provider_artwork, provider_icon,
+    passive_icon, provider_artwork, provider_icon, tinted_icon,
 };
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,

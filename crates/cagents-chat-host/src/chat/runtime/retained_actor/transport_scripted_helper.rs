@@ -17,6 +17,8 @@ pub struct Script {
     pub session_id: Option<String>,
     /// What the provider does now; idle until the test says otherwise.
     pub activity: Option<crate::agent::ActivityState>,
+    /// What goes on for the agent while it does nothing itself.
+    pub background: Option<crate::agent::background::Background>,
     pub background_commands: Vec<String>,
     /// The provider's process ended by itself.
     pub exited: bool,
@@ -26,6 +28,8 @@ pub struct Script {
     /// Unacknowledged outcomes, in sequence order.
     pub outbox: Vec<OutboxEntry>,
     pub outbox_ack: u64,
+    /// The latest turn's count, and the outcome sequence it started after.
+    pub attention_turn: Option<(u64, u64)>,
     /// Every method the daemon called, in order.
     pub calls: Vec<String>,
     changed: u64,
@@ -176,6 +180,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             if let Some(activity) = script.activity {
                 resident.activity = activity;
             }
+            resident.background = script.background.clone();
             resident.background_commands = script.background_commands.clone();
             resident.worked_at_exit = script.worked_at_exit;
             if script.exited {
@@ -187,6 +192,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 resident.close.owns_work = false;
             }
             resident.outbox_ack = script.outbox_ack;
+            resident.attention_turn = script.attention_turn;
             resident.outbox_latest = script
                 .outbox
                 .last()

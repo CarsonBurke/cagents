@@ -803,7 +803,7 @@ impl Cagents {
     }
 
     /// Where the slot picker lists `card` when nothing is typed, smallest
-    /// first: by what it needs (attention, then work in progress, then
+    /// first: by what it needs (attention or a look, then work in progress, then
     /// neither), with an application page such as Settings after the
     /// conversations and terminals that need as much, then by how recently
     /// it was used: focused here, chosen in the palette (`palette_recent`,
@@ -811,9 +811,9 @@ impl Cagents {
     /// newest first.
     pub(super) fn slot_pick_rank(&self, card: CardId, palette_recent: usize) -> (usize, usize) {
         let attention = self.sidebar_state.card_attention(card);
-        let need = if attention.needs_attention() {
+        let need = if attention.needs_attention() || attention.unread != 0 {
             0
-        } else if attention.only_working() {
+        } else if attention.only_in_progress() {
             1
         } else {
             2

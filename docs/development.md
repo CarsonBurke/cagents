@@ -308,7 +308,7 @@ between crates.
 
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
-lane of the main build sentinel; `tests/mise_tasks.py` fails when a member is
+lane that runs on `main`, on GitHub or in the main build sentinel; `tests/mise_tasks.py` fails when a member is
 missing from any of them. A leaf package goes in the lane whose graph links it,
 with the features it ships with: `cagents-mobile-api` in the CLI lane and
 `ghostty-vt-sys` in the host lane. The browser's profile import is in the UI
@@ -922,10 +922,12 @@ whose peaks coincide after all.
 
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
-busy host, these attempts can exit 124 and resume later. After two deferrals
-the pass joins the ordinary queue and uses the build slice's CPU weight and
+busy host, these attempts can exit 124 and resume later. After half an hour of
+that for a check, or two deferrals for bisection and tests, the
+work joins the ordinary queue and uses the build slice's CPU weight and
 shared jobserver while holding shares.
-Checks resume the same revision. Tests resume a pass with completed lanes on
+A check moves on to the newest commit until its first lane has run, and then
+resumes the same revision. Tests resume a pass with completed lanes on
 its exact revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
 have released their shares keep reduced CPU priority. Native Before builds
@@ -1058,10 +1060,28 @@ the single `cagents` crate is most of each.
 ### Watching main after merges
 
 No CI runs on pull requests: `main` is built and tested after changes land, by
-[GitHub](#rust-lanes-in-ci) and by fw16. On fw16,
-`scripts/main-build-sentinel --repository /absolute/path/to/cagents` fetches main
-at most once every two minutes and checks its newest commit whenever it has
-moved. A passing tip vouches for the commits merged before it: for one of them
+[GitHub](#rust-lanes-in-ci) and by fw16, each doing what the other doesn't.
+GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes. fw16 checks
+the lanes GitHub has no equal of, tests the engines, and builds the release
+bundles and the executables native evidence uses.
+
+| Checked on `main` | Where |
+| --- | --- |
+| `cli`, `editor`, `ui` and `host`: all targets with the opt-in test code, linted without warnings, and tested | GitHub |
+| `daemon`, `ui` and `transcript`: code as it ships, without test code's features | fw16 |
+| `dictate` and `cef`: linted, and tested with their engines | fw16 |
+| Apple Silicon, as it ships and its test code | fw16 |
+| No lane resolves another's dependency graph | fw16 |
+
+`tests/lane_manifest.py` fails when the lanes fw16 leaves to GitHub, or their
+packages or features, are not what GitHub's workflow runs.
+
+On fw16, `scripts/main-build-sentinel --repository /absolute/path/to/cagents`
+fetches main at most once every two minutes. It checks the newest commit
+GitHub's Rust workflow has started testing, so that both can vouch for the same
+one, or main's newest commit once the oldest unchecked one is an hour old.
+While builds leave it no slot, it gives way for up to half an hour, moving on to
+the newest such commit. A passing tip vouches for the commits merged before it: for one of them
 to hide a break, a later one would have to undo it. When the tip fails after a
 passing check, the sentinel bisects the first-parent commits in between for
 each lane the tip fails, checking only that lane, and comments on the issue
@@ -1069,15 +1089,14 @@ the earliest commit at which each fails. It does not fetch again until it has
 finished the bisection and posted its report. Each tip it checks
 gets separate `scripts/cargo-gate clippy --locked --no-default-features`
 commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
-The host and `app` lanes include the Git watcher, and `app` also checks the
-Settings package. The dictation and CEF lanes select their engines.
-The editor lane lints the kit with its production features. The application
-tests enable the kit's `test-support` feature in the `app` lane.
+The dictation and CEF lanes select their engines.
 
-The `daemon` lane checks `--lib --bins` for the host packages. The host lane's
-test targets enable the shared library's `test-support` feature.
-`mise run check:host -- --lib --bins` runs the same production check locally.
-The `transcript` lane checks the chat pane's rendering leaves with
+GitHub's lanes check all targets at once, and test targets turn on features
+such as the shared library's `test-support` for the whole build. A warning in
+code that only those features use shows only in a build without them.
+The `daemon` lane therefore checks `--lib --bins` for the host packages, and
+`mise run check:host -- --lib --bins` runs the same check locally. The `ui` lane
+checks the shared library with that feature alone, and the `transcript` lane checks the chat pane's rendering leaves with
 `-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`
 uses that same narrow check after running the selected tests.
 
@@ -1123,7 +1142,7 @@ Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
 after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
-it uses the newest checked commit. If main has moved by the time a check ends,
+it uses the newest checked commit that GitHub's Rust run passed. If main has moved by the time a check ends,
 the next tick checks the new tip before any evidence build or test lane runs.
 Once a main fetch is due, a running pass likewise
 yields after its current lane and saves completed results for that revision.
@@ -1137,7 +1156,10 @@ another commit's tests meanwhile also waits for the pass to end. A release can r
 exact commit's tests without waiting for the window and reuse its saved code
 results. It retries lanes with infrastructure or fixture-marker refusals.
 
-Each pass runs every lane's tests in the ordinary test profile on the
+A commit's verdict covers every lane. Where GitHub's Rust run passed at exactly
+that commit, its four lanes count as passed, marked `github` in the verdict, and
+the pass runs the others. A release that asks for a commit GitHub hasn't passed
+gets every lane here. Each lane runs its tests in the ordinary test profile on the
 sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
 the shared library with `host` and the daemon, the shared library with `ui`
@@ -1153,9 +1175,8 @@ release smoke checks the packaged
 artifacts' production identity. The UI lane runs the application, shared library, transcript, and Git watcher
 test targets.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
-time, and `logs/SHA-test-LANE.log` its output. Automatic passes start on the
-newest checked commit when it compiles and keep testing that revision across
-new merges. An automatic pass pauses while main fails compilation. On failure
+time, and `logs/SHA-test-LANE.log` its output. An automatic pass keeps testing
+its revision across new merges. An automatic pass pauses while main fails compilation. On failure
 the sentinel keeps one issue
 titled **Main test sentinel: test failure**, as for compilation, quoting each
 failing test with its output and each lane's command. When a later commit
@@ -1183,9 +1204,11 @@ after each lane, at most once in five minutes, with one conditional request that
 covers every workflow and one more for a failed run's jobs and each failed job's
 log. When GitHub limits requests, it waits as long as the answer says. What it
 last read is in `github-runs.json` in the state directory. See
-`scripts/github_runs.py`. These runs hold no landing back: `scripts/land-pr`
-goes by the build host's own tests, and hosted runners also fail for reasons of
-their own.
+`scripts/github_runs.py`. The Rust workflow's issue lists each lane whose code
+failed, and `scripts/land-pr` [holds landings into those](#landing-a-pull-request).
+A lane stopped by something else, such as a full disk or a step that ran out of
+time, is named only in what the run said. It holds no landing unless its code had
+failed before: a lane that failed holds them until it passes.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
@@ -1200,7 +1223,8 @@ then builds the newest checked commit. While a
 pass of another commit is running, it builds at most one tip each half hour.
 It keeps the executables under `builds/` for the six newest built commits,
 about 0.6 GiB each. This build joins the ordinary queue and uses the shared
-jobserver. A failed evidence build doesn't stop the tests. The sentinel
+jobserver. If the executables don't compile, the commit no longer counts as
+compiled: it is not tested, and no new bundle is started from it. The sentinel
 allows up to three build attempts for the current revision, including
 retries after interruption or publication failure. Native evidence copies a
 cached build when available and builds the requested commit when needed.
@@ -2659,7 +2683,11 @@ for integration targets, broader suites and explicit ignored-test workflows.
 and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
-runs, so it also fails on a warning from the workspace's crates.
+runs, so it also fails on a warning from the workspace's crates. The `host` lane
+runs the daemon's own unit tests beside its other test programs, which take about
+as long together. Those tests must not share a port, a fixed path or other machine
+state with another program's. The artifact described below has a log for each part,
+`test.log` and `test-others.log`.
 
 Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
 changes only guides, the website or the mobile clients, which no lane builds or
@@ -2693,8 +2721,9 @@ all. Read the result from the run; `scripts/land-pr` doesn't look at it.
 
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
-shell. The job's summary and `verdict.json` name each test that still skipped,
-found by what it printed, and those need fw16. When you write such a test, have it
+shell. Nothing else tests `main` in these lanes, so a run of `main` fails when a
+test still skipped, found by what it printed; the job's summary and
+`verdict.json` name it. A requested run only names it. When you write such a test, have it
 print `skipped: ` and the reason, and add its tool to the workflow.
 
 A failed job's summary names the compiler errors and failed tests. Its
@@ -3298,8 +3327,9 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
-Before anything else, it checks the main test sentinel's issue (**Main test
-sentinel: test failure**), whose body lists the lanes failing on `main`. From
+Before anything else, it checks the two issues that list the lanes failing on
+`main`: **Main test sentinel: test failure** for those tested on fw16, and
+**Main GitHub sentinel: Rust failed** for GitHub's own run. From
 the PR's diff against its merge base with `main`, without asking GitHub, it
 works out which of the sentinel's lanes build something the PR changes. It
 resolves each lane's packages and features through the manifests at the PR's
@@ -3318,9 +3348,9 @@ directories, which is `build/`; the script's tests check both against every
 `include!`, every `CARGO_MANIFEST_DIR` path with literal parts and the scripts
 build scripts run. A PR that touches no lane reads nothing.
 
-Otherwise `scripts/gh-test-sentinel` reads the issue through the same shared
+Otherwise `scripts/gh-test-sentinel` reads both issues through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
-one read of the issue per two minutes, after a search that finds its number
+one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
 lanes, the failing commit and the issue. The lanes, not the issue's state,
 decide, and the sentinel clears the list when every lane passes. Until

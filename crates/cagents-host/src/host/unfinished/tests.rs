@@ -45,6 +45,15 @@ impl Daemon {
         self.0.observe(&self.1, None, Some(commands), NOW)
     }
 
+    /// The provider says its turn failed.
+    fn fails(&mut self) -> bool {
+        self.0.failed(&self.1, NOW)
+    }
+
+    fn starts(&mut self, turn: u64) -> bool {
+        self.0.turn_started(self.1.id, turn)
+    }
+
     fn ends(&mut self, asked: bool) -> bool {
         self.0.ended(self.1.id, asked, None, NOW + 1)
     }
@@ -78,6 +87,7 @@ impl Daemon {
         let words = match fact.kind.as_str() {
             CUT_OFF => "cut off",
             CRASHED => "crashed",
+            FAILED => "failed",
             other => panic!("unexpected fact {other}"),
         };
         assert_eq!(fact.words, words);
@@ -174,7 +184,7 @@ fn what_the_provider_was_doing_at_its_end_is_its_actors_to_say() {
     // Who asked for it is not.
     let mut chat = Daemon::new();
     chat.works();
-    assert!(chat.0.stop(chat.1.id));
+    assert!(chat.0.stop(chat.1.id, 1));
     assert!(!chat.ends_at(true, &[]));
     assert_eq!(chat.shown(), None);
 }
@@ -193,12 +203,12 @@ fn an_end_someone_asked_for_leaves_nothing() {
     // turn has ended.
     let mut chat = Daemon::new();
     chat.works();
-    chat.0.stop(chat.1.id);
+    chat.0.stop(chat.1.id, 1);
     assert!(!chat.ends(false));
     assert_eq!(chat.shown(), None);
     let mut chat = Daemon::new();
     chat.works();
-    chat.0.stop(chat.1.id);
+    chat.0.stop(chat.1.id, 1);
     chat.works();
     assert_eq!(chat.restarts(&[]).shown(), None);
 }
@@ -207,7 +217,7 @@ fn an_end_someone_asked_for_leaves_nothing() {
 fn stopping_a_turn_covers_neither_the_next_nor_its_commands() {
     let mut chat = Daemon::new();
     chat.works();
-    chat.0.stop(chat.1.id);
+    chat.0.stop(chat.1.id, 1);
     chat.0.not_stopping(chat.1.id);
     assert!(chat.ends(false));
     assert_eq!(chat.shown(), Some(("crashed", None)));
@@ -215,7 +225,7 @@ fn stopping_a_turn_covers_neither_the_next_nor_its_commands() {
     let mut chat = Daemon::new();
     chat.works();
     chat.runs(&["Run host tests"]);
-    chat.0.stop(chat.1.id);
+    chat.0.stop(chat.1.id, 1);
     assert_eq!(chat.restarts(&[]).shown().unwrap().0, "cut off");
 }
 
@@ -310,20 +320,148 @@ fn the_person_settles_what_was_left_but_not_what_is_at_work() {
     assert!(!chat.0.settle(&[chat.1.id]));
 }
 
+#[test]
+fn a_failed_turn_shows_until_the_next_one_or_the_person_settles_it() {
+    let failed = Some(("failed", None));
+    let mut chat = Daemon::new();
+    chat.works();
+    assert!(chat.fails());
+    chat.rests();
+    assert_eq!(chat.shown(), failed);
+    // Told again, read, and named.
+    assert!(!chat.fails());
+    assert!(!chat.rests());
+    assert!(!chat.0.named(chat.1.id, Some("another".into())));
+    // The next daemon still knows, whether or not the chat outlived it, and
+    // so does one that takes over after a confirmed exit.
+    let id = chat.1.id;
+    let mut chat = chat.restarts(&[id]).restarts(&[]);
+    assert_eq!(chat.shown(), failed);
+    chat.0.exit_confirmed();
+    let mut chat = chat.restarts(&[]);
+    assert_eq!(chat.shown(), failed);
+    // Tried again.
+    assert!(chat.starts(2));
+    assert_eq!(chat.shown(), None);
+    chat.works();
+    chat.rests();
+    assert_eq!(chat.restarts(&[]).shown(), None);
+
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.fails();
+    chat.rests();
+    assert!(chat.0.settle(&[chat.1.id]));
+    assert_eq!(chat.shown(), None);
+    assert_eq!(chat.restarts(&[]).shown(), None);
+}
+
+/// A subagent or command the turn started can outlive it.
+#[test]
+fn work_left_by_a_failed_turn_neither_clears_the_failure_nor_is_forgotten() {
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.runs(&["Run host tests"]);
+    chat.fails();
+    chat.rests();
+    assert!(!chat.works());
+    chat.rests();
+    chat.runs(&["Run host tests", "Watch CI"]);
+    assert_eq!(chat.shown(), Some(("failed", None)));
+    // Its commands hold back what a helper of it left, as before.
+    assert!(chat.0.at_work(chat.1.id));
+
+    // Lost with the daemon, they are what there is to say.
+    let detail = Some("2 commands were still running: Run host tests, Watch CI".to_owned());
+    assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", detail)));
+}
+
+#[test]
+fn a_failed_chats_next_turn_still_knows_its_commands() {
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.runs(&["Run host tests"]);
+    chat.fails();
+    chat.rests();
+    chat.starts(2);
+    chat.works();
+    chat.rests();
+    let detail = Some("1 command was still running: Run host tests".to_owned());
+    assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", detail)));
+}
+
+#[test]
+fn a_failed_chat_closed_at_rest_or_on_request_stays_failed() {
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.runs(&["Run host tests"]);
+    chat.fails();
+    assert!(!chat.ends(true));
+    chat.0.removed(chat.1.id);
+    assert_eq!(chat.shown(), Some(("failed", None)));
+    assert!(!chat.0.at_work(chat.1.id));
+
+    // A provider that fails its turn as it ends crashed.
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.fails();
+    assert!(chat.ends(false));
+    assert!(!chat.fails());
+    assert_eq!(chat.shown(), Some(("crashed", None)));
+}
+
+/// Providers can say how a stopped turn ended once the chat is at rest, and
+/// that it had started after it was stopped.
+#[test]
+fn a_turn_the_person_stopped_never_failed() {
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.0.stop(chat.1.id, 3);
+    chat.rests();
+    chat.starts(3);
+    assert!(!chat.fails());
+    assert_eq!(chat.shown(), None);
+    // The next one was not stopped.
+    chat.starts(4);
+    chat.works();
+    assert!(chat.fails());
+
+    // Neither was one whose stop was refused.
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.0.stop(chat.1.id, 3);
+    chat.0.not_stopping(chat.1.id);
+    assert!(chat.fails());
+}
+
+#[test]
+fn a_failed_conversation_carried_on_in_another_chat_is_taken_up() {
+    let mut failed = Daemon::new();
+    failed.works();
+    failed.fails();
+    failed.rests();
+    let resumed = session(Some("conversation"));
+    assert!(failed.0.observe(&resumed, Some(true), None, NOW));
+    assert_eq!(failed.shown(), None);
+}
+
 /// What one daemon wrote, the next reads, through the real store.
 #[test]
 fn the_record_outlives_the_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("chats.sqlite3");
     let (lost, resting, crashed) = (session(Some("lost")), session(None), session(None));
+    let failed = session(Some("failed"));
     {
         let (handle, writer) = Handle::at(&path).unwrap();
-        for chat in [&lost, &resting, &crashed] {
+        for chat in [&lost, &resting, &crashed, &failed] {
             let _ = handle.observe(chat, Some(true), None);
         }
         let _ = handle.observe(&lost, None, Some(vec!["Run host tests".into()]));
         let _ = handle.observe(&resting, Some(false), None);
         assert!(handle.ended(crashed.id, false, None));
+        assert!(handle.failed(&failed));
+        let _ = handle.observe(&failed, Some(false), None);
         drop(writer);
     }
     let (handle, _writer) = Handle::at(&path).unwrap();
@@ -335,7 +473,11 @@ fn the_record_outlives_the_daemon() {
         .map(|chat| (chat.session, chat.fact.kind.as_str()))
         .collect();
     found.sort_unstable();
-    let mut expected = [(lost.id, CUT_OFF), (crashed.id, CRASHED)];
+    let mut expected = [
+        (lost.id, CUT_OFF),
+        (crashed.id, CRASHED),
+        (failed.id, FAILED),
+    ];
     expected.sort_unstable();
     assert_eq!(found, expected);
     let lost_chat = chats.iter().find(|chat| chat.session == lost.id).unwrap();
@@ -346,7 +488,7 @@ fn the_record_outlives_the_daemon() {
     );
 
     let reply = handle.serve(&host, Request::Settle(vec![lost.id]));
-    assert_eq!(reply.chats.len(), 1);
+    assert_eq!(reply.chats.len(), 2);
     assert_eq!(handle.serve(&host, Request::Read), reply);
 }
 
