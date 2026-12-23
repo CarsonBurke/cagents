@@ -379,6 +379,11 @@ pub struct Resident {
     /// predates it reports none.
     #[serde(default)]
     pub scheduled_turn: Option<bool>,
+    /// Whether the conversation's own turn is under way, which `busy` also
+    /// says of a subagent waiting for a decision. A helper that predates it
+    /// reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn: Option<bool>,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -936,6 +941,7 @@ impl RemoteActor {
             schedule: Default::default(),
             stops_schedule: false,
             scheduled_turn: Some(false),
+            parent_turn: Some(false),
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),

@@ -3836,10 +3836,13 @@ fn hide_secrets(requests: &mut [chat::Request]) {
 
 /// The background subagents of a conversation whose turn has ended, where its
 /// provider can stop each on its own. One that waits for a decision keeps the
-/// conversation busy with no turn under way.
+/// conversation busy with no turn under way; a turn that is under way needs
+/// an interrupt of its own.
 fn subagents_left_running(handle: &chat::runtime::Handle) -> Vec<String> {
     let stops = handle.background_stops();
-    if stops.separately && (!stops.turn || !handle.requests().is_empty()) {
+    let waits_on_subagent =
+        || !handle.requests().is_empty() && handle.parent_turn_active() != Some(true);
+    if stops.separately && (!stops.turn || waits_on_subagent()) {
         stops.subagents
     } else {
         Vec::new()
@@ -3855,6 +3858,29 @@ fn stop_subagents(handle: &chat::runtime::Handle, subagents: Vec<String>) -> Res
         stopped = stopped.and(stop);
     }
     stopped
+}
+
+/// Stops the background subagents that an interrupt asked to include them
+/// left running, or says that they go on. Claude Code's interrupt takes them
+/// with the turn; another provider's may end the turn alone.
+fn stop_included_subagents(
+    provider: crate::agent::Provider,
+    handle: &chat::runtime::Handle,
+) -> Result<(), String> {
+    let stops = handle.background_stops();
+    if provider == crate::agent::Provider::Claude || stops.with_turn || stops.subagents.is_empty() {
+        return Ok(());
+    }
+    if stops.separately {
+        return stop_subagents(handle, stops.subagents).map_err(|error| {
+            format!("The turn was interrupted, but not every subagent was: {error}")
+        });
+    }
+    Err(format!(
+        "The turn was interrupted, but {} can't stop its background subagents. {}",
+        provider.label(),
+        handle.work_hold().subagents().detail()
+    ))
 }
 
 /// Interrupts or answers an owned agent's provider without a console. The
@@ -3994,7 +4020,14 @@ fn control(
             };
             match (active, &handle) {
                 (Some(active), handle) => {
-                    if !withdraw_undelivered(host, &mut dispatch, Some(active))? {
+                    if withdraw_undelivered(host, &mut dispatch, Some(active))? {
+                        // The provider has no turn of this run to end, but an
+                        // earlier one may have left subagents running.
+                        if including_subagents && let Some(handle) = handle {
+                            stop_subagents(handle, subagents_left_running(handle))
+                                .map_err(stopped)?;
+                        }
+                    } else {
                         let handle = handle
                             .as_ref()
                             .ok_or_else(|| stopped(NO_LIVE_PROVIDER.into()))?;
@@ -4015,6 +4048,10 @@ fn control(
                                         .agent_run_continuation_forgone(active)? => {}
                             interrupted => interrupted.map_err(stopped)?,
                         }
+                        if including_subagents {
+                            stop_included_subagents(agent.spec.provider, handle)
+                                .map_err(stopped)?;
+                        }
                     }
                 }
                 (None, Some(handle)) if stops_subagents => {
@@ -4026,6 +4063,9 @@ fn control(
                         handle.interrupt_owned(None, including_subagents)
                     })
                     .map_err(|error| stopped(error.into()))?;
+                    if including_subagents {
+                        stop_included_subagents(agent.spec.provider, handle).map_err(stopped)?;
+                    }
                 }
                 (None, _) => {}
             }
@@ -4399,6 +4439,7 @@ fn console(
             if forgone.ended {
                 announce(host, &registry);
             }
+            let mut included = Ok(());
             // A run that waited to carry on ended with no turn to stop.
             if !withdraw_undelivered(host, &mut dispatch, None)?
                 && !(forgone.any() && handle.is_idle())
@@ -4407,11 +4448,16 @@ fn console(
                     handle.interrupt_owned(None, including_subagents)
                 })
                 .map_err(String::from)?;
+                if including_subagents {
+                    included = stop_included_subagents(agent.spec.provider, &handle);
+                }
             }
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, None)?;
+            // The turn was stopped, so the person has the agent either way.
+            included?;
             Ok(Reply::Console(None))
         }
         ConsoleCommand::Control(command) => {
