@@ -1,5 +1,9 @@
 use super::*;
 
+/// What Resume says when the folder it needs is still gone.
+const FOLDER_STILL_MISSING: &str =
+    "That folder still isn't there. Restore it, then press Resume conversation again.";
+
 impl Cagents {
     pub(super) fn handle_chat_ready(&mut self, target: Target, ready: Ready) -> Task<Message> {
         let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
@@ -398,6 +402,11 @@ impl Cagents {
                         runtime.warm = None;
                         runtime.release_transcript_caches();
                     }
+                    // Resume was pressed, and the folder it needs is still
+                    // gone: the card reads as it did, so say it was tried.
+                    let folder_still_missing = attempt.intent == chat::Intent::Start
+                        && stopped::missing_folder(&previous).is_some()
+                        && stopped::missing_folder(&snapshot).is_some();
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
@@ -405,6 +414,7 @@ impl Cagents {
                     runtime.close_account_picker();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
+                        runtime.forget_limit_wait();
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
@@ -457,6 +467,9 @@ impl Cagents {
                     // until the next publication: a resumed card must
                     // not offer Resume again in between.
                     runtime.refresh();
+                    if folder_still_missing {
+                        runtime.note_attempt(FOLDER_STILL_MISSING);
+                    }
                     let reconnected_requests = runtime.snapshot.requests.clone();
                     let reconnected_hydrated = runtime.is_hydrated_live();
                     self.decision_inbox.clear_disconnected(cleared_previous);
@@ -579,6 +592,16 @@ impl Cagents {
                         || (attempt.intent == chat::Intent::Resume
                             && session.id == attempt.session.id
                             && snapshot.session_id == attempt.session.launch.session_id));
+                // A message sent to a chat that wasn't connected goes once it
+                // is back on the same conversation, or parked on it.
+                let confirmed_reconnect = matches!(
+                    attempt.intent,
+                    chat::Intent::Restore
+                        | chat::Intent::RestoreExisting
+                        | chat::Intent::RetryStart
+                ) && snapshot.read_only_reason.is_none()
+                    && (!snapshot.exited || snapshot.provider_parked)
+                    && session.launch.session_id == attempt.session.launch.session_id;
                 self.chat_ui.explicit_starts.remove(&target.card);
                 self.resolve_notice(NoticeKey::ChatAttach(target.card));
                 if account_source.is_some()
@@ -619,13 +642,18 @@ impl Cagents {
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card)
                     && let Some(handle) = runtime.handle().cloned()
                 {
-                    runtime.usage_limit = handle.limit();
+                    let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
+                    let limit_changed = previous != runtime.usage_limit;
                     runtime.set_agent_addresses(handle.agent_addresses());
                     let limited = runtime.usage_limit.is_some();
                     self.sidebar_state.set_card_limited(target.card, limited);
                     self.sidebar_state
                         .set_card_schedule(target.card, handle.schedule());
-                    self.refresh_candidate_halts();
+                    if limit_changed {
+                        self.refresh_limit_rows();
+                    } else {
+                        self.refresh_candidate_halts();
+                    }
                 }
                 // A new request can reject before its first Changed
                 // wake reaches this window. Historical reopen alone
@@ -672,7 +700,9 @@ impl Cagents {
                     self.note_cancelled_account_send(target);
                 }
                 let idle_resume_action = match self.cards.get_mut(&target.card) {
-                    Some(CardRuntime::Chat(runtime)) if confirmed_idle_resume && !disconnected => {
+                    Some(CardRuntime::Chat(runtime))
+                        if (confirmed_idle_resume || confirmed_reconnect) && !disconnected =>
+                    {
                         let matches = runtime
                             .idle_resume
                             .as_ref()
@@ -680,7 +710,7 @@ impl Cagents {
                         if !matches {
                             runtime.idle_resume = None;
                             None
-                        } else if runtime.snapshot.ready {
+                        } else if runtime.snapshot.ready || runtime.can_send_after_idle_resume() {
                             runtime.idle_resume.take().map(|(_, pending)| pending)
                         } else {
                             // Wait for the resumed provider's first ready Wake::Changed.
@@ -688,7 +718,11 @@ impl Cagents {
                         }
                     }
                     Some(CardRuntime::Chat(runtime)) => {
-                        runtime.idle_resume = None;
+                        if let Some((_, IdleResumeAction::Submit { .. })) =
+                            runtime.idle_resume.take()
+                        {
+                            runtime.note_attempt(super::super::draft_start::NOT_CONNECTED_NOT_SENT);
+                        }
                         None
                     }
                     _ => None,
@@ -761,6 +795,13 @@ impl Cagents {
                     self.ask_unconfirmed(target),
                     self.dispatch_queued(target),
                     self.show_refusal_on_reopen(target.card),
+                    // A conversation can wait for usage in a process started
+                    // since, which no limit was reported to.
+                    if attempt.intent == chat::Intent::Start {
+                        Task::none()
+                    } else {
+                        self.ask_limit_wait(target)
+                    },
                 ])
             }
             Err(failure)
@@ -988,6 +1029,25 @@ impl Cagents {
                 } else {
                     self.chat_ui.fresh_offers.remove(&target.card);
                 }
+                // A chat that only couldn't be reached still has its saved
+                // conversation to read, so it opens as one that isn't
+                // connected rather than as a pane that failed.
+                // One another window handed over, or whose place couldn't be
+                // saved, was reached: that failure stays the pane's own.
+                if failure.recovery == chat::Recovery::Retry
+                    && !account_removed
+                    && attempt.shared_attachment.is_none()
+                    && !attempt.upgrade_unsaved
+                    && matches!(
+                        attempt.intent,
+                        chat::Intent::Restore
+                            | chat::Intent::RestoreExisting
+                            | chat::Intent::RetryStart
+                    )
+                    && self.opens_unconnected(target.card, &attempt.session)
+                {
+                    self.open_unconnected_chat(target, attempt.session.clone());
+                }
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
@@ -1005,6 +1065,8 @@ impl Cagents {
                         .idle_resume
                         .take_if(|(attempt_target, _)| *attempt_target == target);
                     runtime.set_disconnected(!runtime.resume_failed);
+                    runtime.connect.fail();
+                    runtime.retry_saved_view();
                     self.observe_agent_activity_for_card(target.card, None);
                     Task::none()
                 } else if matches!(

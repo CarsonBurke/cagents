@@ -918,7 +918,7 @@ fn raw_stamp(runtime: &Runtime) -> RawStamp {
         context: runtime.selected_subagent.clone(),
         provider: runtime.session.launch.provider,
         handle: runtime
-            .handle()
+            .reader()
             .map(|handle| SourceProof(Arc::downgrade(handle))),
         session: runtime.snapshot.session_id.clone(),
         labels: SourceProof(Arc::downgrade(&runtime.pull_request_labels)),

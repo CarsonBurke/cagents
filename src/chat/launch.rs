@@ -98,11 +98,19 @@ impl Launch {
     /// is gone, wherever that directory was: on this computer, or on a
     /// device that reported it gone.
     pub fn reads_history_once_gone(&self) -> bool {
-        self.provider == Provider::Claude
-            && self
-                .session_id
-                .as_ref()
-                .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+        self.provider == Provider::Claude && self.names_saved_conversation()
+    }
+
+    /// Whether the daemon can open this conversation's saved history to read,
+    /// without starting its agent.
+    pub fn opens_saved_history(&self) -> bool {
+        self.provider.keeps_history_by_session_id() && self.names_saved_conversation()
+    }
+
+    fn names_saved_conversation(&self) -> bool {
+        self.session_id
+            .as_ref()
+            .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
             && self.recipe.working_directory.is_absolute()
             && !self.recipe.working_directory.components().any(|component| {
                 matches!(

@@ -247,6 +247,8 @@ pub(super) struct Incident {
     pub at: Option<usize>,
     pub child_scope: Option<String>,
     live_limit_children: std::collections::BTreeSet<String>,
+    /// Whether the pane's own card above the composer speaks for it and
+    /// discloses its details, so the transcript leaves it out.
     pub active_recovery: bool,
     /// How many prompts in a row failed this way (see [`Exchanges`]).
     pub attempts: usize,
@@ -259,6 +261,18 @@ impl Incident {
         self.sources
             .iter()
             .any(|source| matches!(source, Source::Snapshot | Source::Local(_)))
+    }
+
+    /// Whether the provider reports it as the conversation's state.
+    pub(super) fn reported_by_provider(&self) -> bool {
+        self.sources.contains(&Source::Snapshot)
+    }
+
+    /// Whether the transcript's item `id` reports it.
+    pub(super) fn reported_in(&self, id: &str) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source, Source::Item(item) if item == id))
     }
 
     /// This failure as of its latest attempt, each of which is a reason to
@@ -456,6 +470,9 @@ pub(super) struct State {
     /// for it while the window rejoins the conversation (see
     /// `Runtime::own_error`).
     local_withheld: bool,
+    /// Whether the pane's line above the composer disclosed the local error
+    /// (see `Runtime::connection_offer_discloses_error`).
+    local_disclosed: bool,
     /// The item that closed the transcript when the local error was first
     /// reported, with that error: where a local error that no note places
     /// happened. Kept while the error stands, so later work is drawn after
@@ -1266,6 +1283,7 @@ impl State {
             })
             .map_or(context.as_str(), |index| note_contexts[index].as_str());
         state.local_withheld = runtime.error_withheld();
+        state.local_disclosed = runtime.connection_offer_discloses_error();
         state.local_error = if runtime.failure_ui.local_error.as_deref() == runtime.error.as_deref()
         {
             runtime.failure_ui.local_error.clone()
@@ -1301,6 +1319,9 @@ impl State {
             }
         }
         let recovering = runtime.auth_error().is_some();
+        // The pane's line above the composer says it isn't connected, and
+        // discloses why.
+        let unconnected = runtime.connection_offer_stands();
         for incident in &mut state.incidents {
             // Drawn where the latest attempt failed.
             if let Some((attempts, first_item)) = exchanges.repeated(incident) {
@@ -1309,19 +1330,33 @@ impl State {
             }
             incident.live_limit_children =
                 live_child_limits.remove(&incident.key).unwrap_or_default();
-            incident.active_recovery = recovering
-                && incident.kind == Some(FailureKind::Authentication)
-                && incident.sources.iter().any(|source| match source {
-                    Source::Local(_) | Source::Snapshot => true,
-                    Source::Note(index) => {
-                        let note = &runtime.failures[*index];
-                        runtime.active_auth_notice(&note.message, &note.text)
-                    }
-                    Source::Item(id) => contexts
-                        .get(id.as_str())
-                        .is_some_and(|owner| owner == &context),
-                    _ => false,
-                });
+            incident.active_recovery = unconnected
+                && !matches!(
+                    incident.kind,
+                    Some(
+                        FailureKind::AccountLimit
+                            | FailureKind::NoAllowance
+                            | FailureKind::Authentication
+                            | FailureKind::OutOfMemory
+                    )
+                )
+                && incident
+                    .sources
+                    .iter()
+                    .any(|source| matches!(source, Source::Local(_)))
+                || recovering
+                    && incident.kind == Some(FailureKind::Authentication)
+                    && incident.sources.iter().any(|source| match source {
+                        Source::Local(_) | Source::Snapshot => true,
+                        Source::Note(index) => {
+                            let note = &runtime.failures[*index];
+                            runtime.active_auth_notice(&note.message, &note.text)
+                        }
+                        Source::Item(id) => contexts
+                            .get(id.as_str())
+                            .is_some_and(|owner| owner == &context),
+                        _ => false,
+                    });
             let child_history_only = incident
                 .sources
                 .iter()
@@ -1692,6 +1727,7 @@ impl Runtime {
     pub(super) fn reconcile_failure_ui(&mut self) -> bool {
         if self.failure_ui.local_error.as_deref() == self.error.as_deref()
             && self.failure_ui.local_withheld == self.error_withheld()
+            && self.failure_ui.local_disclosed == self.connection_offer_discloses_error()
         {
             return false;
         }
@@ -2015,7 +2051,10 @@ impl Runtime {
                 false,
             );
         }
-        if !notice_blocks(incident, cleared, blocked_start.is_some()) {
+        let failed_reply = self
+            .failed_reply_of(incident)
+            .filter(|_| blocked_start.is_none());
+        if failed_reply.is_none() && !notice_blocks(incident, cleared, blocked_start.is_some()) {
             return (
                 self.notice_line(incident, summary, cleared, Line::Incident),
                 false,
@@ -2042,7 +2081,10 @@ impl Runtime {
         if let Some(reason) = incident.reason.as_ref().filter(|_| blocked_start.is_none()) {
             body.push(card_text(reason.clone()));
         }
-        if !cleared && blocked_start.is_none() {
+        if let Some(failed) = failed_reply {
+            body.push(card_text(self.failed_reply_text(failed, incident.guidance)));
+            controls.extend(self.try_again_button(failed));
+        } else if !cleared && blocked_start.is_none() {
             let guidance = reset_controls.as_ref().map_or_else(
                 || incident.guidance.to_owned(),
                 |controls| controls.limit_guidance(&incident.summary, incident.guidance),
@@ -2069,14 +2111,11 @@ impl Runtime {
                     .view(),
             );
         }
+        // What failed a reply is often a sentence the heading already gives.
+        let detailed = !incident.explained
+            && (failed_reply.is_none() || self.notice_has_details(incident, &incident.summary));
         (
-            self.failure_card(
-                mark,
-                heading,
-                body,
-                controls,
-                (!incident.explained).then_some(incident),
-            ),
+            self.failure_card(mark, heading, body, controls, detailed.then_some(incident)),
             true,
         )
     }
@@ -2416,6 +2455,13 @@ impl Runtime {
     }
 }
 
+/// The room a [`Runtime::diagnostics_toggle`] takes, where one may come.
+pub(super) fn diagnostics_room() -> Element<'static, Message> {
+    crate::ui_controls::button::quiet("Details")
+        .keep_room_for(["Details", "Hide details"])
+        .into()
+}
+
 /// A line of a [`Runtime::failure_card`]'s body.
 pub(super) fn card_text(text: String) -> Element<'static, Message> {
     design::caption(text).width(Length::Fill).into()
@@ -2466,7 +2512,8 @@ fn notice_advice(incident: &Incident, cleared: bool) -> Option<&'static str> {
 /// and the notice holds what they can do about it, such as a usage limit's
 /// resets or an account to open. Everything else happened in the
 /// conversation and reads in order with it; the composer keeps its own
-/// controls, such as Retry, Resume or Sign in.
+/// controls, such as Retry, Resume or Sign in. What ended the last reply is a
+/// card too, since it holds Try again (see [`Runtime::failed_reply_of`]).
 fn notice_blocks(incident: &Incident, cleared: bool, blocked_start: bool) -> bool {
     blocked_start
         || (incident.current()

@@ -923,6 +923,9 @@ impl<'a> View<'a> {
             return placeholder("No projects are open")
                 .icon(Icon::Worktree.handle())
                 .detail("Open a Git project and its checkouts appear here.")
+                .action(crate::ui_controls::open_folder(
+                    self.sidebar(SidebarAction::OpenRepositoryPicker),
+                ))
                 .into();
         }
         let entries = &self.state.entries;

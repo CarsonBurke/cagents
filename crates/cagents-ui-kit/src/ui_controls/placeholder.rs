@@ -65,6 +65,14 @@ impl<'a, Message> Placeholder<'a, Message> {
     }
 }
 
+/// The way on from a pane that is empty for want of a project.
+pub fn open_folder<'a, Message: Clone + 'a>(on_press: Option<Message>) -> Element<'a, Message> {
+    super::button::primary("Open folder…")
+        .icon(super::Icon::OpenFolder)
+        .on_press_maybe(on_press)
+        .into()
+}
+
 impl<'a, Message: 'a> From<Placeholder<'a, Message>> for Element<'a, Message> {
     fn from(placeholder: Placeholder<'a, Message>) -> Self {
         let Placeholder {

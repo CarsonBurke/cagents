@@ -209,7 +209,7 @@ impl Palette {
             // structure beside the words rather than above them.
             marker: crate::design::mix(ground, accent, 0.78),
             link: accent,
-            dim: crate::design::mix(ground, ink, 0.55),
+            dim: crate::design::mix(ground, ink, crate::design::markup_share(theme)),
             code: cosmic.palette.accent_warm_grey.into(),
         }
     }

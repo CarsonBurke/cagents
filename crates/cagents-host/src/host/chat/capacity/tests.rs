@@ -1882,6 +1882,71 @@ fn explicit_history_with_a_distinct_id_reads_while_the_writer_stays_live() {
 }
 
 #[test]
+fn explicit_history_reads_a_saved_codex_conversation_without_its_app_server() {
+    use std::os::unix::net::UnixStream;
+
+    let host = host();
+    let directory = crate::fixture_tempdir().unwrap();
+    let registry =
+        super::super::super::model::Registry::at(&directory.path().join("capacity-model.sqlite"))
+            .unwrap();
+    host.services()
+        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+    let conversation = "12345678-1234-4234-8234-123456789abc";
+    let saved = directory.path().join("codex/sessions/2026/12/10");
+    std::fs::create_dir_all(&saved).unwrap();
+    let records = [
+        serde_json::json!({"type":"session_meta","payload":{"id":conversation}}),
+        serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"durable history body"}]
+        }}),
+    ];
+    std::fs::write(
+        saved.join(format!("rollout-2026-12-10T00-00-00-{conversation}.jsonl")),
+        records.map(|record| record.to_string()).join("\n") + "\n",
+    )
+    .unwrap();
+    let mut reader = session();
+    reader.launch.provider = crate::agent::Provider::Codex;
+    reader.launch.session_id = Some(conversation.into());
+    // Nothing can be started from here: neither the program nor the checkout
+    // exists.
+    reader.launch.recipe.program = directory.path().join("no-codex").to_str().unwrap().into();
+    reader.launch.recipe.working_directory = directory.path().join("missing-project");
+    reader
+        .launch
+        .recipe
+        .environment
+        .insert("HOME".into(), directory.path().to_str().unwrap().into());
+    reader.launch.recipe.environment.insert(
+        "CODEX_HOME".into(),
+        directory.path().join("codex").to_str().unwrap().into(),
+    );
+    let id = reader.id;
+    let (client, server) = UnixStream::pair().unwrap();
+    let server_host = host.clone();
+    let server = thread::spawn(move || {
+        super::super::super::client::serve_fixture_user(server, 74, server_host);
+    });
+    let reader = chat::client::ClientHandle::fixture_connect(
+        client,
+        reader,
+        chat::Intent::OpenHistory,
+        None,
+    )
+    .unwrap();
+    wait_for_client_history(&reader, true);
+    {
+        let state = host.lock().unwrap();
+        assert!(!state.chats[&id].handle().owns_work());
+        assert_eq!(usage(&state), 0);
+    }
+    drop(reader);
+    server.join().unwrap();
+}
+
+#[test]
 fn explicit_history_does_not_send_a_start_to_a_legacy_daemon() {
     use crate::terminal_ipc::{
         ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, read_frame, write_frame,

@@ -156,10 +156,10 @@ impl ModelSelection {
     ) -> Element<'a, Message> {
         let listed = models.get(&provider).map(Vec::as_slice).unwrap_or_default();
         if listed.is_empty() {
-            let label = "Model (blank uses provider default)";
             return widget::column::with_children(vec![
-                crate::design::caption(label).into(),
-                crate::ui_controls::field::text(label, &self.model)
+                crate::design::caption("Model").into(),
+                crate::ui_controls::field::text("The agent's default", &self.model)
+                    .name("Model")
                     .on_input(typed)
                     .into(),
             ])
@@ -167,9 +167,9 @@ impl ModelSelection {
             .into();
         }
         let custom = self.is_custom(provider, models);
-        let labels = std::iter::once("Provider default".to_owned())
+        let labels = std::iter::once("The agent's default".to_owned())
             .chain(listed.iter().map(|model| model.label.clone()))
-            .chain(std::iter::once("Custom model ID…".to_owned()))
+            .chain(std::iter::once("Another model…".to_owned()))
             .collect::<Vec<_>>();
         let selected = if custom {
             labels.len() - 1
@@ -198,8 +198,9 @@ impl ModelSelection {
         ])
         .spacing(space::XS);
         if custom {
-            column = column
-                .push(crate::ui_controls::field::text("Model ID", &self.model).on_input(typed));
+            column = column.push(
+                crate::ui_controls::field::text("The model's ID", &self.model).on_input(typed),
+            );
         }
         column.into()
     }
@@ -217,9 +218,9 @@ impl ModelSelection {
             return widget::column::with_children(vec![
                 crate::design::body("Reasoning effort").into(),
                 crate::design::caption(if self.listed(provider, models).is_some() {
-                    "Provider default. This model does not offer a choice."
+                    "This model has no choice of effort."
                 } else {
-                    "Provider default. Choose a listed model to pick an effort."
+                    "Choose a model from the list to pick its effort."
                 })
                 .into(),
             ])
@@ -231,7 +232,7 @@ impl ModelSelection {
             .as_ref()
             .and_then(|effort| efforts.iter().position(|entry| entry == effort))
             .map_or(0, |index| index + 1);
-        let labels = std::iter::once("Provider default".to_owned())
+        let labels = std::iter::once("The agent's default".to_owned())
             .chain(efforts.iter().cloned())
             .collect::<Vec<_>>();
         widget::column::with_children(vec![

@@ -1,6 +1,6 @@
 use iced_winit::visibility::{
     InterfaceDecision, Visibility, X11HiddenState, ensure_all_interfaces_built,
-    ensure_interface_built, rebuild_visible_interfaces, reload_interface,
+    ensure_interface_built, rebuild_interfaces, reload_interface,
 };
 use std::collections::HashMap as FxHashMap;
 
@@ -70,6 +70,55 @@ fn only_an_occluded_to_visible_transition_asks_for_a_draw() {
     assert!(!visibility.set_occluded(true));
     assert!(visibility.set_occluded(false));
     assert!(!visibility.set_occluded(false));
+}
+
+// Several updates can arrive between two frames, as from agents that stream at
+// once. Each leaves the interface to the next frame, which builds it once.
+#[test]
+fn a_presented_window_leaves_its_interface_to_the_next_frame() {
+    let mut visibility = Visibility::default();
+    assert!(
+        !visibility.defers_interface(false),
+        "a first frame waits for no other"
+    );
+    visibility.presented();
+    assert!(visibility.defers_interface(false));
+
+    let mut built = FxHashMap::from([(1, "shown".to_owned())]);
+    let mut parked = FxHashMap::new();
+    for _ in 0..3 {
+        built = rebuild_interfaces(built, &mut parked, |_, cache| {
+            if visibility.defers_interface(false) {
+                InterfaceDecision::Deferred(cache)
+            } else {
+                InterfaceDecision::Built(cache)
+            }
+        });
+        assert!(built.is_empty(), "an update builds nothing");
+    }
+    let mut builds = 0;
+    for expected in [Some(true), Some(false)] {
+        assert_eq!(
+            ensure_interface_built(1, &mut built, &mut parked, |cache| {
+                builds += 1;
+                cache
+            }),
+            expected
+        );
+    }
+    assert_eq!(builds, 1);
+}
+
+// A surface sized by its content, such as a popup, learns its size from its
+// interface, so that is built with the update; hidden, it needs none.
+#[test]
+fn a_window_that_fits_its_content_is_rebuilt_with_each_update() {
+    let mut visibility = Visibility::default();
+    visibility.presented();
+    assert!(!visibility.defers_interface(true));
+
+    let _ = visibility.set_hidden(true);
+    assert!(visibility.defers_interface(true));
 }
 
 // Occlusion (VisibilityNotify) and window-manager hidden state
@@ -150,7 +199,7 @@ fn occluded_window_defers_rebuilds_and_preserves_cache_until_visible() {
     assert!(!vis.set_occluded(true));
     assert!(!vis.skips_frames());
     let mut built: FxHashMap<u32, Built> =
-        rebuild_visible_interfaces([(1, Cache(42))], &mut deferred, |_, cache| {
+        rebuild_interfaces([(1, Cache(42))], &mut deferred, |_, cache| {
             if vis.skips_frames() {
                 InterfaceDecision::Deferred(cache)
             } else {
@@ -170,7 +219,7 @@ fn occluded_window_defers_rebuilds_and_preserves_cache_until_visible() {
     vis.presented();
     assert!(vis.skips_frames());
     let drained: Vec<_> = built.drain().map(|(id, ui)| (id, ui.cache)).collect();
-    built = rebuild_visible_interfaces(drained, &mut deferred, |_, cache| {
+    built = rebuild_interfaces(drained, &mut deferred, |_, cache| {
         if vis.skips_frames() {
             InterfaceDecision::Deferred(cache)
         } else {
@@ -188,18 +237,17 @@ fn occluded_window_defers_rebuilds_and_preserves_cache_until_visible() {
     // Repeated updates while still occluded keep the exact parked cache and
     // run zero builds.
     for _ in 0..5 {
-        built =
-            rebuild_visible_interfaces(Vec::<(u32, Cache)>::new(), &mut deferred, |_, cache| {
-                if vis.skips_frames() {
-                    InterfaceDecision::Deferred(cache)
-                } else {
-                    builds += 1;
-                    InterfaceDecision::Built(Built {
-                        cache,
-                        version: builds,
-                    })
-                }
-            });
+        built = rebuild_interfaces(Vec::<(u32, Cache)>::new(), &mut deferred, |_, cache| {
+            if vis.skips_frames() {
+                InterfaceDecision::Deferred(cache)
+            } else {
+                builds += 1;
+                InterfaceDecision::Built(Built {
+                    cache,
+                    version: builds,
+                })
+            }
+        });
     }
     assert_eq!(builds, 1);
     assert!(built.is_empty());
@@ -246,7 +294,7 @@ fn multi_window_rebuild_defers_only_occluded_and_prunes_closed_windows() {
     let mut built_ids = Vec::new();
 
     let mut built: FxHashMap<u32, u32> =
-        rebuild_visible_interfaces([(1, 10), (2, 20)], &mut deferred, |id, cache| {
+        rebuild_interfaces([(1, 10), (2, 20)], &mut deferred, |id, cache| {
             let Some(vis) = windows.get(&id) else {
                 return InterfaceDecision::Closed;
             };
@@ -298,7 +346,7 @@ fn multi_window_rebuild_defers_only_occluded_and_prunes_closed_windows() {
     // Closing hidden window 2 drops its deferred cache on the next cycle.
     windows.remove(&2);
     let drained: Vec<_> = built.drain().collect();
-    built = rebuild_visible_interfaces(drained, &mut deferred, |id, cache| {
+    built = rebuild_interfaces(drained, &mut deferred, |id, cache| {
         let Some(vis) = windows.get(&id) else {
             return InterfaceDecision::Closed;
         };
@@ -369,14 +417,13 @@ fn deferred_interface_edge_cases_cover_missing_reload_unhide_and_pruning() {
     assert!(!built.contains_key(&3));
 
     // A deferred window becoming visible before `RedrawRequested` transitions
-    // directly back to Built during `rebuild_visible_interfaces`, and a live
+    // directly back to Built during `rebuild_interfaces`, and a live
     // cached entry takes precedence over a stale deferred entry for the same ID.
     deferred.insert(4, 40);
     deferred.insert(5, 500);
-    let rebuilt: FxHashMap<u32, u32> =
-        rebuild_visible_interfaces([(5, 50)], &mut deferred, |_, cache| {
-            InterfaceDecision::Built(cache + 1)
-        });
+    let rebuilt: FxHashMap<u32, u32> = rebuild_interfaces([(5, 50)], &mut deferred, |_, cache| {
+        InterfaceDecision::Built(cache + 1)
+    });
     assert!(deferred.is_empty());
     assert_eq!(rebuilt.get(&4), Some(&41));
     assert_eq!(rebuilt.get(&5), Some(&51));

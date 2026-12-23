@@ -72,6 +72,15 @@ impl Visibility {
     pub fn skips_frames(&self) -> bool {
         self.is_obscured() && self.presented
     }
+
+    /// Whether an application update leaves rebuilding the window's interface
+    /// to the frame that shows it, so that however many updates arrive between
+    /// two frames, the window is built and laid out once. A window that has
+    /// yet to present, or whose surface `fits_content` and so takes its size
+    /// from its interface, is rebuilt with the update.
+    pub fn defers_interface(&self, fits_content: bool) -> bool {
+        self.skips_frames() || (self.presented && !fits_content)
+    }
 }
 
 /// Pure X11 window-manager visibility state tracked per watched X11 window.
@@ -113,16 +122,17 @@ impl X11HiddenState {
 pub enum InterfaceDecision<I, C> {
     /// Window is visible and its interface was rebuilt.
     Built(I),
-    /// Window is occluded or hidden; keep its cache parked without rebuilding.
+    /// Nothing shows or asks for the interface yet; keep its cache parked
+    /// without rebuilding.
     Deferred(C),
     /// Window is gone; drop its cache.
     Closed,
 }
 
-/// Rebuilds visible windows' interfaces while parking occluded or hidden
-/// windows' caches in `deferred`, preserving each window's cached widget tree
-/// across updates without invoking `build` while occluded or hidden.
-pub fn rebuild_visible_interfaces<K, I, C, S>(
+/// Rebuilds the interfaces that `decide` builds at once while parking the
+/// others' caches in `deferred`, preserving each window's cached widget tree
+/// across updates without invoking `build` until its interface is needed.
+pub fn rebuild_interfaces<K, I, C, S>(
     cached: impl IntoIterator<Item = (K, C)>,
     deferred: &mut std::collections::HashMap<K, C, S>,
     mut decide: impl FnMut(K, C) -> InterfaceDecision<I, C>,

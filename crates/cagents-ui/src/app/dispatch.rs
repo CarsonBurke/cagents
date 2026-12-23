@@ -346,6 +346,7 @@ impl Cagents {
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
+            Message::Start(action) => self.update_start(action),
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
                 // typing a query, or scrolling updates only `self.palette`
@@ -3619,10 +3620,12 @@ impl Cagents {
         let limit_usage =
             projection_stage!("chat_limit_accounts", self.refresh_chat_limit_accounts());
         let signed_in = projection_stage!("chat_sign_ins", self.check_signed_in_chats());
+        let saved_views = projection_stage!("chat_saved_views", self.open_saved_views());
         // After everything above that may open, end or close a terminal or
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
         let sign_in_return = self.settle_sign_in_return();
+        let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -3641,6 +3644,8 @@ impl Cagents {
             signed_in,
             sign_ins,
             sign_in_return,
+            saved_views,
+            start_page,
         ])
     }
 }

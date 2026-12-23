@@ -175,6 +175,7 @@ use pull_request_labels::LabelSources;
 pub(super) use test_helpers::*;
 mod disclosure;
 mod edits;
+mod failed_reply;
 mod failure;
 mod file_suggestions;
 mod find_navigation;
@@ -183,6 +184,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+pub(in crate::app) mod limit_wait;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
@@ -215,6 +217,7 @@ pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 mod pane_resume;
 pub(in crate::app) use update_recovery::UpdateWait;
+mod saved_view;
 mod scroll;
 mod selectable_prose;
 mod selection;
@@ -801,6 +804,8 @@ struct Attempt {
     /// A new reader can close before this exact attachment reaches Ready.
     disconnect: Option<String>,
     upgrade_committed: bool,
+    /// Whether where the upgrade left the conversation couldn't be saved.
+    upgrade_unsaved: bool,
     /// Whether the daemon-prepared successor of a stranded retained card has
     /// been saved in that card's place.
     resume_committed: bool,
@@ -4169,6 +4174,8 @@ pub(super) struct Runtime {
     pub(super) files_elsewhere: Option<String>,
     /// The usage limit stopping the conversation, as the daemon judges it.
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
+    /// What the conversation waits for since one stopped it.
+    limit_wait: limit_wait::Waits,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -4458,6 +4465,10 @@ pub(super) struct Runtime {
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
+    /// What the page reads while the chat isn't connected.
+    saved_view: Option<saved_view::SavedView>,
+    /// How the reader's press to connect it went, until it connects.
+    connect: saved_view::Connect,
     /// How the window is putting this disconnected conversation back by
     /// itself (see `reattach`), as its pane says it.
     rejoin: reattach::Rejoin,

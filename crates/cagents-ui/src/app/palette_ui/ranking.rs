@@ -251,6 +251,7 @@ fn page_names(page: SettingsCategory) -> &'static [&'static str] {
             &["settings", "shortcuts", "keyboard shortcuts", "keybindings"]
         }
         SettingsCategory::Accounts => &["settings", "default account"],
+        SettingsCategory::Projects => &["settings", "worktrees", "source control"],
         SettingsCategory::Experimental => &["settings", "experiments"],
         SettingsCategory::About => &["settings", "version", "updates", "release notes"],
     }

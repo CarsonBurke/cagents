@@ -244,6 +244,11 @@ while IFS= read -r frame; do
             while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
           fi
           ;;
+        # Records each permission mode it is given.
+        *'"subtype":"set_permission_mode"'*)
+          mode=${frame#*'"mode":"'}
+          printf '%s\n' "${mode%%'"'*}" >> "$HOME/../permission-modes"
+          ;;
         # Report the context usage a test supplies.
         *'"subtype":"get_context_usage"'*)
           if [ -e "$HOME/../context-usage" ]; then
@@ -290,6 +295,8 @@ while IFS= read -r frame; do
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"
       fi
+      # Refuses whatever it is asked, as an account that is out does.
+      [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
       case "$frame" in
@@ -2168,6 +2175,15 @@ fn release_fixture(host: &SharedHost, run: &Run) {
 }
 
 pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_booted(crate::daemon::read_boot_id().unwrap())
+}
+
+/// The daemon that starts once the computer has restarted.
+pub(in crate::host) fn fixture_after_a_reboot() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_booted("a-later-boot".into())
+}
+
+fn fixture_booted(boot_id: crate::model::BootId) -> (SharedHost, Submit, std::path::PathBuf) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
     let path = root.join("registry.sqlite3");
     let mut registry = Registry::at(&path).unwrap();
@@ -2180,7 +2196,7 @@ pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
         .unwrap();
     let mut state = HostState::new(HostSessionProof {
         host_session_id: HostSessionId::new("execution-fixture"),
-        boot_id: crate::daemon::read_boot_id().unwrap(),
+        boot_id,
         host_incarnation: HostIncarnation::new("incarnation"),
     });
     state.install_model(registry);
@@ -7288,10 +7304,48 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     let root = path.parent().unwrap();
     request.prompt = "USAGE_LIMIT".into();
     let accepted = {
-        // The courier decides that the run can't go on elsewhere.
-        let _courier = super::mailbox::Courier::start(&host).unwrap();
+        let courier = super::mailbox::Courier::start(&host).unwrap();
         let accepted = submit(&host, &Authority::default(), request).unwrap();
-        assert_eq!(settled(&host, accepted.run.id).state, State::Failed);
+        // The run waits for its account's reset, until its owner ends it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run_is_held(accepted.run.id)
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline, "the limit holds the run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent: accepted.agent.id,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Cancelled);
+        // What waited for the run is over as well.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            courier.wake_and_wait_for_scan();
+            let waits = registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .limit_waits()
+                .unwrap();
+            if waits.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the wait ends with its run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         accepted
     };
     let session = registry(&host)

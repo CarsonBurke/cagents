@@ -330,9 +330,20 @@ impl Codex {
                     self.activity.end_turn();
                     self.history_turn = None;
                     step.events.push(Event::Waiting(false));
+                    // The message got no turn, and its failure is still how
+                    // the conversation's latest exchange ended.
+                    if !step.suppress_current_notification {
+                        step.events.push(Event::TurnAdopted);
+                        TurnBoundary::Settled.publish(&mut step.events);
+                        TurnBoundary::Finished {
+                            key: frame["id"].as_str().map(|id| format!("codex-request:{id}")),
+                            outcome: crate::notifications::Kind::Failed,
+                        }
+                        .publish(&mut step.events);
+                    }
                     step.events.push(Event::Status {
                         busy: false,
-                        detail: "Turn failed".into(),
+                        detail: chat::TURN_FAILED.into(),
                     });
                 }
                 let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });

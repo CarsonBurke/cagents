@@ -530,26 +530,17 @@ impl ComposerStatusBarItem {
             Self::Permissions => "Permissions",
             Self::Context => "Context",
             Self::Cost => "Cost",
-            Self::Schedule => "Schedule",
+            Self::Schedule => "Next scheduled run",
         }
     }
 
-    /// Short description shown in Settings.
+    /// What a person choosing this item should know; empty when its name
+    /// says it all.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Branch => "Show the worktree's current Git branch in the composer status bar.",
-            Self::Account => {
-                "Show the conversation's account and usage ring, or the account picker in a new draft."
-            }
-            Self::Model => "Show the model and reasoning effort picker.",
-            Self::Permissions => {
-                "Show the permission mode picker. Blocked-permission alerts still appear when needed."
-            }
-            Self::Context => "Show the context usage ring and percentage.",
-            Self::Cost => "Show the conversation's dollar cost or estimate beside context usage.",
-            Self::Schedule => {
-                "Show when a scheduled chat runs next. A missed run that needs a decision shows either way."
-            }
+            Self::Permissions => "A blocked action still shows here when this is off.",
+            Self::Schedule => "A missed run that needs your decision shows either way.",
+            Self::Branch | Self::Account | Self::Model | Self::Context | Self::Cost => "",
         }
     }
 
@@ -896,7 +887,7 @@ impl Experiment {
         match self {
             Self::MultiDeviceWindow => "Show several computers in one window",
             Self::WorkspaceView => "Workspace view",
-            Self::SidebarCheckouts => "Checkouts in the sidebar",
+            Self::SidebarCheckouts => "Worktrees in the sidebar",
         }
     }
 
@@ -910,7 +901,7 @@ impl Experiment {
                 "Keep a set of panes from any channel side by side, and change them one at a time."
             }
             Self::SidebarCheckouts => {
-                "List each project's checkouts in the sidebar, with a button to show or hide them."
+                "List each project’s worktrees in the sidebar, with a button to show or hide them."
             }
         }
     }
@@ -977,7 +968,7 @@ impl DefaultPane {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::NativeChat => "Native chat",
+            Self::NativeChat => "Chat",
             Self::Terminal => "Terminal",
         }
     }

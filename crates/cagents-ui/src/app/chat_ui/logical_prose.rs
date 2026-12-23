@@ -825,7 +825,7 @@ pub(super) fn subscriptions(runtime: &Runtime) -> Option<Subscription<Message>> 
                     )
                 })
         })?;
-    let handle = runtime.handle()?.clone();
+    let handle = runtime.reader()?.clone();
     Some(Subscription::run_with(
         Read {
             target: runtime.target,
