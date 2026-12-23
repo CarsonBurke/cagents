@@ -772,6 +772,36 @@ A comment on a branch goes with it into its pull request, and stays listed after
 both are finished and off the board. One on a worktree without a branch stays
 with that worktree. Agents can read your comments, and only you can write them.
 
+### How the board stays current
+
+The daemon watches the Git metadata of every worktree, so staging, committing,
+switching branches and adding or removing worktrees arrive as events. Within
+its watch budget it also watches the tracked directories of each project's own
+checkout and of every worktree a session runs in, then of worktrees with
+uncommitted changes or work in the last three hours. An edit in any other
+worktree that is neither staged nor committed shows at that worktree's next Git event, on
+**Refresh**, or when the pane opens with that worktree's status read more than
+15 minutes before. A worktree whose files are not watched is read every 15
+seconds only while an agent works in it or its files changed in the last four
+minutes. A project whose metadata cannot be watched, such as one on a network
+filesystem, is polled: every 15 seconds after recent activity and every two
+minutes otherwise. Ignored trees such as `node_modules` are never walked. A
+commit or fetch re-reads only the worktrees whose head it moved, and an idle
+daemon runs no Git.
+
+GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
+lookup for a checked-out branch whose pull request someone else opened. While
+a board is being read, listings refresh every 30 seconds; otherwise every 10
+minutes, enough to keep merges and pins current. Failures back off, and a
+project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
+or listing from the last five seconds.
+
+A worktree's `cagents linear link` names its ticket. Otherwise a Linear-style
+branch name such as `fix/main-123-title` names one once Linear confirms an
+issue with that identifier, for display only; `test/discard-1117` does not. Tickets are
+looked up with your Linear credentials, and only while a board is being read.
+Without a usable key the board says so under its cards and asks again hourly.
+
 ### Worktrees
 
 The Work pane's third view lists every checkout of every open project. The
@@ -931,36 +961,6 @@ mapped file inside it, the shell running `cagents work rm` included. Processes i
 containers are not seen; stop them first. Sessions in other worktrees keep
 running, and the daemon refuses to upgrade or shut down until the removal
 finishes. Agents may read plans, but only you can remove a worktree.
-
-### How the board stays current
-
-The daemon watches the Git metadata of every worktree, so staging, committing,
-switching branches and adding or removing worktrees arrive as events. Within
-its watch budget it also watches the tracked directories of each project's own
-checkout and of every worktree a session runs in, then of worktrees with
-uncommitted changes or work in the last three hours. An edit in any other
-worktree that is neither staged nor committed shows at that worktree's next Git event, on
-**Refresh**, or when the pane opens with that worktree's status read more than
-15 minutes before. A worktree whose files are not watched is read every 15
-seconds only while an agent works in it or its files changed in the last four
-minutes. A project whose metadata cannot be watched, such as one on a network
-filesystem, is polled: every 15 seconds after recent activity and every two
-minutes otherwise. Ignored trees such as `node_modules` are never walked. A
-commit or fetch re-reads only the worktrees whose head it moved, and an idle
-daemon runs no Git.
-
-GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
-lookup for a checked-out branch whose pull request someone else opened. While
-a board is being read, listings refresh every 30 seconds; otherwise every 10
-minutes, enough to keep merges and pins current. Failures back off, and a
-project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
-or listing from the last five seconds.
-
-A worktree's `cagents linear link` names its ticket. Otherwise a Linear-style
-branch name such as `fix/main-123-title` names one once Linear confirms an
-issue with that identifier, for display only; `test/discard-1117` does not. Tickets are
-looked up with your Linear credentials, and only while a board is being read.
-Without a usable key the board says so under its cards and asks again hourly.
 
 ## Windows
 

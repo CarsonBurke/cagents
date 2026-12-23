@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
-import { DOCS_PATH, docPages, renderDocs, UNPUBLISHED_DOCS } from "../lib/docs.js";
+import { DOCS_PATH, docPages, guideFiles, renderDocPage, renderDocs, UNPUBLISHED_DOCS } from "../lib/docs.js";
+import { TASKS } from "../lib/docs-tasks.js";
 import { SITE } from "../lib/downloads.js";
 import { renderSitePage } from "../lib/page.js";
 import { pages, pageSource, renderSitemap } from "../lib/pages.js";
+import { fetchReleasedGuides } from "../lib/released-guides.js";
 import { loadCurated, releaseNotes } from "../lib/releases.js";
 import { loadScreens } from "../lib/screens.js";
 
 const root = new URL("../", import.meta.url);
 const guidesDir = new URL("../docs/", root);
 const guide = (file) => readFileSync(new URL(file, guidesDir), "utf8");
-const docs = renderDocs(root);
+const { pages: docs, moved } = renderDocs(root);
 const render = (name) => renderSitePage(pageSource(name, root), { root, screens: loadScreens(root), release: null, releases: releaseNotes(loadCurated(root), null), page: name });
 const site = Object.fromEntries(Object.keys(pages).map((name) => [name, render(name)]));
 
@@ -25,7 +27,7 @@ test("every guide in docs/ is published or deliberately left on GitHub", () => {
 });
 
 test("the split user guide shows every section exactly once", () => {
-  const sections = [...guide("user-guide.md").matchAll(/^## (.+)$/gm)].map(([, name]) => name);
+  const sections = [...guide("user-guide.md").matchAll(/^## (.+)$/gm)].map(([, name]) => name.replaceAll("`", ""));
   const shown = Object.values(docPages).filter(({ file }) => file === "user-guide.md").flatMap(({ sections: picked }) => picked);
   assert.deepEqual([...shown].sort(), [...sections].sort());
 });
@@ -33,7 +35,7 @@ test("the split user guide shows every section exactly once", () => {
 test("a page of one section is that section, its headings moved up a level", () => {
   const { html } = docs.chat;
   assert.doesNotMatch(html, /<h2 id="native-agent-chat">/);
-  assert.match(html, /<h2 id="resume-a-saved-conversation">/);
+  assert.match(docs["source-control"].html, /<h2 id="stage-commit-and-push">/);
   assert.doesNotMatch(html, /<h1/, "the template draws the page's one title");
 });
 
@@ -49,12 +51,13 @@ test("headings keep GitHub's ids, so old links find their sections", () => {
   assert.match(docs.configuration.html, /<h2 id="migrating-from-settingsjson">/);
   assert.match(docs.accounts.html, /<h2 id="antigravitys-sign-in">/);
   assert.match(docs.editor.html, /<h2 id="standalone-editor-ceditor">/);
+  assert.match(docs["work-board"].html, /<h2 id="worktrees-1">/);
 });
 
 test("links between guides lead to the page that now shows the section", () => {
   const all = Object.values(docs).map(({ html }) => html).join("");
   assert.ok(all.includes('href="/docs/accounts/#antigravitys-sign-in"'));
-  assert.ok(all.includes('href="/docs/worktrees/#work-board"') || all.includes('href="#work-board"'));
+  assert.ok(all.includes('href="/docs/work-board/"'), "a page's own section is the top of it");
   // A guide the site leaves on GitHub is linked there.
   assert.ok(all.includes('href="https://github.com/CarsonBurke/cagents/blob/main/docs/releasing.md#signing"'));
   assert.doesNotMatch(all, /href="[^"#:]*\.md\b/, "no link is left pointing at a Markdown file");
@@ -94,7 +97,7 @@ test("each docs page has its own title, description, canonical address and struc
     const article = graph.find((node) => node["@type"] === "TechArticle");
     assert.equal(article.headline, page.title);
     assert.deepEqual(graph.find((node) => node["@type"] === "BreadcrumbList").itemListElement.map(({ name }) => name), ["cagents", "Docs", page.title]);
-    assert.match(html, /<article class="docs-article" data-pagefind-body>/, "search indexes the article");
+    assert.ok(html.includes(`<article class="docs-article" data-guide="${page.file}">`));
     assert.match(html, /<a href="\/docs\/" aria-current="true">Docs<\/a>/, "the header marks Docs");
     assert.ok(html.includes(`<a href="/${page.path}" aria-current="page">`), "the sidebar marks the page");
     assert.ok(html.includes(`href="https://github.com/CarsonBurke/cagents/edit/main/docs/${page.file}"`));
@@ -103,10 +106,12 @@ test("each docs page has its own title, description, canonical address and struc
   assert.ok(renderSitemap().includes(`<loc>${SITE}${DOCS_PATH}</loc>`));
 });
 
-test("the docs' front page lists every page, and only article text is indexed for search", () => {
+test("the docs' front page starts with the tasks, then lists every page", () => {
   const html = site.docs;
   for (const { path, title } of Object.values(docPages)) assert.ok(html.includes(`<a class="docs-card" href="/${path}"><span class="docs-card-title">${title.replace("'", "&#39;")}`), title);
-  assert.doesNotMatch(html, /data-pagefind-body/);
+  const tasks = html.match(/<section class="docs-tasks"[\s\S]*?<\/section>/)[0];
+  assert.equal([...tasks.matchAll(/<li><a href="\/docs\//g)].length, TASKS.flatMap((group) => group.tasks).length);
+  assert.ok(html.includes('<a class="docs-start" href="/docs/getting-started/">'));
 });
 
 test("code is highlighted by class from the page's palette, with no inline styles", () => {
@@ -119,6 +124,71 @@ test("GitHub's alerts become named panels", () => {
   const read = (file) => (file === "notifications.md"
     ? guide(file).replace(/\n## /, "\n> [!WARNING]\n> Previews may show on a **locked** screen.\n> Turn them off there.\n\n## ")
     : guide(file));
-  const { html } = renderDocs(root, read).notifications;
+  const { html } = renderDocs(root, read).pages.notifications;
   assert.match(html, /<aside class="alert alert-warning"><p class="alert-title">Warning<\/p>\s*<p>Previews may show on a <strong>locked<\/strong> screen.\nTurn them off there.<\/p>\s*<\/aside>/);
+});
+
+test("a section that moved to another page is found from its old address", () => {
+  const sections = moved["user-guide.md"];
+  assert.equal(sections["resume-a-saved-conversation"], "/docs/resume/");
+  assert.equal(sections["navigation"], "/docs/shortcuts/");
+  assert.equal(sections.candidates, "/docs/work-board/#candidates");
+  assert.ok(!moved["devices.md"], "a guide on one page has nowhere else to look");
+  for (const href of Object.values(sections)) {
+    const [path, id] = href.split("#");
+    const page = site[`doc-${path.split("/")[2]}`];
+    assert.ok(page && (!id || ids(page).has(id)), href);
+  }
+});
+
+// Each guide as the latest release has it, `edit` applied to one of them.
+const released = (file, edit) => ({
+  version: "9.9.9", tag: "v9.9.9",
+  guides: Object.fromEntries(guideFiles.map((name) => [name, name === file ? edit(guide(name)) : guide(name)])),
+});
+const notes = (html) => [...html.matchAll(/<p class="docs-since">([\s\S]*?)<\/p>/g)].map(([, note]) => note);
+
+test("a page the release also has says which release it's for, and marks nothing", () => {
+  const { pages: all } = renderDocs(root, undefined, released());
+  assert.deepEqual(Object.values(all).flatMap(({ html }) => notes(html)), []);
+  const html = renderSitePage(pageSource("doc-devices", root), { root, releasedGuides: released(), page: "doc-devices" });
+  assert.match(html, /<p class="docs-version">For cagents 9\.9\.9, the latest release\. <a href="\/docs\/installation\/#updating">/);
+  assert.match(site["doc-devices"], /<p class="docs-version">This page follows the newest code/, "a build that can't read the release says so");
+});
+
+test("a section that changed after the release is marked, with the release's own text a link away", () => {
+  const { pages: all } = renderDocs(root, undefined, released("devices.md", (text) => text.replace("## Agents on a device\n", "## Agents on a device\n\nThis said something else.\n").replace(/(## Updating a device\n\n)[^\n]+/, "$1Older words")));
+  const { html, release } = all.devices;
+  assert.equal(release.newer, "parts");
+  assert.deepEqual(notes(html), ['Changed after 9.9.9, the latest release, so your copy may differ. <a href="https://github.com/CarsonBurke/cagents/blob/v9.9.9/docs/devices.md#updating-a-device">Read it as of 9.9.9</a>'],
+    "text the release has and main doesn't is not new here");
+  assert.ok(html.indexOf('id="updating-a-device"') < html.indexOf("docs-since"));
+  assert.equal(all.accounts.release.newer, null);
+});
+
+test("a section or guide written after the release says so, and one that only moved doesn't", () => {
+  const cut = (text) => text.replace(/### Dictation\n[\s\S]*?(?=\n## )|## Dictation\n[\s\S]*?(?=\n## )/, "");
+  assert.deepEqual(notes(renderDocs(root, undefined, released("user-guide.md", cut)).pages.chat.html), ["Written after 9.9.9, the latest release, so your copy may differ."]);
+  const reordered = (text) => text.replace(/(## Editor\n[\s\S]*?)(## Browser panes\n[\s\S]*?)(?=\n## )/, "$2\n\n$1");
+  assert.deepEqual(notes(renderDocs(root, undefined, released("user-guide.md", reordered)).pages.editor.html), []);
+  const page = renderDocs(root, undefined, released("getting-started.md", () => null)).pages["getting-started"];
+  assert.deepEqual(notes(page.html), [], "the line under the title covers the whole page");
+  assert.match(renderDocPage(page), /<p class="docs-version">Written after cagents 9\.9\.9, the latest release, so some of it may look different in your copy\.<\/p>/);
+});
+
+test("the release's guides are read from its tag, and a failure leaves the build without them", async () => {
+  const asked = [];
+  const answer = (status) => async (url) => {
+    asked.push(url);
+    return url.endsWith("/getting-started.md") ? new Response("", { status: 404 }) : new Response("# Guide\n", { status });
+  };
+  const read = await fetchReleasedGuides({ tag_name: "v1.2.3" }, { fetch: answer(200) });
+  assert.equal(read.version, "1.2.3");
+  assert.equal(read.guides["getting-started.md"], null, "the release doesn't have that guide");
+  assert.equal(read.guides["devices.md"], "# Guide\n");
+  assert.ok(asked.every((url) => url.startsWith("https://raw.githubusercontent.com/CarsonBurke/cagents/v1.2.3/docs/")));
+  const warnings = [];
+  assert.equal(await fetchReleasedGuides({ tag_name: "v1.2.3" }, { fetch: answer(500), log: (message) => warnings.push(message) }), null);
+  assert.match(warnings[0], /GitHub answered 500/);
+  assert.equal(await fetchReleasedGuides(null, { fetch: () => assert.fail("nothing to read") }), null);
 });
