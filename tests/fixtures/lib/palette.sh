@@ -13,8 +13,9 @@ palette() {
         # other control says it, and screen readers aren't given it, so it is
         # read from the screen.
         if evidence drive wait 'Search everything' --timeout 5 >/dev/null 2>&1; then
-            evidence drive type "$1" >/dev/null
-            evidence drive key Return >/dev/null
+            # Joined, as a caller's `||` turns `set -e` off in here, and Return
+            # on an empty field would run something else.
+            evidence drive type "$1" >/dev/null && evidence drive key Return >/dev/null
             return
         fi
         # Close a palette that opened too late to be seen before trying again.
