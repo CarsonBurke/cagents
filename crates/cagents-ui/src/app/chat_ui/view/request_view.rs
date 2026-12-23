@@ -399,6 +399,7 @@ impl<'a> RequestCard<'a> {
                     width: self.width
                         - 2.0 * (step::GAP_M + design::BORDER_WIDTH)
                         - design::SCROLLBAR_GUTTER,
+                    wrap: true,
                     theme: self.theme,
                     sides: patch_view::Sides::Change,
                 },
@@ -1191,6 +1192,25 @@ mod tests {
                 "{last}: {bounds:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_long_line_wraps_in_a_wide_card_instead_of_running_off_it() {
+        let renderer = crate::app::tests::headless_renderer();
+        let answers = Answers::new();
+        let height = |line: &str| {
+            let cards = cards(&asks(vec![chat::FileChange {
+                diff: format!("@@ -0,0 +1 @@\n+{line}\n"),
+                ..edit("a.sh", 1)
+            }]));
+            let mut element = RequestCard {
+                width: PANE.width,
+                ..on(&cards, &answers)
+            }
+            .view();
+            laid_out(&mut element, &renderer, PANE).1.size().height
+        };
+        assert!(height(&"echo ".repeat(60)) > height("echo"));
     }
 
     #[test]

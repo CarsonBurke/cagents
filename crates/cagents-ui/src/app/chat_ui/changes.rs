@@ -1139,6 +1139,7 @@ impl Runtime {
                                     &self.changes.patch_view,
                                     patch_view::Options {
                                         width,
+                                        wrap: false,
                                         theme: self.syntax_theme,
                                         sides: patch_view::Sides::Change,
                                     },

@@ -551,6 +551,9 @@ pub struct Options {
     /// The width the patch is drawn in, which decides whether it keeps two
     /// gutters and scrolls sideways or keeps one and wraps.
     pub width: f32,
+    /// Wrap long lines at any width, for a patch whose every character has to
+    /// be in sight.
+    pub wrap: bool,
     /// The syntax theme the view is drawn in. A model coloured in another
     /// is drawn in the text colour until it is built again.
     pub theme: crate::settings::SyntaxTheme,
@@ -729,7 +732,7 @@ impl PatchModel {
             Sides::Versions => DiffPalette::versions(&theme),
         };
         let syntax = self.theme == Some(options.theme);
-        let narrow = options.width < NARROW_WIDTH;
+        let narrow = options.wrap || options.width < NARROW_WIDTH;
         let gutters = Gutters::of(self.origin, narrow);
         let digits = rows.widest_number.max(1).ilog10() as f32 + 1.0;
         let gutter = digits.max(2.0) * design::TEXT_CAPTION * 2.0 / 3.0 + 2.0 * space::XS;
