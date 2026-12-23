@@ -832,6 +832,45 @@ impl State {
         None
     }
 
+    /// How `account` stands as one to start new chats on: why it can't be
+    /// chosen, else its plan and what it has left. `None` where neither its
+    /// plan nor its usage is reported.
+    fn standing(&self, account: &AccountState, mode: AccountUsageDisplay) -> Option<String> {
+        if let Some(conflict) = self.login_conflict(account) {
+            return Some(format!("{}, can't be chosen", conflict.label()));
+        }
+        let chip = choice_chip(account, self.now_ms, mode);
+        let usage = (chip.known || account::reports_usage_limits(account.account.provider))
+            .then_some(chip.text);
+        let words: Vec<String> = account.plan().into_iter().chain(usage).collect();
+        (!words.is_empty()).then(|| words.join(" · "))
+    }
+
+    /// Whether naming account `id` `name` would give it the name another of
+    /// its provider's accounts goes by. Keeping the name it has is always
+    /// allowed.
+    fn name_taken(&self, id: &AccountId, name: &str) -> bool {
+        let (Some(account), Some(name)) = (self.account(id), account::clean_label(name)) else {
+            return false;
+        };
+        if self.registry.label(&account.account) == Some(name.as_str()) {
+            return false;
+        }
+        let name = name.to_lowercase();
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id)
+            .any(|other| {
+                self.display_name(other).to_lowercase() == name
+                    || [
+                        self.registry.label(&other.account),
+                        other.email(&self.registry),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|taken| taken.trim().to_lowercase() == name)
+            })
+    }
+
     /// Whether `account`'s login is trusted to be the one it is listed as,
     /// which archiving a duplicate of it relies on.
     fn login_trusted(&self, account: &AccountState) -> bool {

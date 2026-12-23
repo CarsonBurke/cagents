@@ -2394,6 +2394,100 @@ fn older_automations_may_leave_the_default_account() {
     assert_eq!(others, expected);
 }
 
+/// Settings lists an account it can't start new chats on, says so beside
+/// its name, and choosing it says why instead of doing nothing.
+#[test]
+fn choosing_a_default_with_a_conflicted_login_says_why() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let accounts = linked_logins(
+        &mut app,
+        directory.path(),
+        &["same@example.com", "same@example.com"],
+    );
+    for (_, id) in &accounts {
+        let reply = signed_in_as(&mut app, id, "same@example.com");
+        let _ = app.update(reply);
+    }
+    let duplicate = &accounts[1].1;
+    let standing = |app: &Cagents, id: &AccountId| {
+        app.default_account_choices()
+            .into_iter()
+            .flat_map(|(_, choices)| choices)
+            .find(|choice| &choice.id == id)
+            .and_then(|choice| choice.standing)
+    };
+    assert_eq!(
+        standing(&app, duplicate).as_deref(),
+        Some("Same login, can't be chosen")
+    );
+    let before = app.default_account(Provider::Codex);
+    app.status = None;
+    let _ = app.update(Message::AccountUi(Action::SetDefault(duplicate.clone())));
+    assert_eq!(app.default_account(Provider::Codex), before);
+    let notice = &app
+        .status
+        .as_ref()
+        .expect("the refusal is explained")
+        .message;
+    assert!(
+        notice.starts_with("New chats can't start on ")
+            && notice.contains("Signed in to the same login as"),
+        "{notice}"
+    );
+}
+
+/// The choice of a default says what each account has left.
+#[test]
+fn default_account_choices_say_what_each_has_left() {
+    let mut app = context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 8);
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let standing = app
+        .default_account_choices()
+        .into_iter()
+        .flat_map(|(_, choices)| choices)
+        .find(|choice| choice.id == id)
+        .and_then(|choice| choice.standing)
+        .unwrap();
+    assert!(standing.contains("60% left"), "{standing}");
+}
+
+/// Two accounts of a provider can't share a name: the field stays open with
+/// what was typed, and a different name is then saved.
+#[test]
+fn a_name_another_account_has_is_not_saved() {
+    let mut app = context_inspector_test_app(false);
+    let first = app.account_ui.add_managed_fixture(Provider::Codex, 8);
+    let second = app.account_ui.add_managed_fixture(Provider::Codex, 9);
+    app.account_ui.set_fixture_label(&first, Some("Work"));
+    let label = |app: &Cagents| {
+        let account = &app.account_ui.account(&second).unwrap().account;
+        app.account_ui.registry.label(account).map(str::to_owned)
+    };
+    let first_email = format!("{}@example.com", uuid::Uuid::from_u128(8));
+    for taken in [" work ", first_email.as_str()] {
+        let _ = app.update(Message::AccountUi(Action::Rename(second.clone())));
+        let _ = app.update(Message::AccountUi(Action::RenameInput(taken.into())));
+        let _ = app.update(Message::AccountUi(Action::RenameCommit));
+        assert_eq!(label(&app), None, "{taken}");
+        assert_eq!(
+            app.account_ui.table.rename,
+            Some((second.clone(), taken.to_owned()))
+        );
+    }
+    let _ = app.update(Message::AccountUi(Action::RenameInput("Work 2".into())));
+    let _ = app.update(Message::AccountUi(Action::RenameCommit));
+    assert_eq!(label(&app).as_deref(), Some("Work 2"));
+    assert_eq!(app.account_ui.table.rename, None);
+    // The name an account already has is never refused, even one that was
+    // shared before names had to differ.
+    app.account_ui.set_fixture_label(&second, Some("Work"));
+    let _ = app.update(Message::AccountUi(Action::Rename(second.clone())));
+    let _ = app.update(Message::AccountUi(Action::RenameCommit));
+    assert_eq!(app.account_ui.table.rename, None);
+}
+
 #[test]
 fn archiving_a_duplicate_keeps_existing_session_resolution() {
     let directory = tempfile::tempdir().unwrap();

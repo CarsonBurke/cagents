@@ -234,7 +234,7 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     let label = |window| {
         accessible(
             meter(
-                Some(window),
+                Ok(window),
                 None,
                 None,
                 1_000,
@@ -310,6 +310,41 @@ fn columns_no_listed_account_reports_are_left_out() {
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
     assert!(!shown_columns(&state, &providers).contains(&Column::Session));
+}
+
+/// A figure an account has none of is a dash beside the others' figures,
+/// which says why.
+#[test]
+fn a_missing_figure_says_why() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = Account::system(Provider::Claude).id();
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let account = app.account_ui.account(&id).unwrap();
+    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let labels: Vec<String> = accessible(
+        row(
+            &app,
+            account,
+            &layout_of(1_200.0, &columns),
+            None,
+            None,
+            None,
+        ),
+        iced::Size::new(1_160.0, 200.0),
+    )
+    .into_iter()
+    .map(|(label, _, _)| label)
+    .collect();
+    for reason in [
+        "Claude reported no weekly limit for this account",
+        "Claude reported no extra usage for this account",
+    ] {
+        assert!(labels.iter().any(|label| label == reason), "{labels:?}");
+    }
+    assert!(
+        !labels.iter().any(|label| label.contains("session limit")),
+        "{labels:?}"
+    );
 }
 
 #[test]
@@ -1659,7 +1694,7 @@ fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
     let texts = |forecast: &WindowForecast, narrow: bool| {
         rendered_texts(
             meter(
-                Some(&window),
+                Ok(&window),
                 Some(forecast),
                 None,
                 now,

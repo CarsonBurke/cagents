@@ -135,8 +135,21 @@ pub(super) fn short_plan(provider: Provider, plan: &str) -> &str {
     }
 }
 
-pub(super) fn dash<'a>() -> Element<'a, Message> {
-    design::caption("—").into()
+/// What stands for a figure there is none of: a dash, which says why when
+/// pointed at or read aloud.
+pub(super) fn dash<'a>(reason: String) -> Element<'a, Message> {
+    crate::interaction::tooltip(
+        crate::ui_controls::labelled(design::caption("—"), reason.clone()),
+        reason,
+    )
+}
+
+/// Why `account` has no figure for `limit`, such as "weekly limit".
+fn not_reported(account: &AccountState, limit: &str) -> String {
+    format!(
+        "{} reported no {limit} for this account",
+        account.account.provider.label()
+    )
 }
 
 /// What stands in an account's figures' place while it has none worth
@@ -309,10 +322,10 @@ pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
 
 /// A meter: what is left of a window, its bar, and when it resets or,
 /// where its forecast has it run out (or perhaps run out) before then, when
-/// it runs out.
+/// it runs out. Without a window, a dash that gives the reason passed for it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn meter<'a>(
-    window: Option<&UsageWindow>,
+    window: Result<&UsageWindow, String>,
     forecast: Option<&WindowForecast>,
     title: Option<&'a str>,
     now: Millis,
@@ -335,8 +348,9 @@ pub(super) fn meter<'a>(
             None => figure,
         }
     };
-    let Some(window) = window else {
-        return titled(dash());
+    let window = match window {
+        Ok(window) => window,
+        Err(reason) => return titled(dash(reason)),
     };
     let figure = usage_figure(window.used, mode);
     let percent = match mode {
@@ -466,10 +480,10 @@ pub(super) fn meter<'a>(
 
 /// What an account has in extra usage, as a cell.
 pub(super) fn credits_cell<'a>(
-    snapshot: Option<&UsageSnapshot>,
+    account: &AccountState,
     title: Option<&'a str>,
 ) -> Element<'a, Message> {
-    let summary = snapshot
+    let summary = figures(account)
         .and_then(|snapshot| snapshot.credits.as_ref())
         .map(|credits| {
             let summary = design::caption(credits.summary())
@@ -482,7 +496,7 @@ pub(super) fn credits_cell<'a>(
                 summary.into()
             }
         })
-        .unwrap_or_else(dash);
+        .unwrap_or_else(|| dash(not_reported(account, "extra usage")));
     match title {
         Some(title) => widget::row::with_children(vec![design::caption(title).into(), summary])
             .spacing(space::S)
@@ -545,11 +559,23 @@ pub(super) fn row<'a>(
                 let cell = match column {
                     // A model pool's figures are on lines of their own.
                     _ if !pools.is_empty() => iced::widget::Space::new().into(),
-                    Column::Credits => credits_cell(snapshot, title),
+                    Column::Credits => credits_cell(account, title),
                     column => meter(
-                        snapshot.and_then(|snapshot| {
-                            window_of(snapshot, column.kind().expect("a meter has a window"))
-                        }),
+                        snapshot
+                            .and_then(|snapshot| {
+                                window_of(snapshot, column.kind().expect("a meter has a window"))
+                            })
+                            .ok_or_else(|| {
+                                not_reported(
+                                    account,
+                                    match column {
+                                        Column::Session => "session limit",
+                                        Column::Weekly => "weekly limit",
+                                        Column::Model => "limit for one model",
+                                        Column::Credits => "extra usage",
+                                    },
+                                )
+                            }),
                         forecast.and_then(|forecast| match column {
                             Column::Session => forecast.session.as_ref(),
                             Column::Weekly => forecast.weekly.as_ref(),
@@ -614,7 +640,8 @@ pub(super) fn row<'a>(
     if !has_problem && let Some(snapshot) = snapshot {
         for pool in &pools {
             let session = meter(
-                pool_window(snapshot, pool, true),
+                pool_window(snapshot, pool, true)
+                    .ok_or_else(|| not_reported(account, &format!("session limit on {pool}"))),
                 None,
                 layout.stacked.then_some("Session"),
                 now,
@@ -624,7 +651,8 @@ pub(super) fn row<'a>(
                 layout.tight_meters(),
             );
             let week = meter(
-                pool_window(snapshot, pool, false),
+                pool_window(snapshot, pool, false)
+                    .ok_or_else(|| not_reported(account, &format!("weekly limit on {pool}"))),
                 None,
                 layout.stacked.then_some("Week"),
                 now,
@@ -934,9 +962,12 @@ pub(super) fn account_cell<'a>(
                 )
             })
     };
-    if renaming.is_some() {
-        subtitle =
-            vec!["Enter to save, Escape to cancel. Leave empty for the default name.".into()];
+    if let Some((id, draft)) = renaming {
+        subtitle = vec![if state.name_taken(id, draft) {
+            "Another account already has this name. Choose a different one.".into()
+        } else {
+            "Enter to save, Escape to cancel. Leave empty for the default name.".into()
+        }];
     }
     let name = match origin.filter(|_| renaming.is_none()) {
         Some(origin) => crate::interaction::tooltip(name, origin),

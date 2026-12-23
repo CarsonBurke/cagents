@@ -2335,12 +2335,7 @@ impl Cagents {
                 }),
             Action::SetDefault(id) => {
                 self.account_ui.table.close_popups();
-                let Some(account) = self
-                    .account_ui
-                    .account(&id)
-                    .filter(|state| self.account_ui.login_conflict(state).is_none())
-                    .map(|state| state.account.clone())
-                else {
+                let Some(account) = self.account_to_start_on(&id) else {
                     return Task::none();
                 };
                 self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
@@ -2356,12 +2351,7 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                let Some(account) = self
-                    .account_ui
-                    .account(&id)
-                    .filter(|state| self.account_ui.login_conflict(state).is_none())
-                    .map(|state| state.account.clone())
-                else {
+                let Some(account) = self.account_to_start_on(&id) else {
                     return Task::none();
                 };
                 self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
@@ -2410,6 +2400,13 @@ impl Cagents {
                 url::Url::parse(install_url(provider)).expect("fixed install URL"),
             ),
             Action::RenameCommit => {
+                // The field stays, with what was typed, and says why.
+                if let Some((id, draft)) = &self.account_ui.table.rename
+                    && self.account_ui.name_taken(id, draft)
+                {
+                    return iced::widget::operation::focus(table::rename_id())
+                        .map(cosmic::Action::App);
+                }
                 let Some((id, draft)) = self.account_ui.table.rename.take() else {
                     return Task::none();
                 };
@@ -4808,6 +4805,22 @@ impl Cagents {
         })
     }
 
+    /// The account new chats were asked to start on, unless its login can't
+    /// be told apart from another's, which a notice then explains.
+    fn account_to_start_on(&mut self, id: &AccountId) -> Option<Account> {
+        let state = self.account_ui.account(id)?;
+        let Some(conflict) = self.account_ui.login_conflict(state) else {
+            return Some(state.account.clone());
+        };
+        let message = format!(
+            "New chats can't start on {}. {}",
+            self.account_ui.referred_name(state),
+            conflict.detail()
+        );
+        self.status = Some(TransientNotice::warning(Raised::Asked, message));
+        None
+    }
+
     /// The per-provider default choices the settings pane offers.
     pub(in crate::app) fn default_account_choices(&self) -> Vec<(Provider, Vec<DefaultChoice>)> {
         let state = &self.account_ui;
@@ -4829,6 +4842,7 @@ impl Cagents {
                         .map(|account| DefaultChoice {
                             id: account.id.clone(),
                             label: state.display_name(account),
+                            standing: state.standing(account, self.settings.account_usage_display),
                             selected: !state.registry.automatic(provider)
                                 && state.registry.is_default(&account.account),
                         })
