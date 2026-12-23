@@ -745,6 +745,22 @@ fn the_push_services_answers_are_read_as_failures() {
             "Retry-After: 90\r\n",
             Failure::Later(Duration::from_secs(90)),
         ),
+        // The computer's clock says 1,000 seconds past the epoch.
+        (
+            "503 Service Unavailable",
+            "Retry-After: Thu, 01 Jan 1970 00:18:40 GMT\r\n",
+            Failure::Later(Duration::from_secs(120)),
+        ),
+        (
+            "429 Too Many Requests",
+            "Retry-After: Thu, 01 Jan 1970 00:10:00 GMT\r\n",
+            Failure::Later(Duration::ZERO),
+        ),
+        (
+            "429 Too Many Requests",
+            "Retry-After: soon\r\n",
+            Failure::Later(Duration::from_secs(60)),
+        ),
         ("401 Unauthorized", "", Failure::Unauthorized),
         ("403 Forbidden", "", Failure::Unauthorized),
         ("400 Bad Request", "", Failure::Refused),

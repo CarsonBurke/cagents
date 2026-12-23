@@ -937,8 +937,7 @@ fn post(
             .headers()
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(Duration::from_secs)
+            .and_then(|value| retry_after(value, now_seconds))
     };
     Err(match status.as_u16() {
         404 | 410 => Failure::Gone,
@@ -947,6 +946,20 @@ fn post(
         _ if status.is_server_error() => retry_after().map_or(Failure::Retry, Failure::Later),
         _ => Failure::Refused,
     })
+}
+
+/// How long a `Retry-After` header asks to wait: its seconds, or until its
+/// date, which may be past.
+fn retry_after(value: &str, now_seconds: u64) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(value)
+        .ok()?;
+    let at = u64::try_from(date.as_second()).ok()?;
+    Some(Duration::from_secs(at.saturating_sub(now_seconds)))
 }
 
 fn ephemeral_key() -> Option<p256::SecretKey> {
