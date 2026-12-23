@@ -39,7 +39,7 @@ fn set(host: &SharedHost, per_caller: Option<usize>, total: Option<usize>) -> Re
 }
 
 fn read(host: &SharedHost) -> Result<Places, String> {
-    let live: Vec<_> = directory::hosted_sessions(host, false);
+    let live: Vec<_> = directory::hosted_sessions(host, true);
     let (limits, problem, held) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -53,7 +53,6 @@ fn read(host: &SharedHost) -> Result<Places, String> {
                 .find(|entry| entry.id == session)
                 .map_or_else(|| saved.name(None), |entry| entry.name(&saved)))
         };
-        let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
         let held = registry
             .place_holders()?
             .into_iter()
@@ -66,16 +65,17 @@ fn read(host: &SharedHost) -> Result<Places, String> {
                 };
                 let caller = match agent.origin {
                     Origin::User | Origin::Browser => Caller::Person,
-                    Origin::Child { parent } => Caller::Session {
-                        lineage: parent,
-                        // The lineage goes by its first session's ID.
-                        title: title(
-                            lineages
-                                .iter()
-                                .find(|(_, lineage)| **lineage == parent)
-                                .map_or(parent.0, |(session, _)| *session),
-                        )?,
-                    },
+                    Origin::Child { parent } => {
+                        // The latest first.
+                        let sessions = registry.lineage_succession(parent)?;
+                        let runs =
+                            |id: &&TerminalId| live.iter().any(|e| e.id == **id && !e.exited);
+                        let session = sessions.iter().find(runs).or(sessions.first());
+                        Caller::Session {
+                            lineage: parent,
+                            title: title(session.copied().unwrap_or(parent.0))?,
+                        }
+                    }
                     Origin::Automation { id } => Caller::Automation {
                         id,
                         name: registry

@@ -238,7 +238,7 @@ pub(super) fn registered_holder_lost_refusal(
 
 /// Every owner of this boot registered for `session`: its native Codex
 /// holder's discovery record and its retained Claude helpers.
-pub(super) fn lost_owners(
+pub(in crate::host) fn lost_owners(
     host: &SharedHost,
     session: &Session,
 ) -> Result<Vec<crate::daemon::holder_registry::Record>, String> {

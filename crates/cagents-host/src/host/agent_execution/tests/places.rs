@@ -83,6 +83,36 @@ fn a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent() {
         )
         .is_err()
     );
+    // Nor is one closed that this daemon couldn't take over from the last,
+    // while its helper runs.
+    {
+        use crate::daemon::holder_registry::{Kind, Process, Record, directory};
+        let session = chat_of(&host, agent);
+        let (chat, boot) = {
+            let mut state = host.lock().unwrap();
+            let boot = state.proof().boot_id.clone();
+            (state.chats.remove(&session).unwrap(), boot)
+        };
+        let helper = Process::read(std::process::id() as i32).unwrap();
+        let record = Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot,
+            terminal: session,
+            holder: helper.clone(),
+            root: helper,
+        };
+        let holders = directory(Kind::Native).unwrap();
+        record.create(&holders).unwrap();
+        let error =
+            super::super::places::answer(&host, Some(Change::CloseInterrupted { agent, run }))
+                .unwrap_err();
+        assert!(error.contains("may still be working"), "{error}");
+        record.remove(&holders);
+        host.lock().unwrap().chats.insert(session, chat);
+    }
     let after =
         super::super::places::answer(&host, Some(Change::CloseInterrupted { agent, run })).unwrap();
     assert_eq!(after.holders, []);
