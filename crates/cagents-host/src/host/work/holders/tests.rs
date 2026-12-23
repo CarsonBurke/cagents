@@ -278,6 +278,19 @@ impl Daemon {
         self.holder_of("fix/login").expect("someone holds #7")
     }
 
+    /// Whether it is beyond doubt who holds #7.
+    fn is_surely_held(&self) -> bool {
+        let repository = self.repository();
+        let (_, known) = self.work.known(&self.host, &Scope::All).unwrap();
+        let known = &known[&repository];
+        let open: Vec<_> = known
+            .listed()
+            .filter(|pull_request| pull_request.number == 7)
+            .collect();
+        let held = self.work.surely_held(&self.host, &repository, known, &open);
+        matches!(held.unwrap()[..], [Some(_)])
+    }
+
     /// The sessions that made `fix/login`, its holder first.
     fn makers(&self) -> Vec<TerminalId> {
         let login = ItemKey::Branch("fix/login".to_owned());
@@ -658,6 +671,28 @@ fn a_restarted_daemon_reads_on_from_where_the_last_one_stopped() {
     );
 }
 
+/// The daemon stopped before it read an agent's last push, and the agent is
+/// in no session when the next one starts.
+#[test]
+fn what_an_agent_did_last_is_read_though_no_session_is_in_its_conversation() {
+    let mut daemon = Daemon::new();
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.close(session);
+    daemon.restart();
+    daemon.settle();
+    let holder = daemon.holder();
+    assert_eq!((holder.session, holder.last_at_unix_ms), (session, at(9)));
+
+    // All of it was read, so the next one has nothing to do.
+    daemon.restart();
+    let host = daemon.host.clone();
+    daemon.observer.start(&daemon.work, &host).unwrap();
+    assert!(daemon.observer.backlog.is_empty());
+}
+
 #[test]
 fn a_transcript_that_shrank_or_was_replaced_is_read_again() {
     let mut daemon = Daemon::new();
@@ -815,6 +850,58 @@ fn a_branch_used_again_belongs_to_who_works_on_it_now() {
     append(&daemon.claude(SECOND), &pushed(11));
     daemon.turn(now);
     assert_eq!(daemon.makers(), [now]);
+}
+
+/// GitHub can't always reopen a pull request, so another is opened from the
+/// branch, with the commits it had.
+#[test]
+fn a_pull_request_opened_again_belongs_to_who_pushed_its_branch() {
+    let mut daemon = Daemon::new();
+    list(
+        &daemon.work,
+        &daemon.repository(),
+        vec![
+            unmerged(7, "me", "fix/login"),
+            pull_request(
+                3,
+                "me",
+                "fix/login",
+                json!({"state": "CLOSED", "closedAt": stamp(10)}),
+            ),
+        ],
+    );
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().session, session);
+    assert!(daemon.is_surely_held());
+}
+
+/// Someone cagents doesn't follow uses the branch again, on top of what the
+/// agent pushed or not: that isn't the agent's to finish.
+#[test]
+fn a_pull_request_with_other_commits_is_not_held_by_who_worked_on_a_closed_one() {
+    let mut daemon = Daemon::new();
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.turn(session);
+    let opened_with = |head: &str| {
+        let closed = json!({"state": "CLOSED", "closedAt": stamp(10), "headRefOid": "abc"});
+        let open = json!({"state": "OPEN", "headRefOid": head});
+        list(
+            &daemon.work,
+            &daemon.repository(),
+            vec![
+                pull_request(7, "me", "fix/login", open),
+                pull_request(3, "me", "fix/login", closed),
+            ],
+        );
+    };
+    opened_with("def");
+    assert_eq!(daemon.holder_of("fix/login"), None);
+    assert!(!daemon.is_surely_held());
+    opened_with("abc");
+    assert!(daemon.is_surely_held());
 }
 
 #[test]
