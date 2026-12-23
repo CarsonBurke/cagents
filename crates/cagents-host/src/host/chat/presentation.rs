@@ -3,7 +3,7 @@
 //! Streaming chat updates (`Update::Presentation`, `Update::Activity`,
 //! `Update::AccountUsage`, `Update::AgentAddresses`, `Update::ActiveModel`,
 //! `Update::Schedule`, `Update::BackgroundCommands`, `Update::Latest`,
-//! `Update::SideAnswer`, `Update::RecordChanged`, `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`,
+//! `Update::SideAnswer`, `Update::RecordChanged`, `Update::TurnStarted`, `Update::PromptAvailable`, `Update::FailureChanged`, `Update::QueueEnded`,
 //! `Update::ConversationNameChanged`, `Update::Attention`,
 //! `Update::AttentionContext`) and interactive chat RPCs (`ChatRead`,
 //! `ChatCommand`, `ChatDeliver`, `ChatVisibility`, `ChatAcknowledge`,
@@ -125,9 +125,18 @@ impl ChatStream {
         source: &crate::chat::Session,
         execution: Option<uuid::Uuid>,
     ) -> bool {
+        self.handle.is_completed() && self.ended_queue_owner(source, execution)
+    }
+
+    /// [`Self::completed_queue_owner`], from when the ended queue can be read
+    /// and saved, which is a little before the handle completes.
+    pub(super) fn ended_queue_owner(
+        &self,
+        source: &crate::chat::Session,
+        execution: Option<uuid::Uuid>,
+    ) -> bool {
         execution.is_none_or(|instance| instance == self.execution_instance)
             && (&self.session == source || &self.current_session() == source)
-            && self.handle.is_completed()
             && !self.handle.is_read_only_history()
             && !self.returning_terminal
             && !self.handle.is_close_only()
@@ -500,9 +509,9 @@ impl SharedChatPresentation {
             .map(crate::account::scope::LaunchAccountScope::queue_fingerprint)
     }
 
-    /// Returns the completed-queue owner's execution instance and handle for
+    /// Returns the ended queue owner's execution instance and handle for
     /// `source` without acquiring `HostMutex<HostState>`.
-    pub(super) fn completed_queue_owner(
+    pub(super) fn ended_queue_owner(
         &self,
         source: &crate::chat::Session,
         execution: Option<uuid::Uuid>,
@@ -510,7 +519,7 @@ impl SharedChatPresentation {
         let stream = self.stream(source.id)?;
         let guard = stream.lock();
         guard
-            .completed_queue_owner(source, execution)
+            .ended_queue_owner(source, execution)
             .then(|| (guard.execution_instance, guard.handle.clone()))
     }
 

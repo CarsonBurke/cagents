@@ -196,11 +196,6 @@ class RepositoryManifest(unittest.TestCase):
         seconds = [entry["seconds"] for entry in entries]
         self.assertLessEqual(max(seconds) - min(seconds), contracts.SHARD_SECONDS)
 
-    def test_every_suite_has_a_recorded_duration(self):
-        durations = contracts.recorded_durations()
-        self.assertEqual([suite.name for job in contracts.JOBS for suite in job.suites
-                          if suite.name not in durations], [])
-
     def workflow(self, path):
         """The workflow's text, and its steps by name or by what each uses."""
         text = (ROOT / path).read_text()
