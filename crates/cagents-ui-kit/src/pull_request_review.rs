@@ -5059,8 +5059,10 @@ pub struct ScriptedApi {
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
     pub searches: std::sync::Mutex<Vec<(String, Option<String>)>>,
-    /// What a refresh says of a pull request beyond its context and files.
-    pub refreshed: std::sync::Mutex<Option<(PullRequest, crate::github::Mergeability)>>,
+    /// What each refresh says of a pull request beyond its context and files,
+    /// and the last of them again after that.
+    pub refreshed:
+        std::sync::Mutex<std::collections::VecDeque<(PullRequest, crate::github::Mergeability)>>,
     /// The commit and method of each merge asked for.
     pub merges: std::sync::Mutex<Vec<(String, crate::github::MergeMethod)>>,
     pub merge_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
@@ -5098,8 +5100,14 @@ impl GitHubReviewApi for ScriptedApi {
         key: &PullRequestKey,
         cancellation: &CancellationToken,
     ) -> Result<crate::github::ReviewRefresh, crate::github::GitHubError> {
-        let refreshed = self.refreshed.lock().unwrap().clone();
-        let (metadata, merge) = refreshed.unzip();
+        let mut refreshed = self.refreshed.lock().unwrap();
+        let (metadata, merge) = if refreshed.len() > 1 {
+            refreshed.pop_front()
+        } else {
+            refreshed.front().cloned()
+        }
+        .unzip();
+        drop(refreshed);
         Ok(crate::github::ReviewRefresh {
             context: self.review_context(key, cancellation)?,
             files: self.pull_request_file_page(key, None, cancellation)?,

@@ -66,13 +66,7 @@ impl Branch {
         let name = parse(name)?;
         parse(into)?;
         let directory = directory(project, &name, git, cancellation)?;
-        let remote = git
-            .branch_remote(&directory, &name, cancellation)
-            .map_err(why)?
-            .ok_or("its project has no remote to push it to")?;
-        let home = (remote.push_url.as_deref().or(remote.fetch_url.as_deref()))
-            .and_then(remote_repository_key)
-            .ok_or_else(|| format!("{} is not on GitHub", remote.name))?;
+        let (remote, home) = home(&directory, &name, git, cancellation)?;
         let remotes = git.remotes(&directory, cancellation).map_err(why)?;
         let base = gh
             .resolve_repository(&directory, &remotes, cancellation)
@@ -94,9 +88,34 @@ impl Branch {
             into: into.to_owned(),
             home,
             directory,
-            remote: remote.name,
+            remote,
             known_base,
         })
+    }
+
+    /// Refuses unless it goes where the person was shown: into a branch of
+    /// `repository`, by a push to `pushed_to`.
+    pub(super) fn goes(
+        &self,
+        repository: &GitHubRepoKey,
+        pushed_to: &GitHubRepoKey,
+    ) -> Result<(), String> {
+        let named = |key: &GitHubRepoKey| format!("{}/{}", key.owner, key.name);
+        if !self.base.same_repository(repository) {
+            return Err(format!(
+                "it would be in {} by now, not {}",
+                named(&self.base),
+                named(repository)
+            ));
+        }
+        if !self.home.same_repository(pushed_to) {
+            return Err(format!(
+                "it would be pushed to {} by now, not {}",
+                named(&self.home),
+                named(pushed_to)
+            ));
+        }
+        Ok(())
     }
 
     /// Its name as the repository it goes into knows it.
@@ -236,6 +255,23 @@ impl Branch {
             PushOutcome::OutcomeUnknown { failure } => Ok(Pushed::Unsure(described(&failure))),
         }
     }
+}
+
+/// The remote that `branch` is pushed to, and the repository that is.
+pub(in crate::host::work) fn home<G: ProcessExecutor>(
+    directory: &Path,
+    branch: &ValidatedBranchName,
+    git: &RepositoryService<G>,
+    cancellation: &CancellationToken,
+) -> Result<(String, GitHubRepoKey), String> {
+    let remote = git
+        .branch_remote(directory, branch, cancellation)
+        .map_err(why)?
+        .ok_or("its project has no remote to push it to")?;
+    let home = (remote.push_url.as_deref().or(remote.fetch_url.as_deref()))
+        .and_then(remote_repository_key)
+        .ok_or_else(|| format!("{} is not on GitHub", remote.name))?;
+    Ok((remote.name, home))
 }
 
 /// The worktree that has `branch` checked out, or else the project's checkout.

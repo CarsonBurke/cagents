@@ -35,7 +35,7 @@ fn reviewing(merge: Mergeability) -> (State, Arc<ScriptedApi>) {
         viewer: context.viewer.clone(),
     });
     *api.context.lock().unwrap() = Some(context);
-    *api.refreshed.lock().unwrap() = Some((pull_request(1), merge));
+    *api.refreshed.lock().unwrap() = [(pull_request(1), merge)].into();
     drop(state.update(super::super::Action::Open(target(1))));
     finish_load(&mut state, loaded);
     (state, api)
@@ -119,7 +119,7 @@ fn a_press_sends_nothing_once_it_is_no_longer_ready() {
         ),
     ] {
         let (mut state, api) = reviewing(READY);
-        *api.refreshed.lock().unwrap() = Some(now);
+        *api.refreshed.lock().unwrap() = [now].into();
         press(&mut state);
         assert!(api.merges.lock().unwrap().is_empty(), "{says}");
         assert!(
@@ -140,15 +140,14 @@ fn a_press_sends_nothing_once_it_is_no_longer_ready() {
     );
 }
 
-/// Merging one pull request leaves GitHub working out the next one's state.
-/// It finishes that itself before it merges.
+/// Merging one pull request leaves GitHub working out the next one's state,
+/// which a press waits a moment for.
 #[test]
 fn a_moved_base_alone_does_not_stop_a_merge() {
+    let unsettled = with(MergeStatus::Unknown, Some(ChecksOutcome::Passed));
     let (mut state, api) = reviewing(READY);
-    *api.refreshed.lock().unwrap() = Some((
-        pull_request(1),
-        with(MergeStatus::Unknown, Some(ChecksOutcome::Passed)),
-    ));
+    *api.refreshed.lock().unwrap() =
+        [(pull_request(1), unsettled), (pull_request(1), READY)].into();
     press(&mut state);
     assert_eq!(api.merges.lock().unwrap().len(), 1);
 }
@@ -258,6 +257,7 @@ fn a_pull_request_that_is_not_ready_says_why() {
             with(Unknown, None),
             "GitHub is still working out whether it can be",
         ),
+        (&plain, with(Unknown, Some(Failed)), "a check failed"),
         (&draft, READY, "it's still a draft"),
         (&plain, refused, "your GitHub account isn't allowed to"),
     ] {

@@ -562,13 +562,14 @@ fn dispatch(
                 request.authority.presented_by(presenter);
             }
             // A push runs the repository's hooks, which must not hold the
-            // fence that shutdown and upgrades take.
-            admit_person_change(host, client_id, &request.authority)?;
+            // fence that shutdown and upgrades take. An agent is told first
+            // that this isn't its to do.
             drop(super::super::candidates::items::admit_person(
                 host,
                 &request.authority,
                 "Only the person can merge, close or open pull requests with this command.",
             )?);
+            admit_person_change(host, client_id, &request.authority)?;
             let refused = |message: String| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             };

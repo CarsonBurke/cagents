@@ -767,17 +767,20 @@ open, checks pass, approved; at 4505df5630b8, into main
 https://github.com/acme/app/pull/123
 
 Nothing was changed yet.
-hint: `cagents work land https://github.com/acme/app/pull/123 --head 4505df5630b8 --into main` merges exactly this
+hint: `cagents work land https://github.com/acme/app/pull/123 --head 4505df5630b8 --into main` merges exactly this, if it is ready
 ```
 
 `--head` is the commit you were shown and `--into` the branch it goes into. When
 someone has pushed since, or changed where it goes, nothing is done and you see
 how it is now. Each command does its work once and then says what came of it: a
 pull request with a running or failed check, a conflict or a missing review is
-not merged, with the reason, and nothing waits or is tried again later.
+not merged, with the reason, and nothing is tried again later. Right after
+another merge, GitHub takes a few seconds to work out whether the next one can be
+merged; `land` waits for that, but not for checks.
 
 `cagents work open-pr` shows the last commit of the branch, how many commits it
-adds, and how many changed paths aren't committed. With `--head` and `--into` it
+adds, the repository it goes into and the fork it is pushed to, if any, and how
+many changed paths aren't committed. With `--head` and `--into` it
 pushes that commit under the branch's name and opens a pull request, which it
 never merges. The title is the first commit's, and the description is the rest of
 that commit's message, or the list of commits where there are several. It never

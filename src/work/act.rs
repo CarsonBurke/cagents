@@ -8,11 +8,17 @@
 //!
 //! Both sides travel as JSON in a named operation, so a field added here
 //! needs a default.
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
-use crate::github_identity::PullRequestKey;
+use crate::github_identity::{GitHubRepoKey, PullRequestKey};
+
+/// How long to wait for an [`Outcome`].
+pub const ANSWERED_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// How long the repository's hooks and the push itself may take of that. What
+/// is left is for GitHub.
+pub const PUSHED_WITHIN: Duration = Duration::from_secs(7 * 60);
 
 /// Every commit is named by its full ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +44,10 @@ pub enum Act {
         branch: String,
         head: String,
         into: String,
+        /// The repository that `into` and the pull request are in.
+        repository: GitHubRepoKey,
+        /// The one it is pushed to, which may be a fork.
+        pushed_to: GitHubRepoKey,
     },
 }
 

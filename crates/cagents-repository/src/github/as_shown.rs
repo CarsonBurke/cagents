@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// How long to wait before each further read while GitHub is still working out
+/// whether a pull request can be merged. It starts on that when it is asked,
+/// and takes a few seconds after another merge moved the base.
+const SETTLES_AFTER: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
 /// What came of asking once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionOutcome {
@@ -14,8 +23,9 @@ pub enum DecisionOutcome {
 }
 
 /// Merges `key` into `into` if GitHub still finds it ready at `head`, which
-/// is asked first: what the person was shown may be a while old, and GitHub
-/// itself refuses nothing over a check its rules don't require.
+/// is asked first: what the person was shown may be a while old. GitHub itself
+/// refuses nothing over a check its rules don't require, and lets an
+/// administrator past the rules, so it merges only what it said is ready.
 pub fn merge_as_shown(
     api: &dyn GitHubReviewApi,
     key: &PullRequestKey,
@@ -23,10 +33,33 @@ pub fn merge_as_shown(
     into: &str,
     cancellation: &CancellationToken,
 ) -> DecisionOutcome {
+    merge_once_settled(api, key, head, into, &SETTLES_AFTER, cancellation)
+}
+
+fn merge_once_settled(
+    api: &dyn GitHubReviewApi,
+    key: &PullRequestKey,
+    head: &str,
+    into: &str,
+    settles_after: &[Duration],
+    cancellation: &CancellationToken,
+) -> DecisionOutcome {
     let refused = |reason: &str| DecisionOutcome::Refused(reason.into());
-    let now = match read_as_shown(api, key, head, cancellation) {
-        Ok(now) => now,
-        Err(reason) => return DecisionOutcome::Refused(reason),
+    let mut settles_after = settles_after.iter();
+    let now = loop {
+        let now = match read_as_shown(api, key, head, cancellation) {
+            Ok(now) => now,
+            Err(reason) => return DecisionOutcome::Refused(reason),
+        };
+        // Whatever it finds, a check that failed or still runs holds it back.
+        let is_settling = now.merge.is_some_and(|merge| {
+            merge.status == MergeStatus::Unknown
+                && matches!(merge.checks, None | Some(ChecksOutcome::Passed))
+        });
+        match settles_after.next() {
+            Some(wait) if is_settling => pause(*wait, cancellation),
+            _ => break now,
+        }
     };
     let (Some(ready), Some(pull_request)) = (now.merge, &now.metadata) else {
         return refused("GitHub didn't say whether it can be");
@@ -37,18 +70,7 @@ pub fn merge_as_shown(
             pull_request.base_ref_name
         ));
     }
-    // It is often still working it out right after another merge moved the
-    // base. It finishes before it merges, and refuses what its rules don't
-    // allow; checks they don't require are left to this.
-    let judged = Mergeability {
-        status: match (ready.status, ready.checks) {
-            (MergeStatus::Unknown, None | Some(ChecksOutcome::Passed)) => MergeStatus::Ready,
-            (MergeStatus::Unknown, Some(_)) => MergeStatus::ChecksUnmet,
-            (status, _) => status,
-        },
-        ..ready
-    };
-    if let Some(reason) = judged.held_back(pull_request) {
+    if let Some(reason) = ready.held_back(pull_request) {
         return DecisionOutcome::Refused(reason);
     }
     outcome(api.merge_pull_request(
@@ -58,6 +80,16 @@ pub fn merge_as_shown(
         ready.method,
         cancellation,
     ))
+}
+
+/// Waits for `wait`, or until it is cancelled.
+fn pause(wait: Duration, cancellation: &CancellationToken) {
+    let (waker, woken) = std::sync::mpsc::sync_channel(1);
+    let _waker = cancellation.register_signal(waker);
+    if !cancellation.is_cancelled() {
+        // Either way there is nothing left to wait for.
+        let _ = woken.recv_timeout(wait);
+    }
 }
 
 /// Closes `key` without merging it, and keeps its branch, if its last commit
@@ -114,3 +146,6 @@ fn outcome(answer: Result<ReviewMutationOutcome<()>, GitHubError>) -> DecisionOu
         Err(error) => DecisionOutcome::Refused(error.reported_detail()),
     }
 }
+
+#[cfg(test)]
+mod tests;

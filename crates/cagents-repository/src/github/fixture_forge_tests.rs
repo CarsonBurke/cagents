@@ -353,4 +353,20 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         ),
         (7, "FAILURE")
     );
+
+    // Only a pull request that can be reviewed there is merged or closed.
+    // Closing it leaves nothing to close after that.
+    let mut reviewed = seed;
+    reviewed[0]["baseRefOid"] = "a".repeat(40).into();
+    reviewed[0]["fixtureReviewFiles"] = serde_json::json!([]);
+    std::fs::write(&forge.seed, reviewed.to_string()).unwrap();
+    let close = || {
+        let asked = PullRequestKey::new(key.clone(), 7).unwrap();
+        close_as_shown(&service, &asked, &head, &cancellation)
+    };
+    assert_eq!(close(), DecisionOutcome::Done);
+    assert_eq!(
+        close(),
+        DecisionOutcome::Refused("it had been closed".into())
+    );
 }

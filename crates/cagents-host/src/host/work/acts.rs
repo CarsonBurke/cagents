@@ -4,8 +4,7 @@
 
 mod branch;
 
-use std::path::Path;
-
+pub(super) use branch::home;
 use branch::{Branch, Pushed};
 
 use super::Handle;
@@ -19,7 +18,7 @@ use crate::{
     repository::RepositoryService,
     work::{
         Forge, Scope,
-        act::{Act, Outcome},
+        act::{Act, Outcome, PUSHED_WITHIN},
     },
 };
 
@@ -34,7 +33,7 @@ impl Handle {
         let outcome = carry_out(
             &act,
             &GitHubService::system("gh"),
-            &RepositoryService::system("git"),
+            &RepositoryService::system("git").gives_hooks(PUSHED_WITHIN),
             &self.0.cancellation,
         );
         self.read_again(&act);
@@ -91,7 +90,13 @@ fn carry_out<E: ProcessExecutor, G: ProcessExecutor>(
             branch,
             head,
             into,
-        } => open(project, branch, head, into, gh, git, cancellation)
+            repository,
+            pushed_to,
+        } => Branch::of(project, branch, into, gh, git, cancellation)
+            .and_then(|branch| {
+                branch.goes(repository, pushed_to)?;
+                open(&branch, head, into, gh, git, cancellation)
+            })
             .unwrap_or_else(|reason| Outcome::Refused { reason }),
     }
 }
@@ -107,15 +112,13 @@ fn decided(outcome: DecisionOutcome, done: Outcome) -> Outcome {
 /// Pushes `head` and opens a pull request for it. An error says why nothing
 /// was opened.
 fn open<E: ProcessExecutor, G: ProcessExecutor>(
-    project: &Path,
-    branch: &str,
+    branch: &Branch,
     head: &str,
     into: &str,
     gh: &GitHubService<E>,
     git: &RepositoryService<G>,
     cancellation: &CancellationToken,
 ) -> Result<Outcome, String> {
-    let branch = Branch::of(project, branch, into, gh, git, cancellation)?;
     let text = branch.text(head, git, cancellation)?;
     // Looked for before anything is pushed, which would add to a pull request
     // that the person was never shown.
@@ -176,8 +179,7 @@ fn open<E: ProcessExecutor, G: ProcessExecutor>(
             number: pull.number,
             url: pull.url.to_string(),
         }),
-        // It said so itself, and GitHub has none.
-        Some(None) if failure.exit_code.is_some_and(|code| code != 0) => {
+        Some(None) if says_no(&failure.reported_detail()) => {
             Err(only_pushed(failure.reported_detail()))
         }
         Some(None) | None => Ok(Outcome::Unknown {
@@ -187,6 +189,15 @@ fn open<E: ProcessExecutor, G: ProcessExecutor>(
             )),
         }),
     }
+}
+
+/// Whether what `gh pr create` failed with is a refusal, rather than a
+/// gateway or a connection that failed after GitHub may have done it.
+fn says_no(detail: &str) -> bool {
+    ["GraphQL: ", "HTTP 4", "already exists"]
+        .iter()
+        .any(|refusal| detail.contains(refusal))
+        && !detail.contains("Something went wrong")
 }
 
 fn why(error: GitHubError) -> String {

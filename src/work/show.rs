@@ -115,6 +115,13 @@ pub struct Unopened {
     pub head: String,
     /// The branch it would go into.
     pub into: String,
+    /// The repository that is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<GitHubRepoKey>,
+    /// The one the branch would be pushed to, which may be a fork. Absent when
+    /// it has no remote on GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_to: Option<GitHubRepoKey>,
     /// How many commits `into` lacks, as far as this computer knows.
     pub commits: u32,
     /// Changed paths that are in no commit, which a pull request would lack.

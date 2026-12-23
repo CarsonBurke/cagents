@@ -374,6 +374,8 @@ fn a_branch_that_needs_a_pull_request_says_what_would_land() {
     let expected = Some(Unopened {
         head: head.trim().into(),
         into: "main".into(),
+        repository: GitHubRepoKey::new("github.com", None, "me", "repo").ok(),
+        pushed_to: GitHubRepoKey::new("github.com", None, "me", "repo").ok(),
         commits: 1,
         uncommitted: 1,
     });

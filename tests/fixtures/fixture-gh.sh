@@ -596,6 +596,27 @@ merge_pull_request() {
     jq -nc --arg id "$node" '{data: {mergePullRequest: {pullRequest: {id: $id, state: "MERGED"}}}}'
 }
 
+# closePullRequest on a seed, found by its node id: closed when it is open.
+close_pull_request() {
+    check_seed
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    state=$(jq -r --arg id "$node" '[.[] | select(.id == $id) | .state] | first // empty' "$pull_requests")
+    ! "$include" || headers '200 OK' graphql
+    if [ "$state" != OPEN ]; then
+        jq -nc '{data: {closePullRequest: null}, errors: [{type: "UNPROCESSABLE",
+            path: ["closePullRequest"], message: "Could not close the pull request."}]}'
+        printf 'gh: Could not close the pull request.\n' >&2
+        exit 1
+    fi
+    next=$(mktemp "$pull_requests.XXXXXX")
+    jq --arg id "$node" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+        map(if .id == $id then . + {state: "CLOSED", closedAt: $now, updatedAt: $now}
+            else . end)' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    jq -nc --arg id "$node" '{data: {closePullRequest: {pullRequest: {id: $id, state: "CLOSED"}}}}'
+}
+
 # markFileAsViewed and unmarkFileAsViewed on a seed's fixtureReviewFiles,
 # found by the pull request's node id, as the review's viewed marks send them:
 # one file by variables, or several as aliases f0, f1, ... of one mutation.
@@ -959,6 +980,7 @@ api() {
                 | 'mutation($pr:ID!){f0:markFileAsViewed('* \
                 | 'mutation($pr:ID!){f0:unmarkFileAsViewed('*) set_viewed ;;
             'mutation('*'){mergePullRequest('*) merge_pull_request ;;
+            'mutation('*'){closePullRequest('*) close_pull_request ;;
             *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;
         esac

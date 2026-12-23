@@ -33,7 +33,7 @@ pub(super) fn show(
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    let shown = look_up(subject, project, context)?;
+    let shown = look_up(Subject::parse(subject), project, context)?;
     let now_ms = cagents::chat::now_ms().unwrap_or_default();
     Ok(format::listing_output(
         "work.show",
@@ -47,12 +47,12 @@ pub(super) fn show(
 /// Asks the daemon for what `subject` names, in `project` or else where this
 /// command runs.
 pub(super) fn look_up(
-    subject: &str,
+    subject: Subject,
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<Shown, AppError> {
     let mut daemon = Daemon::connect(context, false)?;
-    let subject = match Subject::parse(subject) {
+    let subject = match subject {
         Subject::Card(name) => Subject::Card(item_argument(name)),
         pull_request => pull_request,
     };

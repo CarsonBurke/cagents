@@ -2,7 +2,7 @@
 //! and, for its branches, a directory.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -30,6 +30,8 @@ enum Answer {
     DoesUnheard,
     /// The same, without doing it.
     Unheard,
+    /// A gateway fails, after which nothing says whether it does it.
+    Falters,
     Refuses,
 }
 
@@ -96,9 +98,12 @@ impl Forge {
         format!("https://{}/o/r/pull/{number}", self.host)
     }
 
+    fn repository(&self, owner: &str) -> GitHubRepoKey {
+        GitHubRepoKey::new(&self.host, None, owner, "r").unwrap()
+    }
+
     fn pull_request(&self) -> PullRequestKey {
-        let repository = GitHubRepoKey::new(&self.host, None, "o", "r").unwrap();
-        PullRequestKey::new(repository, 7).unwrap()
+        PullRequestKey::new(self.repository("o"), 7).unwrap()
     }
 
     fn output(success: bool, stdout: String, stderr: &str) -> ProcessOutput {
@@ -141,6 +146,10 @@ impl Forge {
         let answer = std::mem::take(&mut *self.answer.lock().unwrap());
         if matches!(answer, Answer::Refuses) {
             return Ok(Self::output(false, String::new(), "GraphQL: Not now\n"));
+        }
+        if matches!(answer, Answer::Falters) {
+            let said = "pull request create failed: HTTP 502: Bad Gateway\n";
+            return Ok(Self::output(false, String::new(), said));
         }
         if !matches!(answer, Answer::Unheard) {
             let hub = self.hub.lock().unwrap().clone().unwrap();
@@ -404,11 +413,18 @@ impl Project {
 
     /// The person was shown the branch at `head`, to go into main.
     fn open(&self, head: &str) -> Outcome {
+        self.open_in(head, "o", "o")
+    }
+
+    /// The same, where `owner` was shown to have main, and `home` the branch.
+    fn open_in(&self, head: &str, owner: &str, home: &str) -> Outcome {
         let shown = Act::Open {
             project: self.app().join(".git"),
             branch: "fix".into(),
             head: head.into(),
             into: "main".into(),
+            repository: self.forge.repository(owner),
+            pushed_to: self.forge.repository(home),
         };
         act(&self.forge, &shown)
     }
@@ -482,6 +498,21 @@ fn commits_nobody_was_shown_are_neither_pushed_nor_overwritten() {
     assert!(project.forge.asked().is_empty());
 }
 
+/// A remote or `gh repo set-default` can change where a branch goes.
+#[test]
+fn a_branch_that_goes_elsewhere_by_now_is_not_pushed() {
+    let project = Project::new();
+    let head = project.commit("Fix it");
+    for (owner, home, reason) in [
+        ("p", "o", "it would be in o/r by now, not p/r"),
+        ("o", "p", "it would be pushed to o/r by now, not p/r"),
+    ] {
+        assert_eq!(project.open_in(&head, owner, home), refused(reason));
+    }
+    assert_eq!(project.pushed(), None);
+    assert!(project.forge.asked().is_empty());
+}
+
 #[test]
 fn what_cannot_get_a_pull_request_says_why() {
     let project = Project::new();
@@ -511,14 +542,16 @@ fn what_cannot_get_a_pull_request_says_why() {
 /// GitHub says what came of it when its answer was lost.
 #[test]
 fn a_pull_request_that_opened_unheard_is_found_and_no_second_is_asked_for() {
-    let project = Project::new();
-    let head = project.commit("Fix it");
-    project.forge.answers(Answer::Unheard);
-    assert!(matches!(
-        project.open(&head),
-        Outcome::Unknown { reason: Some(_) }
-    ));
-    assert_eq!(project.forge.asked(), ["create"]);
+    for answer in [Answer::Unheard, Answer::Falters] {
+        let project = Project::new();
+        let head = project.commit("Fix it");
+        project.forge.answers(answer);
+        assert!(matches!(
+            project.open(&head),
+            Outcome::Unknown { reason: Some(_) }
+        ));
+        assert_eq!(project.forge.asked(), ["create"]);
+    }
 
     let unheard = Project::new();
     let head = unheard.commit("Fix it");

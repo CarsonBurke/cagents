@@ -33,6 +33,8 @@ fn unopened() -> Shown {
         unopened: Some(Unopened {
             head: HEAD.into(),
             into: "main".into(),
+            repository: GitHubRepoKey::new("github.com", None, "acme", "app").ok(),
+            pushed_to: GitHubRepoKey::new("github.com", None, "acme", "app").ok(),
             commits: 3,
             uncommitted: 2,
         }),
@@ -76,14 +78,33 @@ fn without_the_commit_a_branch_is_shown_with_what_would_be_opened() {
         looked.human,
         "\
 fix/login
-no open pull request; 3 commits, at 4505df5630b8, into main
+no open pull request; 3 commits, at 4505df5630b8, into main of acme/app
 2 changed paths aren't committed and would be left out
 
 Nothing was changed yet.
-hint: `cagents work open-pr fix/login --project app --head 4505df5630b8 --into main` pushes this commit and opens a pull request"
+hint: `cagents work open-pr fix/login --project /work/app --head 4505df5630b8 --into main` pushes this commit and opens a pull request"
     );
     assert_eq!(looked.data["done"], false);
     assert_eq!(looked.data["unopened"]["head"], HEAD);
+
+    let to = |pushed_to: Option<GitHubRepoKey>| {
+        let mut shown = unopened();
+        shown.unopened.as_mut().unwrap().pushed_to = pushed_to;
+        shown
+    };
+    let shown = to(GitHubRepoKey::new("github.com", None, "me", "app").ok());
+    let looked = preview_branch(&without_pull_request(&shown, "cagents").unwrap(), "cagents");
+    assert!(
+        looked
+            .human
+            .contains("into main of acme/app, by a push to me/app\n"),
+        "{}",
+        looked.human
+    );
+    assert_eq!(
+        no_branch(&to(None)),
+        "fix/login has no remote on GitHub to be pushed to."
+    );
 }
 
 #[test]
@@ -136,13 +157,13 @@ fn a_branch_and_a_pull_request_each_name_the_other_command() {
         no_pull_request(&unopened()),
         "\
 fix/login has no open pull request.
-hint: `cagents work open-pr fix/login --project app` shows what one would have"
+hint: `cagents work open-pr fix/login --project /work/app` shows what one would have"
     );
     assert_eq!(
         no_branch(&login()),
         "\
 #7 is already open for it.
-hint: `cagents work land https://github.com/acme/app/pull/7` shows whether it can be merged"
+hint: `cagents work land https://github.com/acme/app/pull/7` shows how it stands, and how to merge it"
     );
 
     // One that is over is not what its branch has now.
@@ -204,6 +225,38 @@ fn only_what_was_done_succeeds() {
 GitHub's answer was lost, so it may have been done.
 hint: `cagents work show 7` shows whether it was"
     );
+}
+
+/// The daemon may go on with what it was asked when its answer never comes.
+#[test]
+fn an_answer_that_never_comes_may_mean_that_it_was_done() {
+    use cagents::terminal::ipc::ProtocolErrorCode;
+
+    let said = |error| unanswered(error, "cagents work show 7");
+    let lost = said(ControlError::ConnectionClosed);
+    assert_eq!(lost.kind, "work_unknown");
+    assert_eq!(
+        lost.message,
+        "\
+the daemon closed the connection before responding. It may have been done.
+hint: `cagents work show 7` shows whether it was"
+    );
+    for never_asked in [
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            message: "Only the person can".into(),
+            retryable: false,
+        },
+    ] {
+        let refused = said(never_asked);
+        assert_ne!(refused.kind, "work_unknown");
+        assert!(
+            !refused.message.contains("may have been"),
+            "{}",
+            refused.message
+        );
+    }
 }
 
 #[test]

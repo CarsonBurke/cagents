@@ -2,7 +2,7 @@
 //! worked on it.
 
 use super::{
-    super::{Handle, conversations::Described, now_unix_ms},
+    super::{Handle, acts::home, conversations::Described, now_unix_ms},
     lookup::{Known, Names, Sessions},
 };
 use crate::{
@@ -10,11 +10,12 @@ use crate::{
     github_identity::GitHubRepoKey,
     host::state::SharedHost,
     pull_request_signals::PullRequestKeyOrd,
-    repository::ProcessExecutor,
+    repository::{ProcessExecutor, RepositoryService, ValidatedBranchName},
     work::{
         Board, Forge, Item, ItemKey, PullRequestState, Scope,
         show::{Asked, Occupant, Place, PullRequest, Shown, Subject, Unopened},
     },
+    workspace_model::primary_checkout,
 };
 use std::{
     path::{Path, PathBuf},
@@ -234,7 +235,12 @@ impl Handle {
             shown.present = present(host, item, &shown)?;
             shown.unopened = (known.forge != Forge::NotGitHub)
                 .then(|| unopened(item, shown.pull_request.as_ref()))
-                .flatten();
+                .flatten()
+                .map(|unopened| Unopened {
+                    repository: (known.snapshot.as_ref()).map(|it| it.repository.clone()),
+                    pushed_to: self.pushed_to(item),
+                    ..unopened
+                });
         }
         match (wanted, &known.snapshot) {
             (Wanted::PullRequest(number), _) if known.forge == Forge::NotGitHub => Err(format!(
@@ -309,6 +315,19 @@ impl Handle {
             },
             _ => asked,
         }
+    }
+
+    /// The repository on GitHub that the branch of `item` is pushed to. It
+    /// runs Git.
+    fn pushed_to(&self, item: &Item) -> Option<GitHubRepoKey> {
+        let directory = match &item.worktree {
+            Some(worktree) => worktree.path.as_path(),
+            None => primary_checkout(&item.project),
+        };
+        let branch = ValidatedBranchName::parse(item.branch.as_deref()?).ok()?;
+        let git = RepositoryService::system("git");
+        let (_, home) = home(directory, &branch, &git, &self.0.cancellation).ok()?;
+        Some(home)
     }
 
     fn with_contributors(
@@ -403,6 +422,8 @@ fn unopened(item: &Item, shown: Option<&PullRequest>) -> Option<Unopened> {
     Some(Unopened {
         head: item.head.as_ref()?.oid.clone(),
         into: base.split_once('/').map_or(base, |(_, it)| it).to_owned(),
+        repository: None,
+        pushed_to: None,
         commits: comparison.ahead,
         uncommitted: item.dirty.as_ref().map_or(0, |dirty| dirty.paths),
     })

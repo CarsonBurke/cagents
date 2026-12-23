@@ -120,7 +120,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             git: git.into(),
             executor,
             indexes: None,
-            waits_for_hooks: false,
+            hook_limit: HookLimit::Usual,
         }
     }
 
@@ -129,7 +129,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Only for a caller whose user can cancel it.
     pub fn waits_for_hooks(self) -> Self {
         Self {
-            waits_for_hooks: true,
+            hook_limit: HookLimit::Unlimited,
+            ..self
+        }
+    }
+
+    /// Lets such a command run for `limit`, for a caller that nobody can
+    /// cancel.
+    pub fn gives_hooks(self, limit: Duration) -> Self {
+        Self {
+            hook_limit: HookLimit::Within(limit),
             ..self
         }
     }
@@ -3441,14 +3450,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// `command`, a mutation that runs the repository's hooks. They may print
     /// any amount without failing it, and take as long as
-    /// [`Self::waits_for_hooks`] allows.
+    /// [`Self::waits_for_hooks`] or [`Self::gives_hooks`] allows.
     #[doc(hidden)]
     pub fn running_hooks(&self, command: CommandSpec) -> CommandSpec {
         let command = command.keep_output_ends();
-        if self.waits_for_hooks {
-            command.without_timeout()
-        } else {
-            command
+        match self.hook_limit {
+            HookLimit::Usual => command,
+            HookLimit::Within(limit) => command.timeout(limit),
+            HookLimit::Unlimited => command.without_timeout(),
         }
     }
 

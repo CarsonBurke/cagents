@@ -125,14 +125,19 @@ impl Mergeability {
                 (Some("REVIEW_REQUIRED"), None) => "it needs an approving review".into(),
                 _ => format!("the rules for {base} don't allow it yet"),
             }),
-            MergeStatus::Unknown => Some("GitHub is still working out whether it can be".into()),
+            MergeStatus::Unknown => Some(
+                checks
+                    .unwrap_or("GitHub is still working out whether it can be")
+                    .into(),
+            ),
         }
     }
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Merges a pull request as long as its branch is still at `head`, once
-    /// and never later: GitHub refuses it while it isn't ready.
+    /// and never later. GitHub refuses it while it isn't ready, but may let an
+    /// administrator past the rules, so ask first whether it is.
     pub(super) fn merge_at(
         &self,
         repository: &GitHubRepoKey,

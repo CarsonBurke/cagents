@@ -1774,6 +1774,8 @@ mod tests {
                 unopened: Some(Unopened {
                     head: "a".repeat(40),
                     into: "main".into(),
+                    repository: GitHubRepoKey::new("github.com", None, "acme", "app").ok(),
+                    pushed_to: GitHubRepoKey::new("github.com", None, "me", "app").ok(),
                     commits: 2,
                     uncommitted: 1,
                 }),
@@ -1800,8 +1802,10 @@ mod tests {
     fn work_act_frames_match_the_recording() {
         use crate::{
             agent_execution::Authority,
+            github_identity::GitHubRepoKey,
             work::act::{Act, Outcome},
         };
+        let repository = |owner| GitHubRepoKey::new("github.com", None, owner, "app").unwrap();
         exchange_matches_its_recording(
             318,
             &WorkAct {
@@ -1811,6 +1815,8 @@ mod tests {
                     branch: "fix/login".into(),
                     head: "a".repeat(40),
                     into: "main".into(),
+                    repository: repository("acme"),
+                    pushed_to: repository("me"),
                 },
             },
             &WorkActReply(Outcome::Opened {

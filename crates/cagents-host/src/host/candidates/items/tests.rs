@@ -3,6 +3,7 @@ use std::{
     os::unix::{ffi::OsStrExt, net::UnixStream},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use uuid::Uuid;
@@ -810,6 +811,18 @@ fn only_the_person_writes() {
     }
     let kept = ask(&read).unwrap().unwrap();
     assert_eq!(kept[0].comments[0].text, "Why?");
+    // Nor can it land or drop work in the person's name.
+    let act = crate::work::act::Act::Close {
+        pull_request: PullRequestKey::from_url("https://github.com/acme/app/pull/7").unwrap(),
+        head: "a".repeat(40),
+    };
+    let refused = client
+        .work_act(Authority::default(), act, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("Only the person can merge"),
+        "{refused}"
+    );
     drop(client);
     daemon.join().unwrap();
 

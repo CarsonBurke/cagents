@@ -4,22 +4,23 @@
 use super::super::{AppError, CommandOutput, ServiceRequestContext, format, protocol_error};
 use super::{Daemon, HEAD_DIGITS, pull_request_standing, show::look_up};
 use cagents::{
+    control::ControlError,
     control::grammar::work::ShownArgs,
-    github_identity::PullRequestKey,
+    github_identity::{GitHubRepoKey, PullRequestKey},
     work::{
         PullRequestState,
-        act::{Act, Outcome},
-        show::{PullRequest, Shown, Unopened},
+        act::{ANSWERED_WITHIN, Act, Outcome},
+        show::{PullRequest, Shown, Subject, Unopened},
     },
 };
 use serde_json::json;
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 /// The fewest characters of a commit's ID that name it, as Git abbreviates.
 const LEAST_DIGITS: usize = 7;
-/// A push may take as long as the repository's hooks do.
-const TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const REFUSED: &str = "work_refused";
+const UNKNOWN: &str = "work_unknown";
+const SHOWS_IT: &str = "shows how it stands, and how to merge it";
 
 pub(super) fn land(
     subject: &str,
@@ -31,7 +32,7 @@ pub(super) fn land(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let program = format::program();
-    let shown = look_up(subject, project, context)?;
+    let shown = look_up(Subject::parse(subject), project, context)?;
     let pull = open_pull_request(&shown, &program)?;
     let goes_into = pull.into.ok_or_else(outdated)?;
     let again = format!(
@@ -40,7 +41,11 @@ pub(super) fn land(
         short(pull.head),
         format::shell_word(goes_into)
     );
-    let looked = preview("work.land", &pull, (again.as_str(), "merges exactly this"));
+    let looked = preview(
+        "work.land",
+        &pull,
+        (again.as_str(), "merges exactly this, if it is ready"),
+    );
     let (Some(head), Some(into)) = (head, into) else {
         return Ok(looked);
     };
@@ -73,7 +78,7 @@ pub(super) fn dismiss(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let program = format::program();
-    let shown = look_up(subject, project, context)?;
+    let shown = look_up(Subject::parse(subject), project, context)?;
     let pull = open_pull_request(&shown, &program)?;
     let again = format!(
         "{program} work dismiss {} --head {}",
@@ -111,7 +116,8 @@ pub(super) fn open(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let program = format::program();
-    let shown = look_up(branch, project, context)?;
+    // A branch may be named like the number of a pull request.
+    let shown = look_up(Subject::Card(branch.to_owned()), project, context)?;
     let without = without_pull_request(&shown, &program)?;
     let looked = preview_branch(&without, &program);
     let look = without.command(&program, "show");
@@ -122,6 +128,8 @@ pub(super) fn open(
         project,
         branch,
         unopened,
+        repository,
+        pushed_to,
         ..
     } = without;
     as_shown(
@@ -134,6 +142,8 @@ pub(super) fn open(
         branch: branch.to_owned(),
         head: unopened.head.clone(),
         into: unopened.into.clone(),
+        repository: repository.clone(),
+        pushed_to: pushed_to.clone(),
     };
     let name = format::plain(branch);
     answered(
@@ -148,7 +158,7 @@ pub(super) fn open(
                     "Opened #{number} for {name}, into {}.\n{}\n{}",
                     format::plain(&unopened.into),
                     format::plain(url),
-                    format::hint(&[(next, "shows whether it can be merged")])
+                    format::hint(&[(next, SHOWS_IT)])
                 )
             }
             _ => format!("Opened a pull request for {name}."),
@@ -227,10 +237,14 @@ fn open_pull_request<'a>(shown: &'a Shown, program: &str) -> Result<Open<'a>, Ap
 struct Without<'a> {
     /// The repository of the open project it is in.
     project: PathBuf,
-    /// That project's name.
-    project_name: &'a str,
+    /// What names that project to a command: a second one may have the same
+    /// name.
+    project_argument: String,
     branch: &'a str,
     unopened: &'a Unopened,
+    /// Where the pull request would be.
+    repository: &'a GitHubRepoKey,
+    pushed_to: &'a GitHubRepoKey,
 }
 
 impl Without<'_> {
@@ -240,7 +254,7 @@ impl Without<'_> {
         format!(
             "{program} work {verb} {} --project {}",
             format::shell_word(self.branch),
-            format::shell_word(self.project_name)
+            format::shell_word(&self.project_argument)
         )
     }
 }
@@ -260,16 +274,32 @@ fn without_pull_request<'a>(shown: &'a Shown, program: &str) -> Result<Without<'
         return refused(format!(
             "#{} is already open for it.\n{}",
             pull.number,
-            format::hint(&[(next, "shows whether it can be merged")])
+            format::hint(&[(next, SHOWS_IT)])
         ));
     }
     match (&shown.project, &shown.branch, &shown.unopened) {
-        (Some(project), Some(branch), Some(unopened)) => Ok(Without {
-            project: project.repository.clone(),
-            project_name: &project.name,
-            branch,
-            unopened,
-        }),
+        (Some(project), Some(branch), Some(unopened)) => {
+            let Some(repository) = &unopened.repository else {
+                return Err(outdated());
+            };
+            let Some(pushed_to) = &unopened.pushed_to else {
+                return refused(format!(
+                    "{} has no remote on GitHub to be pushed to.",
+                    format::plain(branch)
+                ));
+            };
+            Ok(Without {
+                project: project.repository.clone(),
+                project_argument: match &project.root {
+                    Some(root) => root.display().to_string(),
+                    None => project.name.clone(),
+                },
+                branch,
+                unopened,
+                repository,
+                pushed_to,
+            })
+        }
         (Some(_), Some(branch), None) => refused(format!(
             "{} has no commits that need a pull request.",
             format::plain(branch)
@@ -314,10 +344,12 @@ fn short(head: &str) -> &str {
 
 /// `owner/repo#7`.
 fn name(key: &PullRequestKey) -> String {
-    format!(
-        "{}/{}#{}",
-        key.repository.owner, key.repository.name, key.number
-    )
+    format!("{}#{}", slug(&key.repository), key.number)
+}
+
+/// `owner/repo`.
+fn slug(repository: &GitHubRepoKey) -> String {
+    format!("{}/{}", repository.owner, repository.name)
 }
 
 /// The pull request, and the command that does what was asked, with what that
@@ -350,8 +382,17 @@ fn preview(command: &'static str, open: &Open, next: (&str, &str)) -> CommandOut
 /// What a pull request for a branch would have, and the command that opens it.
 fn preview_branch(without: &Without, program: &str) -> CommandOutput {
     let Without {
-        branch, unopened, ..
+        branch,
+        unopened,
+        repository,
+        pushed_to,
+        ..
     } = without;
+    let fork = if repository.same_repository(pushed_to) {
+        String::new()
+    } else {
+        format!(", by a push to {}", slug(pushed_to))
+    };
     let commits = match unopened.commits {
         1 => "1 commit".to_owned(),
         commits => format!("{commits} commits"),
@@ -368,10 +409,11 @@ fn preview_branch(without: &Without, program: &str) -> CommandOutput {
         format::shell_word(&unopened.into)
     );
     let human = format!(
-        "{}\nno open pull request; {commits}, at {}, into {}{left}\n\nNothing was changed yet.\n{}",
+        "{}\nno open pull request; {commits}, at {}, into {} of {}{fork}{left}\n\nNothing was changed yet.\n{}",
         format::plain(branch),
         short(&unopened.head),
         format::plain(&unopened.into),
+        slug(repository),
         format::hint(&[(again, "pushes this commit and opens a pull request")]),
     );
     CommandOutput {
@@ -385,15 +427,32 @@ fn preview_branch(without: &Without, program: &str) -> CommandOutput {
 fn send(context: &ServiceRequestContext, act: Act, look: &str) -> Result<Outcome, AppError> {
     Daemon::connect(context, false)?
         .client
-        .work_act(context.authority.clone(), act, TIMEOUT)
-        .map_err(|error| {
-            let mut error = protocol_error(error);
-            if matches!(error.kind, "timeout" | "connection") {
-                error.message = unsure(&format!("{}. It may have been done", error.message), look);
-            }
-            error
-        })?
+        .work_act(context.authority.clone(), act, ANSWERED_WITHIN)
+        .map_err(|error| unanswered(error, look))?
         .ok_or_else(outdated)
+}
+
+/// Why there is no outcome. Unless the daemon said itself that it didn't do
+/// it, or never read the request, it may have.
+fn unanswered(error: ControlError, look: &str) -> AppError {
+    let was_not_done = matches!(
+        error,
+        ControlError::NotSent(_)
+            | ControlError::Remote { .. }
+            | ControlError::ConnectionRejected { .. }
+            | ControlError::UnsupportedVersion { .. }
+            | ControlError::DeviceAccess(_)
+            | ControlError::DeviceIdentity(_)
+    );
+    let error = protocol_error(error);
+    if was_not_done {
+        return error;
+    }
+    AppError {
+        kind: UNKNOWN,
+        message: unsure(&format!("{}. It may have been done", error.message), look),
+        ..error
+    }
 }
 
 /// `outcome` in words: `done` where it was, or else that `not_done`.
@@ -413,7 +472,7 @@ fn answered(
             let reason = reason
                 .as_deref()
                 .unwrap_or("GitHub's answer was lost, so it may have been done");
-            Err(AppError::new("work_unknown", unsure(reason, look)))
+            Err(AppError::new(UNKNOWN, unsure(reason, look)))
         }
         Outcome::Merged | Outcome::Closed | Outcome::Opened { .. } => Ok(CommandOutput {
             command,

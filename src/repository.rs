@@ -2556,8 +2556,17 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     /// [`PrivateIndexes`]. Never set for an executor that runs Git
     /// elsewhere, whose checkouts this process cannot copy.
     indexes: Option<Arc<PrivateIndexes>>,
+    hook_limit: HookLimit,
+}
+
+/// How long a command that runs the repository's hooks may take.
+#[derive(Debug, Clone, Copy)]
+enum HookLimit {
+    /// As long as any other command.
+    Usual,
+    Within(Duration),
     /// See [`RepositoryService::waits_for_hooks`].
-    waits_for_hooks: bool,
+    Unlimited,
 }
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
