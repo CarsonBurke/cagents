@@ -370,15 +370,24 @@ impl Filled {
     }
 
     /// Starts over for the next frame. Says what filled this one if it was
-    /// slow: each phase, longest first, then the time in none of them. CPU
+    /// slow: each phase, longest first, then the time in none of them. Work
+    /// spread over a longer `interval` need not have blocked anything. CPU
     /// time far below the frame's is time the thread waited or was preempted.
-    fn finish(&mut self, work: Duration, cpu: Option<Duration>) -> Option<String> {
+    fn finish(
+        &mut self,
+        work: Duration,
+        interval: Option<Duration>,
+        cpu: Option<Duration>,
+    ) -> Option<String> {
         let phases = std::mem::take(&mut self.phases);
         let before = std::mem::replace(&mut self.cpu, cpu);
         if work < SLOW_FRAME {
             return None;
         }
         let mut line = format!("ui-trace frame {:.1} ms", work.as_secs_f64() * 1e3);
+        if let Some(interval) = interval {
+            let _ = write!(line, " in {:.1} ms", interval.as_secs_f64() * 1e3);
+        }
         if let Some(cpu) = cpu
             .zip(before)
             .and_then(|(cpu, before)| cpu.checked_sub(before))
@@ -444,7 +453,9 @@ fn frame(frame: cosmic::iced::runtime::frame::Frame) {
             elapsed.as_secs_f64() * 1e3
         );
     }
-    if let Some(line) = FILLED.with_borrow_mut(|filled| filled.finish(frame.work, thread_cpu())) {
+    let slow =
+        FILLED.with_borrow_mut(|filled| filled.finish(frame.work, frame.interval, thread_cpu()));
+    if let Some(line) = slow {
         eprintln!("{line}");
     }
     RECORDER.with_borrow_mut(|recorder| {
@@ -935,13 +946,15 @@ mod tests {
         let ms = Duration::from_millis;
         let mut filled = Filled::default();
         filled.add(Phase::Layout, ms(30));
-        assert_eq!(filled.finish(ms(40), Some(ms(500))), None);
+        assert_eq!(filled.finish(ms(40), None, Some(ms(500))), None);
         filled.add(Phase::Update, ms(20));
         filled.add(Phase::Layout, ms(160));
         filled.add(Phase::Layout, ms(150));
         assert_eq!(
-            filled.finish(ms(350), Some(ms(750))).unwrap(),
-            "ui-trace frame 350.0 ms cpu 250.0 ms | Layout 310.0 ms n=2 max 160.0 ms | \
+            filled
+                .finish(ms(350), Some(ms(900)), Some(ms(750)))
+                .unwrap(),
+            "ui-trace frame 350.0 ms in 900.0 ms cpu 250.0 ms | Layout 310.0 ms n=2 max 160.0 ms | \
              Update 20.0 ms n=1 max 20.0 ms | other 20.0 ms"
         );
     }
