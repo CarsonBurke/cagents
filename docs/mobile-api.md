@@ -1161,7 +1161,8 @@ Every word of `query` must be in a conversation's title, its project,
 worktree or branch, or what was said in it, and the best match comes first.
 Without `query`, the newest come first. `project` is a project's `id` from
 the `sessions` event; without it, every open project is searched. A closed
-project's conversations aren't found.
+project's conversations aren't found, even when its folder is inside an open
+project's.
 
 The answer's `saved` has at most 30 `conversations`. `more` says that others
 matched: ask again with `from` as the number already read. `reading` says

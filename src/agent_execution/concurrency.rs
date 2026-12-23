@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::State;
 use crate::model::{AgentId, RunId};
 
-/// The defaults: each caller's runs, and every caller's together.
+/// The defaults: the runs of each session or automation, and everyone's
+/// together.
 pub const DEFAULT_PER_CALLER: usize = 8;
 pub const DEFAULT_TOTAL: usize = 32;
 pub const MIN_LIMIT: usize = 1;
@@ -27,8 +28,8 @@ pub const MAX_NAMED_HOLDERS: usize = 64;
 /// The configured concurrency limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
-    /// Runs one caller may hold: a session lineage and its successors, the
-    /// user's shells together, or one automation.
+    /// Runs one caller may hold: a session lineage and its successors, or one
+    /// automation. A person's own shells have only the total.
     pub per_caller: usize,
     /// Runs every caller may hold together.
     pub total: usize,

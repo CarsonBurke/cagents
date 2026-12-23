@@ -256,7 +256,7 @@ impl Index {
                 {
                     return None;
                 }
-                let place = place(&search.places, found.directory());
+                let place = place(search, found.directory());
                 if search.placed_only && place.is_none() {
                     return None;
                 }
@@ -327,15 +327,24 @@ fn shown(excerpt: Option<&str>) -> Option<String> {
     Some(shown)
 }
 
-/// The innermost of `places` that holds `directory`.
+/// The innermost of the search's places that holds `directory`, unless a
+/// directory elsewhere holds it further in.
 #[cfg(feature = "host")]
-fn place(places: &[wire::Place], directory: &Path) -> Option<usize> {
-    places
+fn place(search: &Search, directory: &Path) -> Option<usize> {
+    let depth = |root: &Path| {
+        directory
+            .starts_with(root)
+            .then(|| root.components().count())
+    };
+    let elsewhere = search.elsewhere.iter().filter_map(|root| depth(root)).max();
+    search
+        .places
         .iter()
         .enumerate()
-        .filter(|(_, place)| directory.starts_with(&place.root))
-        .max_by_key(|(_, place)| place.root.components().count())
-        .map(|(index, _)| index)
+        .filter_map(|(index, place)| Some((depth(&place.root)?, index)))
+        .max()
+        .filter(|(place, _)| elsewhere.is_none_or(|elsewhere| *place >= elsewhere))
+        .map(|(_, index)| index)
 }
 
 /// Searches the histories of the accounts this computer has, keeping what
@@ -520,6 +529,26 @@ mod tests {
             .find(|hit| hit.conversation == ids[1])
             .unwrap();
         assert_eq!((linked.place, linked.directory_gone), (Some(1), false));
+
+        // Leaving the inner project out doesn't make its conversations the
+        // outer one's, while a directory that is both is still searched.
+        let outer = |elsewhere: PathBuf, exact: Option<&str>| {
+            let found = index.search(&Search {
+                places: places[..1].to_vec(),
+                elsewhere: vec![elsewhere],
+                exact: exact.map(|exact| (id.clone(), exact.into())),
+                ..search("", true)
+            });
+            assert_eq!(found.matched, found.hits.len());
+            found
+                .hits
+                .into_iter()
+                .map(|hit| hit.conversation)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(outer(project.join("linked"), None), [ids[0]]);
+        assert!(outer(project.join("linked"), Some(ids[1])).is_empty());
+        assert_eq!(outer(project.clone(), None).len(), 2);
 
         let exact = index.search(&Search {
             exact: Some((id.clone(), ids[2].into())),
