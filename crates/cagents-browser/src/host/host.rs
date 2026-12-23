@@ -162,6 +162,17 @@ struct Pane {
     /// The context menu the UI shows for it, until the person chooses from
     /// it, a newer one replaces it or its frame or page has a new document.
     menu: Option<Menu>,
+    /// The page that opened it, until CEF has created its browser.
+    opening: Option<Opening>,
+}
+
+/// A window a page opened, whose browser CEF is creating.
+struct Opening {
+    opener: PaneId,
+    /// CEF's number for it among its opener's.
+    popup: i32,
+    url: Option<String>,
+    window: bool,
 }
 
 impl Pane {
@@ -216,6 +227,7 @@ impl Pane {
             selection: None,
             let_go: false,
             menu: None,
+            opening: None,
         }
     }
 }
@@ -400,6 +412,8 @@ struct Host {
     releases: Releases,
     /// The last id given a paste the UI answers.
     last_request: u64,
+    /// How many panes pages have opened, which numbers the next.
+    opened: u64,
     /// The UI closed its end: close every browser, then quit the loop.
     quitting: bool,
     /// Checking, before any pane opens, whether GPU frames work here.
@@ -1894,16 +1908,9 @@ fn open(
         Some(_) if !navigation_allowed(&url, true, None) => "about:blank".into(),
         _ => url,
     };
-    let window = WindowInfo {
-        windowless_rendering_enabled: 1,
-        shared_texture_enabled: i32::from(!software),
-        ..Default::default()
-    };
-    let settings = BrowserSettings {
-        windowless_frame_rate: 60,
-        background_color: 0xffff_ffff,
-        ..Default::default()
-    };
+    let mut window = WindowInfo::default();
+    let mut settings = BrowserSettings::default();
+    configure(&mut window, &mut settings, software);
     let mut client = client::client(pane, profile.is_some());
     let created = browser_host_create_browser(
         Some(&window),
@@ -1915,6 +1922,68 @@ fn open(
     );
     if created != 1 {
         fail("CEF could not create the browser");
+    }
+}
+
+/// Sets how a pane's browser draws: into the host's frames, not a window.
+fn configure(window: &mut WindowInfo, settings: &mut BrowserSettings, software: bool) {
+    window.windowless_rendering_enabled = 1;
+    window.shared_texture_enabled = i32::from(!software);
+    settings.windowless_frame_rate = 60;
+    settings.background_color = 0xffff_ffff;
+}
+
+/// Gives the window a page in the person's pane `opener` asks to open a pane
+/// of its own, so the two pages keep reaching each other: a sign-in's popup
+/// answers the page that opened it. It stays hidden until the UI shows it.
+/// `popup` is CEF's number for it, and `is_window` whether the page asked for
+/// a small window rather than a tab. `None` when none may open.
+pub fn popup_opening(
+    opener: PaneId,
+    popup: i32,
+    url: Option<String>,
+    is_window: bool,
+    window: &mut WindowInfo,
+    settings: &mut BrowserSettings,
+) -> Option<Client> {
+    let (pane, software) = with_host(|host| {
+        let state = host.panes.get(&opener)?;
+        if host.quitting || state.closing || state.retiring || state.stopped {
+            return None;
+        }
+        let (size, scale, software) = (state.size, state.scale, state.software);
+        host.opened += 1;
+        let pane = PaneId::opened(host.opened);
+        host.panes.insert(
+            pane,
+            Pane {
+                hidden: true,
+                software,
+                opening: Some(Opening {
+                    opener,
+                    popup,
+                    url,
+                    window: is_window,
+                }),
+                ..Pane::new(size, scale)
+            },
+        );
+        Some((pane, software))
+    })?;
+    configure(window, settings, software);
+    Some(client::client(pane, false))
+}
+
+/// CEF gave up on the window `popup` of `opener`, so its pane goes too.
+pub fn popup_aborted(opener: PaneId, popup: i32) {
+    let pane = with_host(|host| {
+        host.panes.iter().find_map(|(pane, state)| {
+            let opening = state.opening.as_ref()?;
+            (opening.opener == opener && opening.popup == popup).then_some(*pane)
+        })
+    });
+    if let Some(pane) = pane {
+        closed(pane);
     }
 }
 
@@ -3057,6 +3126,27 @@ pub fn view_size(pane: PaneId) -> (i32, i32, f32) {
 }
 
 pub fn created(pane: PaneId, created: Browser) {
+    let opening = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        // A closing one is never shown.
+        state.opening.take().filter(|_| !state.closing)
+    });
+    if let Some(Opening {
+        opener,
+        url,
+        window,
+        ..
+    }) = opening
+    {
+        send(
+            Event::Popup {
+                pane: opener,
+                url,
+                opened: Some(wire::Opened { pane, window }),
+            },
+            Vec::new(),
+        );
+    }
     let (closing, retiring, stopped, url, hidden, focused, pending_downloads) =
         with_host(|host| match host.panes.get_mut(&pane) {
             Some(state) => {
@@ -3198,6 +3288,23 @@ pub fn scrolled(pane: PaneId, scroll: wire::Scroll) {
 }
 
 pub fn closed(pane: PaneId) {
+    // CEF says it gave up on a window only while the page that opened it
+    // lives. `created` closes one whose browser comes after all.
+    let opening = with_host(|host| {
+        host.panes
+            .iter()
+            .filter(|(_, state)| {
+                state
+                    .opening
+                    .as_ref()
+                    .is_some_and(|opening| opening.opener == pane)
+            })
+            .map(|(pane, _)| *pane)
+            .collect::<Vec<_>>()
+    });
+    for pane in opening {
+        closed(pane);
+    }
     dialog_gone(pane);
     let (last, retired, pending_downloads) = with_host(|host| {
         let (retired, pending_downloads) = match host.panes.remove(&pane) {
