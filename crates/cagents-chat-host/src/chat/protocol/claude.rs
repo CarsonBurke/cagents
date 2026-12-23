@@ -51,6 +51,15 @@ const SIDE_QUESTIONS_SINCE: semver::Version = semver::Version::new(2, 1, 268);
 fn supports_side_questions(version: &str) -> bool {
     semver::Version::parse(version).is_ok_and(|version| version >= SIDE_QUESTIONS_SINCE)
 }
+
+/// The first Claude Code release seen to read `spare_background_tasks` on an
+/// interrupt: the turn ends and background agents and workflows run on. No
+/// capability says so, and an older release ends them with the turn.
+const SPARES_BACKGROUND_SINCE: semver::Version = semver::Version::new(2, 1, 323);
+
+fn spares_background(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|version| version >= SPARES_BACKGROUND_SINCE)
+}
 const MAX_PENDING: usize = 64;
 const MAX_TOOLS: usize = 512;
 /// Skill calls still waiting for their instructions; see `skill_loads`.
@@ -1306,6 +1315,8 @@ struct Claude {
     async_input: bool,
     /// The CLI answers `side_question`; see [`SIDE_QUESTIONS_SINCE`].
     side_questions: bool,
+    /// See [`SPARES_BACKGROUND_SINCE`].
+    spares_background: bool,
     /// The CLI's `system/init` advertises `interrupt_send_now_v1`. Any other
     /// CLI reads the same request as a plain interrupt, which would stop the
     /// turn and its background agents.

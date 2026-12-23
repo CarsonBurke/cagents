@@ -123,6 +123,21 @@ impl Runtime {
             (false, true) => Some(format!("Send now delivers queued messages {spared}")),
             (false, false) => None,
         };
+        // Stop leaves the turn's background subagents at work where the
+        // provider spares them; each has its own Stop.
+        let running_on = self
+            .snapshot
+            .subagents
+            .iter()
+            .filter(|agent| agent.background && agent.is_live())
+            .count();
+        let running_on = (at_stake == 0 && running_on > 0 && self.turn_running()).then(|| {
+            if running_on == 1 {
+                "Its background subagent keeps running.".to_owned()
+            } else {
+                format!("Its {running_on} background subagents keep running.")
+            }
+        });
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.
         let stopping = self.commands.stopping();
@@ -143,10 +158,10 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let tooltip = match queued {
-            Some(queued) if !stopping => tooltip.note(queued),
-            _ => tooltip,
-        };
+        let notes = [running_on, queued].into_iter().flatten();
+        let tooltip = notes
+            .filter(|_| !stopping)
+            .fold(tooltip, crate::interaction::RichTip::note);
         // Stop stands where Send does once there is a draft, so it wears the
         // same soft body: a filled square on the composer's lift, not a bare
         // glyph beside the microphone.

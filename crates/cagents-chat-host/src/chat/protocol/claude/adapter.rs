@@ -523,11 +523,15 @@ impl Adapter for Claude {
         }
     }
 
-    fn interrupt_by_owner(&mut self, _run: Option<crate::model::RunId>) -> Result<Step, String> {
+    fn interrupt_by_owner(
+        &mut self,
+        _run: Option<crate::model::RunId>,
+        subagents: bool,
+    ) -> Result<Step, String> {
         if self.history_only {
             self.command(Command::Interrupt)
         } else {
-            self.interrupt(StopBy::Owner)
+            self.interrupt(StopBy::Owner { subagents })
         }
     }
 

@@ -127,7 +127,7 @@ fn a_stop_from_the_command_line_takes_the_queue_from_claude() {
     for run in [None, Some(crate::model::RunId::new())] {
         let mut adapter = working();
         queue(&mut adapter, "first", PromptMode::Queue, true);
-        let stop = adapter.interrupt_by_owner(run).unwrap();
+        let stop = adapter.interrupt_by_owner(run, false).unwrap();
         assert_eq!(written(&stop), ["cancel_async_message", "interrupt"]);
         assert!(
             stop.writes[0]["request"].get("_cagents_hold").is_none(),
@@ -341,4 +341,31 @@ fn a_message_taken_back_while_the_stop_withdraws_it_leaves_once() {
     assert_eq!(removals(&gone), [(id.as_str(), true)]);
     assert_eq!(listed(&gone), Some(vec![]));
     assert!(adapter.held.is_empty());
+}
+
+/// Claude Code says nothing of it, so the release decides whether a Stop
+/// leaves background agents at work. One that ends them is confirmed first.
+#[test]
+fn a_stop_spares_background_agents_where_the_release_can() {
+    let release = |version: &str| {
+        let mut adapter = working();
+        adapter
+            .receive(json!({"type":"system","subtype":"init","claude_code_version":version}))
+            .unwrap();
+        adapter
+    };
+    let spares = |stop: Step| stop.writes[0]["request"]["spare_background_tasks"] == true;
+
+    let mut older = release("2.1.322");
+    assert!(older.capabilities().interrupt_stops_background);
+    assert!(!spares(older.interrupt_by_reader().unwrap()));
+
+    let mut current = release("2.1.323");
+    assert!(!current.capabilities().interrupt_stops_background);
+    assert!(spares(current.interrupt_by_reader().unwrap()));
+    for (subagents, spared) in [(false, true), (true, false)] {
+        let mut current = release("2.1.323");
+        let stop = current.interrupt_by_owner(None, subagents).unwrap();
+        assert_eq!(spares(stop), spared, "including subagents: {subagents}");
+    }
 }
