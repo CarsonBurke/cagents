@@ -979,7 +979,7 @@ fn start_with_interrupt(
     {
         announce(host, &registry);
     }
-    let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes) = {
+    let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes, cut_off) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
         let dispatched_head = match behind {
@@ -996,6 +996,7 @@ fn start_with_interrupt(
             store.agent_run_is_held(id)?,
             store.held_run_goes_on_in(id)?,
             store.agent_run_resumes_after_update(id)?,
+            store.agent_run_was_cut_off(id)?,
         )
     };
     let fail = |error: String| {
@@ -1086,6 +1087,10 @@ fn start_with_interrupt(
             {
                 refuse_limited(usage_limit(host, &registry, agent.id)?.as_ref()).map_err(&fail)?;
             }
+            if cut_off {
+                // It was opened again without this, as for a person to read.
+                continuation::owe_chosen_mode(host, &agent).map_err(&fail)?;
+            }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
         }
@@ -1093,11 +1098,20 @@ fn start_with_interrupt(
             Err(fail("its conversation's process has stopped".into()))
         }
         Some(Provider::Gone(source)) => {
+            // A process this daemon never had left no settings with it.
+            let unseen = !host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .chats
+                .contains_key(&source.id);
             resume(host, &registry, &agent, &source).map_err(&fail)?;
             let agent = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .agent(agent.id)?;
+            if cut_off || (unseen && !resumes) {
+                continuation::owe_chosen_mode(host, &agent).map_err(&fail)?;
+            }
             dispatch_accepted(host, current(agent))?;
             host.execution().remember_reopened_run(id, REOPENED_KEPT);
             Ok((Start::Sent { resumed: true }, None))
@@ -3348,7 +3362,12 @@ pub(super) fn close_owned(
                         .map_err(|error| error.message)?
                 };
                 if let Some(target) = hosted {
-                    super::chat::close_captured(host, target).map_err(|error| error.message)?;
+                    // Its process can end long before this has closed it.
+                    super::unfinished::ask_agent_to_stop(host, session.id, true);
+                    super::chat::close_captured(host, target).map_err(|error| {
+                        super::unfinished::ask_agent_to_stop(host, session.id, false);
+                        error.message
+                    })?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     super::chat::close_retained_native(host, session)?;
                 } else if lost_with_earlier_boot(host, &agent, pending.as_ref()) {

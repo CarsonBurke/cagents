@@ -1,17 +1,23 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,24 +34,29 @@ import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -61,17 +72,23 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.client.AgentAlerts
+import dev.cagents.mobile.client.AgentState
+import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionInbox
-import dev.cagents.mobile.client.ChannelGroup
 import dev.cagents.mobile.client.ChannelPlace
+import dev.cagents.mobile.client.FoundAgents
+import dev.cagents.mobile.client.FoundChannel
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
+import kotlinx.coroutines.launch
 
 /**
  * The computer's projects, as its sidebar lists them: each project's
@@ -81,7 +98,12 @@ import dev.cagents.mobile.protocol.Surface as SessionSurface
  * desktop's row says (whose mark leads it, its name and worktree, its most
  * pressing state) and, only when that state needs the person, why, beneath
  * its title: the phone has no hover card to say it.
+ *
+ * Its search and state chips narrow it in place, each match still in its
+ * project and channel, and what is searched for is found among the
+ * conversations the computer keeps too, beneath.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProjectsScreen(
     vm: MainViewModel,
@@ -90,6 +112,11 @@ fun ProjectsScreen(
     selected: String?,
     /** Opens a place, by its [ChannelPlace] key, on a tab if given. */
     onOpen: (place: String, tab: String?) -> Unit,
+    /** Opens a session on its tab, wherever it is. */
+    onOpenSession: (session: String) -> Unit,
+    /** Whether to start typing in the search. */
+    searchAsked: Boolean,
+    onSearching: () -> Unit,
     /** Shows the conversations the computer keeps, open or not. */
     onHistory: () -> Unit,
     onSettings: () -> Unit,
@@ -99,10 +126,23 @@ fun ProjectsScreen(
     val settings by vm.settings.collectAsStateWithLifecycle()
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
+    val list = rememberLazyListState()
+    val finding = rememberSaveable(saver = Finding.Saver) { Finding() }
+    var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
+    // One chosen on another computer isn't gone on with on this one.
+    var chosenOn by rememberSaveable { mutableStateOf(settings.computer) }
+    LaunchedEffect(settings.computer) {
+        if (chosenOn != settings.computer) {
+            chosenOn = settings.computer
+            chosen = null
+        }
+    }
+    val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
     val frame by vm.link.collectAsStateWithLifecycle()
     DestinationScaffold(
         "Projects", vm, snackbar, onSettings,
-        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat },
+        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat && finding.words.isEmpty() },
         actions = { link ->
             if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Resume conversation") }
         },
@@ -130,67 +170,151 @@ fun ProjectsScreen(
         }
         // Only the projects the computer named can take a new channel.
         val startable = if (link.startWork) link.projects.orEmpty().mapTo(HashSet()) { it.id } else emptySet()
-        val list = rememberLazyListState()
-        val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, shown.dismissed)
-        LazyColumn(
-            state = list,
-            contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + if (link.canStartChat) NewChatRoom else 16.dp),
-            // Below the bars rather than scrolling under them, so a project's
-            // header stays in sight while its rows scroll beneath it.
-            modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
-        ) {
-            if (!link.sidebar) {
-                item(key = "update", contentType = "notice") {
-                    Notice(
-                        "Channels and worktrees show here once cagents on " +
-                            "${computerName(settings.name, link.host, settings.host).ifBlank { "the computer" }} is updated. " +
-                            "Until then sessions are listed by project.",
-                    )
+        val computer = computerName(settings.name, link.host, settings.host).ifBlank { "the computer" }
+        val words = finding.words
+        val state = finding.state
+        val found = remember(shown, words, state) { FoundAgents.of(tree, words, state, shown.states) }
+
+        // Saved conversations are in none of the states, so choosing one leaves them out.
+        val seeking = link.history && words.isNotEmpty() && state == null
+        val search = vm.foundHistory
+        LookForSaved(search, words.takeIf { seeking }, link.live)
+        val results by search.results.collectAsStateWithLifecycle()
+        val saved = remember(results.conversations, found) {
+            val listed = found.listed
+            results.conversations.filter { it.session.orEmpty() !in listed }
+        }
+        chosen?.let { kept ->
+            SavedConversationSheet(
+                vm = vm,
+                conversation = results.conversations.firstOrNull { it.id == kept.id } ?: kept,
+                computer = computer,
+                link = link,
+                running = { tree.placeOf(it) != null },
+                onOpen = {
+                    chosen = null
+                    onOpenSession(it)
+                },
+                onDismiss = { chosen = null },
+            )
+        }
+        // The keyboard closes first, and so does what is open beside the list.
+        BackHandler(enabled = finding.active && selected == null && !WindowInsets.isImeVisible) { finding.look("", null, list) }
+        if (seeking) AskForMore(list, results, search::more)
+
+        val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, shown.dismissed, state, shown.states)
+        val nothingSaved = !seeking || results.foundNone(words)
+        val showUpdate = !link.sidebar && !finding.active
+        // Below the bars rather than scrolling under them, so a project's
+        // header stays in sight while its rows scroll beneath it.
+        Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()).consumeWindowInsets(padding).imePadding()) {
+            FindField(finding.query, { finding.look(it, finding.state, list) }, searchAsked, onSearching)
+            LazyColumn(
+                state = list,
+                contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + if (link.canStartChat && words.isEmpty()) NewChatRoom else 16.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
+            ) {
+                if (finding.active || found.counts.isNotEmpty()) {
+                    item(key = "states", contentType = "states") {
+                        StateChips(found.counts, state) { finding.look(finding.query, it, list) }
+                    }
                 }
-            }
-            tree.projects.forEach { project ->
-                val projectKey = CollapsedGroups.projectKey(project.id)
-                val open = projectKey !in collapsed
-                val headerKey = "project/${project.id}"
-                stickyHeader(key = headerKey, contentType = PROJECT) {
-                    ProjectHeader(
-                        project.name.ifBlank { "Untitled project" },
-                        open,
-                        project.mark(rows.dismissed),
-                        list,
-                        headerKey,
-                        onToggle = { vm.toggleCollapsed(projectKey) },
-                        onNew = if (project.id in startable) ({ newWork = NewWorkTarget.of(project.id) }) else null,
-                        modifier = Modifier.animateItem(),
-                    )
-                }
-                if (!open) return@forEach
-                if (project.channels.isEmpty() && project.loose.isEmpty()) {
-                    item(key = "empty/${project.id}", contentType = "empty") {
-                        Text(
-                            "No channels",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .animateItem()
-                                .fillMaxWidth()
-                                .heightIn(min = 40.dp)
-                                .clearOfSides()
-                                .padding(start = titleStart(1), top = 10.dp),
+                if (showUpdate) {
+                    item(key = "update", contentType = "notice") {
+                        Notice(
+                            "Channels and worktrees show here once cagents on $computer is updated. " +
+                                "Until then sessions are listed by project.",
                         )
                     }
                 }
-                project.channels.forEach { channelRow(rows, it) }
-                project.loose.forEach { sessionRows(rows, it) }
-            }
-            if (tree.elsewhere.isNotEmpty()) {
-                stickyHeader(key = "elsewhere", contentType = PROJECT) {
-                    ProjectHeader("Outside projects", open = null, RowMark.None, list, "elsewhere", onToggle = null, modifier = Modifier.animateItem())
+                found.projects.forEach { (project, channels, loose) ->
+                    val projectKey = CollapsedGroups.projectKey(project.id)
+                    // What matches shows wherever it is, whatever is collapsed.
+                    val open = finding.active || projectKey !in collapsed
+                    val headerKey = "project/${project.id}"
+                    stickyHeader(key = headerKey, contentType = PROJECT) {
+                        ProjectHeader(
+                            project.name.ifBlank { "Untitled project" },
+                            open,
+                            project.mark(rows.dismissed),
+                            list,
+                            headerKey,
+                            onToggle = if (finding.active) null else ({ vm.toggleCollapsed(projectKey) }),
+                            onNew = if (project.id in startable) ({ newWork = NewWorkTarget.of(project.id) }) else null,
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
+                    if (!open) return@forEach
+                    if (project.channels.isEmpty() && project.loose.isEmpty()) {
+                        item(key = "empty/${project.id}", contentType = "empty") {
+                            Text(
+                                "No channels",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .animateItem()
+                                    .fillMaxWidth()
+                                    .heightIn(min = 40.dp)
+                                    .clearOfSides()
+                                    .padding(start = titleStart(1), top = 10.dp),
+                            )
+                        }
+                    }
+                    channels.forEach { channelRow(rows, it) }
+                    loose.forEach { sessionRows(rows, it) }
                 }
-                tree.elsewhere.forEach { sessionRows(rows, it) }
+                if (found.elsewhere.isNotEmpty()) {
+                    stickyHeader(key = "elsewhere", contentType = PROJECT) {
+                        ProjectHeader("Outside projects", open = null, RowMark.None, list, "elsewhere", onToggle = null, modifier = Modifier.animateItem())
+                    }
+                    found.elsewhere.forEach { sessionRows(rows, it) }
+                }
+                if (found.isEmpty && nothingSaved) {
+                    item(key = "none", contentType = "none") {
+                        NothingFound(words, state, computer, withSaved = seeking) { finding.look("", null, list) }
+                    }
+                } else if (seeking) {
+                    if (found.isEmpty) item(key = "none-open", contentType = "note") { FindNote("Nothing open matches “$words”.") }
+                    stickyHeader(key = "saved", contentType = PROJECT) {
+                        Column {
+                            ProjectHeader("Saved conversations", open = null, RowMark.None, list, "saved", onToggle = null)
+                            // In a place of its own, so the rows don't move as each search starts and ends.
+                            Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).heightIn(min = 4.dp)) {
+                                if (results.searching || results.reading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+                    savedConversations(
+                        words, results, saved, link.live, computer,
+                        showProject = tree.projects.size > 1,
+                        now = now,
+                        explain = vm::explainHistory,
+                        onAgain = search::again,
+                        onChoose = { conversation ->
+                            focus.clearFocus()
+                            scope.launch { vm.openFor(conversation)?.let(onOpenSession) ?: run { chosen = conversation } }
+                        },
+                    )
+                }
             }
         }
     }
+}
+
+/** Says that nothing matches, and offers the way back to everything. */
+@Composable
+private fun NothingFound(words: String, state: AgentState?, computer: String, withSaved: Boolean, onClear: () -> Unit) {
+    val matching = if (words.isEmpty()) "" else " match “$words”"
+    EmptyState(
+        Icons.Outlined.Search,
+        if (state == null) "Nothing matches “$words”" else "No agents under “${agentStateLabel(state)}”$matching",
+        when {
+            words.isEmpty() -> "They show here as soon as there are any."
+            withSaved -> "Searched the projects open on $computer and their saved conversations."
+            else -> "Searched the projects open on $computer."
+        },
+        action = { TextButton(onClick = onClear) { Text("Show everything") } },
+    )
 }
 
 /** The content type of a project's header, which stays pinned while its rows scroll beneath it. */
@@ -206,7 +330,23 @@ private class Rows(
     val onSeen: (String, Int) -> Unit,
     /** The problems the person cleared in Attention, which rows don't mark. */
     val dismissed: Set<String>,
-)
+    /** The only state shown, when the person chose one. */
+    val state: AgentState?,
+    val states: AgentStates,
+) {
+    /**
+     * Why [session] is in the state the person chose, beneath its name: what
+     * it asks, why it stopped, or what it left running.
+     */
+    fun why(session: Session): String? {
+        val own = state?.takeIf { states.bySession[session.id] == it } ?: return null
+        return when (own) {
+            AgentState.NeedsYou -> askText(session)
+            AgentState.NotFinished -> session.failure?.takeIf { it.isNotBlank() } ?: states.stopped[session.id]?.let(::askHeadline)
+            AgentState.Working, AgentState.Done -> session.background
+        }?.takeIf { it.isNotBlank() }
+    }
+}
 
 /** Where a row's mark starts at [level]: under the title of the level above. */
 private fun indent(level: Int): Dp = 16.dp + 36.dp * (level - 1).coerceAtLeast(0)
@@ -214,8 +354,9 @@ private fun indent(level: Int): Dp = 16.dp + 36.dp * (level - 1).coerceAtLeast(0
 /** Where a row's title starts at [level], past its mark. */
 private fun titleStart(level: Int): Dp = indent(level) + 36.dp
 
-/** A channel's row, which opens the channel with its sessions as tabs. */
-private fun LazyListScope.channelRow(rows: Rows, channel: ChannelGroup) {
+/** A channel's row, which opens the channel with its sessions as tabs; then those of them that were looked for. */
+private fun LazyListScope.channelRow(rows: Rows, found: FoundChannel) {
+    val channel = found.channel
     val key = ChannelPlace.channelKey(channel.id)
     item(key = key, contentType = "row") {
         val mark = channel.mark(rows.dismissed)
@@ -230,12 +371,14 @@ private fun LazyListScope.channelRow(rows: Rows, channel: ChannelGroup) {
             level = 1,
             selected = rows.selected == key,
             extra = listOfNotNull(if (sessions.isEmpty()) "empty" else members(sessions), lastActive(sessions, rows.now)),
-            onClick = { rows.onOpen(key, null) },
+            why = found.only?.let(rows::why),
+            onClick = { rows.onOpen(key, found.only?.id) },
             onClickLabel = "Open channel",
             focusFor = key,
             modifier = Modifier.animateItem(),
         )
     }
+    found.tabs.forEach { sessionRow(rows, key, it, within = "in the channel above") }
 }
 
 /**
@@ -259,18 +402,20 @@ private fun members(sessions: List<Session>): String {
  */
 private fun LazyListScope.sessionRows(rows: Rows, entry: SessionEntry) {
     val place = ChannelPlace.sessionKey(entry.session.id)
-    sessionRow(rows, place, entry.session, nested = false)
-    entry.agents.forEach { sessionRow(rows, place, it, nested = true) }
+    sessionRow(rows, place, entry.session)
+    entry.agents.forEach { sessionRow(rows, place, it, within = "agent started by the session above") }
 }
 
-private fun LazyListScope.sessionRow(rows: Rows, place: String, session: Session, nested: Boolean) {
+/** A session's row, which opens [place] on it; a level deeper when it is [within] the row above, as that says for TalkBack. */
+private fun LazyListScope.sessionRow(rows: Rows, place: String, session: Session, within: String? = null) {
+    val nested = within != null
     val key = if (nested) "$place/${session.id}" else place
     item(key = key, contentType = "row") {
         val state = RowMark.stateOf(session, rows.dismissed)
         MarkAlertSeen(rows.list, key, AgentAlerts.seenKey(session), rows.changes, rows.onSeen, PROJECT)
         SidebarRow(
             title = sessionTitle(session),
-            kind = if (nested) "agent started by the session above" else null,
+            kind = within,
             lead = { LeadMark(session, live = 1, fallback = DesktopMark.Agent) },
             worktree = session.worktree,
             mark = RowMark(state, about = session, lead = session, live = if (session.exited) 0 else 1),
@@ -282,6 +427,7 @@ private fun LazyListScope.sessionRow(rows: Rows, place: String, session: Session
                 openNote(session),
                 spokenAge(session.activeAt, rows.now)?.let { "active $it" },
             ),
+            why = rows.why(session),
             dimmed = session.exited,
             onClick = { rows.onOpen(place, session.id) },
             onClickLabel = "Open",
@@ -304,9 +450,9 @@ private fun lastActive(sessions: List<Session>, now: Long): String? =
 
 /**
  * A project's header, kept at the top while its rows scroll beneath it, with
- * an edge once they do. Tapping it collapses or expands the project, when
- * [open] isn't null; collapsed, it still marks what in it is most pressing,
- * as the desktop's does. Its plus, as on the desktop, starts a new channel.
+ * an edge once they do. Tapping it collapses or expands the project, with
+ * [onToggle]; collapsed, it still says how many sessions run in it and marks
+ * what in it is most pressing. Its plus, as on the desktop, starts a new channel.
  */
 @Composable
 private fun ProjectHeader(
@@ -321,6 +467,8 @@ private fun ProjectHeader(
     modifier: Modifier = Modifier,
 ) {
     val shown = mark.state?.takeIf { open == false }
+    // What its rows would show on their marks, together.
+    val live = mark.live.takeIf { open == false && it > 0 }
     val pinned by remember(list, key) {
         derivedStateOf { list.canScrollBackward && list.layoutInfo.visibleItemsInfo.any { it.key == key && it.offset <= 0 } }
     }
@@ -341,9 +489,13 @@ private fun ProjectHeader(
                     .padding(start = 16.dp, end = 4.dp, top = 4.dp)
                     // The header reads as one heading; its New channel button stays its own control.
                     .semantics(mergeDescendants = true) {
-                        contentDescription = listOfNotNull(title, shown?.let(::rowStateLabel)).joinToString(", ")
+                        contentDescription = listOfNotNull(
+                            title,
+                            live?.let { if (it == 1) "1 session running" else "$it sessions running" },
+                            shown?.let(::rowStateLabel),
+                        ).joinToString(", ")
                         heading()
-                        if (open != null) stateDescription = if (open) "Expanded" else "Collapsed"
+                        if (onToggle != null) stateDescription = if (open == true) "Expanded" else "Collapsed"
                     },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -360,15 +512,23 @@ private fun ProjectHeader(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).padding(vertical = 14.dp).clearAndSetSemantics {},
                 )
+                live?.let {
+                    Text(
+                        "$it",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp).clearAndSetSemantics {},
+                    )
+                }
                 shown?.let { Box(Modifier.clearAndSetSemantics {}) { RowStateMark(it) } }
                 if (onNew != null) {
                     IconButton(onClick = onNew) {
                         Icon(DesktopMark.Plus, "New channel in $title", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (open != null) {
+                if (onToggle != null) {
                     Icon(
-                        if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        if (open == true) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
                         null,
                         Modifier.padding(12.dp).size(24.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -422,7 +582,8 @@ private fun LeadMark(lead: Session?, live: Int, fallback: ImageVector) {
  * One row of the sidebar: [lead], the title and its worktree, and the
  * state's mark at its end, as the desktop's sidebar draws it. What a state
  * that needs the person is about, the request or the failure, is said to
- * TalkBack with [extra]; the row opens it.
+ * TalkBack with [extra]; the row opens it. [why] says beneath the title why
+ * it is among those the person chose to see.
  */
 @Composable
 private fun SidebarRow(
@@ -439,10 +600,11 @@ private fun SidebarRow(
     focusFor: String?,
     modifier: Modifier = Modifier,
     dimmed: Boolean = false,
+    why: String? = null,
 ) {
     val about = mark.about.takeIf { mark.needsYou }
     val failed = mark.state == RowState.Failed
-    val detail = about?.let { if (failed) it.failure else askText(it) }?.takeIf { it.isNotBlank() }
+    val detail = (why ?: about?.let { if (failed) it.failure else askText(it) })?.takeIf { it.isNotBlank() }
     Row(
         modifier
             .fillMaxWidth()
@@ -479,6 +641,15 @@ private fun SidebarRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 worktree?.let { WorktreeChip(it) }
+            }
+            why?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         mark.state?.let {

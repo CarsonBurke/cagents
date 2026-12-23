@@ -1532,7 +1532,9 @@ fn a_refused_close_leaves_the_conversation_to_go_on() {
         .expect_err("its window is gone");
     chat.hold(false);
     chat.assert_moved();
-    assert_eq!(chat.prompts().len(), 2, "it is asked to go on");
+    eventually("the conversation being asked to go on", || {
+        chat.prompts().len() == 2
+    });
 }
 
 /// Not every close waits for the move. The process the conversation arrives
@@ -2602,9 +2604,13 @@ impl LimitedAgent {
         let run = self.submit("USAGE_LIMIT");
         eventually("the run waiting", || {
             self.chat.scan();
-            self.chat
-                .wait()
-                .is_some_and(|wait| wait.run == Some(run) && wait.waits_for.is_some())
+            // The wait is written before the look for an account that found
+            // none is over, and until then nobody can have it start.
+            !self.chat.continuations().continuations().moving()
+                && self
+                    .chat
+                    .wait()
+                    .is_some_and(|wait| wait.run == Some(run) && wait.waits_for.is_some())
         });
         assert!(self.is_held(run));
         run
@@ -2682,6 +2688,52 @@ fn session(host: &SharedHost, agent: AgentId) -> TerminalId {
     let registry = registry(host).unwrap();
     let agent = registry.lock().unwrap().agent(agent).unwrap();
     agent.session.unwrap().id()
+}
+
+/// The computer shuts down while the agent works. It goes on as the same run
+/// once cagents runs again, looks at what it had done first, and has the
+/// permission mode it had by then.
+#[test]
+fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    // Choosing it in a window would take the agent over from its owner.
+    agent.chat.choose_mode_unadmitted("plan");
+    let run = agent.submit("HOLD_UNTIL_INTERRUPT");
+    eventually("the turn beginning", || {
+        agent.chat.root.join("turn-open").exists()
+    });
+    eventually("the turn being recorded", || {
+        let registry = registry(&agent.chat.host).unwrap();
+        let run = registry.lock().unwrap().agent_run(run).unwrap();
+        run.state == RunState::Running
+    });
+    // What names the conversation once its process is gone.
+    agent.chat.save_pane(agent.chat.session(agent.chat.chat.id));
+    agent.chat.keep_history(&[]);
+    // Its mode is read from it too, as an approved plan changes that as well.
+    with_registry(&agent.chat.host, |registry| {
+        registry.choose_agent_mode(agent.agent, None)
+    })
+    .unwrap();
+    keep_modes(&agent.chat.host);
+    // The next look must not find it before the daemon is gone.
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    agent.chat.reboot();
+
+    let host = &agent.chat.host;
+    let ended = run_ended(host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CONTINUE_AFTER_CUT), "{prompts:?}");
+    let opened = agent.chat.handle(session(host, agent.agent));
+    assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
 }
 
 /// Its owner waits for one run, and that run is what goes on and ends. What

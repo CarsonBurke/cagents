@@ -186,8 +186,18 @@ sending more managed work.
 
 Acceptance and its dispatch claim commit to the daemon's SQLite registry with `synchronous=FULL` before spawning a provider or submitting a prompt. An identical request with the same caller and idempotency key returns the original IDs; it does not send the prompt again. Reusing a key for different content fails. Once an agent is closed, the daemon forgets its finished runs 30 days after they end, apart from its first, newest and interrupted runs and any run another record names; a forgotten run's ID no longer resolves, and its key no longer recalls it. Because each commit waits on the disk, the CLI allows the daemon 30 seconds to answer a submission, rather than the 5 seconds it allows ordinary requests. The CLI generates a key when `--idempotency-key` is omitted and retries once with it, on a new connection, when the daemon's answer is lost. A submission that still fails reports its key in the error; retry by hand with the identical request and that key.
 
-If a daemon restart loses proof of an accepted prompt's outcome, the run becomes
-`Interrupted`. Its effects may already have happened. `agent send` refuses a
+A chat agent that was cut off in the middle of a turn, because the daemon or the
+computer stopped, goes on by itself once cagents runs again, as the same run.
+cagents reopens its conversation with the permission mode it had, tells it that
+it was cut off, and asks it to find out what it had already done before it does
+anything again. Prompts queued behind the run still follow it. A run cut off
+more than three times, each within a day of the last, doesn't go on, nor does
+one of an automation, one whose prompt may never have reached the provider, one
+you had asked to stop, or one of an agent you took over by writing to it.
+
+If a daemon restart loses proof of a prompt's outcome and the run can't go on,
+as when its conversation can't be reopened or its earlier process may still be
+writing it, the run becomes `Interrupted`. Its effects may already have happened. `agent send` refuses a
 new prompt and shows the full interrupted run ID. Inspect the conversation with
 `cagents transcript AGENT`. If the stopped conversation requires an explicit
 resume, run `cagents resume AGENT` first. Then give the same agent a fresh prompt:

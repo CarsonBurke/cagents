@@ -92,6 +92,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
     History("history"),
+
+    /** Sending files that aren't photos with a message, where the conversation takes attachments. */
+    AttachFiles("attach_files"),
 }
 
 /**
@@ -176,6 +179,8 @@ data class Session(
     val directory: String? = null,
     val activity: Activity = Activity.Unknown,
     @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
+    /** What goes on while it does nothing itself, for the person: a command it left running, or that it runs again. */
+    val background: String? = null,
     /** What its pending request asks, in a line, while it waits on one. */
     val request: RequestSummary? = null,
     val exited: Boolean = false,
@@ -857,6 +862,21 @@ const val MAX_IMAGE_TEXT_BYTES = 64 * 1024
 
 /** The longest photo name the app may send, in UTF-8 bytes. */
 const val MAX_IMAGE_NAME_BYTES = 256
+
+/** The most files one message may carry beside its photos, under [Feature.AttachFiles]. */
+const val MAX_UPLOAD_FILES = 5
+
+/** The largest file the app may send. */
+const val MAX_UPLOAD_FILE_BYTES = 32 * 1024 * 1024L
+
+/** The most bytes the files of one message may hold together. */
+const val MAX_STAGED_BYTES = 64 * 1024 * 1024L
+
+/** The most bytes of a file one [Call.StageFile] carries, before base64. */
+const val MAX_FILE_PART_BYTES = 256 * 1024
+
+/** The longest file name the app may send, in UTF-8 bytes. */
+const val MAX_FILE_NAME_BYTES = 255
 const val MAX_DOWNLOAD_IMAGE_BYTES = 8 * 1024 * 1024
 
 @Serializable(with = DetailKind.Serializer::class)
@@ -1193,6 +1213,8 @@ data class SavedConversation(
     @SerialName("updated_at") val updatedAt: Long = 0,
     /** Messages the person wrote and replies the provider gave. */
     val messages: Int = 0,
+    /** The model it last ran on, as people call it, such as `Opus 5.6`. */
+    val model: String? = null,
     @SerialName("last_prompt") val lastPrompt: String? = null,
     @SerialName("last_reply") val lastReply: String? = null,
     /** What was said around a word searched for that the title and place don't show. */

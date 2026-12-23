@@ -715,6 +715,12 @@ impl ControlClient {
         self.protocol >= terminal::ipc::SAVED_CONVERSATIONS
     }
 
+    /// Whether the daemon stores a file sent to it in parts
+    /// ([`crate::device_service::Operation::StageFilePart`]).
+    pub fn stages_files(&self) -> bool {
+        self.protocol >= terminal::ipc::FILE_STAGING
+    }
+
     /// Whether the daemon shows a pane or agent in another project's channel
     /// than the one it works in; an older one refuses such a placement.
     pub fn places_across_projects(&self) -> bool {

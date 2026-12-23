@@ -28,7 +28,7 @@ use std::{
 use cagents_mobile_api as api;
 
 use super::{
-    Failure, Outbox, WatchSocket, daemon_lost, details,
+    Failure, Outbox, WatchSocket, daemon_lost, details, files,
     translate::{self, Mirror},
 };
 use cagents::{
@@ -54,10 +54,12 @@ pub enum Command {
         request: details::Request,
         slot: Arc<()>,
     },
-    ImagePrompt {
+    /// A message with images, files or both.
+    AttachedPrompt {
         id: u64,
         text: String,
         images: Vec<api::ImageUpload>,
+        files: files::Taken,
         mode: api::SendMode,
         slot: Arc<()>,
     },
@@ -332,13 +334,20 @@ enum Pending {
     },
     Chat {
         id: u64,
-        _upload_slot: Option<Arc<()>>,
+        attached: Option<Attached>,
     },
     Detail {
         id: u64,
         read: details::Read,
         slot: Arc<()>,
     },
+}
+
+/// What a message sent with photos or files holds until it is answered.
+struct Attached {
+    /// Lets the next such message go.
+    _slot: Arc<()>,
+    files: files::Sent,
 }
 
 struct ReadCheckpoint {
@@ -509,19 +518,32 @@ impl Connection {
                 Ok(Input::Command(Command::Detail { id, request, slot })) => {
                     self.detail(&followed, id, request, slot)
                 }
-                Ok(Input::Command(Command::ImagePrompt {
+                Ok(Input::Command(Command::AttachedPrompt {
                     id,
                     text,
                     images,
+                    files,
                     mode,
                     slot,
-                })) => match details::upload(&followed.snapshot, text, images, mode) {
-                    Ok(command) => self.command(&mut followed, id, command, Some(slot)),
-                    Err(error) => {
-                        self.outbox.error(Some(id), error);
-                        Ok(())
+                })) => {
+                    let staged = files.attachments();
+                    match details::upload(&followed.snapshot, text, images, staged, mode) {
+                        Ok(command) => {
+                            let attached = Attached {
+                                _slot: slot,
+                                files: files.sent(),
+                            };
+                            self.command(&mut followed, id, command, Some(attached))
+                        }
+                        Err(error) => {
+                            // Staged again before the phone hears, so it can
+                            // drop them.
+                            drop(files);
+                            self.outbox.error(Some(id), error);
+                            Ok(())
+                        }
                     }
-                },
+                }
                 Ok(Input::Command(Command::RefreshReadCheckpoint { id })) => {
                     self.refresh_read_checkpoint(&mut followed, id)
                 }
@@ -652,11 +674,14 @@ impl Connection {
         followed: &mut Followed,
         id: u64,
         command: chat::Command,
-        upload_slot: Option<Arc<()>>,
+        attached: Option<Attached>,
     ) -> Result<(), End> {
         let command = match admissible(&followed.snapshot, followed.provider, command) {
             Ok(command) => command,
             Err(error) => {
+                if let Some(attached) = attached {
+                    attached.files.refused();
+                }
                 self.outbox.error(Some(id), error);
                 return Ok(());
             }
@@ -666,13 +691,8 @@ impl Connection {
             command,
         }) {
             Ok(request_id) => {
-                self.pending.insert(
-                    request_id,
-                    Pending::Chat {
-                        id,
-                        _upload_slot: upload_slot,
-                    },
-                );
+                self.pending
+                    .insert(request_id, Pending::Chat { id, attached });
                 Ok(())
             }
             Err(error) => {
@@ -925,13 +945,8 @@ impl Connection {
                     if let Some(notice) = notice {
                         match self.request(ClientRequest::AcknowledgeNotification { id: notice }) {
                             Ok(request) => {
-                                self.pending.insert(
-                                    request,
-                                    Pending::Chat {
-                                        id,
-                                        _upload_slot: None,
-                                    },
-                                );
+                                self.pending
+                                    .insert(request, Pending::Chat { id, attached: None });
                             }
                             Err(error) => {
                                 self.outbox.error(Some(id), unavailable(&error));
@@ -948,9 +963,22 @@ impl Connection {
                     internal("The background service answered a read unexpectedly."),
                 ),
             },
-            Some(Pending::Chat { id, _upload_slot }) => match envelope.message {
+            Some(Pending::Chat { id, attached }) => match envelope.message {
                 ServerMessage::Response { .. } => self.outbox.ok(id),
-                ServerMessage::Error(error) => self.outbox.error(Some(id), refused(&error)),
+                ServerMessage::Error(error) => {
+                    // Staged again before the phone hears, so it can drop
+                    // them. Any other failure leaves it open whether the
+                    // agent has the message, and with it the files.
+                    if let Some(attached) = attached
+                        && matches!(
+                            error.code,
+                            ProtocolErrorCode::NotAdmitted | ProtocolErrorCode::InvalidRequest
+                        )
+                    {
+                        attached.files.refused();
+                    }
+                    self.outbox.error(Some(id), refused(&error));
+                }
                 _ => self.outbox.error(
                     Some(id),
                     internal("The background service answered unexpectedly."),
@@ -1076,7 +1104,7 @@ fn waiting_requests(inputs: &Receiver<Input>) -> impl Iterator<Item = u64> + '_ 
         Input::Command(
             Command::Chat { id, .. }
             | Command::Detail { id, .. }
-            | Command::ImagePrompt { id, .. }
+            | Command::AttachedPrompt { id, .. }
             | Command::RefreshReadCheckpoint { id }
             | Command::Read { id, .. },
         ) => Some(id),
@@ -1262,7 +1290,7 @@ pub(super) fn submission(
                         "Manage permissions from the chat's settings or on the computer."
                     }
                     Unsendable::CommandWithAttachments | Unsendable::CompactWithAttachments => {
-                        "Send a photo with a message, not a command."
+                        "Send photos and files with a message, not a command."
                     }
                 },
             )

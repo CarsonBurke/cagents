@@ -77,6 +77,13 @@ class HistorySearch(
         }
     }
 
+    /** Looks for nothing any more, and shows nothing of what was found. */
+    fun forget() {
+        asking?.cancel()
+        asked = null
+        _results.value = HistoryResults()
+    }
+
     /** Looks again for what was last looked for. */
     fun again() {
         asked?.let { ask(it, again = true) }
