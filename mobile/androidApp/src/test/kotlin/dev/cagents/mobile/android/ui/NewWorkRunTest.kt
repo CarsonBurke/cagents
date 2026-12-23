@@ -19,6 +19,7 @@ import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartedAgent
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Surface
@@ -58,8 +59,10 @@ class NewWorkRunTest {
     /** Each agent asked for, to answer as the test needs. */
     private val asked = mutableListOf<Pair<Call.StartSession, CompletableDeferred<StartedAgent>>>()
     private val channels = mutableListOf<String>()
+    private var refusal: RemoteError? = null
     private val computer = object : StartRemote {
-        override suspend fun createWorktree(project: String, branch: String) = branch
+        override suspend fun createWorktree(project: String, branch: String) =
+            refusal?.let { throw RequestFailed(it) } ?: branch
         override suspend fun createChannel(request: Call.CreateChannel) = request.channel.also { channels += it }
         override suspend fun startSession(request: Call.StartSession) =
             CompletableDeferred<StartedAgent>().also { asked += request to it }.await()
@@ -169,6 +172,26 @@ class NewWorkRunTest {
     }
 
     @Test
+    fun aRefusedBranchIsNamedUntilTheNextTry() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        type(run, PROMPT)
+        val onBranch = request.copy(place = StartPlace.NewChannel("shop", "", Checkout.NewWorktree("fix/totals")))
+        // Only a refusal of the worktree itself is about its branch.
+        for ((code, named) in listOf(ErrorCode.Unavailable to null, ErrorCode.BadRequest to "fix/totals")) {
+            refusal = RemoteError(code, "No.")
+            run.start(onBranch, "Claude Code")
+            while (run.progress.value.busy) settle()
+            assertEquals("No." to named, run.progress.value.error to run.progress.value.refusedBranch)
+        }
+        refusal = null
+        run.start(onBranch, "Claude Code")
+        assertNull(run.progress.value.refusedBranch)
+        asks(1)
+        app.cancel()
+    }
+
+    @Test
     fun theNextSheetCarriesOnWithAStartTheAppWasEndedIn() = runTest {
         val ended = app()
         val run = ended.sheet("a")
@@ -189,6 +212,32 @@ class NewWorkRunTest {
         // The same request again, which the computer answers without starting another.
         assertEquals(asked[0].first, asked[1].first)
         assertEquals(1, channels.size)
+        app.cancel()
+    }
+
+    @Test
+    fun aMessagesPhotosGoAndStayWithIt() = runTest {
+        val photo = ImageAttachment("error.png", "iVBORw0KGgo=")
+        DraftStore(dir).save(DESK, NEW_CHAT, Draft(PROMPT, listOf(photo)))
+        val ended = app()
+        val run = ended.sheet("a")
+        assertEquals(listOf(photo), run.photos.images)
+        run.start(request.copy(images = run.photos.images), "Claude Code")
+        asks(1)
+        ended.cancel()
+        advanceUntilIdle()
+
+        val app = app()
+        val next = app.sheet("b")
+        assertFalse(next.progress.value.memory.lacksPrompt(next.prompt, next.photos.images))
+        next.start(request.copy(images = next.photos.images), "Claude Code")
+        asks(2)
+        assertEquals(asked[0].first, asked[1].first)
+        assertEquals(listOf(photo), asked[1].first.images)
+        asked[1].second.complete(StartedAgent("a1"))
+        while (next.progress.value.started == null) settle()
+        settle()
+        assertNull(kept())
         app.cancel()
     }
 

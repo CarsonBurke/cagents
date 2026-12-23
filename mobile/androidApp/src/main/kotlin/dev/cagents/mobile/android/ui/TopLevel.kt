@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
@@ -48,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.UNTITLED_SESSION
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.Project
@@ -68,6 +70,10 @@ fun DestinationScaffold(
     onSettings: () -> Unit,
     /** Starts a new chat, from a button over the content; null where none can start. */
     onNewChat: (() -> Unit)? = null,
+    /** Beside the title. */
+    actions: @Composable RowScope.(link: Link) -> Unit = {},
+    /** In place of the title, its computer and [actions], as while the content is searched. */
+    bar: (@Composable () -> Unit)? = null,
     content: @Composable (link: Link, padding: PaddingValues) -> Unit,
 ) {
     val remote by vm.link.collectAsStateWithLifecycle()
@@ -91,7 +97,7 @@ fun DestinationScaffold(
             },
             topBar = {
                 Column {
-                    TopAppBar(
+                    if (bar != null) bar() else TopAppBar(
                         title = {
                             Column {
                                 Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -104,6 +110,7 @@ fun DestinationScaffold(
                                 )
                             }
                         },
+                        actions = { actions(remote) },
                         scrollBehavior = scrollBehavior,
                     )
                     ConnectionBanner(
@@ -280,8 +287,8 @@ fun sessionName(session: Session): SessionName {
     return when {
         provider != null && folder != null -> SessionName("$provider in $folder", provider, folder)
         provider != null -> SessionName(provider, provider)
-        folder != null -> SessionName("Untitled session in $folder", folder = folder)
-        else -> SessionName("Untitled session")
+        folder != null -> SessionName("$UNTITLED_SESSION in $folder", folder = folder)
+        else -> SessionName(UNTITLED_SESSION)
     }
 }
 

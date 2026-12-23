@@ -17,11 +17,58 @@ use crate::{
         AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
         MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Update,
         concurrency::{self, Holder, LimitReached, Limits},
+        validate_images,
     },
+    chat::ImageReference,
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+/// A submission as its run keeps it: the request, and the stored images its
+/// prompt names. An older daemon reads the request and ignores the images.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct Submission {
+    #[serde(flatten)]
+    pub request: Submit,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageReference>,
+}
+
+impl From<Submit> for Submission {
+    fn from(request: Submit) -> Self {
+        Self {
+            request,
+            images: Vec::new(),
+        }
+    }
+}
+
+/// A [`Submission`] being made. A bare request makes one without images.
+#[derive(Clone, Copy)]
+pub(in crate::host) struct Submitting<'a> {
+    pub request: &'a Submit,
+    pub images: &'a [ImageReference],
+}
+
+impl<'a> From<&'a Submit> for Submitting<'a> {
+    fn from(request: &'a Submit) -> Self {
+        Self {
+            request,
+            images: &[],
+        }
+    }
+}
+
+impl<'a> From<&'a Submission> for Submitting<'a> {
+    fn from(submission: &'a Submission) -> Self {
+        Self {
+            request: &submission.request,
+            images: &submission.images,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Selection<'a> {
@@ -44,10 +91,10 @@ impl Registry {
     /// `directory` identifies the working directory the caller opened and
     /// checked for a new agent. It is recorded with the agent, so no start
     /// can find the agent accepted without the directory it was accepted in.
-    pub(crate) fn submit_agent_with_spec(
+    pub(in crate::host) fn submit_agent_with_spec<'a>(
         &mut self,
         origin: &Origin,
-        request: &Submit,
+        submitting: impl Into<Submitting<'a>>,
         selected: Option<&Spec>,
         directory: Option<DirectoryIdentity>,
         acknowledge_interrupted: Option<RunId>,
@@ -61,7 +108,7 @@ impl Registry {
         let accepted = Self::submit_agent_selected_in(
             &tx,
             origin,
-            request,
+            submitting.into(),
             Selection {
                 spec: selected,
                 directory,
@@ -122,7 +169,13 @@ impl Registry {
         execution.idempotency_key =
             format!("{}{}", command_runs::COMMAND_RUN_KEY, uuid::Uuid::new_v4());
         let accepted = Self::submit_agent_selected_in(
-            &tx, origin, &execution, selection, None, now_ms, limits,
+            &tx,
+            origin,
+            (&execution).into(),
+            selection,
+            None,
+            now_ms,
+            limits,
         )?;
         if accepted.agent.spec.target.repository != prepared.project {
             return Err(
@@ -144,17 +197,17 @@ impl Registry {
 
     /// Shared with the scheduler's firing/revision claim. The caller owns
     /// the transaction and decides when to commit it.
-    pub(in crate::host::model) fn submit_agent_in(
+    pub(in crate::host::model) fn submit_agent_in<'a>(
         tx: &Transaction<'_>,
         origin: &Origin,
-        request: &Submit,
+        submitting: impl Into<Submitting<'a>>,
         now_ms: u64,
         limits: Limits,
     ) -> Result<Accepted, AcceptanceError> {
         Self::submit_agent_selected_in(
             tx,
             origin,
-            request,
+            submitting.into(),
             Selection::default(),
             None,
             now_ms,
@@ -165,14 +218,18 @@ impl Registry {
     fn submit_agent_selected_in(
         tx: &Transaction<'_>,
         origin: &Origin,
-        request: &Submit,
+        submitting: Submitting<'_>,
         selection: Selection<'_>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
         limits: Limits,
     ) -> Result<Accepted, AcceptanceError> {
+        let Submitting { request, images } = submitting;
         request.validate()?;
-        if let Some(previous) = previous_acceptance(tx, origin, request, acknowledge_interrupted)? {
+        validate_images(&request.prompt, images)?;
+        if let Some(previous) =
+            previous_acceptance(tx, origin, submitting, acknowledge_interrupted)?
+        {
             return Ok(previous);
         }
         let origin_json = encode(origin)?;
@@ -363,7 +420,7 @@ impl Registry {
         tx.execute(
             "INSERT INTO agent_runs(id, agent, origin, idempotency_key, request, state, revision, record)
              VALUES (?1, ?2, ?3, ?4, ?5, 'accepted', 1, ?6)",
-            params![run.id.to_string(), agent.id.to_string(), origin_json, request.idempotency_key, encode(request)?, encode(&run)?],
+            params![run.id.to_string(), agent.id.to_string(), origin_json, request.idempotency_key, encode(&Submission { request: request.clone(), images: images.to_vec() })?, encode(&run)?],
         ).map_err(|error| error.to_string())?;
         if let Some(interrupted) = acknowledge_interrupted {
             tx.execute(
@@ -403,12 +460,12 @@ impl Registry {
         validate_follow_up(&self.db, origin, agent, acknowledge_interrupted).map(|_| ())
     }
 
-    pub(crate) fn previous_agent_acceptance(
+    pub(in crate::host) fn previous_agent_acceptance<'a>(
         &self,
         origin: &Origin,
-        request: &Submit,
+        submitting: impl Into<Submitting<'a>>,
     ) -> Result<Option<Accepted>, String> {
-        previous_acceptance(&self.db, origin, request, None)
+        previous_acceptance(&self.db, origin, submitting.into(), None)
     }
 
     pub(crate) fn submitted_request(
@@ -428,13 +485,13 @@ impl Registry {
         stored.as_deref().map(decode).transpose()
     }
 
-    pub(crate) fn previous_agent_continuation(
+    pub(in crate::host) fn previous_agent_continuation<'a>(
         &self,
         origin: &Origin,
-        request: &Submit,
+        submitting: impl Into<Submitting<'a>>,
         interrupted: RunId,
     ) -> Result<Option<Accepted>, String> {
-        previous_acceptance(&self.db, origin, request, Some(interrupted))
+        previous_acceptance(&self.db, origin, submitting.into(), Some(interrupted))
     }
 }
 
@@ -755,7 +812,7 @@ fn same_callers_acceptance(
 fn previous_acceptance(
     db: &Connection,
     origin: &Origin,
-    request: &Submit,
+    Submitting { request, images }: Submitting<'_>,
     acknowledge_interrupted: Option<RunId>,
 ) -> Result<Option<Accepted>, String> {
     let origin_json = encode(origin)?;
@@ -777,7 +834,10 @@ fn previous_acceptance(
         (row, _) => row,
     };
     row.map(|(stored, run, interrupted)| {
-        let mut stored: Submit = decode(&stored)?;
+        let Submission {
+            request: mut stored,
+            images: stored_images,
+        } = decode(&stored)?;
         // The message's identity is its key. The daemon's framing can
         // change while the run it became is still unfinished.
         if request
@@ -789,7 +849,10 @@ fn previous_acceptance(
         // A run found under the caller's key as another of its lineage's
         // sessions, or an older daemon, kept it is this request's own.
         stored.idempotency_key.clone_from(&request.idempotency_key);
-        if stored != *request || interrupted != acknowledge_interrupted.map(|id| id.to_string()) {
+        if stored != *request
+            || stored_images != images
+            || interrupted != acknowledge_interrupted.map(|id| id.to_string())
+        {
             return Err("The idempotency key already identifies a different agent request".into());
         }
         let run: Run = decode(&run)?;

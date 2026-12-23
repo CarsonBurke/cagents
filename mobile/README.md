@@ -12,7 +12,9 @@ What it does:
   order, with the same marks: whose agent leads a channel, and what in it
   needs you, works or failed. A row waiting on you or failed says why
   beneath its name. Nothing moves as states change. Projects collapse, and
-  stay as you left them. Tapping a channel opens it.
+  stay as you left them. Tapping a channel opens it. The magnifier searches
+  the names of projects, channels, worktrees and agents, and narrows the list
+  to those that need you, are working, failed, are idle or have exited.
 - **Channels.** A channel's sessions as tabs, in the computer's order, as
   the desktop shows them, opening on the one that needs you. A chat tab is
   its conversation; a terminal agent's tab shows its screen as it changes,
@@ -23,6 +25,9 @@ What it does:
   card, such as Allow once or Deny for a short command. The rest open over
   the list with Review or Answer. Tapping a card opens its channel on its
   tab, and Back returns to Attention.
+- **New chats.** Start one as on the computer: choose the project, the
+  checkout or a new worktree, the agent, model, effort, account and
+  permissions, and add photos to the first message.
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.

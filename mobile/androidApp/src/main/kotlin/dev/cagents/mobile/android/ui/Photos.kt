@@ -32,12 +32,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,8 +55,101 @@ import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import java.io.File
 import java.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/**
+ * The photos going with a message being written, in a conversation or a new
+ * chat. Those added wait for [restored], once the draft kept before is back.
+ */
+@Stable
+internal class MessagePhotos(private val scope: CoroutineScope, private val restored: () -> Boolean) {
+    /** In the order they were added. */
+    var images by mutableStateOf<List<ImageAttachment>>(emptyList())
+        private set
+
+    /** How many are being made ready to send. */
+    var preparing by mutableIntStateOf(0)
+        private set
+
+    /** Why the last one couldn't be added. */
+    var problem by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a message of at most [limit] takes no more. Where one fits, a new one takes its place. */
+    fun full(limit: Int): Boolean = limit > 1 && images.size + preparing >= limit
+
+    /** The kept draft's, unless one is here already. */
+    fun restore(kept: List<ImageAttachment>) {
+        if (images.isEmpty()) images = kept
+    }
+
+    /**
+     * Adds the photos at [uris], each scaled and encoded to send, in order,
+     * as many as fit in one message of at most [limit]. Where only one fits,
+     * a new one takes the place of the one there. [done] runs for each once
+     * it has been read, as to delete a photo the camera wrote.
+     */
+    fun attach(context: Context, uris: List<Uri>, limit: Int, done: (Uri) -> Unit = {}) {
+        if (uris.isEmpty()) return
+        val app = context.applicationContext
+        problem = null
+        // Held as being made ready until the kept draft is back, which a photo
+        // from a camera that outlived the app can arrive before.
+        preparing += uris.size
+        scope.launch {
+            snapshotFlow { restored() }.first { it }
+            val replacing = limit == 1
+            val room = if (replacing) 1 else (limit - images.size - (preparing - uris.size)).coerceAtLeast(0)
+            val taken = uris.take(room)
+            preparing -= uris.size - taken.size
+            uris.drop(room).forEach(done)
+            if (taken.size < uris.size) problem = photoLimitNote(limit)
+            // One at a time: each decodes a photo of up to 24 MB.
+            for (uri in taken) {
+                try {
+                    val image = prepareImage(app, uri)
+                    images = if (replacing) listOf(image) else images + image
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    problem = "Couldn’t prepare this image. Try a smaller photo."
+                } finally {
+                    preparing--
+                    done(uri)
+                }
+            }
+        }
+    }
+
+    /** Takes [image] off the message. */
+    fun remove(image: ImageAttachment) {
+        images = images.filterNot { it === image }
+        problem = null
+    }
+
+    /** Lets go of those [sent]; any added meanwhile stay for the next message. */
+    fun sent(sent: List<ImageAttachment>) {
+        images = images.filterNot { image -> sent.any { it === image } }
+    }
+
+    fun clear() {
+        images = emptyList()
+    }
+
+    /** Says why one couldn't be added; null once that is read. */
+    fun tell(why: String?) {
+        problem = why
+    }
+}
+
+/** Why a photo was left out: only [limit] go with one message. */
+internal fun photoLimitNote(limit: Int): String =
+    if (limit == 1) "One photo goes with a message here." else "Up to $limit photos go with one message."
 
 /**
  * Where a message's photos come from: the camera, or the photos on the
@@ -64,9 +159,9 @@ import kotlinx.coroutines.withContext
 @Stable
 internal class PhotoSources(val takePhoto: () -> Unit, val choosePhotos: () -> Unit)
 
-/** [watch]'s [PhotoSources], adding to a message of at most [limit] photos; [tell] says why one can't. */
+/** The [PhotoSources] of [photos], adding to a message of at most [limit] photos; [tell] says why one can't. */
 @Composable
-internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (String) -> Unit): PhotoSources {
+internal fun rememberPhotoSources(photos: MessagePhotos, limit: Int, tell: (String) -> Unit): PhotoSources {
     val context = LocalContext.current
     val latestLimit by rememberUpdatedState(limit)
     // Where the camera writes the photo it takes, kept across the app being ended while it is open.
@@ -76,7 +171,7 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
         shot = null
         val file = File(path)
         if (taken && file.length() > 0) {
-            watch.attach(context, listOf(cameraUri(context, file)), latestLimit) { file.delete() }
+            photos.attach(context, listOf(cameraUri(context, file)), latestLimit) { file.delete() }
         } else {
             file.delete()
         }
@@ -102,13 +197,13 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
         }
     }
     val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) watch.attach(context, listOf(uri), latestLimit)
+        if (uri != null) photos.attach(context, listOf(uri), latestLimit)
     }
     val pickUpTo = remember { PickUpTo() }
     val several = rememberLauncherForActivityResult(pickUpTo) { uris ->
-        watch.attach(context, uris, latestLimit)
+        photos.attach(context, uris, latestLimit)
     }
-    return remember(watch) {
+    return remember(photos) {
         PhotoSources(
             takePhoto = {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -120,7 +215,7 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
             choosePhotos = {
                 val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 // Where only one goes, a new one takes the place of the one there.
-                val room = if (latestLimit == 1) 1 else latestLimit - watch.images.size - watch.preparing
+                val room = if (latestLimit == 1) 1 else latestLimit - photos.images.size - photos.preparing
                 when {
                     room <= 0 -> tell(photoLimitNote(latestLimit))
                     room == 1 -> one.launch(request)

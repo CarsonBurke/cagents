@@ -28,15 +28,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -95,6 +101,7 @@ import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
 import dev.cagents.mobile.client.StartFailed
 import dev.cagents.mobile.client.StartMemory
+import dev.cagents.mobile.client.StartPlace
 import dev.cagents.mobile.client.StartRequest
 import dev.cagents.mobile.client.StartStep
 import dev.cagents.mobile.client.Started
@@ -111,10 +118,12 @@ import dev.cagents.mobile.client.fixedTo
 import dev.cagents.mobile.client.kinds
 import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.offersCheckouts
+import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
@@ -257,6 +266,8 @@ internal class StartOptions(
 internal data class StartProgress(
     val busy: Boolean = false,
     val error: String? = null,
+    /** The new worktree's branch, when the computer wouldn't make one on it. */
+    val refusedBranch: String? = null,
     val memory: StartMemory = StartMemory(),
     val started: Started? = null,
 )
@@ -286,6 +297,10 @@ internal class NewWorkRun(
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
     val prompt: String get() = input.text
+
+    /** The photos going with it. */
+    val photos = MessagePhotos(scope) { restored }
+    private val draft: Draft get() = Draft(prompt, photos.images)
 
     /** Whether the message kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
@@ -325,14 +340,19 @@ internal class NewWorkRun(
     private val drafting = scope.launch {
         val kept = keeper.restore()
         if (_progress.value.started != null) return@launch sent()
-        if (finished?.sent(kept.text) == true) sent() else input = TextFieldValue(kept.text, TextRange(kept.text.length))
+        if (finished?.sent(kept.text, kept.images) == true) {
+            sent()
+        } else {
+            input = TextFieldValue(kept.text, TextRange(kept.text.length))
+            photos.restore(kept.images)
+        }
         restored = true
-        snapshotFlow { Draft(prompt) }.collect(keeper::edited)
+        snapshotFlow { draft }.collect(keeper::edited)
     }
 
     /** Writes the message now rather than once typing pauses, unless it has been sent. */
     fun keepDraft() {
-        if (restored && _progress.value.started == null) keeper.keep(Draft(prompt))
+        if (restored && _progress.value.started == null) keeper.keep(draft)
     }
 
     /** The message went with the agent it started: it is no draft any more. */
@@ -341,7 +361,7 @@ internal class NewWorkRun(
     /** Starts [request], once at a time; [label] names what starts while it does. */
     fun start(request: StartRequest, label: String) {
         if (_progress.value.busy || _progress.value.started != null) return
-        _progress.update { it.copy(busy = true, error = null) }
+        _progress.update { it.copy(busy = true, error = null, refusedBranch = null) }
         scope.launch {
             try {
                 val started = starter.start(request)
@@ -351,7 +371,8 @@ internal class NewWorkRun(
             } catch (e: StartFailed) {
                 // Refused now, an agent asked for before may still have started.
                 val stillUnsure = !e.uncertain && e.step == StartStep.Agent && starter.memory.agentFixed
-                failed(if (stillUnsure) "${describe(e)} $EARLIER_MAY_HAVE_STARTED" else describe(e))
+                val branch = ((request.place as? StartPlace.NewChannel)?.checkout as? Checkout.NewWorktree)?.branch
+                failed(if (stillUnsure) "${describe(e)} $EARLIER_MAY_HAVE_STARTED" else describe(e), branch?.takeIf { e.branchRefused })
             } catch (e: CancellationException) {
                 _progress.update { it.copy(busy = false, memory = starter.memory) }
                 throw e
@@ -361,10 +382,10 @@ internal class NewWorkRun(
         }
     }
 
-    private suspend fun failed(error: String) {
+    private suspend fun failed(error: String, refusedBranch: String? = null) {
         // Kept first: once the sheet can close, nothing of it is written after it is forgotten.
         keep(starter.memory, error)
-        _progress.value = StartProgress(error = error, memory = starter.memory)
+        _progress.value = StartProgress(error = error, refusedBranch = refusedBranch, memory = starter.memory)
     }
 
     /** Forgets the start under way, so the next is a new one; see [WorkStarter.startOver]. */
@@ -446,13 +467,13 @@ internal class NewWorkRuns(
 }
 
 private const val STOPPED_MID_START =
-    "The app was closed before it heard back, so the agent may have started. Try again to find out; it won't start a second."
+    "The app was closed before it heard back, so the agent may have started. Send again to find out; it won't start a second."
 
 private const val STOPPED_CHANNEL_MADE =
-    "The app was closed while starting. The channel is made; Try again carries on in it."
+    "The app was closed while starting. The channel is made; sending again carries on in it."
 
 private const val STOPPED_MID_CHANNEL =
-    "The app was closed before it heard back, so the channel may have been made. Try again carries on without making it twice."
+    "The app was closed before it heard back, so the channel may have been made. Sending again carries on without making it twice."
 
 private const val EARLIER_MAY_HAVE_STARTED =
     "An earlier try may have started it all the same, so look in the channel before starting over."
@@ -539,6 +560,7 @@ internal fun NewWorkSheet(
     var naming by rememberSaveable(target.sheet) { mutableStateOf(false) }
     var branch by rememberSaveable(target.sheet) { mutableStateOf("") }
     val prompt = run.prompt
+    val images = run.photos.images
     var choices by rememberSaveable(target.sheet, stateSaver = ChoicesSaver) { mutableStateOf(StartChoices(kind = target.kind)) }
     val remote by vm.remote.collectAsStateWithLifecycle()
 
@@ -618,16 +640,19 @@ internal fun NewWorkSheet(
     val channelFixed = progress.memory.madeChannel != null
     val placeFixed = busy || progress.memory.placeFixed
     val agentFixed = busy || progress.memory.agentFixed
-    val request = { project?.let { resolved?.request(it, target.channel, shownTitle, shownBranch, run.prompt) } }
+    val request = { project?.let { resolved?.request(it, target.channel, shownTitle, shownBranch, run.prompt, run.photos.images) } }
     // Ended mid-start before the message could be kept, a retry needs it again.
-    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt)
-    val canStart = live && !busy && started == null && optionsState.answers(project, worktree) && request() != null
+    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt, images)
+    val canStart = live && !busy && started == null && optionsState.answers(project, worktree) && request() != null &&
+        run.photos.preparing == 0 && (images.isEmpty() || !remote.lacks(Feature.StartImages))
     val focus = LocalFocusManager.current
     val scroll = rememberScrollState()
     val field = remember { FocusRequester() }
     // Ready to write at once, as the desktop's is, once there is a project to work in.
     var opened by rememberSaveable(target.sheet) { mutableStateOf(false) }
     val dictating = rememberDictating(run, { run.input }) { run.input = it }
+    // Beside the sheet, so the camera's answer finds them once the app is back.
+    val sources = rememberPhotoSources(run.photos, MAX_UPLOAD_IMAGES, run.photos::tell)
     val pick = { what: Picking ->
         dictating.stop()
         focus.clearFocus()
@@ -740,7 +765,9 @@ internal fun NewWorkSheet(
                 }
             }
             if (newChannel && resolved?.checkout == CheckoutChoice.New) {
+                // Why is by the composer; the name stays marked until it is another.
                 val problem = branchProblem(branch)
+                    ?: "Try another branch name.".takeIf { shownBranch.isNotEmpty() && shownBranch == progress.refusedBranch }
                 val name = remember { FocusRequester() }
                 LaunchedEffect(revealed) {
                     if (revealed == Revealed.Branch) {
@@ -794,26 +821,38 @@ internal fun NewWorkSheet(
             // By the composer, so it is in view with what to do about it.
             progress.error?.let { message ->
                 SheetProblem(message)
-                // What may have been made can be left behind, when it can't be found or finished.
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
-                    if (mayHaveMade && !busy && started == null) {
+                // What may have been made can be left behind, when it can't be found or finished. Send tries again.
+                if (mayHaveMade && !busy && started == null) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = { confirmStartOver = true }) { Text("Start over") }
                     }
-                    TextButton(onClick = start, enabled = canStart) { Text("Try again") }
                 }
             }
-            DictationStatus(dictating)
             val starting = busy || started != null
-            val promptProblem = promptProblem(prompt)
-            Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.Bottom) {
+            // Fixed only once the agent may have been asked for with it.
+            val writable = !starting && (!progress.memory.agentUnsure || lacksPrompt)
+            val takesPhotos = !remote.lacks(Feature.StartImages)
+            if (images.isNotEmpty() || run.photos.preparing > 0) {
+                Box(Modifier.padding(horizontal = 12.dp)) {
+                    PhotoStrip(images, run.photos.preparing, removable = writable, onRemove = run.photos::remove)
+                }
+                if (!takesPhotos) {
+                    val instead = " Or remove ${if (images.size == 1) "it" else "them"} to start.".takeIf { writable }.orEmpty()
+                    Hint(photoHint(where) + instead)
+                }
+            }
+            run.photos.problem?.let { Note(it, error = true, onDismiss = { run.photos.tell(null) }) }
+            DictationStatus(dictating)
+            val promptProblem = promptProblem(prompt, withPhotos = images.isNotEmpty())
+            Row(Modifier.padding(start = 4.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.Bottom) {
+                AddPhotos(run.photos, sources, enabled = writable && run.restored, updateFor = where.takeUnless { takesPhotos })
                 MessageField(
                     value = run.input,
                     onValueChange = { run.input = it },
                     placeholder = "What should it do?",
                     dictating = dictating,
                     readOnly = !run.restored,
-                    // Fixed only once the agent may have been asked for with it.
-                    enabled = !busy && (!progress.memory.agentUnsure || lacksPrompt),
+                    enabled = writable,
                     isError = promptProblem != null,
                     minLines = 2,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -833,7 +872,7 @@ internal fun NewWorkSheet(
             }
             (
                 promptProblem
-                    ?: "The app was closed before it could keep the first message. Write the same one to find out whether the agent started, or start over."
+                    ?: "The app was closed before it could keep the first message. Write the same one, with the same photos if it had any, to find out whether the agent started, or start over."
                         .takeIf { lacksPrompt && !busy }
                 )?.let { Note(it, error = promptProblem != null) }
 
@@ -862,7 +901,7 @@ internal fun NewWorkSheet(
                     // A computer that can't take a choice still says what would start.
                     AgentControls(resolved, where, enabled = !agentFixed, choosesModel = !remote.lacks(Feature.StartChoices), pick)
                     if (progress.memory.agentFixed && !busy) {
-                        Hint("Kept as it was, in case it started. Trying again finds out without starting a second.")
+                        Hint("Kept as it was, in case it started. Sending again finds out without starting a second.")
                     }
                 }
             }
@@ -917,6 +956,54 @@ internal fun NewWorkSheet(
             dismissButton = { TextButton(onClick = { confirmStartOver = false }) { Text("Cancel") } },
         )
     }
+}
+
+/**
+ * The + beside the first message, as beside a conversation's: photos to go
+ * with it. On a computer that can't take them yet, [updateFor], it says what
+ * would bring them.
+ */
+@Composable
+private fun AddPhotos(photos: MessagePhotos, sources: PhotoSources, enabled: Boolean, updateFor: String?) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        if (updateFor != null) {
+            IconButton(onClick = { photos.tell(photoHint(updateFor)) }) {
+                Icon(
+                    Icons.Outlined.Add, "Add photos, needs a newer cagents on $updateFor",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                )
+            }
+        } else {
+            IconButton(onClick = { open = true }, enabled = enabled) { Icon(Icons.Outlined.Add, "Add photos") }
+        }
+        DropdownMenu(expanded = open && enabled, onDismissRequest = { open = false }) {
+            val full = photos.full(MAX_UPLOAD_IMAGES)
+            PhotoSource(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(MAX_UPLOAD_IMAGES) else "With the camera", !full) {
+                open = false
+                sources.takePhoto()
+            }
+            PhotoSource(Icons.Outlined.Image, "Choose photos", if (full) photoLimitNote(MAX_UPLOAD_IMAGES) else "Up to $MAX_UPLOAD_IMAGES with one message", !full) {
+                open = false
+                sources.choosePhotos()
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoSource(icon: ImageVector, title: String, detail: String, enabled: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        leadingIcon = { Icon(icon, null) },
+        text = {
+            Column {
+                Text(title)
+                Text(detail, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        enabled = enabled,
+        onClick = onClick,
+    )
 }
 
 /** What stands before a place the agent works in. */

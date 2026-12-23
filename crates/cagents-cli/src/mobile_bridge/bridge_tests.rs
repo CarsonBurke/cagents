@@ -45,6 +45,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
         ALL,
         None,
         true,
+        true,
     )))
     .unwrap();
     let installed: InstalledWelcome = serde_json::from_value(line.clone()).unwrap();
@@ -66,6 +67,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "step_titles",
             "terminal_history",
             "start_choices",
+            "start_images",
             "answer_unwatched",
         ])
     );
@@ -77,15 +79,16 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
         vapid: "BKey".into(),
         challenge: "Challenge".into(),
     };
-    let welcome = welcome(api::API_VERSION, ALL, Some(push.clone()), true);
+    let welcome = welcome(api::API_VERSION, ALL, Some(push.clone()), true, true);
     assert!(welcome.features.contains(&api::Feature::PushWake));
     assert!(welcome.features.contains(&api::Feature::AnswerUnwatched));
     assert_eq!(welcome.push, Some(push));
-    let bare = super::welcome(api::API_VERSION, ALL, None, false);
+    let bare = super::welcome(api::API_VERSION, ALL, None, false, false);
     assert!(!bare.features.contains(&api::Feature::PushWake));
     // A daemon that doesn't take answers outside a conversation leaves the
     // phone answering only what it watches.
     assert!(!bare.features.contains(&api::Feature::AnswerUnwatched));
+    assert!(!bare.features.contains(&api::Feature::StartImages));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();
@@ -102,12 +105,18 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
 
 #[test]
 fn a_phone_paired_without_start_work_is_told_it_is_withheld() {
-    let welcome = welcome(api::API_VERSION, Scope { start_work: false }, None, true);
+    let welcome = welcome(
+        api::API_VERSION,
+        Scope { start_work: false },
+        None,
+        true,
+        true,
+    );
     assert!(!welcome.features.contains(&api::Feature::StartWork));
     assert_eq!(welcome.withheld, [api::Feature::StartWork]);
     let line = serde_json::to_value(api::ServerLine::Welcome(welcome)).unwrap();
     assert_eq!(line["withheld"], serde_json::json!(["start_work"]));
-    let allowed = super::welcome(api::API_VERSION, ALL, None, true);
+    let allowed = super::welcome(api::API_VERSION, ALL, None, true, true);
     assert!(allowed.features.contains(&api::Feature::StartWork));
     let line = serde_json::to_value(api::ServerLine::Welcome(allowed)).unwrap();
     assert!(line.get("withheld").is_none());

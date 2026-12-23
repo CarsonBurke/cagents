@@ -3,6 +3,7 @@
 mod admission;
 
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
+pub(in crate::host) use admission::{Submission, Submitting};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
 
 use super::{Registry, repository_key};
@@ -1197,7 +1198,7 @@ impl Registry {
         stopped: &crate::chat::Session,
         started: &crate::chat::Session,
         origin: &Origin,
-        request: &Submit,
+        submission: &Submission,
         now: u64,
     ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
         if !stopped.launch.provider.speaks_acp()
@@ -1220,7 +1221,7 @@ impl Registry {
                 "The stopped agent's durable binding changed before its prompt was accepted".into(),
             );
         }
-        let accepted = Self::submit_agent_in(&tx, origin, request, now, limits)?;
+        let accepted = Self::submit_agent_in(&tx, origin, submission, now, limits)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(accepted)
     }
@@ -2619,7 +2620,7 @@ impl Registry {
         require_placement(&self.db, &agent.placement, &agent.spec.target.repository)
     }
 
-    pub(crate) fn agent_request(&self, run: RunId) -> Result<Submit, String> {
+    pub(in crate::host) fn agent_request(&self, run: RunId) -> Result<Submission, String> {
         let request: String = self
             .db
             .query_row(
@@ -2702,7 +2703,7 @@ impl Registry {
         &self,
         agent: AgentId,
         origin: &Origin,
-    ) -> Result<Option<(Run, Submit)>, String> {
+    ) -> Result<Option<(Run, Submission)>, String> {
         self.db
             .query_row(
                 "SELECT first.record, first.request FROM agent_runs first

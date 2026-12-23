@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,6 +29,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -45,10 +50,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -60,13 +67,19 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.client.AgentAlerts
+import dev.cagents.mobile.client.AgentMatches
+import dev.cagents.mobile.client.AgentSearch
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ChannelGroup
 import dev.cagents.mobile.client.ChannelPlace
+import dev.cagents.mobile.client.ProjectGroup
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.SessionEntry
+import dev.cagents.mobile.client.SessionMatch
+import dev.cagents.mobile.client.UNTITLED_CHANNEL
+import dev.cagents.mobile.client.UNTITLED_PROJECT
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Session
@@ -97,9 +110,26 @@ fun ProjectsScreen(
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     val frame by vm.link.collectAsStateWithLifecycle()
+    val search = rememberListSearch()
+    val asked = search.asked
+    val matches = if (search.isOpen) remember(asked, agents) { agents?.let { asked.find(it.tree, it.dismissed) } } else null
+    // What was asked of one computer isn't asked of the next.
+    var computer by rememberSaveable { mutableStateOf(settings.computer) }
+    LaunchedEffect(settings.computer) {
+        if (settings.computer != computer) search.close()
+        computer = settings.computer
+    }
+    // What is open beside the list closes first, as it does without a search.
+    BackHandler(enabled = search.isOpen && selected == null, onBack = search::close)
     DestinationScaffold(
         "Projects", vm, snackbar, onSettings,
-        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat },
+        onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn()) }).takeIf { frame.canStartChat && !search.isOpen },
+        actions = {
+            if (agents?.tree?.isEmpty == false) {
+                IconButton(onClick = search::open) { Icon(Icons.Outlined.Search, "Search and filter") }
+            }
+        },
+        bar = if (search.isOpen) ({ ListSearchBar(search, matches?.counts.orEmpty()) }) else null,
     ) { link, padding ->
         // Before the list's early returns: a start under way stays in view if the projects go.
         newWork?.let { target ->
@@ -126,9 +156,14 @@ fun ProjectsScreen(
         val startable = if (link.startWork) link.projects.orEmpty().mapTo(HashSet()) { it.id } else emptySet()
         val list = rememberLazyListState()
         val rows = Rows(list, selected, now, onOpen, shown.computerChanges, vm::alertSeen, shown.dismissed)
+        if (search.isOpen && asked.active && matches != null) {
+            Found(matches, search, asked, padding) { found -> rows.on(found) }
+            return@DestinationScaffold
+        }
+        KeyboardLeavesOnDrag(list)
         LazyColumn(
             state = list,
-            contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + if (link.canStartChat) NewChatRoom else 16.dp),
+            contentPadding = roomAtEnd(padding.calculateBottomPadding() + if (link.canStartChat && !search.isOpen) NewChatRoom else 16.dp),
             // Below the bars rather than scrolling under them, so a project's
             // header stays in sight while its rows scroll beneath it.
             modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
@@ -148,7 +183,7 @@ fun ProjectsScreen(
                 val headerKey = "project/${project.id}"
                 stickyHeader(key = headerKey, contentType = PROJECT) {
                     ProjectHeader(
-                        project.name.ifBlank { "Untitled project" },
+                        project.name.ifBlank { UNTITLED_PROJECT },
                         open,
                         project.mark(rows.dismissed),
                         list,
@@ -160,19 +195,7 @@ fun ProjectsScreen(
                 }
                 if (!open) return@forEach
                 if (project.channels.isEmpty() && project.loose.isEmpty()) {
-                    item(key = "empty/${project.id}", contentType = "empty") {
-                        Text(
-                            "No channels",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .animateItem()
-                                .fillMaxWidth()
-                                .heightIn(min = 40.dp)
-                                .clearOfSides()
-                                .padding(start = titleStart(1), top = 10.dp),
-                        )
-                    }
+                    noChannels(project)
                 }
                 project.channels.forEach { channelRow(rows, it) }
                 project.loose.forEach { sessionRows(rows, it) }
@@ -200,13 +223,94 @@ private class Rows(
     val onSeen: (String, Int) -> Unit,
     /** The problems the person cleared in Attention, which rows don't mark. */
     val dismissed: Set<String>,
-)
+) {
+    /** The same rows, on another list. */
+    fun on(list: LazyListState) = Rows(list, selected, now, onOpen, changes, onSeen, dismissed)
+}
+
+/**
+ * What [asked] found, each under its project and channel. Every project is
+ * open, whatever is collapsed in the whole list, so nothing found is hidden.
+ */
+@Composable
+private fun Found(matches: AgentMatches, search: ListSearch, asked: AgentSearch, padding: PaddingValues, rowsOn: (LazyListState) -> Rows) {
+    if (matches.isEmpty) {
+        EmptyState(
+            Icons.Outlined.SearchOff,
+            "No matches",
+            nothingFound(asked),
+            Modifier.padding(padding).imePadding().semantics { liveRegion = LiveRegionMode.Polite },
+        ) {
+            if (asked.states.isNotEmpty()) {
+                TextButton(onClick = search::clearStates) { Text("Clear filters") }
+            } else {
+                TextButton(onClick = search::clearWords) { Text("Clear words") }
+            }
+        }
+        return
+    }
+    val list = rememberLazyListState()
+    val rows = rowsOn(list)
+    // What was found for other words is read from its top, but coming back to the same is not.
+    var read by rememberSaveable { mutableStateOf<String?>(null) }
+    val now = "${asked.states.sorted()} ${asked.query}"
+    LaunchedEffect(now) {
+        if (read != now) list.scrollToItem(0)
+        read = now
+    }
+    KeyboardLeavesOnDrag(list)
+    LazyColumn(
+        state = list,
+        contentPadding = roomAtEnd(padding.calculateBottomPadding() + 16.dp),
+        modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
+    ) {
+        matches.projects.forEach { (project, channels, loose) ->
+            val key = "project/${project.id}"
+            stickyHeader(key = key, contentType = PROJECT) {
+                ProjectHeader(project.name.ifBlank { UNTITLED_PROJECT }, open = null, RowMark.None, list, key, onToggle = null, modifier = Modifier.animateItem(), folder = true)
+            }
+            if (channels.isEmpty() && loose.isEmpty()) noChannels(project)
+            channels.forEach { (channel, sessions) ->
+                channelRow(rows, channel)
+                sessions.forEach { sessionRow(rows, ChannelPlace.channelKey(channel.id), it, nested = true, kind = "in the channel above") }
+            }
+            loose.forEach { foundRows(rows, it) }
+        }
+        if (matches.elsewhere.isNotEmpty()) {
+            stickyHeader(key = "elsewhere", contentType = PROJECT) {
+                ProjectHeader("Outside projects", open = null, RowMark.None, list, "elsewhere", onToggle = null, modifier = Modifier.animateItem())
+            }
+            matches.elsewhere.forEach { foundRows(rows, it) }
+        }
+    }
+}
+
+private fun LazyListScope.foundRows(rows: Rows, match: SessionMatch) {
+    val place = ChannelPlace.sessionKey(match.session.id)
+    sessionRow(rows, place, match.session, nested = false, kind = if (match.found) null else "started the agent below", aside = !match.found)
+    match.agents.forEach { sessionRow(rows, place, it, nested = true, kind = STARTED_ABOVE) }
+}
 
 /** Where a row's mark starts at [level]: under the title of the level above. */
 private fun indent(level: Int): Dp = 16.dp + 36.dp * (level - 1).coerceAtLeast(0)
 
 /** Where a row's title starts at [level], past its mark. */
 private fun titleStart(level: Int): Dp = indent(level) + 36.dp
+
+/** What stands in for the rows of a [project] without any. */
+private fun LazyListScope.noChannels(project: ProjectGroup) = item(key = "empty/${project.id}", contentType = "empty") {
+    Text(
+        "No channels",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+            .animateItem()
+            .fillMaxWidth()
+            .heightIn(min = 40.dp)
+            .clearOfSides()
+            .padding(start = titleStart(1), top = 10.dp),
+    )
+}
 
 /** A channel's row, which opens the channel with its sessions as tabs. */
 private fun LazyListScope.channelRow(rows: Rows, channel: ChannelGroup) {
@@ -216,7 +320,7 @@ private fun LazyListScope.channelRow(rows: Rows, channel: ChannelGroup) {
         val sessions = channel.entries.flatMap { listOf(it.session) + it.agents }
         MarkAlertSeen(rows.list, key, mark.about?.let(AgentAlerts::seenKey), rows.changes, rows.onSeen, PROJECT)
         SidebarRow(
-            title = channel.title.ifBlank { "New channel" },
+            title = channel.title.ifBlank { UNTITLED_CHANNEL },
             kind = "channel",
             lead = { LeadMark(mark.lead, mark.live, fallback = DesktopMark.Channel) },
             worktree = channel.worktree,
@@ -254,17 +358,28 @@ private fun members(sessions: List<Session>): String {
 private fun LazyListScope.sessionRows(rows: Rows, entry: SessionEntry) {
     val place = ChannelPlace.sessionKey(entry.session.id)
     sessionRow(rows, place, entry.session, nested = false)
-    entry.agents.forEach { sessionRow(rows, place, it, nested = true) }
+    entry.agents.forEach { sessionRow(rows, place, it, nested = true, kind = STARTED_ABOVE) }
 }
 
-private fun LazyListScope.sessionRow(rows: Rows, place: String, session: Session, nested: Boolean) {
+private const val STARTED_ABOVE = "agent started by the session above"
+
+private fun LazyListScope.sessionRow(
+    rows: Rows,
+    place: String,
+    session: Session,
+    nested: Boolean,
+    /** What it is to the rows around it, for TalkBack. */
+    kind: String? = null,
+    /** Listed for what is beneath it rather than for itself. */
+    aside: Boolean = false,
+) {
     val key = if (nested) "$place/${session.id}" else place
     item(key = key, contentType = "row") {
         val state = RowMark.stateOf(session, rows.dismissed)
         MarkAlertSeen(rows.list, key, AgentAlerts.seenKey(session), rows.changes, rows.onSeen, PROJECT)
         SidebarRow(
             title = sessionTitle(session),
-            kind = if (nested) "agent started by the session above" else null,
+            kind = kind,
             lead = { LeadMark(session, live = 1, fallback = DesktopMark.Agent) },
             worktree = session.worktree,
             mark = RowMark(state, about = session, lead = session, live = if (session.exited) 0 else 1),
@@ -276,7 +391,7 @@ private fun LazyListScope.sessionRow(rows: Rows, place: String, session: Session
                 openNote(session),
                 spokenAge(session.activeAt, rows.now)?.let { "active $it" },
             ),
-            dimmed = session.exited,
+            dimmed = session.exited || aside,
             onClick = { rows.onOpen(place, session.id) },
             onClickLabel = "Open",
             focusFor = if (nested) null else place,
@@ -313,6 +428,8 @@ private fun ProjectHeader(
     /** Opens the New chat sheet for the project, when work can start from the phone. */
     onNew: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    /** Whether it is a project's, not that of the sessions outside every one. */
+    folder: Boolean = open != null,
 ) {
     val shown = mark.state?.takeIf { open == false }
     val pinned by remember(list, key) {
@@ -343,7 +460,7 @@ private fun ProjectHeader(
             ) {
                 // Sessions outside every project have no folder, but their title lines up with the others'.
                 Box(Modifier.size(24.dp)) {
-                    if (open != null) Icon(DesktopMark.Folder, null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (folder) Icon(DesktopMark.Folder, null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.width(12.dp))
                 Text(

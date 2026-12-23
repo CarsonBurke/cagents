@@ -31,6 +31,8 @@ import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.ImageAttachment
+import dev.cagents.mobile.protocol.MAX_IMAGE_TEXT_BYTES
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.StartAccount
@@ -42,6 +44,7 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -51,6 +54,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -75,6 +79,41 @@ class StartWorkTest {
         StartPlace.NewChannel(PROJECT, "  Fix the totals ", Checkout.NewWorktree("fix/totals")),
         Surface.Chat, "claude", "acceptEdits", "Fix the invoice totals.",
     )
+
+    @Test
+    fun aFirstMessageCanBeAPhoto() {
+        val photo = ImageAttachment("error.png", "iVBORw0KGgo=")
+        val claude = StartProvider("claude", surfaces = listOf(Surface.Chat))
+        val shown = StartChoices().resolve(WorkOptions(providers = listOf(claude)))
+        assertNull(shown.request(PROJECT, "c1", "", "", " "))
+        assertEquals(listOf(photo), shown.request(PROJECT, "c1", "", "", " ", listOf(photo))?.images)
+        val long = "a".repeat(MAX_IMAGE_TEXT_BYTES + 1)
+        assertNotNull(shown.request(PROJECT, "c1", "", "", long))
+        assertNull(shown.request(PROJECT, "c1", "", "", long, listOf(photo)))
+        assertNotNull(promptProblem(long, withPhotos = true))
+    }
+
+    @Test
+    fun aFirstMessageIsItsPhotosTooAcrossALostAnswer() = runTest {
+        val photo = ImageAttachment("error.png", "iVBORw0KGgo=")
+        val other = ImageAttachment("error.png", "iVBORw0KGgp=")
+        val (controller, connection) = connected("start_work", "start_images")
+        val starter = WorkStarter(controller, newId)
+        val request = StartRequest(StartPlace.InChannel("c1"), Surface.Chat, "claude", null, "What is wrong here?", images = listOf(photo))
+        val start = async { runCatching { starter.start(request) } }
+        val asked = connection.expect("session.start")
+        val sent = ((asked["params"] as JsonObject)["images"] as JsonArray).single() as JsonObject
+        assertEquals("iVBORw0KGgo=", sent["png_base64"]?.jsonPrimitive?.content)
+        connection.hangUp()
+        assertTrue(assertIs<StartFailed>(start.await().exceptionOrNull()).uncertain)
+
+        val encoded = starter.memory.encode()
+        assertFalse("iVBOR" in encoded)
+        val kept = StartMemory.decode(encoded)!!
+        assertFalse(kept.lacksPrompt(request.prompt, listOf(photo)))
+        assertTrue(kept.lacksPrompt(request.prompt))
+        assertTrue(kept.lacksPrompt(request.prompt, listOf(other)))
+    }
 
     @Test
     fun startWorkIsOfferedOnlyByAComputerThatServesIt() = runTest {
@@ -141,7 +180,7 @@ class StartWorkTest {
         val unknown = start.await().exceptionOrNull() as StartFailed
         assertEquals(StartStep.Agent, unknown.step)
         assertEquals(
-            "workstation couldn't tell whether the agent started. Try again to find out; if it still can't, look in the channel, or start over for a new one.",
+            "workstation couldn't tell whether the agent started. Send again to find out; if it still can't, look in the channel, or start over for a new one.",
             unknown.describe("workstation"),
         )
 
@@ -197,7 +236,7 @@ class StartWorkTest {
         connection.hangUp()
         val dropped = start.await().exceptionOrNull() as StartFailed
         assertTrue(dropped.uncertain)
-        assertEquals("The answer was lost, so the agent may have started. Try again to find out; it won't start a second one.", dropped.describe("desk"))
+        assertEquals("The answer was lost, so the agent may have started. Send again to find out; it won't start a second one.", dropped.describe("desk"))
         assertTrue(starter.memory.agentFixed)
 
         // Kept with the sheet as the app is ended, and started again: the same agent, with the same key.
@@ -316,6 +355,13 @@ class StartWorkTest {
         assertNotEquals(first.param("idempotency_key"), session.param("idempotency_key"))
         connection.send("""{"type":"ok","id":${session.id},"agent":"a2"}""")
         start.await().getOrThrow()
+
+        // The worktree kept doesn't fix another branch the computer refuses to make.
+        starter.startOver()
+        start = async { runCatching { starter.start(newChannel.copy(place = StartPlace.NewChannel(PROJECT, "", Checkout.NewWorktree("taken")))) } }
+        connection.error(connection.expect("worktree.create"), "bad_request", "That branch already exists")
+        assertTrue((start.await().exceptionOrNull() as StartFailed).branchRefused)
+        assertFalse(starter.memory.placeFixed)
     }
 
     @Test
@@ -429,7 +475,7 @@ class StartWorkTest {
         val controller = RemoteController(backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), testScheduler.timeSource)
         val failed = runCatching { WorkStarter(controller, newId).start(newChannel) }.exceptionOrNull() as StartFailed
         assertFalse(failed.uncertain)
-        assertEquals("Not connected to workstation. Try again once it reconnects.", failed.describe("workstation"))
+        assertEquals("Not connected to workstation. Send again once it reconnects.", failed.describe("workstation"))
     }
 
     @Test
@@ -754,6 +800,10 @@ class StartWorkTest {
         assertNull(branchProblem("release-1.2_rc"))
         assertEquals("A branch name can't start or end with a space.", branchProblem("fix "))
         listOf("-x", "fix totals", "fix/ümlaut", "a".repeat(81), "..").forEach { assertTrue(branchProblem(it) != null, it) }
+        // What Git refuses, once no more typing could mend it.
+        listOf("bad..name", "/fix", "fix//totals", ".fix", "fix/.totals", "fix.lock", "fix.lock/totals")
+            .forEach { assertTrue(branchProblem(it) != null, it) }
+        listOf("fix/", "v1.", "fix/totals.locked", "v1.2").forEach { assertNull(branchProblem(it), it) }
         assertEquals("One line", channelTitleInput("One\nline"))
         assertEquals(200, channelTitleInput("x".repeat(300)).length)
         // The bidirectional marks the computer refuses, which could make a name read otherwise.

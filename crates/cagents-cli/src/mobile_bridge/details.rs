@@ -465,6 +465,51 @@ pub fn upload(
             "This conversation cannot receive images.",
         ));
     }
+    let decoded = decode_uploads(&text, &images)?;
+    let mode = match mode {
+        api::SendMode::Send => chat::PromptMode::Send,
+        api::SendMode::Steer => chat::PromptMode::Steer,
+        api::SendMode::Queue => chat::PromptMode::Queue,
+        api::SendMode::Unknown => {
+            return Err(error(
+                api::ErrorCode::BadRequest,
+                "The sending mode is unsupported.",
+            ));
+        }
+    };
+    let placeholders: Vec<_> = images
+        .iter()
+        .map(|image| chat::Attachment::file(&image.name))
+        .collect();
+    super::conversation::submission(snapshot, &text, &placeholders, mode)?;
+    // A store that fails part way leaves the images before it stored, as
+    // a message the daemon refuses leaves its images: stored images are
+    // removed only by the person, on the computer.
+    let attachments = decoded
+        .iter()
+        .map(|(name, bytes)| {
+            chat::attachment_assets::stage_validated(
+                bytes,
+                name,
+                "png",
+                api::MAX_UPLOAD_IMAGE_BYTES as u64,
+            )
+            .map_err(|message| error(api::ErrorCode::Unavailable, &message))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(chat::Command::Prompt {
+        text: attachments.iter().fold(text, with_reference),
+        attachments,
+        mode,
+    })
+}
+
+/// The name and PNG of each of a message's `images`, once they and its
+/// `text` are within the API's limits.
+pub fn decode_uploads(
+    text: &str,
+    images: &[api::ImageUpload],
+) -> Result<Vec<(String, Vec<u8>)>, api::Error> {
     if images.is_empty() || images.len() > api::MAX_UPLOAD_IMAGES {
         return Err(error(
             api::ErrorCode::BadRequest,
@@ -484,47 +529,38 @@ pub fn upload(
             "The message or an image name is too long.",
         ));
     }
-    let mode = match mode {
-        api::SendMode::Send => chat::PromptMode::Send,
-        api::SendMode::Steer => chat::PromptMode::Steer,
-        api::SendMode::Queue => chat::PromptMode::Queue,
-        api::SendMode::Unknown => {
-            return Err(error(
-                api::ErrorCode::BadRequest,
-                "The sending mode is unsupported.",
-            ));
+    images
+        .iter()
+        .map(|image| Ok((image.name.clone(), decode_upload(&image.png_base64)?)))
+        .collect()
+}
+
+/// Stores the images of an agent's first message, and names each in `text`.
+/// Repeated, it gives the same images and text, so a start repeated after a
+/// lost answer is the same start.
+pub fn stage_first_message(
+    text: String,
+    images: &[(String, Vec<u8>)],
+) -> Result<(String, Vec<chat::ImageReference>), api::Error> {
+    let mut references = Vec::new();
+    let mut text = text;
+    for (name, bytes) in images {
+        let attachment = chat::attachment_assets::stage_once(
+            bytes,
+            name,
+            "png",
+            api::MAX_UPLOAD_IMAGE_BYTES as u64,
+        )
+        .map_err(|message| error(api::ErrorCode::Unavailable, &message))?;
+        text = with_reference(text, &attachment);
+        // The same picture chosen twice is stored, and sent, once.
+        if let Some(reference) = attachment.reference
+            && !references.contains(&reference)
+        {
+            references.push(reference);
         }
-    };
-    let placeholders: Vec<_> = images
-        .iter()
-        .map(|image| chat::Attachment::file(&image.name))
-        .collect();
-    super::conversation::submission(snapshot, &text, &placeholders, mode)?;
-    let decoded = images
-        .iter()
-        .map(|image| decode_upload(&image.png_base64))
-        .collect::<Result<Vec<_>, _>>()?;
-    // A store that fails part way leaves the images before it stored, as
-    // a message the daemon refuses leaves its images: stored images are
-    // removed only by the person, on the computer.
-    let attachments = images
-        .iter()
-        .zip(&decoded)
-        .map(|(image, bytes)| {
-            chat::attachment_assets::stage_validated(
-                bytes,
-                &image.name,
-                "png",
-                api::MAX_UPLOAD_IMAGE_BYTES as u64,
-            )
-            .map_err(|message| error(api::ErrorCode::Unavailable, &message))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(chat::Command::Prompt {
-        text: attachments.iter().fold(text, with_reference),
-        attachments,
-        mode,
-    })
+    }
+    Ok((text, references))
 }
 
 /// The daemon sends an image where the text names it, and refuses text that

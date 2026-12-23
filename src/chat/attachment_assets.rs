@@ -240,13 +240,16 @@ impl Store {
                 )
             })
     }
+    /// `receipt`'s image, at the path this store keeps it.
+    fn owned(&self, receipt: &Receipt) -> Attachment {
+        Attachment {
+            path: self.root.path().join(receipt.leaf()),
+            reference: Some(receipt.reference.clone()),
+        }
+    }
     fn attachment(&self, reference: &ImageReference) -> Result<Attachment, String> {
         let registry = self.read_registry()?;
-        let receipt = self.receipt(&registry, reference)?;
-        let attachment = Attachment {
-            path: self.root.path().join(receipt.leaf()),
-            reference: Some(reference.clone()),
-        };
+        let attachment = self.owned(self.receipt(&registry, reference)?);
         self.validate_with(&registry, &attachment)?;
         Ok(attachment)
     }
@@ -306,13 +309,9 @@ impl Store {
         };
         let _lock = self.lock()?;
         let mut registry = self.read_registry()?;
-        let receipt = self.receipt(&registry, reference)?;
         // A displaying client may carry another machine's path spelling.
         // Only this backend's UUID receipt chooses the file to validate/retain.
-        let owned = Attachment {
-            path: self.root.path().join(receipt.leaf()),
-            reference: Some(reference.clone()),
-        };
+        let owned = self.owned(self.receipt(&registry, reference)?);
         self.validate_with(&registry, &owned)?;
         let receipt = registry
             .images
@@ -382,15 +381,18 @@ impl Store {
         extension: &str,
         max_bytes: u64,
     ) -> Result<Attachment, String> {
-        self.stage_validated_while(bytes, name, extension, max_bytes, || true)
+        self.stage(bytes, name, extension, max_bytes, false, || true)
     }
 
-    fn stage_validated_while(
+    /// `once` answers with an identical image already stored, looked for and
+    /// stored under one lock: the same request may be in here twice.
+    fn stage(
         &self,
         bytes: &[u8],
         name: &str,
         extension: &str,
         max_bytes: u64,
+        once: bool,
         active: impl Fn() -> bool,
     ) -> Result<Attachment, String> {
         if bytes.is_empty()
@@ -407,6 +409,9 @@ impl Store {
             return Err(STAGING_CANCELLED.into());
         }
         let mut registry = self.initialize()?;
+        if once && let Some(stored) = self.find(&registry, bytes, name, extension) {
+            return Ok(stored);
+        }
         let now = now_ms()?;
         self.remove_orphans(&registry)?;
         let total = registry.images.values().map(|r| r.bytes).sum::<u64>();
@@ -416,11 +421,7 @@ impl Store {
         }
         let number = registry.next_number;
         registry.next_number = number.checked_add(1).ok_or(NUMBERING_EXHAUSTED)?;
-        let name = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect::<String>();
+        let name = stored_name(name);
         let reference = ImageReference {
             id: Uuid::new_v4(),
             number,
@@ -453,6 +454,30 @@ impl Store {
             path: self.root.path().join(leaf),
             reference: Some(reference),
         })
+    }
+
+    /// The first stored image with these bytes and name that is still intact.
+    /// Being the first, it stays the answer when the same picture is stored
+    /// again, as by sending it in a conversation.
+    fn find(
+        &self,
+        registry: &Registry,
+        bytes: &[u8],
+        name: &str,
+        extension: &str,
+    ) -> Option<Attachment> {
+        let (name, sha256) = (stored_name(name), digest(bytes));
+        registry
+            .images
+            .values()
+            .filter(|receipt| {
+                let stored = &receipt.reference;
+                stored.sha256 == sha256 && stored.name == name && stored.extension == extension
+            })
+            .map(|receipt| (receipt.reference.number, self.owned(receipt)))
+            .filter(|(_, attachment)| self.validate_with(registry, attachment).is_ok())
+            .min_by_key(|(number, _)| *number)
+            .map(|(_, attachment)| attachment)
     }
 
     fn remove_private_temporary(&self, name: &OsStr) -> Result<(), String> {
@@ -668,6 +693,10 @@ fn store_path() -> Result<PathBuf, String> {
         .data_dir()
         .join(STORE_DIRECTORY))
 }
+/// An image's name as its reference keeps it.
+fn stored_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
+}
 fn store(create: bool) -> Result<Store, String> {
     Store::at(&store_path()?, create)
 }
@@ -831,6 +860,18 @@ pub fn stage_validated(
     store(true)?.stage_validated(bytes, name, extension, max_bytes)
 }
 
+/// [`stage_validated`], except that an identical image stored under the same
+/// name before is that image again: a request that repeats itself after a
+/// lost answer stores its images, and numbers them, once.
+pub fn stage_once(
+    bytes: &[u8],
+    name: &str,
+    extension: &str,
+    max_bytes: u64,
+) -> Result<Attachment, String> {
+    store(true)?.stage(bytes, name, extension, max_bytes, true, || true)
+}
+
 /// Stage an image while its composer is waiting. A worker that was blocked
 /// on the store may resume after the composer has timed out.
 #[cfg(feature = "ui")]
@@ -841,7 +882,7 @@ pub fn stage_validated_while(
     max_bytes: u64,
     active: impl Fn() -> bool,
 ) -> Result<Attachment, String> {
-    store(true)?.stage_validated_while(bytes, name, extension, max_bytes, active)
+    store(true)?.stage(bytes, name, extension, max_bytes, false, active)
 }
 
 /// Thread-local, private real storage. Provider regressions exercise the same
@@ -1108,7 +1149,7 @@ mod tests {
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let first_check = Cell::new(true);
-                store.stage_validated_while(&bytes, "cancel me", "png", MAX_IMAGE_BYTES, || {
+                store.stage(&bytes, "cancel me", "png", MAX_IMAGE_BYTES, false, || {
                     let allowed = active.load(Ordering::Acquire);
                     if first_check.replace(false) {
                         trying_lock.send(()).unwrap();
@@ -1124,12 +1165,18 @@ mod tests {
         });
 
         let checks = Cell::new(0);
-        let late_cancelled =
-            store.stage_validated_while(&bytes, "also cancelled", "png", MAX_IMAGE_BYTES, || {
+        let late_cancelled = store.stage(
+            &bytes,
+            "also cancelled",
+            "png",
+            MAX_IMAGE_BYTES,
+            false,
+            || {
                 let check = checks.get() + 1;
                 checks.set(check);
                 check < 3
-            });
+            },
+        );
         assert_eq!(late_cancelled.unwrap_err(), STAGING_CANCELLED);
         let registry = store.read_registry().unwrap();
         assert_eq!(registry.next_number, 2);
