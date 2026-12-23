@@ -7,14 +7,18 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   number, attempt  the newest run that passed or failed
   passed           the newest commit it is known to have passed at
   opening, detail  what to say of the last failed run; `detail` is null once it passed
+  lanes            the Rust lanes whose code that run found failing
   recovery         what to say of the run that passed
 
 A cancelled run, or one GitHub replaced with a newer one, says nothing. Every
 push to main runs each workflow whole, so one pass clears all that failed.
 
+Beside them, `rust` keeps by commit how the Rust workflow's runs stand; see `rust`.
+
 One request lists every workflow's runs, conditionally, so that an unchanged
 answer costs no quota. Only a failed run is asked for its jobs and their logs.
 """
+import contextlib
 import json
 import re
 import subprocess
@@ -28,6 +32,9 @@ WORKFLOWS = {
     ".github/workflows/mobile.yml": "Mobile app",
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
+RUST = ".github/workflows/rust.yml"
+# How many of its runs are remembered.
+RUST_KEPT = 200
 FAILED = ("failure", "timed_out", "startup_failure")
 # The least time between two readings, also after one that failed.
 INTERVAL = 5 * 60
@@ -93,25 +100,31 @@ def said(line):
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
 
 
-def verdict_lines(lines):
-    """What failed by the verdict scripts/rust-ci prints, or None without one."""
-    for line in reversed(lines):
-        if not line.startswith('{"sha": '):
-            continue
-        try:
-            verdict = json.loads(line)
-            if verdict["result"] == "none":
-                return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
-            found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
-                     for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] == "lint"]
-            found += [f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else "")
-                      for entry in verdict["failed_tests"]]
-            named = {entry["target"] for entry in verdict["failed_tests"]}
-            found += [f"harness {target}" for target in verdict["failed_targets"] if target not in named]
-            return found or [f"failed in {verdict['step']}"]
-        except (ValueError, KeyError, TypeError):
+def rust_verdict(log):
+    """The verdict scripts/rust-ci printed in a job's LOG, or None without one."""
+    for line in reversed(log.splitlines()):
+        if (line := said(line)).startswith('{"sha": '):
+            with contextlib.suppress(ValueError):
+                return json.loads(line)
             return None
     return None
+
+
+def verdict_lines(verdict):
+    """What failed by VERDICT, or None if it can't be read."""
+    try:
+        if verdict["result"] == "none":
+            return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
+        found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
+                 for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] == "lint"]
+        found += [f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else "")
+                  for entry in verdict["failed_tests"]]
+        named = {entry["target"] for entry in verdict["failed_tests"]}
+        found += [f"harness {target}" for target in verdict["failed_targets"] if target not in named]
+        found += [f"test {entry['test']} skipped what it is for: {entry['says']}" for entry in verdict["skipped_tests"]]
+        return found or [f"failed in {verdict['step']}"]
+    except (KeyError, TypeError):
+        return None
 
 
 FAILED_SUITE = re.compile(r"(.+): FAIL \(exit \d+\)$")
@@ -142,7 +155,8 @@ def step_lines(lines):
 def failure_lines(log):
     """The failed tests or errors in a job's LOG."""
     lines = [said(line) for line in log.splitlines()]
-    found = verdict_lines(lines)
+    verdict = rust_verdict(log)
+    found = verdict_lines(verdict) if verdict else None
     if found is None:
         found, start = [], 0
         for index, line in enumerate(lines):
@@ -159,12 +173,13 @@ def failure_lines(log):
 
 
 def failed_jobs(repository, run):
-    """What failed in RUN: each job, the step it failed in, and what that said."""
+    """What failed in RUN: each job, the step it failed in, and what that said;
+    and the Rust lanes whose code failed, not those stopped by something else."""
     jobs = [job for job in fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
             if job["conclusion"] in FAILED]
     if not jobs:
-        return ["No job failed: GitHub could not start the run."]
-    said_of = []
+        return ["No job failed: GitHub could not start the run."], []
+    said_of, lanes = [], []
     for job in jobs[:JOBS_SHOWN]:
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
@@ -172,6 +187,10 @@ def failed_jobs(repository, run):
         try:
             status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
             lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
+            verdict = rust_verdict(log) if status == 200 else None
+            # Passed, where a test skipped what it is for or changed the source.
+            if verdict and verdict.get("result") in ("failed", "passed") and verdict.get("lane"):
+                lanes.append(verdict["lane"])
         except Refused as error:
             if error.retry_at:
                 raise
@@ -179,7 +198,7 @@ def failed_jobs(repository, run):
         said_of += [f"  {line}" for line in lines]
     if len(jobs) > JOBS_SHOWN:
         said_of.append("Also failed: " + ", ".join(job["name"] for job in jobs[JOBS_SHOWN:]))
-    return said_of
+    return said_of, lanes
 
 
 def commits_since(checkout, passed, failed):
@@ -206,19 +225,45 @@ def judge(checkout, repository, name, run, passed):
         return entry | {"passed": sha, "detail": None,
                         "recovery": f"GitHub's {link} passed at `{sha}`."}
     compare = f" [Changes since it last passed](https://github.com/{repository}/compare/{passed}...{sha})." if passed else ""
-    detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}", "", *failed_jobs(repository, run), "",
+    failed, lanes = failed_jobs(repository, run)
+    detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}", "", *failed, "",
               *commits_since(checkout, passed, sha)]
     return entry | {"opening": f"GitHub's {link} of main failed at `{sha}`.{compare} This closes once a later run passes.",
-                    "detail": "\n".join(detail)}
+                    "detail": "\n".join(detail), "lanes": lanes}
+
+
+def on_main(repository, runs, path):
+    """The RUNS of main's own workflow at PATH: a branch can hold any version of one."""
+    return [run for run in runs if run["path"] == path and run["event"] == "push" and run["head_branch"] == "main"
+            and (run.get("head_repository") or {}).get("full_name") == repository]
+
+
+def note_rust(repository, runs, noted):
+    """NOTED, the Rust runs by commit, brought up to date with RUNS."""
+    for run in on_main(repository, runs, RUST):
+        # A queued run may yet be replaced by a newer one, and a cancelled one
+        # says nothing.
+        result = ("running" if run["status"] == "in_progress" else
+                  {"success": "success", **dict.fromkeys(FAILED, "failure")}.get(run["conclusion"]))
+        if result:
+            noted[run["head_sha"]] = {"number": run["run_number"], "result": result}
+        elif run["status"] == "completed":
+            noted.pop(run["head_sha"], None)
+    return dict(sorted(noted.items(), key=lambda item: item[1]["number"])[-RUST_KEPT:])
+
+
+def rust(directory):
+    """How the Rust workflow's runs on main stood when last read, by commit:
+    {"number": N, "result": "running", "success" or "failure"}."""
+    noted = load(directory / "github-runs.json").get("rust")
+    return noted if isinstance(noted, dict) else {}
 
 
 def update(checkout, repository, runs, known, keep):
     """Brings KNOWN up to date with RUNS, calling KEEP after each change."""
     for path, name in WORKFLOWS.items():
-        # A branch can hold any version of a workflow; only main's own counts.
-        judged = [run for run in runs if run["path"] == path and run["event"] == "push" and run["head_branch"] == "main"
-                  and (run.get("head_repository") or {}).get("full_name") == repository
-                  and run["status"] == "completed" and run["conclusion"] in ("success", *FAILED)]
+        judged = [run for run in on_main(repository, runs, path)
+                  if run["status"] == "completed" and run["conclusion"] in ("success", *FAILED)]
         if not judged:
             continue
         newest = max(judged, key=lambda run: run["run_number"])
@@ -264,10 +309,13 @@ def read(checkout, directory, repository, not_before=0):
     keep()
     try:
         etag = state.get("etag")
-        status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&event=push&status=completed&per_page=100",
+        status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&event=push&per_page=100",
                                     *(["-H", f"If-None-Match: {etag}"] if etag else []))
         if status == 200:
-            update(checkout, repository, json.loads(body)["workflow_runs"], known, keep)
+            runs = json.loads(body)["workflow_runs"]
+            state["rust"] = note_rust(repository, runs, rust(directory))
+            keep()
+            update(checkout, repository, runs, known, keep)
             # Only now, so that what a failure here left unread is listed again.
             state["etag"] = headers.get("etag")
             keep()

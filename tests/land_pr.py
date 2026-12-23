@@ -996,6 +996,40 @@ class LandTests(unittest.TestCase):
         self.assertIsNone(self.merged())
         self.assertEqual(self.sentinel_reads(), [["-R", "o/r"]])
 
+    def github_run(self, red=("host",), **report):
+        """What gh-test-sentinel says of GitHub's own Rust run of main."""
+        return {"github": {"issue": 9098, "snapshot": {"state": "open", "sha": "d" * 40, "red_lanes": list(red)},
+                           "fetched_at": int(time.time()), "error": None, "retry_at": None, **report}}
+
+    def test_a_pr_into_a_lane_githubs_run_of_main_fails_is_refused(self):
+        self.cargo_feature("crates/os/src/lib.rs")
+        # Also when fw16 has nothing to say.
+        for report in ({"red": ()}, {"issue": None, "snapshot": None}):
+            with self.subTest(report=report):
+                self.sentinel(**report, **self.github_run())
+                self.assertEqual(self.run_land(), land.REFUSED, self.output)
+                self.assertIn("main's Rust run on GitHub fails in the host lane at dddddddddddd (#9098)", self.output)
+                self.assertIn('"Repairs #9098"', self.output)
+                self.assertIsNone(self.merged())
+        self.sentinel(red=(), **self.github_run(red=("editor",)))
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_an_unread_run_of_github_stops_no_landing(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.sentinel(red=(), **self.github_run(snapshot=None, error="HTTP 502"))
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertIn("main's Rust run on GitHub could not be read (HTTP 502)", self.output)
+
+    def test_a_pr_repairs_both_issues_or_is_refused_for_the_other(self):
+        self.cargo_feature("crates/host/src/lib.rs")
+        self.sentinel(red=("host",), **self.github_run())
+        self.pr(body="Repairs #3839")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("#9098", self.output)
+        self.pr(body="Repairs #3839 and repairs #9098")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertTrue(self.merged()["commit_message"].endswith("\n\nRepairs #3839\n\nRepairs #9098"), self.merged())
+
     def test_a_dry_run_reports_the_red_lane_refusal(self):
         self.sentinel(red=("host", "cli"))
         self.cargo_feature("crates/os/src/lib.rs")

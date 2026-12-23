@@ -20,15 +20,15 @@ force-push. With --expect-head, land only that reviewed commit and leave the
 branch untouched. A PR that would put back whole files or individual hunks from main's recent
 history, or delete a file main recently added, is refused unless
 --allow-restore says the revert is intended. While main's test sentinel
-reports a lane failing, a PR that changes what that lane builds is refused
-unless it says it repairs the sentinel's issue ("Repairs #N") or
+reports a lane failing, on fw16 or in GitHub's own run, a PR that changes what
+that lane builds is refused unless it says it repairs that issue ("Repairs #N") or
 --allow-red-main says it cannot make that lane worse. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
 the squash message and the PR's description. A PR that closes an issue with a
 list of two or more items is refused until its description has a heading naming
 the issue and says for each thing asked "done" and where to see it, or "not
 done" and why or where it went. The sentinel is read through scripts/gh-test-sentinel, whose shared cache allows
-one GitHub read every two minutes.
+one GitHub read of each issue every two minutes.
 
 Once it lands, the build host's side of this machine's native-evidence tasks
 for the PR is cleaned, as `scripts/native-evidence --remote HOST --task DIR
@@ -861,32 +861,42 @@ def lane_list(lanes):
 
 
 def check_test_sentinel(root, repository, number, description, head):
-    """Refuse to add to a lane main's tests already fail, unless the PR fixes it.
+    """Refuse to add to a lane main's tests already fail, on fw16 or in GitHub's
+    own run, unless the PR fixes it.
 
-    Returns the sentinel issue when only the description says it repairs it,
-    so the squash message can carry the link for later landings to see."""
+    Returns the sentinel issues that only the description says it repairs, so
+    the squash message can carry the links for later landings to see."""
     base = git(root, "merge-base", f"refs/remotes/origin/{BASE}", head, check=False)
     if base.returncode:
         say(f"no merge base with {BASE}; landing without checking main's test sentinel")
-        return None
+        return []
     base = base.stdout.strip()
     lanes = touched_lanes(root, base, head)
     if not lanes:
-        return None
+        return []
     report = read_sentinel(root, repository)
+    found = [check_red_lanes(root, repository, number, description, head, base, lanes, *source)
+             for source in ((report, "main's test sentinel", "main's tests fail"),
+                            (report.get("github") or {}, "main's Rust run on GitHub", "main's Rust run on GitHub fails"))]
+    return [issue for issue in found if issue is not None]
+
+
+def check_red_lanes(root, repository, number, description, head, base, lanes, report, source, fails):
+    """`check_test_sentinel` for one issue's REPORT, on SOURCE. Returns the issue
+    when only the description says the PR repairs it."""
     snapshot, issue = report.get("snapshot"), report.get("issue")
     if not snapshot:
         if issue is not None or report.get("error"):
-            say(f"main's test sentinel could not be read ({report.get('error') or 'no report yet'}); "
+            say(f"{source} could not be read ({report.get('error') or 'no report yet'}); "
                 "landing without that check")
         return None
     age = time.time() - (report.get("fetched_at") or 0)
     if age > SENTINEL_MAX_AGE:
-        say(f"main's test sentinel was last read {age / 3600:.0f} h ago ({report.get('error')}); "
+        say(f"{source} was last read {age / 3600:.0f} h ago ({report.get('error')}); "
             "landing without that check")
         return None
     if report.get("error"):
-        say(f"main's test sentinel as last read, {age / 60:.0f} min ago ({report['error']})")
+        say(f"{source} as last read, {age / 60:.0f} min ago ({report['error']})")
     # The issue's lanes, not its state, which anyone can change. The sentinel
     # clears them on recovery.
     red = lanes & set(snapshot.get("red_lanes", []))
@@ -903,12 +913,12 @@ def check_test_sentinel(root, repository, number, description, head):
     plural = "s" if len(red) > 1 else ""
     messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
     if landing_checks.links_fix(messages, repository, issue):
-        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
+        say(f"{fails} in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
         return None
     if landing_checks.links_fix(description or "", repository, issue):
-        say(f"main's tests fail in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
+        say(f"{fails} in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
         return issue
-    raise Stop(REFUSED, f"main's tests fail in the {lane_list(red)} lane{plural}"
+    raise Stop(REFUSED, f"{fails} in the {lane_list(red)} lane{plural}"
                f"{f' at {failing[:12]}' if failing else ''} (#{issue}), and #{number} changes what "
                f"{'they build' if plural else 'it builds'}. Land the fix first; if this PR is "
                f"the fix, add \"Repairs #{issue}\" to its description; if it cannot make those "
@@ -1196,7 +1206,7 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
 def land(root, repository, number, update=False, dry_run=False, allow_restore=False,
          expect_head=None, allow_red_main=False):
     superseded = set()
-    fixes = None
+    fixes = []
     with landing_lock(root, repository, number):
         for attempt in range(SYNC_ROUNDS):
             pr = settled(repository, number)
@@ -1222,9 +1232,8 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
                            "merges it cleanly; run without --expect-head to have it merged in")
             title, body = squash_message(number, pr["title"], pr_commits(repository, number))
-            if fixes is not None:
-                # Main's history then says a fix landed, for landings before the retest.
-                body += f"\n\nRepairs #{fixes}"
+            # Main's history then says a fix landed, for landings before the retest.
+            body += "".join(f"\n\nRepairs #{issue}" for issue in fixes)
             title, body = (landing_checks.reword_closing(text, repository, kept, code=False)
                            for text in (title, body))
             if not dry_run and target != head:

@@ -152,6 +152,40 @@ class Reading(unittest.TestCase):
         self.assertIn("No earlier run is known to have passed.", entry["detail"])
         self.assertNotIn("compare", entry["opening"])
 
+    def test_a_failed_run_names_the_lanes_whose_code_failed(self):
+        self.run_at(1, "failure")
+        self.job(1)
+        self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
+        # One stopped by its runner holds nobody's landing.
+        self.run_at(2, "failure")
+        self.job(2, log=stamped(json.dumps({"sha": "abc", "lane": "ui", "result": "none", "step": "setup"})))
+        self.assertEqual(self.read()[0][RUST]["lanes"], [])
+
+    def test_the_rust_runs_are_kept_by_commit_as_they_go_on(self):
+        def stood():
+            self.read()
+            return {self.commits.index(sha): run["result"] for sha, run in github_runs.rust(self.state).items()}
+
+        self.assertEqual(github_runs.rust(self.state), {})
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        # Queued, another workflow's, a branch's: none of them says main is being tested there.
+        self.run_at(2, None, status="queued")
+        self.run_at(3, "success", path=SCRIPTS)
+        self.run_at(4, "success", head_branch="topic")
+        self.assertEqual(stood(), {0: "success", 1: "running"})
+        self.run_at(1, "failure")
+        self.job(1)
+        self.run_at(2, None, status="in_progress")
+        self.assertEqual(stood(), {0: "success", 1: "failure", 2: "running"})
+        # Cancelled, and the first has left the list.
+        self.runs = [run for run in self.runs if run["run_number"] != 0]
+        self.run_at(2, "cancelled")
+        self.assertEqual(stood(), {0: "success", 1: "failure"})
+        with patch.object(github_runs, "RUST_KEPT", 1):
+            self.run_at(3, "success")
+            self.assertEqual(stood(), {3: "success"})
+
     def test_a_cancelled_replaced_or_foreign_run_says_nothing(self):
         self.run_at(1, "failure")
         self.job(1)
@@ -251,11 +285,17 @@ class Failures(unittest.TestCase):
                          ["not judged: it stopped in setup, for a reason outside the code"])
 
     def test_compile_errors_come_without_the_warnings_beside_them(self):
-        verdict = {"sha": "a", "lane": "ui", "result": "failed", "step": "build", "failed_tests": [], "failed_targets": [],
+        verdict = {"sha": "a", "lane": "ui", "result": "failed", "step": "build", "failed_tests": [], "failed_targets": [], "skipped_tests": [],
                    "diagnostics": [{"level": level, "message": "said", "path": "a.rs", "line": 1} for level in ("warning", "error")]}
         self.assertEqual(github_runs.failure_lines(stamped(json.dumps(verdict))), ["a.rs:1: error: said"])
         verdict["step"] = "lint"
         self.assertEqual(len(github_runs.failure_lines(stamped(json.dumps(verdict)))), 2)
+
+    def test_a_passing_lane_whose_test_skipped_its_purpose_says_which(self):
+        verdict = {"sha": "a", "lane": "host", "result": "passed", "step": None, "failed_tests": [], "failed_targets": [],
+                   "diagnostics": [], "skipped_tests": [{"test": "a::keyring", "says": "skipped: no keyring"}]}
+        self.assertEqual(github_runs.failure_lines(stamped(json.dumps(verdict))),
+                         ["test a::keyring skipped what it is for: skipped: no keyring"])
 
     def test_a_gradle_failure_names_the_task_and_the_error(self):
         self.assertEqual(github_runs.failure_lines(stamped("""##[group]Run ./gradlew

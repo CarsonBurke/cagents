@@ -575,7 +575,17 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(found["skipped_tests"], [
             {"test": "a::skipped", "says": "skipped: keyring is not installed"},
             {"test": "b::scope", "says": "scope isolation unqualified: no user scope"}])
-        self.assertIn("- skipped `a::skipped`, which still needs the build host: skipped: keyring", ci.summary(found))
+        self.assertIn("- skipped `a::skipped`, which nothing else runs, so main's run fails: skipped: keyring", ci.summary(found))
+
+    def test_a_push_fails_on_a_skipped_check_and_a_dispatch_only_says_so(self):
+        skipped = {"result": "passed", "skipped_tests": [{"test": "a::b", "says": "skipped: no keyring"}]}
+        for event, found, status in (("push", skipped, 1), ("workflow_dispatch", skipped, 0),
+                                     ("push", skipped | {"skipped_tests": []}, 0)):
+            with self.subTest(event=event, found=found), mock.patch.object(ci, "verdict", return_value=found), \
+                    mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME=event), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                self.assertEqual(ci.main(["verdict", "cli"]), status)
 
     def test_a_failed_lane_says_which_script_it_lacked(self):
         def missed(tests, line):
