@@ -79,6 +79,7 @@ pub(super) enum RowBuild {
     EmptyTurn,
     UnknownOutcome,
     Unanswered,
+    UnexplainedFailure,
     ClosingCaption {
         caption: String,
         full: String,
@@ -142,6 +143,9 @@ struct SuffixKey {
     /// What became of the last message, whether the composer leaves room to
     /// send it on, and whether its sign-in was seen to work again.
     unanswered: Option<(unanswered::Unanswered, bool, bool)>,
+    /// A reply that failed without saying why, whether the composer leaves
+    /// room to try it again, and when it stopped.
+    unexplained_failure: Option<(failed_reply::FailedReply, bool, Option<String>)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -429,6 +433,9 @@ impl Runtime {
             reset_controls.map(crate::app::account_ui::resets::Controls::fingerprint),
         )
             .hash(&mut revision);
+        if let Some(failed) = self.failed_reply_of(incident) {
+            (failed, self.failed_reply_key()).hash(&mut revision);
+        }
         let estimate = match (card, open) {
             (true, _) => 120.0,
             (false, true) => 140.0,
@@ -854,6 +861,13 @@ impl Runtime {
                 self.signed_in_turn == Some(self.snapshot.turn_generation),
             )
         });
+        let unexplained_failure = self.unexplained_failure().map(|failed| {
+            (
+                failed,
+                self.composer_is_untouched(),
+                self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
+            )
+        });
         let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
@@ -905,6 +919,16 @@ impl Runtime {
                 rhythm: Some(Rhythm::Opening),
                 footer: 0.0,
                 build: RowBuild::Unanswered,
+            });
+        } else if unexplained_failure.is_some() {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 120.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::UnexplainedFailure,
             });
         } else if let Some((_, caption, full, again, _)) = &closing_caption {
             specs.push(LogicalRowSpec {
@@ -1066,6 +1090,7 @@ impl Runtime {
         let key = SuffixKey {
             unknown_outcome,
             unanswered,
+            unexplained_failure,
             closing_caption,
             unloaded_after_bits: unloaded.after.to_bits(),
             queued_hash,
@@ -1110,6 +1135,7 @@ impl Runtime {
                 self.start_blocked.as_ref().map(std::mem::discriminant),
                 std::mem::discriminant(&self.update_wait),
                 self.is_draft(),
+                self.failed_reply_key(),
             ))
         } else {
             0
@@ -1895,6 +1921,9 @@ impl Runtime {
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::Unanswered => self
                 .unanswered_notice()
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::UnexplainedFailure => self
+                .unexplained_failure_card()
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::ClosingCaption {
                 caption,

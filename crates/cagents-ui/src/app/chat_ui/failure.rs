@@ -261,6 +261,18 @@ impl Incident {
             .any(|source| matches!(source, Source::Snapshot | Source::Local(_)))
     }
 
+    /// Whether the provider reports it as the conversation's state.
+    pub(super) fn reported_by_provider(&self) -> bool {
+        self.sources.contains(&Source::Snapshot)
+    }
+
+    /// Whether the transcript's item `id` reports it.
+    pub(super) fn reported_in(&self, id: &str) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source, Source::Item(item) if item == id))
+    }
+
     /// This failure as of its latest attempt, each of which is a reason to
     /// read the account again.
     fn occurrence(&self) -> (String, Option<String>) {
@@ -2015,7 +2027,10 @@ impl Runtime {
                 false,
             );
         }
-        if !notice_blocks(incident, cleared, blocked_start.is_some()) {
+        let failed_reply = self
+            .failed_reply_of(incident)
+            .filter(|_| blocked_start.is_none());
+        if failed_reply.is_none() && !notice_blocks(incident, cleared, blocked_start.is_some()) {
             return (
                 self.notice_line(incident, summary, cleared, Line::Incident),
                 false,
@@ -2049,7 +2064,9 @@ impl Runtime {
         if let Some(reason) = incident.reason.as_ref().filter(|_| blocked_start.is_none()) {
             rows.push(design::caption(reason.clone()).width(Length::Fill).into());
         }
-        if !cleared && blocked_start.is_none() {
+        if let Some(failed) = failed_reply {
+            rows.extend(self.failed_reply_rows(failed, incident.guidance));
+        } else if !cleared && blocked_start.is_none() {
             let guidance = reset_controls.as_ref().map_or_else(
                 || incident.guidance.to_owned(),
                 |controls| controls.limit_guidance(&incident.summary, incident.guidance),
@@ -2076,24 +2093,13 @@ impl Runtime {
                     .view(),
             );
         }
-        if !incident.explained {
+        // What failed a reply is often a sentence the heading already gives.
+        if !incident.explained
+            && (failed_reply.is_none() || self.notice_has_details(incident, &incident.summary))
+        {
             rows.push(self.failure_diagnostics(incident, design::sunken));
         }
-        let card = widget::container(
-            widget::column::with_children(rows)
-                .spacing(space::S)
-                .width(Length::Fill),
-        )
-        .class(design::surface(
-            Some(design::sunken),
-            [design::RADIUS_M; 4],
-            false,
-        ))
-        .padding([space::S, space::M])
-        .width(Length::Fill)
-        .max_width(design::READABLE_MEASURE)
-        .into();
-        (card, true)
+        (notice_card(rows), true)
     }
 
     fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
@@ -2385,6 +2391,24 @@ impl Runtime {
     }
 }
 
+/// A notice set apart from the timeline, holding `rows`.
+pub(super) fn notice_card(rows: Vec<Element<'static, Message>>) -> Element<'static, Message> {
+    widget::container(
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .width(Length::Fill),
+    )
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_M; 4],
+        false,
+    ))
+    .padding([space::S, space::M])
+    .width(Length::Fill)
+    .max_width(design::READABLE_MEASURE)
+    .into()
+}
+
 /// What a notice drawn as a line of the timeline speaks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Line {
@@ -2412,7 +2436,8 @@ fn notice_advice(incident: &Incident, cleared: bool) -> Option<&'static str> {
 /// and the notice holds what they can do about it, such as a usage limit's
 /// resets or an account to open. Everything else happened in the
 /// conversation and reads in order with it; the composer keeps its own
-/// controls, such as Retry, Resume or Sign in.
+/// controls, such as Retry, Resume or Sign in. What ended the last reply is a
+/// card too, since it holds Try again (see [`Runtime::failed_reply_of`]).
 fn notice_blocks(incident: &Incident, cleared: bool, blocked_start: bool) -> bool {
     blocked_start
         || (incident.current()

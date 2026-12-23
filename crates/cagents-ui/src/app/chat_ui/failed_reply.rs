@@ -1,0 +1,657 @@
+//! A reply the provider ended with an error, and the one press that gets it
+//! going again.
+//!
+//! What failed may have edited files or run commands first, so Try again
+//! never repeats the message that started it. It asks the agent to look at
+//! what it did and carry on. A message refused before it reached the
+//! conversation is not one of these: it goes back to the composer.
+use super::*;
+use chat::failure::FailureKind;
+
+/// What Try again asks of a conversation that holds the reader's message.
+const CONTINUE: &str = "Your last turn stopped on an error before it finished. Check what you had already done, then carry on from where you left off.";
+
+/// What Try again asks where the agent may have dropped the message along
+/// with the turn it failed. The message follows, so the agent has it either
+/// way and knows it is no new request.
+const CONTINUE_WITH_MESSAGE: &str = "Your last turn stopped before it finished, and you may no longer have the message it was answering. Check what you had already done for it, then carry on without repeating that work. The message was:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct FailedReply {
+    /// Whether the agent did anything for the message before it failed.
+    pub(super) worked: bool,
+    /// What Try again can ask, if anything.
+    pub(super) request: Option<Request>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Request {
+    Continue,
+    /// ACP drops a refused prompt from what the agent remembers, and an
+    /// error answer doesn't say whether the agent kept it.
+    ContinueWithMessage,
+}
+
+impl Runtime {
+    /// The reader's last message, when its reply is what failed last.
+    pub(super) fn failed_reply(&self) -> Option<FailedReply> {
+        if self.is_draft()
+            || self.selected_subagent.is_some()
+            || !self.settled()
+            || !self.composer_available(false)
+            || self.snapshot.read_only_reason.is_some()
+            || self.auth_error().is_some()
+            || self.unanswered().is_some()
+            // A later message may have arrived; its own row asks about it.
+            || !self.commands.unconfirmed().is_empty()
+        {
+            return None;
+        }
+        let provider = self.session.launch.provider;
+        let outcome = self.finished_outcome();
+        if matches!(
+            outcome,
+            view::TurnOutcome::Stopped | view::TurnOutcome::Unknown
+        ) {
+            return None;
+        }
+        let said_failed = outcome == view::TurnOutcome::Failed;
+        let mut rendered = self
+            .snapshot
+            .items
+            .iter()
+            .rev()
+            .filter(|item| turn::renders(&item.content));
+        // The outcome can be missing: an older daemon reported only the error
+        // the transcript ends on.
+        let ended_on_error = rendered
+            .next()
+            .is_some_and(|item| chat::failure::provider_error_text(provider, item).is_some());
+        if !said_failed && !ended_on_error {
+            return None;
+        }
+        let mut reported = false;
+        let mut worked = false;
+        for (index, item) in self.snapshot.items.iter().enumerate().rev() {
+            if item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. })
+            {
+                if self.steered(index) {
+                    worked = true;
+                    continue;
+                }
+                let message = self.last_message();
+                // A failed compaction left the conversation as it was.
+                if message
+                    .as_ref()
+                    .and_then(|message| message.text.trim_start().strip_prefix('/'))
+                    .and_then(|command| command.split_whitespace().next())
+                    == Some(chat::compose::COMPACT_COMMAND)
+                {
+                    return None;
+                }
+                let request = if provider.speaks_acp() {
+                    self.unkept_messages().map(|_| Request::ContinueWithMessage)
+                } else if reported || provider == Provider::Claude {
+                    Some(Request::Continue)
+                } else {
+                    // Codex and Oh My Pi write what failed a turn into the
+                    // conversation, after the message it was answering.
+                    // Without it there, the message was refused before it
+                    // arrived, and the one here is an older one.
+                    return None;
+                };
+                return Some(FailedReply { worked, request });
+            }
+            if chat::failure::provider_error_text(provider, item).is_some() {
+                reported = true;
+            } else if turn::renders(&item.content) {
+                worked = true;
+            }
+        }
+        // The message is further back than what is loaded.
+        None
+    }
+
+    /// [`Self::failed_reply`], where `incident` is what ended it and trying
+    /// again can answer it. A usage limit, a missing sign-in or a program
+    /// that stopped has its own way on, whatever else was reported with it.
+    pub(super) fn failed_reply_of(&self, incident: &failure::Incident) -> Option<FailedReply> {
+        let mut closing = None;
+        for reported in &self.failure_ui.incidents {
+            if self.ends_with(reported) {
+                if !matches!(
+                    reported.kind,
+                    None | Some(
+                        FailureKind::Capacity | FailureKind::Connection | FailureKind::Interrupted
+                    )
+                ) {
+                    return None;
+                }
+                closing = Some(&reported.key);
+            }
+        }
+        // One of them holds the control; the others say what they are.
+        (closing == Some(&incident.key))
+            .then(|| self.failed_reply())
+            .flatten()
+    }
+
+    /// Whether `incident`'s notice is how the transcript ends, so that a
+    /// caption saying the turn finished with an error would say it twice.
+    fn ends_with(&self, incident: &failure::Incident) -> bool {
+        incident.child_scope.is_none()
+            && !incident.active_recovery
+            && self
+                .turns
+                .last()
+                .is_some_and(|turn| incident.anchor.as_ref() == Some(&turn.key))
+            && (incident.reported_by_provider()
+                && self
+                    .snapshot
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| !chat::failure::is_notice(error))
+                || self
+                    .snapshot
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|item| turn::renders(&item.content))
+                    .is_some_and(|item| {
+                        chat::failure::provider_error_text(self.session.launch.provider, item)
+                            .is_some()
+                            && incident.reported_in(&item.id)
+                    }))
+    }
+
+    /// Whether a failure's notice already says how the settled turn ended.
+    pub(super) fn failure_closes(&self) -> bool {
+        self.selected_subagent.is_none()
+            && !matches!(
+                self.finished_outcome(),
+                view::TurnOutcome::Stopped | view::TurnOutcome::Unknown
+            )
+            && self
+                .failure_ui
+                .incidents
+                .iter()
+                .any(|incident| self.ends_with(incident))
+    }
+
+    /// When the reply stopped, what of it is kept, and what to do: `advice`
+    /// is the failure's own.
+    pub(super) fn failed_reply_text(&self, failed: FailedReply, advice: &str) -> String {
+        let mut text = String::new();
+        if let Some(stamp) = &self.finished_stamp {
+            text = format!("Stopped {}. ", stamp.when);
+        }
+        text.push_str(if failed.worked {
+            "Your message and the work so far are saved."
+        } else {
+            "Your message is saved."
+        });
+        if failed.request.is_none() {
+            text.push_str(" Its attachments aren't kept, so write it again to continue.");
+        } else if !self.composer_is_untouched() {
+            text.push_str(" Send what you've written to continue.");
+        } else if !advice.is_empty() {
+            text.push(' ');
+            text.push_str(advice);
+        }
+        text
+    }
+
+    /// Whether Try again is offered: never where it would set aside a draft.
+    pub(super) fn offers_try_again(&self, failed: FailedReply) -> bool {
+        failed.request.is_some() && self.composer_is_untouched()
+    }
+
+    /// What a failed reply's card says and offers beneath what went wrong.
+    pub(super) fn failed_reply_rows(
+        &self,
+        failed: FailedReply,
+        advice: &str,
+    ) -> Vec<Element<'static, Message>> {
+        let mut rows = vec![
+            design::caption(self.failed_reply_text(failed, advice))
+                .width(Length::Fill)
+                .into(),
+        ];
+        if self.offers_try_again(failed) {
+            rows.push(
+                crate::ui_controls::button::primary("Try again")
+                    .description("Asks the agent to check what it did, then carry on")
+                    .id(card_control_id(self.target.card, "try-again"))
+                    .on_press(action(Action::TryAgain(self.target)))
+                    .into(),
+            );
+        }
+        rows
+    }
+
+    /// The card for a reply that failed without saying why, which no notice
+    /// in the transcript stands for.
+    pub(super) fn unexplained_failure(&self) -> Option<FailedReply> {
+        if self.failure_closes() {
+            return None;
+        }
+        self.failed_reply()
+    }
+
+    pub(super) fn unexplained_failure_card(&self) -> Option<Element<'static, Message>> {
+        let failed = self.unexplained_failure()?;
+        let mut rows = vec![
+            widget::row::with_children(vec![
+                crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
+                design::transcript(format!(
+                    "{} stopped without saying why",
+                    self.session.launch.provider.label()
+                ))
+                .width(Length::Fill)
+                .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Start)
+            .into(),
+        ];
+        rows.extend(self.failed_reply_rows(failed, ""));
+        Some(failure::notice_card(rows))
+    }
+
+    /// What a failed reply's card draws that its incident does not hold.
+    pub(super) fn failed_reply_key(&self) -> Option<(FailedReply, bool, Option<&str>)> {
+        self.failed_reply().map(|failed| {
+            (
+                failed,
+                self.composer_is_untouched(),
+                self.finished_stamp
+                    .as_ref()
+                    .map(|stamp| stamp.when.as_str()),
+            )
+        })
+    }
+
+    fn try_again_prompt(&self, request: Request) -> Option<cagents_ui_composer::history::Prompt> {
+        match request {
+            Request::Continue => Some(cagents_ui_composer::history::Prompt {
+                text: CONTINUE.into(),
+                attachments: Vec::new(),
+            }),
+            Request::ContinueWithMessage => {
+                let mut prompts = self.unkept_messages()?.into_iter();
+                let mut prompt = prompts.next()?;
+                // Tried again already: the message is in there.
+                if !prompt.text.starts_with(CONTINUE_WITH_MESSAGE) {
+                    prompt.text = format!("{CONTINUE_WITH_MESSAGE}\n\n{}", prompt.text);
+                }
+                for later in prompts {
+                    prompt.text.push_str("\n\n");
+                    prompt.text.push_str(&later.text);
+                    prompt.attachments.extend(later.attachments);
+                }
+                Some(prompt)
+            }
+        }
+    }
+
+    /// What an agent that may have dropped its last turn may no longer have:
+    /// each message the turn was answering, and what the reader added while
+    /// it worked, as the composer would send it again. Messages the agent
+    /// never did anything for go along with the one after them. `None` when
+    /// the conversation no longer has all of one.
+    fn unkept_messages(&self) -> Option<Vec<cagents_ui_composer::history::Prompt>> {
+        let provider = self.session.launch.provider;
+        let mut prompts = Vec::new();
+        let mut opened = false;
+        for (index, item) in self.snapshot.items.iter().enumerate().rev() {
+            if item.role == chat::Role::User
+                && !matches!(item.content, ItemContent::Delivery { .. })
+            {
+                let prompt =
+                    cagents_ui_composer::history::last_sent(provider, std::slice::from_ref(item))?;
+                let holds_earlier = prompt.text.starts_with(CONTINUE_WITH_MESSAGE);
+                prompts.push(prompt);
+                if holds_earlier {
+                    break;
+                }
+                opened |= !self.steered(index);
+            } else if opened && turn::renders(&item.content) {
+                break;
+            }
+        }
+        prompts.reverse();
+        (!prompts.is_empty()).then_some(prompts)
+    }
+}
+
+impl Cagents {
+    /// Asks the agent to carry on, as a message of the reader's, so that it
+    /// is routed, queued or refused as theirs are, and a refusal leaves it in
+    /// the composer.
+    pub(super) fn try_reply_again(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        // Pressed twice, or once the reply has gone on: nothing is asked
+        // that the first press, or the reader, hasn't already.
+        let Some(prompt) = runtime
+            .failed_reply()
+            .filter(|failed| runtime.offers_try_again(*failed))
+            .and_then(|failed| runtime.try_again_prompt(failed.request?))
+        else {
+            return Task::none();
+        };
+        runtime.replace_attachments(prompt.attachments);
+        runtime.replace_edited_draft(text_editor::Content::with_text(&prompt.text));
+        self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{button_bounds, laid_out};
+    use super::super::tests::{
+        chat_runtime, history_app_for, item, presentation_text, publish, text, visible_text,
+    };
+    use super::*;
+
+    const OVERLOADED: &str = "API Error: 529 overloaded_error";
+
+    fn asked(id: &str, body: &str) -> Arc<chat::Item> {
+        item(format!("{id}:0"), chat::Role::User, text(body))
+    }
+
+    fn error(provider: Provider, id: &str, body: &str) -> Arc<chat::Item> {
+        let mut said = (*item(id, chat::Role::Assistant, text(body))).clone();
+        assert!(chat::failure::mark_provider_error(provider, &mut said));
+        Arc::new(said)
+    }
+
+    fn work() -> Arc<chat::Item> {
+        presentation_text("work", "I renamed the file.")
+    }
+
+    /// A settled chat whose last turn the provider says failed.
+    fn failed(
+        provider: Provider,
+        items: Vec<Arc<chat::Item>>,
+        reported: Option<&str>,
+    ) -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+        let (mut app, card, target, handle) = history_app_for(provider);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.turn_generation = 1;
+            snapshot.items = items;
+            snapshot.detail = chat::TURN_FAILED.into();
+            snapshot.error = reported.map(str::to_owned);
+            snapshot.finished_at = chat::now_ms();
+        });
+        (app, card, target, handle)
+    }
+
+    /// Whether the chat's one failure card offers to try again.
+    fn offers(app: &Cagents, card: CardId) -> bool {
+        let runtime = chat_runtime(app, card);
+        let mut cards: Vec<_> = runtime
+            .failure_ui
+            .incidents
+            .iter()
+            .filter(|incident| runtime.failed_reply_of(incident).is_some())
+            .map(|incident| runtime.failure_notice(incident, None).0)
+            .chain(runtime.unexplained_failure_card())
+            .collect();
+        assert!(cards.len() <= 1, "one failure is said once");
+        let Some(notice) = cards.first_mut() else {
+            return false;
+        };
+        let renderer = crate::app::tests::headless_renderer();
+        let (tree, node) = laid_out(notice, &renderer, iced::Size::new(640.0, 400.0));
+        let nodes = notice.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        button_bounds(&nodes, "Try again").is_some()
+    }
+
+    fn sent(app: &Cagents, card: CardId) -> Vec<String> {
+        chat_runtime(app, card)
+            .commands
+            .outgoing()
+            .map(|outgoing| outgoing.prompt.text().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_reply_is_said_once_with_what_was_kept() {
+        let (app, card, ..) = failed(
+            Provider::Claude,
+            vec![
+                asked("ask", "Tidy the notes"),
+                work(),
+                error(Provider::Claude, "error", OVERLOADED),
+            ],
+            Some(OVERLOADED),
+        );
+        let said = visible_text(&app, card).join("\n");
+        assert_eq!(said.matches("temporarily at capacity").count(), 1, "{said}");
+        assert_eq!(
+            said.matches("Your message and the work so far are saved.")
+                .count(),
+            1,
+            "{said}"
+        );
+        assert!(!said.contains("Finished"), "{said}");
+        assert!(!said.contains("Failed "), "{said}");
+        assert!(offers(&app, card));
+        assert_eq!(chat_runtime(&app, card).closing(), None);
+    }
+
+    #[test]
+    fn trying_again_asks_to_carry_on_and_never_repeats_the_message() {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
+            let (mut app, card, target, _) = failed(
+                provider,
+                vec![
+                    asked("ask", "Tidy the notes"),
+                    error(provider, "error", OVERLOADED),
+                ],
+                None,
+            );
+            assert_eq!(
+                chat_runtime(&app, card).failed_reply(),
+                Some(FailedReply {
+                    worked: false,
+                    request: Some(Request::Continue)
+                }),
+                "{provider:?}"
+            );
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            // The second press finds the first one's request on its way.
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            assert_eq!(sent(&app, card), [CONTINUE], "{provider:?}");
+            assert!(chat_runtime(&app, card).composer_is_untouched());
+        }
+    }
+
+    /// These agents may have dropped the message with the turn, so it goes
+    /// along, under words that say it is no new request.
+    #[test]
+    fn trying_again_quotes_a_message_the_agent_may_have_dropped() {
+        for provider in [Provider::Muse, Provider::Antigravity] {
+            let refusal = format!("{} declined to continue.", provider.label());
+            let (mut app, card, target, handle) = failed(
+                provider,
+                vec![asked("ask", "Tidy the notes"), work()],
+                Some(&refusal),
+            );
+            let said = visible_text(&app, card).join("\n");
+            assert_eq!(said.matches(&refusal).count(), 1, "{said}");
+            assert!(!said.contains("Finished with error"), "{said}");
+            assert!(offers(&app, card), "{provider:?}");
+            let request = format!("{CONTINUE_WITH_MESSAGE}\n\nTidy the notes");
+            // Refused once more: the request is not wrapped in another.
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.items.push(asked("again", &request));
+            });
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            assert_eq!(sent(&app, card), [request], "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn a_message_added_to_the_failed_turn_is_quoted_with_the_first() {
+        let steer = item(
+            "more:0",
+            chat::Role::User,
+            ItemContent::Text {
+                text: "And sort them".into(),
+                thinking: false,
+                phase: chat::Phase::Steer,
+            },
+        );
+        let (mut app, card, target, _) = failed(
+            Provider::Muse,
+            vec![asked("ask", "Tidy the notes"), work(), steer],
+            Some("Muse declined to continue."),
+        );
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        assert_eq!(
+            sent(&app, card),
+            [format!(
+                "{CONTINUE_WITH_MESSAGE}\n\nTidy the notes\n\nAnd sort them"
+            )]
+        );
+    }
+
+    /// A message in several parts, or sent after one that came to nothing,
+    /// is asked about whole; what was answered before it is not.
+    #[test]
+    fn every_message_that_came_to_nothing_is_quoted() {
+        let (mut app, card, target, _) = failed(
+            Provider::Muse,
+            vec![
+                asked("old", "Say hello"),
+                work(),
+                asked("ask", "Tidy the notes"),
+                asked("more", "And sort them"),
+            ],
+            Some("Muse declined to continue."),
+        );
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        assert_eq!(
+            sent(&app, card),
+            [format!(
+                "{CONTINUE_WITH_MESSAGE}\n\nTidy the notes\n\nAnd sort them"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_draft_is_never_set_aside() {
+        let (mut app, card, target, _) = failed(
+            Provider::Claude,
+            vec![
+                asked("ask", "Tidy the notes"),
+                error(Provider::Claude, "error", OVERLOADED),
+            ],
+            Some(OVERLOADED),
+        );
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Something else"));
+        assert!(!offers(&app, card));
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "Something else");
+        assert!(sent(&app, card).is_empty());
+        let said = visible_text(&app, card).join("\n");
+        assert!(
+            said.contains("Send what you've written to continue."),
+            "{said}"
+        );
+    }
+
+    /// The message went back to the composer, and the turn before it was
+    /// answered.
+    #[test]
+    fn a_message_refused_before_it_arrived_is_not_a_failed_reply() {
+        for provider in [Provider::Codex, Provider::Omp] {
+            let (app, card, ..) = failed(
+                provider,
+                vec![asked("ask", "Tidy the notes"), work()],
+                Some(OVERLOADED),
+            );
+            assert_eq!(
+                chat_runtime(&app, card).failed_reply(),
+                None,
+                "{provider:?}"
+            );
+            assert!(!offers(&app, card));
+        }
+    }
+
+    #[test]
+    fn failures_with_their_own_way_on_do_not_offer_another() {
+        for report in [
+            "Claude AI usage limit reached",
+            "Your credit balance is too low",
+            chat::failure::PROVIDER_OUT_OF_MEMORY,
+        ] {
+            let Some(failure) = chat::failure::Failure::parse(Provider::Claude, report) else {
+                continue;
+            };
+            let (app, card, ..) = failed(
+                Provider::Claude,
+                vec![
+                    asked("ask", "Tidy the notes"),
+                    error(Provider::Claude, "error", report),
+                ],
+                Some(report),
+            );
+            assert!(!offers(&app, card), "{:?}", failure.kind);
+            assert_eq!(chat_runtime(&app, card).closing(), None, "{report}");
+        }
+    }
+
+    #[test]
+    fn a_failure_without_a_reason_still_offers_a_way_on() {
+        let (app, card, ..) = failed(
+            Provider::Claude,
+            vec![asked("ask", "Tidy the notes"), work()],
+            None,
+        );
+        let said = visible_text(&app, card).join("\n");
+        assert!(said.contains("stopped without saying why"), "{said}");
+        assert!(!said.contains("Failed "), "{said}");
+        assert!(offers(&app, card));
+    }
+
+    #[test]
+    fn a_stop_or_an_answer_since_leaves_nothing_to_try_again() {
+        let (mut app, card, target, handle) = failed(
+            Provider::Claude,
+            vec![
+                asked("ask", "Tidy the notes"),
+                error(Provider::Claude, "error", OVERLOADED),
+            ],
+            Some(OVERLOADED),
+        );
+        assert!(offers(&app, card));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.detail = chat::TURN_INTERRUPTED.into();
+            snapshot.error = None;
+            snapshot.finished_at = snapshot.finished_at.map(|at| at + 1);
+        });
+        assert_eq!(chat_runtime(&app, card).failed_reply(), None);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.detail.clear();
+            snapshot.items.push(asked("next", "Go on"));
+            snapshot.items.push(presentation_text("done", "Done."));
+            snapshot.finished_at = snapshot.finished_at.map(|at| at + 1);
+        });
+        assert_eq!(chat_runtime(&app, card).failed_reply(), None);
+        assert!(chat_runtime(&app, card).closing().is_some());
+    }
+}

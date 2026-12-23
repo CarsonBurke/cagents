@@ -606,6 +606,8 @@ pub enum Action {
     /// Sends the reader's last message again, after the sign-in that kept it
     /// from being answered was renewed.
     SendUnanswered(Target),
+    /// Asks the agent to carry on after an error ended its reply.
+    TryAgain(Target),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
     /// Sends the completion list away until the reader types again.
@@ -1033,6 +1035,7 @@ impl Action {
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
             Self::CheckAndContinue(..) => "CheckAndContinue",
             Self::SendUnanswered(..) => "SendUnanswered",
+            Self::TryAgain(..) => "TryAgain",
             Self::CompletionMove(..) => "CompletionMove",
             Self::CompletionDismiss(..) => "CompletionDismiss",
             Self::HandoffFinished(..) => "HandoffFinished",
@@ -1223,6 +1226,7 @@ impl Action {
             | Self::AcceptSuggestion(target, _)
             | Self::CheckAndContinue(target)
             | Self::SendUnanswered(target)
+            | Self::TryAgain(target)
             | Self::RetryRefusedView(target)
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)
