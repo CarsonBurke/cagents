@@ -462,7 +462,7 @@ fn a_push_is_refused_for_submodule_commits_nobody_else_has() {
 
         let refused = desk.push(&offer.seen).unwrap_err();
 
-        assert_eq!(refused.code, api::ErrorCode::BadRequest);
+        assert_eq!(refused.code, api::ErrorCode::Unavailable);
         assert_eq!(
             refused.message,
             "Nothing was pushed: No remote has the commits these submodules are at: lib. \
