@@ -193,7 +193,7 @@ pub(super) fn read_wait(
     named: bool,
 ) -> Result<api::Reply, api::Error> {
     let waits = ask(control, session, None).map_err(not_done)??;
-    Ok(reply(control, session, waits, named))
+    Ok(reply(waits, named))
 }
 
 /// Has `session` go on, or stay stopped, as the person decided.
@@ -204,7 +204,7 @@ pub(super) fn change_wait(
 ) -> Result<api::Reply, api::Error> {
     let waits = ask(control, session, Some(change)).map_err(unconfirmed)??;
     // Only a phone that may start work gets here.
-    Ok(reply(control, session, waits, true))
+    Ok(reply(waits, true))
 }
 
 /// Why a change the daemon was asked for has no answer. One it refused, or
@@ -257,12 +257,7 @@ fn ask(
     })
 }
 
-fn reply(
-    control: &mut ControlClient,
-    session: TerminalId,
-    wait: Option<LimitWaitView>,
-    named: bool,
-) -> api::Reply {
+fn reply(wait: Option<LimitWaitView>, named: bool) -> api::Reply {
     let limit = wait.map(|wait| Box::new(limit_wait(wait, named)));
     api::Reply {
         limit,
