@@ -91,15 +91,17 @@ pub fn channel_title(text: &str) -> Option<String> {
     if title.chars().count() <= 80 {
         return Some(title);
     }
-    let shortened: String = title.chars().take(79).collect();
+    // One more than fits before the ellipsis: a space there ends a word that
+    // fits whole.
+    let mut shortened: String = title.chars().take(80).collect();
     let end = shortened
         .rfind(' ')
         .filter(|end| *end > shortened.len() / 2);
-    Some(format!(
-        "{}…",
-        end.map_or(shortened.as_str(), |end| &shortened[..end])
-            .trim_end()
-    ))
+    match end {
+        Some(end) => shortened.truncate(end),
+        None => drop(shortened.pop()),
+    }
+    Some(format!("{}…", shortened.trim_end()))
 }
 
 /// The short form of a request that names the conversation it opens: the line
@@ -304,7 +306,13 @@ fn words(line: &str) -> Option<String> {
         .iter()
         .find_map(|marker| line.strip_prefix(marker)?.strip_suffix(marker))
         .unwrap_or(line);
-    let line = without_courtesy(line);
+    // A line that is only the courtesy, such as "Task:", keeps it.
+    let bare = without_courtesy(line);
+    let line = if bare.chars().any(char::is_alphanumeric) {
+        bare
+    } else {
+        Cow::Borrowed(line)
+    };
     let line = line.trim_end_matches([':', '.', '!']).trim();
     let lower = line.to_ascii_lowercase();
     if !line.chars().any(char::is_alphanumeric)
