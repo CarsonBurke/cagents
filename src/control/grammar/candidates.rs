@@ -19,7 +19,8 @@ pub enum CandidateCommand {
         title: String,
         #[command(flatten)]
         description: Description,
-        /// A directory inside the candidate's checkout on the daemon's device.
+        /// A directory inside the candidate's worktree, on the computer
+        /// this command acts on.
         /// Defaults to the current directory.
         #[arg(long, value_name = "PATH")]
         directory: Option<PathBuf>,
@@ -41,7 +42,7 @@ pub enum CandidateCommand {
         #[command(flatten)]
         description: Description,
     },
-    /// List filed candidates, including candidates whose checkout or session ended.
+    /// List filed candidates, including candidates whose worktree is gone or whose chat ended.
     List {
         /// Show only candidates filed in this project's root directory.
         #[arg(long, value_name = "PATH")]
@@ -76,7 +77,7 @@ pub enum CandidateCommand {
         /// Candidate UUID.
         id: Uuid,
     },
-    /// Send your feedback to the authoring session or a new session.
+    /// Send your feedback to the chat that wrote it, or a new one.
     #[command(group(ArgGroup::new("destination").required(true).args(["author", "new_session"])))]
     Feedback(FeedbackArgs),
 }
@@ -105,13 +106,13 @@ pub struct Page {
 pub struct FeedbackArgs {
     /// Candidate UUID.
     pub id: Uuid,
-    /// Send to the authoring session.
+    /// Send to the chat that wrote it.
     #[arg(long)]
     pub author: bool,
-    /// Start a session in the candidate's checkout and channel.
+    /// Start a chat in the candidate's worktree and channel.
     #[arg(long)]
     pub new_session: bool,
-    /// Provider for a new session. Omit for Auto.
+    /// Provider for a new chat. Omit for Auto.
     #[arg(long, value_parser = parse_provider, conflicts_with = "author")]
     pub provider: Option<Provider>,
     /// Account, by email, label, the part of its email before @ (such as plan1), or ID. Omit for Auto.

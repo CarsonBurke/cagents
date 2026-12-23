@@ -31,7 +31,7 @@ impl MessageArgs {
 #[derive(Debug, clap::Args)]
 pub struct SendArgs {
     /// An open agent's name, a session, lineage or agent ID (or at least four
-    /// characters of one), or `parent` for the session that started this one.
+    /// characters of one), or `parent` for the one that started you.
     /// For a shared name, your own agent wins. Use a full ID if a name and ID
     /// prefix point to different recipients.
     #[arg(value_name = "SESSION")]

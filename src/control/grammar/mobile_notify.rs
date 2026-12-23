@@ -5,7 +5,7 @@ use clap::{Subcommand, ValueEnum};
 pub enum MobileCommand {
     /// List the phones set up on this computer and what each may do.
     Phones,
-    /// Allow a phone to act for you here: read your conversations, code and
+    /// Allow a phone to act for you here: read your chats, code and
     /// pull requests, message your agents, approve what they ask, and start
     /// agents in your projects.
     ///
@@ -54,7 +54,7 @@ pub enum NotifyCommand {
         /// The public HTTPS origin of the ntfy server.
         #[arg(long)]
         server: Option<String>,
-        /// Show a generic alert or share the available conversation title.
+        /// Show a generic alert or share the chat's title when it has one.
         #[arg(long, value_enum)]
         detail: Option<DetailArg>,
         /// Also send alerts when a run finishes successfully.
@@ -66,7 +66,7 @@ pub enum NotifyCommand {
     },
     /// Show the selected phone's private topic in your terminal for ntfy setup.
     Subscribe,
-    /// Ask the daemon to send one generic test notification.
+    /// Ask the background service to send one generic test notification.
     Test,
 }
 

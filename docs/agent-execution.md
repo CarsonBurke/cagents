@@ -312,7 +312,7 @@ The listing is a page that fits an agent's context: at most 20 sessions, each on
 cagents ls
 cagents ls --all
 cagents whoami
-cagents work show 123   # which session holds a pull request, instead of asking each
+cagents work show 123   # which chat holds a pull request, instead of asking each
 ```
 
 ```text
@@ -321,7 +321,7 @@ SESSION   PROVIDER  STATE    ACCOUNT   CONTEXT
 9f005968  claude    working  system    me
 7c0fba49  claude    idle     work      .worktrees/fix; "Fix flaky login test"; my agent 51c3e8a2, run succeeded
 3e81d0aa  codex     working  09f8da2b
-+14 more sessions (idle 12, exited 2)
++14 more chats and terminals (idle 12, exited 2)
 (project cagents at ~/src/cagents)
 
 ACCOUNT   LEFT          RESETS

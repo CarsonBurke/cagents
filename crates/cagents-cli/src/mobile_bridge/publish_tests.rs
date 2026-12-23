@@ -979,7 +979,7 @@ fn what_a_phone_cannot_finish_is_said() {
     let next = desk.next_of(&item);
     assert_eq!(
         next.blocked.as_deref(),
-        Some("The checkout is on another branch now.")
+        Some("The worktree is on another branch now.")
     );
     assert_eq!(next.commit, None);
 }

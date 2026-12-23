@@ -1312,7 +1312,7 @@ pub(super) fn admissible(
 
 /// Why a command waits for the running turn to end.
 const BETWEEN_TURNS: &str =
-    "Commands run between turns. Send it once this turn ends, or steer it in as words.";
+    "Commands run between turns. Send it once this turn ends, or send it now as words.";
 
 /// What the phone's message asks of the conversation, as
 /// [`chat::compose::submission`] decides it for the desktop, or why it

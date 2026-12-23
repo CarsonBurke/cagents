@@ -607,7 +607,7 @@ impl<'a, R: Repository> Reader<'a, R> {
             .as_ref()
             .map(|worktree| worktree.path.clone())
             .or_else(|| self.project.and_then(|project| project.root.clone()))
-            .ok_or_else(|| unavailable("The project has no checkout on the computer to read."))
+            .ok_or_else(|| unavailable("The project has no folder on the computer to read."))
     }
 
     fn key(&self) -> Result<PullRequestKey, api::Error> {
@@ -775,7 +775,7 @@ impl<'a, R: Repository> Reader<'a, R> {
             .map_err(unexpected)?;
         match read {
             SnapshotRead::Changed { snapshot, .. } => Ok(*snapshot),
-            SnapshotRead::Unchanged => Err(unavailable("The checkout wasn't read.")),
+            SnapshotRead::Unchanged => Err(unavailable("The worktree wasn't read.")),
         }
     }
 

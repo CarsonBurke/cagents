@@ -67,10 +67,10 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 command: "device.link",
                 data: json!({ "device": name, "host": device.host, "agents_allowed": allow_agents }),
                 human: if allow_agents {
-                    format!("Linked {name}. Sessions on this computer may use it.")
+                    format!("Linked {name}. Agents on this computer may use it.")
                 } else {
                     format!(
-                        "Linked {name}. No session here may use it yet; allow it with `cagents device allow-agents {name}`."
+                        "Linked {name}. No agent here may use it yet; allow it with `cagents device allow-agents {name}`."
                     )
                 },
             })
@@ -101,7 +101,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
             let human = match &forgotten {
                 Ok(()) => format!("Unlinked {name}."),
                 Err(error) => format!(
-                    "Unlinked {name} here. {name} could not be reached to forget this computer ({}); it can no longer act for sessions here either way.",
+                    "Unlinked {name} here. {name} could not be reached to forget this computer ({}); it can no longer act for agents here either way.",
                     error.message
                 ),
             };
@@ -315,10 +315,10 @@ fn set_allowed(
         },
         data: json!({ "device": name, "agents_allowed": allowed }),
         human: if allowed {
-            format!("Sessions on this computer may now use {name}.")
+            format!("Agents on this computer may now use {name}.")
         } else {
             format!(
-                "Sessions on this computer may no longer use {name}. Agents they started there keep running."
+                "Agents on this computer may no longer use {name}. Agents they started there keep running."
             )
         },
     })
