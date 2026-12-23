@@ -1121,22 +1121,42 @@ fn unknown_fields(params: &Value) -> String {
     if !call.is_empty() {
         unknown.insert("toolCall".into(), Value::Object(call));
     }
-    let answers: Vec<_> = params["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|option| {
-            let mut terms = beyond(option, &["optionId", "name", "kind"]);
-            if terms.is_empty() {
-                return None;
+    // Each part of a list that has more than is read of it, by the field that
+    // tells it apart.
+    let mut parts =
+        |list: &Value, name: &str, by: &str, known: &dyn Fn(&Value) -> &'static [&'static str]| {
+            let parts: Vec<_> = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| {
+                    let mut terms = beyond(part, known(part));
+                    if terms.is_empty() {
+                        return None;
+                    }
+                    terms.insert(by.into(), part[by].clone());
+                    Some(Value::Object(terms))
+                })
+                .collect();
+            if !parts.is_empty() {
+                unknown.insert(name.into(), Value::Array(parts));
             }
-            terms.insert("name".into(), option["name"].clone());
-            Some(Value::Object(terms))
-        })
-        .collect();
-    if !answers.is_empty() {
-        unknown.insert("options".into(), Value::Array(answers));
-    }
+        };
+    parts(&params["options"], "options", "name", &|_| {
+        &["optionId", "name", "kind"]
+    });
+    let call = &params["toolCall"];
+    parts(&call["locations"], "locations", "path", &|_| {
+        &["path", "line"]
+    });
+    parts(&call["content"], "content", "type", &|block| {
+        match block["type"].as_str() {
+            Some("diff") => &["type", "path", "oldText", "newText"],
+            Some("content") => &["type", "content"],
+            // Its request says that it can't be shown.
+            _ => &["type"],
+        }
+    });
     if unknown.is_empty() {
         String::new()
     } else {

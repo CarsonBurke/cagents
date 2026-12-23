@@ -969,7 +969,7 @@ impl Commands {
         self.waiting
             .iter()
             .position(|(pending, command)| match command {
-                Command::Answer { .. } => true,
+                command if command.answered_request().is_some() => true,
                 Command::Interrupt => snapshot.busy && (pending.at_once || !coming),
                 _ => false,
             })
@@ -1215,22 +1215,23 @@ impl Commands {
     }
 
     /// Forgets every command, as when the connection they went over is
-    /// gone. Returns the messages that had not been accepted, in order.
+    /// gone. Returns the messages that had not been accepted, in order, with
+    /// the changes to a plan an answer carried.
     ///
     /// A message never confirmed stays as it is: returned to the composer,
     /// it could be sent twice, and forgotten, one that never arrived would
     /// be lost. The conversation lets go of it once it shows it.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
         self.settling.clear();
-        self.ahead = None;
         let pending = self
             .in_flight
             .take()
+            .into_iter()
+            .chain(self.ahead.take())
             .map(|mut pending| {
                 let command = pending.message.take();
                 (pending, command)
             })
-            .into_iter()
             .chain(
                 std::mem::take(&mut self.waiting)
                     .into_iter()
@@ -3261,6 +3262,52 @@ mod tests {
             );
             assert!(runtime.commands.is_idle(), "{mode:?} {sent}");
             assert!(runtime.composer.text().trim().is_empty());
+        }
+    }
+
+    /// An answer with changes to a plan goes ahead of a message not yet
+    /// answered for, with files or without. The connection lost then, what
+    /// was written comes back.
+    #[test]
+    fn plan_changes_that_went_ahead_come_back_when_the_connection_is_lost() {
+        let changes = "Smaller steps";
+        for command in [
+            Command::Answer {
+                request_id: "plan".into(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+            Command::RevisePlan {
+                request_id: "plan".into(),
+                text: changes.into(),
+                attachments: vec![Attachment::file("sketch.png")],
+            },
+        ] {
+            let (mut app, card, target) = sending_mid_turn(PromptMode::Steer, "And the docs");
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let snapshot = runtime.snapshot.clone();
+            let mut pending = PendingCommand::new(u64::MAX, &command);
+            pending.outgoing = Some(Outgoing::new(
+                changes.to_owned(),
+                Vec::new(),
+                PromptMode::Send,
+                &snapshot,
+            ));
+            runtime.commands.waiting.push_back((pending, command));
+            assert!(runtime.commands.next(&snapshot, true).is_some());
+            assert!(runtime.commands.ahead.is_some());
+            let unsent = runtime.commands.abandon();
+            assert!(
+                unsent
+                    .iter()
+                    .any(|outgoing| outgoing.prompt.text() == changes),
+                "{:?}",
+                unsent
+                    .iter()
+                    .map(|outgoing| outgoing.prompt.text())
+                    .collect::<Vec<_>>()
+            );
+            assert!(chat_runtime(&app, card).commands.is_idle());
         }
     }
 

@@ -798,9 +798,6 @@ fn status(status: &str) -> Option<ToolStatus> {
 }
 
 /// A tool call's `content`: its text output and the file changes it made.
-/// A `terminal` block names a terminal the client would have had to create,
-/// which cagents never advertises, so it has nothing to show.
-///
 /// A patch past the bound is left out and says so, rather than shown in part
 /// as if it were all of the change. Returns as well how many diffs were left
 /// out altogether, and how many blocks hold something other than text.
@@ -838,7 +835,6 @@ fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize, usize) {
                 }
             }
             Some("diff") => left_out += 1,
-            Some("terminal") => {}
             _ => unread += 1,
         }
     }

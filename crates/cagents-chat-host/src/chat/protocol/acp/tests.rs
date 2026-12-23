@@ -1290,10 +1290,17 @@ fn a_permission_shows_fields_this_version_does_not_know() {
     let plain = ask(&|_| {});
     assert_eq!(plain.subject.as_ref().unwrap().unshown, "");
     assert!(plain.main_answer().is_some());
-    let places: [&dyn Fn(&mut Value); 3] = [
+    let places: [&dyn Fn(&mut Value); 5] = [
         &|params| params["reach"] = json!("whole-disk"),
         &|params| params["toolCall"]["reach"] = json!("whole-disk"),
         &|params| params["options"][0]["reach"] = json!("whole-disk"),
+        &|params| {
+            params["toolCall"]["locations"] = json!([{"path": "/work/a", "reach": "whole-disk"}]);
+        },
+        &|params| {
+            params["toolCall"]["content"] = json!([{"type": "diff", "path": "/work/a",
+                "oldText": "a\n", "newText": "b\n", "reach": "whole-disk"}]);
+        },
     ];
     for place in places {
         let request = ask(place);
