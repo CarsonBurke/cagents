@@ -927,13 +927,12 @@ impl Unfinished {
     /// The words a row with `attention` shows. Whatever asks for the user or
     /// is going on there is what the row shows instead.
     fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
-        this.filter(|_| {
-            matches!(
-                attention.state(),
-                None | Some(
-                    AttentionState::Unread | AttentionState::Background | AttentionState::Limited
-                )
-            )
+        this.filter(|left| match attention.state() {
+            None | Some(AttentionState::Unread | AttentionState::Background) => true,
+            // The mark speaks for the limit, so no other stop's words may
+            // stand beside it.
+            Some(AttentionState::Limited) => !left.settles,
+            _ => false,
         })
         .and_then(|left| left.words.as_deref())
     }
