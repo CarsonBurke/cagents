@@ -9771,11 +9771,12 @@ fn unknown_outcome_name(row: &str) -> String {
     format!("{row}, {}", update.description())
 }
 
-/// How many unread dots the rail draws in `element`: a mark with no text and,
-/// as its row's name says it, no name of its own.
+/// How many unread dots the rail draws in `element`: a disc of the dot's size
+/// around nothing. Its row's name says what it means.
 fn rail_unread_dots(mut element: Element<'_, SidebarAction>) -> usize {
     fn count(node: &layout::Node) -> usize {
-        let dot = node.children().is_empty() && node.size() == Size::new(rail::DOT, rail::DOT);
+        let dot = node.size() == Size::new(rail::DOT, rail::DOT)
+            && matches!(node.children(), [inside] if inside.size() == Size::ZERO);
         usize::from(dot) + node.children().iter().map(count).sum::<usize>()
     }
     let mut tree = Tree::new(element.as_widget());
@@ -9935,6 +9936,7 @@ fn attention_keeps_read_rows_listed_and_dimmed_until_hidden() {
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     observe_unknown_outcome(&mut state, in_worktree, project, worktree);
     state.observe_card_update(in_channel);
+    end_without_outcome(&mut state, in_channel);
     refresh_attention(&mut state, &mut model, &durable);
     let listed = visible_selection_rows(&model, &state, false);
     assert_eq!(
@@ -10527,7 +10529,7 @@ fn drawn_texts(mut element: Element<'_, SidebarAction>, width: f32) -> Vec<(Stri
 /// The Attention list's main section lists a row for what needs the
 /// user, and its indicator says which. A row whose news needs the user while
 /// another of its agents works shows the news: the spinner means Working there.
-/// All keeps its one ranking, in which work outranks unread news.
+/// All ranks them the same way: only plain unread news comes after work.
 #[test]
 fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     use crate::agent::{Activity, ActivityState, Provider};
@@ -10569,7 +10571,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         Activity::new(Provider::Codex, ActivityState::Working),
     );
     refresh_attention(&mut state, &mut model, &durable);
-    assert!(draws_work_spinner(&project_section(
+    assert!(!draws_work_spinner(&project_section(
         &model, &state, project, false
     )));
 
