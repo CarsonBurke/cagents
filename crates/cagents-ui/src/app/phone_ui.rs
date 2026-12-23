@@ -144,13 +144,23 @@ fn cannot(allowed: Option<&Allowed>) -> &'static str {
 /// [`Allowed::asked`]: everything it doesn't have yet, so the question never
 /// names less than its answer gives.
 fn allow_question(name: &str, allowed: Option<&Allowed>) -> String {
-    match allowed {
-        None => format!("Allow {name} to connect?"),
-        Some(allowed) if allowed.allows(Ability::StartWork) => {
-            format!("Let {name} commit and push?")
-        }
-        Some(_) => format!("Let {name} start agents, commit and push?"),
+    let Some(allowed) = allowed else {
+        return format!("Allow {name} to connect?");
+    };
+    let mut gains: Vec<_> = Ability::ALL
+        .iter()
+        .filter(|ability| !allowed.allows(**ability))
+        .flat_map(|ability| match ability {
+            Ability::StartWork => &["start agents"][..],
+            Ability::Publish => &["commit", "push", "open pull requests"],
+        })
+        .copied()
+        .collect();
+    let last = gains.pop().unwrap_or("connect");
+    if gains.is_empty() {
+        return format!("Let {name} {last}?");
     }
+    format!("Let {name} {} and {last}?", gains.join(", "))
 }
 
 /// What the person agrees to by allowing a phone: all of [`Allowed::asked`].
@@ -1666,11 +1676,11 @@ mod tests {
         assert_eq!(cannot(Some(&earlier)), "Can't commit or push");
         assert_eq!(
             allow_question("Pixel", Some(&earlier)),
-            "Let Pixel commit and push?"
+            "Let Pixel commit, push and open pull requests?"
         );
         assert_eq!(
             allow_question("Pixel", Some(&Allowed::follow())),
-            "Let Pixel start agents, commit and push?"
+            "Let Pixel start agents, commit, push and open pull requests?"
         );
         assert!(allows().contains(&asked));
     }
