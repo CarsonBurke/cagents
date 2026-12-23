@@ -119,14 +119,16 @@ internal fun StepSheet(item: String, model: WorkItemModel, steps: WorkSteps, wor
     LaunchedEffect(steps.next, shown) { if (shown == null) shown = steps.next }
     val busy = steps.taking != null
     val latestBusy by rememberUpdatedState(busy)
+    // While it is under way the sheet stays, to say how it went.
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy })
     ModalBottomSheet(
         onDismissRequest = { if (!latestBusy) model.open = null },
-        // While it is under way the sheet stays, to say how it went.
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy }),
+        sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
         Column(
             Modifier
+                .keepSheetInView(sheet)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
                 .padding(bottom = 16.dp),

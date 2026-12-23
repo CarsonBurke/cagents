@@ -695,6 +695,7 @@ internal fun NewWorkSheet(
     ) {
         // The keyboard and navigation bar, which the sheet's own insets leave to its content.
         val content = Modifier
+            .keepSheetInView(sheetState)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
             .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
             .padding(bottom = 16.dp)

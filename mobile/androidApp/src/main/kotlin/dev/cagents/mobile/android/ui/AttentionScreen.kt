@@ -43,6 +43,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -163,19 +164,23 @@ fun AttentionScreen(
             onClear = { vm, entry -> vm.clear(listOf(entry)) },
         )
     }
+    val scroll = rememberLazyListState()
+    // A card's answers are where the button is, so it gives them its words' room.
+    val inFull by remember { derivedStateOf { scroll.endIsClear } }
     val list = @Composable { padding: PaddingValues ->
-        AttentionList(merged, listed, several, selected, now, acts, onComputer, room = if (onNewChat != null) NewChatRoom else 16.dp, padding)
+        AttentionList(scroll, merged, listed, several, selected, now, acts, onComputer, room = if (onNewChat != null) NewChatRoom else 16.dp, padding)
     }
     if (several) {
-        DestinationFrame("Attention", "On ${computers.size} computers", snackbar, onChooseComputer = null, onNewChat, content = list)
+        DestinationFrame("Attention", "On ${computers.size} computers", snackbar, onChooseComputer = null, onNewChat, { inFull }, content = list)
     } else {
         val vm = computers.firstOrNull() ?: return
-        DestinationScaffold("Attention", vm, snackbar, onSettings = { onComputer(vm.id) }, onNewChat = onNewChat) { _, padding -> list(padding) }
+        DestinationScaffold("Attention", vm, snackbar, onSettings = { onComputer(vm.id) }, onNewChat = onNewChat, newChatInFull = { inFull }) { _, padding -> list(padding) }
     }
 }
 
 @Composable
 private fun AttentionList(
+    list: LazyListState,
     merged: MergedAttention,
     listed: Map<String, Listed>,
     several: Boolean,
@@ -200,7 +205,6 @@ private fun AttentionList(
         )
         return
     }
-    val list = rememberLazyListState()
     LazyColumn(
         state = list,
         contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + room),

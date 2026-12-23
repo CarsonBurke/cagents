@@ -132,6 +132,7 @@ fun ProjectsScreen(
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     val list = rememberLazyListState()
+    val inFull by remember { derivedStateOf { list.atTop || list.endIsClear } }
     val finding = rememberSaveable(saver = Finding.Saver) { Finding() }
     var chosen by rememberSaveable(stateSaver = ChosenSaver) { mutableStateOf<SavedConversation?>(null) }
     val focus = LocalFocusManager.current
@@ -140,6 +141,7 @@ fun ProjectsScreen(
     DestinationScaffold(
         "Projects", vm, snackbar, onSettings, onChooseComputer,
         onNewChat = ({ newWork = NewWorkTarget.of(vm.projectToStartIn(), computer = vm.id) }).takeIf { frame.canStartChat && finding.words.isEmpty() },
+        newChatInFull = { inFull },
         actions = { link ->
             if (link.history) IconButton(onClick = onHistory) { Icon(Icons.Outlined.History, "Resume chat") }
         },
