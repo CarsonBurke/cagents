@@ -256,6 +256,7 @@ fn the_list_is_the_candidates_last_touched_first() {
             provider: None,
             title: None,
             state: ActivityState::Idle,
+            background: None,
         }],
         ..computer.item()
     };
