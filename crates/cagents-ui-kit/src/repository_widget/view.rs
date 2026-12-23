@@ -2983,8 +2983,8 @@ pub(super) fn hunk_controls_width(offers: HunkOffers) -> f32 {
         return 0.0;
     }
     buttons as f32 * crate::design::COMPACT_CONTROL_SIZE
-        + f32::from(space::XXS) * (buttons + 1) as f32
-        + f32::from(space::S)
+        + space::XXS * (buttons + 1) as f32
+        + space::S
 }
 
 /// The first row of a hunk, with the hunk's own actions at the viewport's
