@@ -58,6 +58,7 @@ pub mod image_surface;
 pub mod input_trace;
 pub mod inspector;
 pub mod interaction;
+pub mod issue_picker;
 #[cfg(feature = "latency-harness")]
 pub mod latency_fixture;
 pub mod launch_form;

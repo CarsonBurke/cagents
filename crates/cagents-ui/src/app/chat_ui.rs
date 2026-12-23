@@ -144,6 +144,7 @@ use cagents_ui_transcript::chat_ui::{
 use draft_images::TrayPlace;
 mod ask_about_lines;
 mod asked_steps;
+mod attach_issues;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
@@ -3286,6 +3287,7 @@ impl ChannelNameObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ComposerRow {
     Attach,
+    Issues,
     Plan,
     Steering,
     Fork,
@@ -3297,6 +3299,7 @@ impl ComposerRow {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Attach => "chat-attach",
+            Self::Issues => "chat-actions-issues",
             Self::Plan => "chat-actions-plan",
             Self::Steering => "chat-actions-steering",
             Self::Fork => "chat-actions-fork",
@@ -3309,6 +3312,7 @@ impl ComposerRow {
     fn keywords(self) -> &'static str {
         match self {
             Self::Attach => "attach files images add upload attachment",
+            Self::Issues => "issues github attach add list bugs",
             Self::Plan => "plan mode leave permissions explore",
             Self::Steering => "steering steer after turn tools interrupt",
             Self::Fork => "fork conversation branch",
@@ -4333,6 +4337,10 @@ pub(super) struct Runtime {
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
     branch_picker: bool,
+    /// The repository whose issues the `+` menu offers, found as it opens.
+    issues_from: Option<crate::github::GitHubRepoKey>,
+    /// Its issues to choose from, in the menu's place while that is open.
+    issue_picker: Option<attach_issues::Open>,
     /// The scheduled work the reader asked the agent to stop, each a job or
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.

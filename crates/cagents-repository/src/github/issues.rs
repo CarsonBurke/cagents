@@ -90,7 +90,12 @@ impl From<IssueNode> for OpenIssue {
                 .unwrap_or_default(),
             taken_by: node
                 .closed_by_pull_requests_references
-                .and_then(|linked| linked.nodes.into_iter().find(|linked| linked.state == "OPEN"))
+                .and_then(|linked| {
+                    linked
+                        .nodes
+                        .into_iter()
+                        .find(|linked| linked.state == "OPEN")
+                })
                 .map(|linked| LinkedPullRequest {
                     number: linked.number,
                     url: linked.url,

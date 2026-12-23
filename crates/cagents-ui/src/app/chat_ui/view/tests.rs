@@ -16014,6 +16014,31 @@ fn a_queued_message_marks_the_lines_it_quotes() {
     );
 }
 
+/// Issues count as so many, however few chips they are folded to.
+#[test]
+fn a_queued_message_counts_the_issues_it_is_about() {
+    let issue = |number| chat::attached_issues::Issue {
+        number,
+        url: format!("https://github.com/octo-org/atlas/issues/{number}"),
+        title: format!("Fault {number}"),
+    };
+    let attached = chat::attached_issues::Attached {
+        repository: "octo-org/atlas".into(),
+        issues: (1..=33).map(issue).collect(),
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let text = format!("{}One each.", attached.render());
+    let mut message = chat::QueuedMessage::new("a".into(), text);
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let about = "Next turn. Sent when this turn ends. About 33 issues";
+    let (_, names) = queue_shown(&runtime, 900.0);
+    assert!(names.iter().any(|name| name == about), "{names:?}");
+}
+
 /// The mark for a message's files gives way to the row's controls, so what
 /// the row says first names them. A message of files alone has them for its
 /// title.

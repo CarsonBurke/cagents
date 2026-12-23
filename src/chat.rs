@@ -598,6 +598,7 @@ impl Attachment {
     }
 }
 
+pub mod attached_issues;
 pub mod attachment_assets;
 
 /// The file extensions every provider's image input recognises.

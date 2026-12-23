@@ -2443,6 +2443,14 @@ and path so the producer can supply a concrete supported image.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.
+- **Issues** in the composer's **+** menu lists the open GitHub issues of the
+  chat's repository. Search and tick the ones the message is about, or paste a
+  list of numbers or links into the search. An issue that an open pull request
+  would already close says whose it is and can't be ticked. The ones you attach
+  are one chip in the message: click it to see them, open **Issues** again to
+  change them, or remove it. The agent is given each issue's number, link and
+  title. The entry isn't there for a project that isn't on GitHub, or for a chat
+  on another device.
 - Type `@` to search tracked files by name. Attachment chips show the file name,
   offer removal, and reveal the full path on hover. Up on the first line
   recalls earlier prompts, including restored conversation history, once

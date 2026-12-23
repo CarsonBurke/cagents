@@ -310,6 +310,21 @@ impl Memory {
             .filter(|held| now.saturating_sub(held.listed_at) < KEPT_FOR_MS)
     }
 
+    /// Whether `conversation` wrote the changes of pull request `number`.
+    pub(in crate::app) fn holds(
+        &self,
+        conversation: TerminalId,
+        now: u64,
+        repository: &crate::github::GitHubRepoKey,
+        number: u64,
+    ) -> bool {
+        self.list(conversation, now).is_some_and(|held| {
+            held.list.pull_requests.iter().any(|row| {
+                row.number == number && row.relation.holds() && row.repository == *repository
+            })
+        })
+    }
+
     /// The pull request `conversation` last worked on most, when it opened,
     /// pushed or edited one. Only a finished one's state still holds without
     /// a later read.

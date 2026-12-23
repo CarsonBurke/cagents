@@ -520,6 +520,16 @@ pub enum Action {
     /// completion would put in the draft for it.
     ComposerName(Target, String),
     BranchPicker(Target, bool),
+    /// Opens the `+` menu's issues, to choose some for the draft.
+    IssuePicker(Target),
+    IssuePick(Target, crate::issue_picker::Action),
+    /// GitHub answered the picker `opening` for the page at a cursor.
+    IssuesRead {
+        target: Target,
+        opening: uuid::Uuid,
+        cursor: Option<String>,
+        page: Result<crate::github::OpenIssuePage, String>,
+    },
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
     StopScheduled(Target, view::ScheduleStop),
@@ -1095,6 +1105,9 @@ impl Action {
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
+            Self::IssuePicker(..) => "IssuePicker",
+            Self::IssuePick(..) => "IssuePick",
+            Self::IssuesRead { .. } => "IssuesRead",
             Self::StopScheduled(..) => "StopScheduled",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
@@ -1401,6 +1414,10 @@ impl Action {
             | Self::Paste(target)
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
+            | Self::IssuePick(
+                target,
+                crate::issue_picker::Action::Attach | crate::issue_picker::Action::Submit,
+            )
             | Self::Quote(target, _)
             | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)

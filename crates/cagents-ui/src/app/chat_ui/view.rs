@@ -333,57 +333,107 @@ fn file_chip_face<'a>(name: &str, trailing: f32) -> widget::Container<'a, Messag
     .align_y(iced::alignment::Vertical::Center)
 }
 
-/// Quoted lines, folded: a glyph, the file, which lines and of what, and
-/// whether they are shown. `trailing` is the room kept at its end, as for the
-/// composer's ×.
+/// A quote, folded: a glyph, the file and which of its lines or how many
+/// issues, and whether they are shown. `trailing` is the room kept at its end,
+/// as for the composer's ×.
 fn quote_chip_face<'a>(
     quote: &quotes::Quote,
     open: bool,
     trailing: f32,
 ) -> widget::Container<'a, Message, cosmic::Theme> {
-    // A long path keeps its end, which names the file.
-    let path = quote.path();
-    let path = match path.char_indices().rev().nth(ATTACHMENT_NAME_LIMIT - 1) {
-        Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
-        _ => path.to_owned(),
-    };
+    let mut face: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+    match quote {
+        quotes::Quote::Lines(lines) => {
+            // A long path keeps its end, which names the file.
+            let path = lines.path();
+            let path = match path.char_indices().rev().nth(ATTACHMENT_NAME_LIMIT - 1) {
+                Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
+                _ => path.to_owned(),
+            };
+            face.extend([
+                crate::ui_controls::passive_icon(Icon::Diff, design::ROW_ICON_SIZE),
+                design::caption(path)
+                    .font(design::transcript_name_font())
+                    .class(cosmic::theme::Text::Default)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+                crate::ui_controls::FadeText::caption(lines.place())
+                    .limit(ATTACHMENT_NAME_LIMIT)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            ]);
+        }
+        quotes::Quote::Issues(issues) => face.extend([
+            crate::ui_controls::passive_icon(Icon::Issue, design::ROW_ICON_SIZE),
+            crate::ui_controls::FadeText::caption(issues.name())
+                .limit(ATTACHMENT_NAME_LIMIT)
+                .class(cosmic::theme::Text::Default)
+                .into(),
+        ]),
+    }
     let chevron = if open {
         Icon::ChevronDown
     } else {
         Icon::ChevronRight
     };
+    face.push(crate::ui_controls::passive_icon(
+        chevron,
+        design::COMPACT_ICON_SIZE,
+    ));
     widget::container(
-        widget::row::with_children(vec![
-            crate::ui_controls::passive_icon(Icon::Diff, design::ROW_ICON_SIZE),
-            design::caption(path)
-                .font(design::transcript_name_font())
-                .class(cosmic::theme::Text::Default)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            crate::ui_controls::FadeText::caption(quote.place())
-                .limit(ATTACHMENT_NAME_LIMIT)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
-            crate::ui_controls::passive_icon(chevron, design::COMPACT_ICON_SIZE),
-        ])
-        .spacing(step::GAP_XS)
-        .align_y(Alignment::Center),
+        widget::row::with_children(face)
+            .spacing(step::GAP_XS)
+            .align_y(Alignment::Center),
     )
     .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
     .height(Length::Fixed(ATTACHMENT_CHIP))
     .align_y(iced::alignment::Vertical::Center)
 }
 
+/// What pressing a quote's chip does.
+fn quote_hint(quote: &quotes::Quote, open: bool) -> &'static str {
+    let one = quote.issues().map(|issues| issues.issues.len() == 1);
+    match (one, open) {
+        (None, false) => "Show these lines",
+        (None, true) => "Hide these lines",
+        (Some(false), false) => "Show these issues",
+        (Some(false), true) => "Hide these issues",
+        (Some(true), false) => "Show this issue",
+        (Some(true), true) => "Hide this issue",
+    }
+}
+
 /// The most lines of an opened quote seen at once; the rest scroll.
 const QUOTE_LINES_SHOWN: f32 = 10.0;
 
-/// The lines of an opened quote, as its comparison colours them. `id` names
-/// their scroll position.
-fn quoted_lines(
-    id: iced::advanced::widget::Id,
-    quote: &quotes::Quote,
-) -> Element<'static, Message> {
+/// What an opened quote holds: its lines, as their comparison colours them, or
+/// its issues. `id` names their scroll position.
+fn quoted(id: iced::advanced::widget::Id, quote: &quotes::Quote) -> Element<'static, Message> {
     let line_height = design::TEXT_BODY * 1.4;
+    let content = match quote {
+        quotes::Quote::Lines(lines) => quoted_lines(lines, line_height),
+        quotes::Quote::Issues(issues) => quoted_issues(issues.attached(), line_height),
+    };
+    widget::container(
+        widget::scrollable(
+            widget::container(content).padding(design::with_vertical_rail(iced::Padding::from([
+                step::GAP_S,
+                step::GAP_M,
+            ]))),
+        )
+        .id(id),
+    )
+    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
+    .width(Length::Fill)
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_S; 4],
+        true,
+    ))
+    .into()
+}
+
+fn quoted_lines(quote: &quotes::Lines, line_height: f32) -> Element<'static, Message> {
     let theme = cosmic::theme::active();
     let spans: Vec<iced::widget::text::Span<'static, ()>> = quote
         .code()
@@ -412,25 +462,38 @@ fn quoted_lines(
                 .into(),
         );
     }
-    widget::container(
-        widget::scrollable(
-            widget::column::with_children(lines)
-                .spacing(step::GAP_S)
-                .padding(design::with_vertical_rail(iced::Padding::from([
-                    step::GAP_S,
-                    step::GAP_M,
-                ]))),
-        )
-        .id(id),
-    )
-    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
-    .width(Length::Fill)
-    .class(design::surface(
-        Some(design::sunken),
-        [design::RADIUS_S; 4],
-        true,
-    ))
-    .into()
+    widget::column::with_children(lines)
+        .spacing(step::GAP_S)
+        .into()
+}
+
+/// One issue to a line: its number, then its title.
+fn quoted_issues(
+    attached: &chat::attached_issues::Attached,
+    line_height: f32,
+) -> Element<'static, Message> {
+    let muted = design::muted_text(&cosmic::theme::active()).color;
+    let mut spans: Vec<iced::widget::text::Span<'static, ()>> =
+        Vec::with_capacity(attached.issues.len() * 2);
+    for (index, issue) in attached.issues.iter().enumerate() {
+        let end = if index + 1 < attached.issues.len() {
+            "\n"
+        } else {
+            ""
+        };
+        let number = format!("#{}  ", issue.number);
+        spans.push(iced::widget::text::Span::new(number).color_maybe(muted));
+        spans.push(iced::widget::text::Span::new(format!(
+            "{}{end}",
+            issue.title
+        )));
+    }
+    iced::widget::rich_text(spans)
+        .size(design::TEXT_BODY)
+        .line_height(iced::Pixels(line_height))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
 }
 
 /// The quotes of a message that was written, each a chip that shows its
@@ -453,11 +516,7 @@ fn sent_quotes(
                     .padding(0)
                     .on_press(action(toggle(index))),
             ),
-            if open {
-                "Hide these lines"
-            } else {
-                "Show these lines"
-            },
+            quote_hint(quote, open),
         )
     });
     let chips = widget::row::with_children(chips.collect::<Vec<_>>())
@@ -468,7 +527,7 @@ fn sent_quotes(
     let lines = open.and_then(|index| Some((index, quotes.get(index)?)));
     let lines = lines.map(|(index, quote)| {
         let id = card_control_id(card, &format!("chat-sent-lines-{message}-{index}"));
-        quoted_lines(id, quote)
+        quoted(id, quote)
     });
     widget::container(
         widget::column::with_children(std::iter::once(chips).chain(lines).collect::<Vec<_>>())
@@ -2018,11 +2077,17 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
         .map(quotes::Quote::name)
         .collect::<Vec<_>>()
         .join("; ");
+    // How many issues, when it is about nothing else.
+    let issues = quotes
+        .iter()
+        .map(|quote| quote.issues().map(|attached| attached.issues.len()))
+        .sum::<Option<usize>>();
     let said = if quotes.is_empty() {
         said
     } else {
         let said = said.trim_end_matches('.');
-        format!("{said}. Quotes {quoted}").into()
+        let about = if issues.is_some() { "About" } else { "Quotes" };
+        format!("{said}. {about} {quoted}").into()
     };
     let glyph: Element<'_, Message> = match (ends.place, glyph) {
         (Some(place), Some(_)) => design::caption(place.to_string()).into(),
@@ -2047,7 +2112,10 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
         )
     };
     if !quotes.is_empty() {
-        marks.push(counted(Icon::Diff, quotes.len(), quoted));
+        marks.push(match issues {
+            Some(issues) => counted(Icon::Issue, issues, quoted),
+            None => counted(Icon::Diff, quotes.len(), quoted),
+        });
     }
     if marks_files {
         marks.push(counted(Icon::Attachment, attachments.len(), files));

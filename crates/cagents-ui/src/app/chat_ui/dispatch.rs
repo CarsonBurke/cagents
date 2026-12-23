@@ -2462,16 +2462,21 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if open {
+                let issues_from = if open {
                     self.dismiss_chat_picker();
-                }
+                    self.issues_from(target.card)
+                } else {
+                    None
+                };
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     if !open && (runtime.composer_actions || runtime.branch_picker) {
                         runtime.rest_composer_keys();
                     }
                     runtime.composer_actions = open;
                     runtime.branch_picker = false;
+                    runtime.issue_picker = None;
                     if open {
+                        runtime.issues_from = issues_from;
                         runtime.composer_actions_query.clear();
                     }
                     // Opening starts the keyboard in the search, when there
@@ -2534,7 +2539,8 @@ impl Cagents {
                             runtime.composer_row_action(row),
                             // A row that closes the menu takes the search
                             // with it, so typing returns to the draft; a
-                            // chooser or the fork picker takes focus itself,
+                            // chooser, the issues or the fork picker takes
+                            // focus itself,
                             // and steering leaves the menu open.
                             matches!(row, ComposerRow::Plan | ComposerRow::Compact),
                         ),
@@ -2588,6 +2594,14 @@ impl Cagents {
                 ))
                 .map(cosmic::Action::App);
             }
+            Action::IssuePicker(target) => return self.open_issue_picker(target),
+            Action::IssuePick(target, picked) => return self.pick_issues(target, picked),
+            Action::IssuesRead {
+                target,
+                opening,
+                cursor,
+                page,
+            } => return self.issues_read(target, opening, cursor, page),
             Action::BranchPicker(target, open) => {
                 if open && self.chat_fork_target(target.card) != Some(target) {
                     return Task::none();
@@ -2598,6 +2612,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.composer_actions = true;
                     runtime.branch_picker = open;
+                    runtime.issue_picker = None;
                     // The fork chooser replaces the search without its
                     // reporting the keyboard gone, and Back returns to the
                     // menu with the search unfocused.

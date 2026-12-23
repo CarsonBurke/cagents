@@ -1888,6 +1888,8 @@ impl Runtime {
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
+            issues_from: None,
+            issue_picker: None,
             schedule_stops: Vec::new(),
             schedule_shown: None,
             changes: changes::State::default(),
@@ -2647,6 +2649,7 @@ impl Runtime {
                 ComposerRow::Attach,
                 attach,
             ),
+            (self.issues_from.is_some(), ComposerRow::Issues, attach),
             (
                 self.plan_toggle().is_some(),
                 ComposerRow::Plan,
@@ -2704,6 +2707,7 @@ impl Runtime {
         let target = self.target;
         match row {
             ComposerRow::Attach => Action::Attach(target),
+            ComposerRow::Issues => Action::IssuePicker(target),
             ComposerRow::Plan => {
                 Action::PermissionMode(target, self.plan_toggle().unwrap_or(PLAN_MODE).to_owned())
             }

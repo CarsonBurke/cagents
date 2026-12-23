@@ -5,7 +5,12 @@ mod editor;
 pub use editor::padding_fade_geometry;
 pub use editor::{InlineChip, TextEditor};
 
-use std::{borrow::Cow, cell::Cell, rc::Rc};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
@@ -19,6 +24,8 @@ use iced_accessibility::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::interaction::ReadsAs;
+
 pub struct TextInput<'a, Message> {
     inner: widget::TextInput<'a, Message>,
     value: Cow<'a, str>,
@@ -29,6 +36,14 @@ pub struct TextInput<'a, Message> {
     on_input: Option<Rc<dyn Fn(String) -> Message + 'a>>,
     on_focus: Option<Message>,
     combobox: Option<Combobox>,
+    pastes: Option<Pastes<'a, Message>>,
+}
+
+/// The pastes a field gives its surface instead: see
+/// [`TextInput::take_pastes`].
+struct Pastes<'a, Message> {
+    takes: fn(&str) -> bool,
+    on_taken: Box<dyn Fn(String) -> Message + 'a>,
 }
 
 /// What a field that keeps focus while its keys move a highlight says of
@@ -45,6 +60,9 @@ struct State {
     name: String,
     run_id: Id,
     last_focused: Cell<bool>,
+    /// A paste taken from the field, once the clipboard has answered. Its read
+    /// holds the slot too, so replacing it discards that answer.
+    taken: Arc<Mutex<Option<String>>>,
 }
 impl State {
     fn new(id: Option<Id>, name: &str) -> Self {
@@ -54,6 +72,7 @@ impl State {
             name: name.into(),
             run_id: Id::unique(),
             last_focused: Cell::new(false),
+            taken: Arc::default(),
         }
     }
     fn bind(&mut self, id: Option<Id>, name: &str) {
@@ -90,7 +109,22 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
             on_input: None,
             on_focus: None,
             combobox: None,
+            pastes: None,
         }
+    }
+    /// Gives a paste that `takes` answers for to `on_taken`, as it was
+    /// copied, rather than to the field, which keeps one line: a list pasted
+    /// into the search of what it lists, say. Other pastes go in the field.
+    pub fn take_pastes(
+        mut self,
+        takes: fn(&str) -> bool,
+        on_taken: impl Fn(String) -> Message + 'a,
+    ) -> Self {
+        self.pastes = Some(Pastes {
+            takes,
+            on_taken: Box::new(on_taken),
+        });
+        self
     }
     /// The search field of a picker that keeps keyboard focus while its
     /// keys move a highlight through the results in `listbox`: it reads as
@@ -520,22 +554,58 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                 return;
             }
         }
+        let own = tree.state.downcast_mut::<State>();
+        let takes = self.pastes.as_ref().map(|pastes| pastes.takes);
+        let taken = Arc::clone(&own.taken);
+        let mut clipboard = ReadsAs::new(clipboard, move |clipboard, kind, reply| {
+            let Some(takes) = takes else {
+                return clipboard.read_text(kind, reply);
+            };
+            let taken = Arc::clone(&taken);
+            clipboard.read_text(
+                kind,
+                Box::new(move |text| {
+                    let kept = match text {
+                        Some(text) if takes(&text) => {
+                            *taken.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+                            None
+                        }
+                        text => text,
+                    };
+                    reply(kept);
+                }),
+            );
+        });
         self.inner.update(
             &mut tree.children[0],
             event,
             layout,
             cursor,
             renderer,
-            clipboard,
+            &mut clipboard,
             shell,
             viewport,
         );
-        tree.state.downcast_ref::<State>().last_focused.set(
-            tree.children[0]
-                .state
-                .downcast_ref::<widget::text_input::State>()
-                .is_focused(),
-        );
+        let focused = tree.children[0]
+            .state
+            .downcast_ref::<widget::text_input::State>()
+            .is_focused();
+        own.last_focused.set(focused);
+        if let Some(pastes) = &self.pastes {
+            if focused {
+                let taken = own
+                    .taken
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(text) = taken {
+                    shell.publish((pastes.on_taken)(text));
+                }
+            } else {
+                // As the field itself forgets a paste it was left before.
+                own.taken = Arc::default();
+            }
+        }
     }
 }
 fn single_line(value: &str) -> String {
@@ -604,10 +674,49 @@ mod tests {
         messages
     }
 
+    fn send(
+        field: &mut TextInput<'_, String>,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        layout: Layout<'_>,
+        clipboard: &mut DeferredClipboard,
+        event: Event,
+    ) -> Vec<String> {
+        let mut messages = Vec::new();
+        field.update(
+            tree,
+            &event,
+            layout,
+            mouse::Cursor::Unavailable,
+            renderer,
+            clipboard,
+            &mut Shell::new(&mut messages),
+            &layout.bounds(),
+        );
+        messages
+    }
+
+    fn paste() -> Event {
+        use cosmic::iced::keyboard;
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("v".into()),
+            modified_key: keyboard::Key::Character("v".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyV),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    fn redraw() -> Event {
+        Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))
+    }
+
     #[test]
     fn paste_waits_for_the_clipboard_and_discards_reads_after_blur() {
-        use cosmic::iced::{keyboard, window};
-
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut field = TextInput::new("Search settings", "find ").on_input(|value| value);
         let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
@@ -618,36 +727,6 @@ mod tests {
         );
         let layout = Layout::new(&node);
         let mut clipboard = DeferredClipboard::default();
-        let send = |field: &mut TextInput<'_, String>,
-                    tree: &mut Tree,
-                    clipboard: &mut DeferredClipboard,
-                    event: Event| {
-            let mut messages = Vec::new();
-            field.update(
-                tree,
-                &event,
-                layout,
-                mouse::Cursor::Unavailable,
-                &renderer,
-                clipboard,
-                &mut Shell::new(&mut messages),
-                &layout.bounds(),
-            );
-            messages
-        };
-        let paste = || {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character("v".into()),
-                modified_key: keyboard::Key::Character("v".into()),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyV),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::COMMAND,
-                text: None,
-                repeat: false,
-            })
-        };
-        let redraw = || Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
-
         dispatch(
             &mut field,
             &mut tree,
@@ -656,18 +735,57 @@ mod tests {
             Action::Focus,
             None,
         );
-        assert!(send(&mut field, &mut tree, &mut clipboard, paste()).is_empty());
-        assert!(send(&mut field, &mut tree, &mut clipboard, redraw()).is_empty());
+        assert!(
+            send(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                &mut clipboard,
+                paste()
+            )
+            .is_empty()
+        );
+        assert!(
+            send(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                &mut clipboard,
+                redraw()
+            )
+            .is_empty()
+        );
         clipboard.reply("résumé\n⚙");
         assert_eq!(
-            send(&mut field, &mut tree, &mut clipboard, redraw()),
+            send(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                &mut clipboard,
+                redraw()
+            ),
             ["find résumé⚙"]
         );
 
-        assert!(send(&mut field, &mut tree, &mut clipboard, paste()).is_empty());
+        assert!(
+            send(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                &mut clipboard,
+                paste()
+            )
+            .is_empty()
+        );
         send(
             &mut field,
             &mut tree,
+            &renderer,
+            layout,
             &mut clipboard,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
         );
@@ -680,7 +798,72 @@ mod tests {
             None,
         );
         clipboard.reply("stale");
-        assert!(send(&mut field, &mut tree, &mut clipboard, redraw()).is_empty());
+        assert!(
+            send(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                &mut clipboard,
+                redraw()
+            )
+            .is_empty()
+        );
+    }
+
+    /// A list goes to the surface as it was copied, line breaks and all; what
+    /// isn't one is typed, and one the field was left before is forgotten.
+    #[test]
+    fn a_field_gives_the_pastes_its_surface_takes_to_it() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut field = TextInput::new("Search", "")
+            .on_input(|value| format!("typed {value}"))
+            .take_pastes(|text| text.contains('\n'), |text| format!("taken {text}"));
+        let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+        let node = field.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 60.0)),
+        );
+        let layout = Layout::new(&node);
+        let mut clipboard = DeferredClipboard::default();
+        let mut pasted = |text: &str, left: bool| {
+            let focus = Action::Focus;
+            dispatch(&mut field, &mut tree, &renderer, layout, focus, None);
+            let mut said = send(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                &mut clipboard,
+                paste(),
+            );
+            if left {
+                let away = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+                send(
+                    &mut field,
+                    &mut tree,
+                    &renderer,
+                    layout,
+                    &mut clipboard,
+                    away,
+                );
+                dispatch(&mut field, &mut tree, &renderer, layout, focus, None);
+            }
+            clipboard.reply(text);
+            said.extend(send(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                &mut clipboard,
+                redraw(),
+            ));
+            said
+        };
+        assert_eq!(pasted("812\n840", false), ["taken 812\n840"]);
+        assert!(pasted("812\n841", true).is_empty());
+        assert_eq!(pasted("812", false), ["typed 812"]);
     }
 
     #[test]

@@ -3221,9 +3221,19 @@ impl Runtime {
                 self.turn_running(),
             )
         };
-        let placeholder = match self.composer.quotes().len() {
-            0 => placeholder,
+        let placeholder = match self.composer.quotes() {
+            [] => placeholder,
             _ if transitioning || unsendable.is_some() || changes_plan => placeholder,
+            [quote]
+                if quote
+                    .issues()
+                    .is_some_and(|issues| issues.issues.len() == 1) =>
+            {
+                "Say what to do with this issue"
+            }
+            quotes if quotes.iter().all(|quote| quote.issues().is_some()) => {
+                "Say what to do with these issues"
+            }
             _ => "Ask about these lines",
         };
         // Key bindings must remain available while the editor changes its own

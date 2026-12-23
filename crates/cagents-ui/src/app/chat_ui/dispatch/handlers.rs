@@ -628,7 +628,13 @@ impl Cagents {
             runtime.release_start_block();
         }
         if runtime.command_leaves_quotes(mode) {
-            runtime.note_attempt("Take the quoted lines off to use this command.");
+            let mut quotes = runtime.composer.quotes().iter();
+            let note = if quotes.all(|quote| quote.issues().is_some()) {
+                "Take the issues off to use this command."
+            } else {
+                "Take the quoted lines off to use this command."
+            };
+            runtime.note_attempt(note);
             return Task::none();
         }
         if runtime.attachment_inserts.count() != 0 {

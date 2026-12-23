@@ -183,6 +183,13 @@ impl<'a, Message> Checkbox<'a, Message> {
         self.quiet()
     }
 
+    /// The tile alone, showing that the row it is in is chosen. The row is what
+    /// is pressed, and says so itself.
+    pub fn mark(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
     /// Keeps the tile in the surface's own ink however it is checked, for a
     /// state nobody chose here, such as one that isn't known yet.
     pub fn quiet(mut self) -> Self {

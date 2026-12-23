@@ -1,18 +1,85 @@
-//! Lines of code a message is about, folded to one chip each.
+//! What a message is about, folded to one chip each: lines of code, or GitHub
+//! issues.
 //!
-//! A quote is part of the message's text, as `Ask an agent` writes it: where
-//! the lines are, then the lines in a fence. That text is what is saved,
-//! queued and sent, so an agent reads it whole and a phone or an older window
-//! shows it. Only the message box and the message as shown take it apart, and
-//! [`Composer::text`] gives back exactly what [`split`] took.
+//! A quote is part of the message's text. `Ask an agent` writes where the
+//! lines are, then the lines in a fence; the composer's Issues writes a list
+//! ([`attached_issues`]). That text is what is saved, queued and sent, so an
+//! agent reads it whole and a phone or an older window shows it. Only the
+//! message box and the message as shown take it apart, and [`Composer::text`]
+//! gives back exactly what [`split`] took.
 use super::attachment_draft;
+use cagents::chat::attached_issues::{self, Attached};
 use cosmic::widget::text_editor::{Action, Content, Cursor, Edit};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
 /// One quote, with the text it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Quote {
+pub enum Quote {
+    Lines(Lines),
+    Issues(Issues),
+}
+
+impl Quote {
+    /// The quote `text` begins with, up to what is written after it.
+    fn leading(text: &str) -> Option<Self> {
+        if let Some((attached, end)) = attached_issues::leading(text) {
+            return Some(Self::Issues(Issues {
+                raw: text[..end].into(),
+                attached: attached.into(),
+            }));
+        }
+        Lines::leading(text).map(Self::Lines)
+    }
+
+    fn raw(&self) -> &Arc<str> {
+        match self {
+            Self::Lines(lines) => &lines.raw,
+            Self::Issues(issues) => &issues.raw,
+        }
+    }
+
+    /// The quote in one line, for a screen reader or a row of the queue.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Lines(lines) => lines.name(),
+            Self::Issues(issues) => issues.name(),
+        }
+    }
+
+    /// The issues, when that is what it quotes.
+    pub fn issues(&self) -> Option<&Attached> {
+        match self {
+            Self::Lines(_) => None,
+            Self::Issues(issues) => Some(&issues.attached),
+        }
+    }
+}
+
+/// GitHub issues chosen together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issues {
+    raw: Arc<str>,
+    attached: Arc<Attached>,
+}
+
+impl Issues {
+    /// How many there are, or which one it is.
+    pub fn name(&self) -> String {
+        match &*self.attached.issues {
+            [issue] => format!("#{} {}", issue.number, issue.title),
+            issues => format!("{} issues", issues.len()),
+        }
+    }
+
+    pub fn attached(&self) -> &Attached {
+        &self.attached
+    }
+}
+
+/// Lines of code, where a comparison showed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lines {
     raw: Arc<str>,
     path: Range<usize>,
     lines: Range<usize>,
@@ -25,8 +92,8 @@ pub struct Quote {
     note: Range<usize>,
 }
 
-impl Quote {
-    /// The quote `text` begins with, up to what is written after it.
+impl Lines {
+    /// The lines `text` begins with, up to what is written after them.
     fn leading(text: &str) -> Option<Self> {
         let place = text.strip_prefix("About ")?;
         let heading = place.find('\n')?;
@@ -115,8 +182,7 @@ impl Quote {
         format!("{lines}, {comparison}")
     }
 
-    /// The quote in one line, for a screen reader or a row of the queue.
-    pub fn name(&self) -> String {
+    fn name(&self) -> String {
         format!("{}, {}", self.path(), self.place())
     }
 
@@ -142,7 +208,7 @@ pub fn split(text: &str) -> (Vec<Quote>, usize) {
     let mut quotes = Vec::new();
     let mut at = 0;
     while let Some(quote) = Quote::leading(&text[at..]) {
-        at += quote.raw.len();
+        at += quote.raw().len();
         quotes.push(quote);
     }
     (quotes, at)
@@ -180,7 +246,7 @@ fn commands(words: &str) -> bool {
 pub struct Composer {
     content: Content<cosmic::Renderer>,
     quotes: Vec<Quote>,
-    /// The text of the quote whose lines are shown. It is that quote's own,
+    /// The text of the quote that is unfolded. It is that quote's own,
     /// wherever an undo puts it.
     open: Option<Arc<str>>,
 }
@@ -210,7 +276,7 @@ impl Composer {
         }
         for quote in &self.quotes {
             separate(&mut text);
-            text.push_str(&quote.raw);
+            text.push_str(quote.raw());
         }
         if first || words.is_empty() {
             let at = if first { 0 } else { text.len() };
@@ -241,7 +307,7 @@ impl Composer {
         (&mut self.content, &mut self.quotes)
     }
 
-    /// Quotes more lines, after the others. Answers whether `text` held any;
+    /// Quotes more, after the others. Answers whether `text` held any;
     /// anything else in it is left to the caller.
     pub fn quote(&mut self, text: &str) -> bool {
         let (quotes, read) = split(text);
@@ -260,14 +326,51 @@ impl Composer {
         found
     }
 
-    /// Shows the lines of the quote at `index`, or folds them again.
+    /// The issues of `repository` the message is about, and which quote holds
+    /// them.
+    pub fn issues_of(&self, repository: &str) -> Option<(usize, &Attached)> {
+        self.quotes.iter().enumerate().find_map(|(index, quote)| {
+            let attached = quote.issues()?;
+            attached
+                .repository
+                .eq_ignore_ascii_case(repository)
+                .then_some((index, attached))
+        })
+    }
+
+    /// Makes `attached` the issues of its repository the message is about, in
+    /// place of the ones chosen before. Answers whether that changed any.
+    pub fn attach_issues(&mut self, attached: &Attached) -> bool {
+        let before = self.issues_of(&attached.repository);
+        if attached.issues.is_empty() || before.is_some_and(|(_, before)| before == attached) {
+            return false;
+        }
+        let before = before.map(|(index, _)| index);
+        let quote = Quote::Issues(Issues {
+            raw: attached.render().into(),
+            attached: Arc::new(attached.clone()),
+        });
+        match before {
+            Some(index) => {
+                // Unfolded, it shows the new list.
+                if self.open_quote().is_some_and(|(open, _)| open == index) {
+                    self.open = Some(Arc::clone(quote.raw()));
+                }
+                self.quotes[index] = quote;
+            }
+            None => self.quotes.push(quote),
+        }
+        true
+    }
+
+    /// Shows what the quote at `index` holds, or folds it again.
     pub fn toggle_quote(&mut self, index: usize) {
         let open = self.open_quote().is_some_and(|(open, _)| open == index);
         self.open = self
             .quotes
             .get(index)
             .filter(|_| !open)
-            .map(|quote| Arc::clone(&quote.raw));
+            .map(|quote| Arc::clone(quote.raw()));
     }
 
     pub fn open_quote(&self) -> Option<(usize, &Quote)> {
@@ -275,7 +378,7 @@ impl Composer {
         self.quotes
             .iter()
             .enumerate()
-            .find(|(_, quote)| Arc::ptr_eq(&quote.raw, open))
+            .find(|(_, quote)| Arc::ptr_eq(quote.raw(), open))
     }
 
     /// Folds the quotes among the words too, after the others, where two
@@ -289,7 +392,7 @@ impl Composer {
                 continue;
             }
             if let Some(quote) = Quote::leading(&words[at..]) {
-                read = at + quote.raw.len();
+                read = at + quote.raw().len();
                 found.push((at..read, quote));
             }
         }
@@ -421,6 +524,25 @@ mod tests {
         "About src/retry.rs:5-10, in the unstaged changes:\n\n```diff\n+a\n-b\n```\n\n";
     const TWO: &str = "About a, in b.rs:7 (old), in commit 12ab:\n\n````rs\n```\n````\n(The first 1 of 3 lines.)\n\n";
 
+    fn issues(numbers: &[u64]) -> Attached {
+        let issue = |number: &u64| attached_issues::Issue {
+            number: *number,
+            url: format!("https://github.com/octo-org/atlas/issues/{number}"),
+            title: format!("About {number}:"),
+        };
+        Attached {
+            repository: "octo-org/atlas".into(),
+            issues: numbers.iter().map(issue).collect(),
+        }
+    }
+
+    fn lines(quote: &Quote) -> &Lines {
+        match quote {
+            Quote::Lines(lines) => lines,
+            Quote::Issues(issues) => panic!("{issues:?}"),
+        }
+    }
+
     fn composer(text: &str) -> Composer {
         Content::with_text(text).into()
     }
@@ -430,16 +552,58 @@ mod tests {
         let text = format!("{ONE}{TWO}Why?");
         let (quotes, words) = parts(&text);
         assert_eq!(words, "Why?");
-        assert_eq!(quotes[0].path(), "src/retry.rs");
-        assert_eq!(quotes[0].place(), "lines 5–10, unstaged");
-        assert_eq!(quotes[0].code(), "+a\n-b");
-        assert!(quotes[0].signs());
-        assert_eq!(quotes[0].note(), None);
-        assert_eq!(quotes[1].path(), "a, in b.rs");
-        assert_eq!(quotes[1].place(), "old line 7, commit 12ab");
-        assert_eq!(quotes[1].code(), "```");
-        assert_eq!(quotes[1].note(), Some("The first 1 of 3 lines."));
+        let (first, second) = (lines(&quotes[0]), lines(&quotes[1]));
+        assert_eq!(first.path(), "src/retry.rs");
+        assert_eq!(first.place(), "lines 5–10, unstaged");
+        assert_eq!(first.code(), "+a\n-b");
+        assert!(first.signs());
+        assert_eq!(first.note(), None);
+        assert_eq!(second.path(), "a, in b.rs");
+        assert_eq!(second.place(), "old line 7, commit 12ab");
+        assert_eq!(second.code(), "```");
+        assert_eq!(second.note(), Some("The first 1 of 3 lines."));
         assert_eq!(quotes[1].name(), "a, in b.rs, old line 7, commit 12ab");
+    }
+
+    #[test]
+    fn issues_fold_to_one_quote_beside_lines() {
+        let chosen = issues(&[812, 840]);
+        let text = format!("{}{ONE}Fix them", chosen.render());
+        let composer = composer(&text);
+        assert_eq!(composer.quotes()[0].name(), "2 issues");
+        assert_eq!(composer.quotes()[0].issues(), Some(&chosen));
+        assert_eq!(composer.quotes()[1].issues(), None);
+        assert_eq!(composer.words(), "Fix them");
+        assert_eq!(composer.text(), text);
+        let one = parts(&issues(&[812]).render()).0;
+        assert_eq!(one[0].name(), "#812 About 812:");
+        // A skill keeps its place at the head of the message.
+        let skill = format!("/fix-issues\n\n{}", chosen.render());
+        assert_eq!(Composer::from(Content::with_text(&skill)).text(), skill);
+        assert_eq!(parts(&skill).1, "/fix-issues");
+    }
+
+    #[test]
+    fn choosing_issues_again_replaces_the_ones_chosen_before() {
+        let mut composer = composer(&format!("{ONE}Fix them"));
+        assert!(!composer.attach_issues(&issues(&[])));
+        assert!(composer.attach_issues(&issues(&[812, 840])));
+        assert!(composer.quote(TWO));
+        composer.toggle_quote(1);
+        assert!(composer.attach_issues(&issues(&[840])));
+        assert!(!composer.attach_issues(&issues(&[840])));
+        assert_eq!(composer.quotes().len(), 3);
+        assert_eq!(composer.open_quote().unwrap().0, 1);
+        assert_eq!(
+            composer.issues_of("Octo-Org/atlas"),
+            Some((1, &issues(&[840])))
+        );
+        let mut others = issues(&[1]);
+        others.repository = "octo-org/other".into();
+        assert!(composer.attach_issues(&others));
+        assert_eq!(composer.quotes().len(), 4);
+        let text = composer.text();
+        assert_eq!(Composer::from(Content::with_text(&text)).text(), text);
     }
 
     /// Whatever is folded, saving or sending the message gives the same text.
@@ -495,7 +659,10 @@ mod tests {
         assert_eq!(composer.text(), format!("{}\n\n{TWO}Why?", ONE.trim_end()));
         assert!(!composer.quote("Not a quote"));
         composer.toggle_quote(0);
-        assert_eq!(composer.open_quote().unwrap().1.path(), "src/retry.rs");
+        assert_eq!(
+            lines(composer.open_quote().unwrap().1).path(),
+            "src/retry.rs"
+        );
         assert!(composer.remove_quote(0) && composer.open_quote().is_none());
         assert_eq!(composer.text(), format!("{TWO}Why?"));
     }

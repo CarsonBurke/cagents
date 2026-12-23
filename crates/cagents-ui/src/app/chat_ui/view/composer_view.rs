@@ -386,7 +386,7 @@ impl Runtime {
             .into();
         let lines = self.composer.open_quote().map(|(index, quote)| {
             let id = card_control_id(target.card, &format!("chat-quote-lines-{index}"));
-            quoted_lines(id, quote)
+            quoted(id, quote)
         });
         Some(
             widget::column::with_children(std::iter::once(tiles).chain(lines).collect::<Vec<_>>())
@@ -396,8 +396,8 @@ impl Runtime {
         )
     }
 
-    /// Quoted lines as the draft holds them: the attachments' tile, which
-    /// shows the lines when it is opened.
+    /// A quote as the draft holds it: the attachments' tile, which shows the
+    /// lines or issues when it is opened.
     fn quote_tile<'a>(
         &'a self,
         target: Target,
@@ -436,14 +436,7 @@ impl Runtime {
         )
         .on_open(Some(action(Action::ToggleQuote(target, index))))
         .on_history(history(false), history(true));
-        crate::interaction::tooltip_above(
-            tile,
-            if open {
-                "Hide these lines"
-            } else {
-                "Show these lines"
-            },
-        )
+        crate::interaction::tooltip_above(tile, quote_hint(quote, open))
     }
 
     /// Whether the draft is fixed: while the provider starts or changes
@@ -577,6 +570,15 @@ impl Runtime {
             .selected(open)
             .on_press(action(Action::ComposerActions(target, !open)));
         let popup = open.then(|| {
+            if let Some(open) = &self.issue_picker {
+                let picker = open
+                    .picker()
+                    .view()
+                    .map(move |picked| action(Action::IssuePick(target, picked)));
+                return widget::container(picker)
+                    .width(crate::issue_picker::WIDTH)
+                    .into();
+            }
             let content: Element<'_, Message> = if self.branch_picker {
                 // Until the fork points are listed, the ones shown are the
                 // last listing's, and nothing forks while that is asked.
@@ -673,6 +675,16 @@ impl Runtime {
                                 Icon::Attachment,
                                 "Attach files or images…".into(),
                                 "Add to this draft".into(),
+                                None,
+                            ),
+                            ComposerRow::Issues => (
+                                Icon::Issue,
+                                "Issues…".into(),
+                                self.issues_from
+                                    .as_ref()
+                                    .map(crate::issue_picker::name)
+                                    .unwrap_or_default()
+                                    .into(),
                                 None,
                             ),
                             ComposerRow::Plan => {

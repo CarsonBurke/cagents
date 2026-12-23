@@ -5,7 +5,7 @@ use std::{borrow::Cow, cell::RefCell, sync::Arc, time::Duration};
 use cosmic::cosmic_theme::{Component, Container, palette::Srgba};
 use cosmic::iced::advanced::Renderer as _;
 use cosmic::iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+    Clipboard, Layout, Shell, Widget, clipboard, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
 };
 use cosmic::iced::{
@@ -1594,59 +1594,75 @@ impl Operation for HeldFocus {
     }
 }
 
+type PasteReply = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// A clipboard whose text reads `read` answers. Everything else passes
+/// through.
+pub(crate) struct ReadsAs<'a, F> {
+    clipboard: &'a mut dyn Clipboard,
+    read: F,
+}
+
+impl<'a, F: Fn(&dyn Clipboard, clipboard::Kind, PasteReply)> ReadsAs<'a, F> {
+    pub(crate) fn new(clipboard: &'a mut dyn Clipboard, read: F) -> Self {
+        Self { clipboard, read }
+    }
+}
+
 /// The clipboard as seen beneath a [`focus_holding_layer`] during a press:
 /// everything but a read passes through, such as a finished selection
 /// becoming the primary selection, but every read finds nothing, so a
 /// middle click pastes no primary selection into a field or terminal that
 /// keeps no keyboard.
-struct Unreadable<'a>(&'a mut dyn Clipboard);
+fn unreadable(clipboard: &mut dyn Clipboard) -> impl Clipboard + '_ {
+    ReadsAs::new(clipboard, |_, _, reply| reply(None))
+}
 
-impl Clipboard for Unreadable<'_> {
-    fn read_text(
-        &self,
-        _kind: cosmic::iced::advanced::clipboard::Kind,
-        reply: Box<dyn FnOnce(Option<String>) + Send>,
-    ) {
-        reply(None);
+impl<F: Fn(&dyn Clipboard, clipboard::Kind, PasteReply)> Clipboard for ReadsAs<'_, F> {
+    fn read_text(&self, kind: clipboard::Kind, reply: PasteReply) {
+        (self.read)(&*self.clipboard, kind, reply);
     }
-    fn write(&mut self, kind: cosmic::iced::advanced::clipboard::Kind, contents: String) {
-        self.0.write(kind, contents);
+    fn write(&mut self, kind: clipboard::Kind, contents: String) {
+        self.clipboard.write(kind, contents);
     }
     fn write_data(
         &mut self,
-        kind: cosmic::iced::advanced::clipboard::Kind,
+        kind: clipboard::Kind,
         contents: cosmic::iced::clipboard::mime::ClipboardStoreData<
             Box<dyn Send + Sync + 'static + cosmic::iced::clipboard::mime::AsMimeTypes>,
         >,
     ) {
-        self.0.write_data(kind, contents);
+        self.clipboard.write_data(kind, contents);
     }
     fn register_dnd_destination(
         &self,
         surface: cosmic::iced::clipboard::dnd::DndSurface,
         rectangles: Vec<cosmic::iced::clipboard::dnd::DndDestinationRectangle>,
     ) {
-        self.0.register_dnd_destination(surface, rectangles);
+        self.clipboard.register_dnd_destination(surface, rectangles);
     }
     fn set_action(&self, action: cosmic::iced::clipboard::dnd::DndAction) {
-        self.0.set_action(action);
+        self.clipboard.set_action(action);
     }
     fn start_dnd(
         &mut self,
         internal: bool,
-        source_surface: Option<cosmic::iced::advanced::clipboard::DndSource>,
-        icon_surface: Option<cosmic::iced::advanced::clipboard::DynIconSurface>,
+        source_surface: Option<clipboard::DndSource>,
+        icon_surface: Option<clipboard::DynIconSurface>,
         content: Box<dyn cosmic::iced::clipboard::mime::AsMimeTypes + Send + 'static>,
         actions: cosmic::iced::clipboard::dnd::DndAction,
     ) {
-        self.0
+        self.clipboard
             .start_dnd(internal, source_surface, icon_surface, content, actions);
     }
     fn end_dnd(&self) {
-        self.0.end_dnd();
+        self.clipboard.end_dnd();
+    }
+    fn peek_dnd(&self, mime: String) -> Option<(Vec<u8>, String)> {
+        self.clipboard.peek_dnd(mime)
     }
     fn request_logical_window_size(&self, width: f32, height: f32) {
-        self.0.request_logical_window_size(width, height);
+        self.clipboard.request_logical_window_size(width, height);
     }
 }
 
@@ -2295,7 +2311,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
                     layout,
                     cursor,
                     renderer,
-                    &mut Unreadable(clipboard),
+                    &mut unreadable(clipboard),
                     shell,
                     viewport,
                 );

@@ -543,6 +543,7 @@ impl Runtime {
     pub(in crate::app) fn close_footer_menus(&mut self) {
         self.composer_actions = false;
         self.branch_picker = false;
+        self.issue_picker = None;
         self.replaced_default = None;
     }
 
