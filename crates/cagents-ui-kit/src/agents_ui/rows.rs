@@ -30,10 +30,11 @@ const PARENT_CHARS_FROM: f32 = 1000.0;
 /// And in a pane narrower than that, where its question needs the room.
 const PARENT_CHARS_NARROW: usize = 14;
 /// The pane widths from which a row has room for its line of text, then for
-/// whose helper it is, and then for its project too. In a narrower one the
-/// title keeps the row. The narrowest window leaves about 630 beside the
+/// its pull request, for whose helper it is, and for its project too. In a
+/// narrower one the title keeps the row. The narrowest window leaves about 630 beside the
 /// sidebar.
 const TEXT_FROM: f32 = 520.0;
+const FACTS_FROM: f32 = 600.0;
 const PARENT_FROM: f32 = 700.0;
 const PROJECT_FROM: f32 = 760.0;
 
@@ -42,6 +43,8 @@ const PROJECT_FROM: f32 = 760.0;
 pub(super) struct Room {
     title: f32,
     text: bool,
+    /// The pull request its work is in.
+    facts: bool,
     project: bool,
     /// How much of its parent's title a helper's row shows.
     parent: Option<usize>,
@@ -52,6 +55,7 @@ impl Room {
         Self {
             title: (width * 0.22).clamp(TITLE_MIN, TITLE_MAX),
             text: width >= TEXT_FROM,
+            facts: width >= FACTS_FROM,
             project: width >= PROJECT_FROM,
             parent: (width >= PARENT_FROM).then_some(if width >= PARENT_CHARS_FROM {
                 PARENT_CHARS
@@ -130,7 +134,7 @@ impl<'a> Rows<'a> {
                     .into(),
             );
         }
-        // The first thing to go in a narrow pane: what the helper asks matters
+        // Goes before the text in a narrow pane: what the helper asks matters
         // more than whose it is.
         if let Some((parent, chars)) = row.helps.as_deref().zip(self.room.parent) {
             children.push(
@@ -140,6 +144,13 @@ impl<'a> Rows<'a> {
             );
         }
         children.extend(helpers);
+        if let Some(pull_request) = row.pull_request.as_deref().filter(|_| self.room.facts) {
+            children.push(
+                design::caption(pull_request)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
         if self.room.project {
             children.push(
                 FadeText::caption(row.project.as_deref().unwrap_or_default())
@@ -342,6 +353,9 @@ fn row_name(row: &Row, beneath: bool, time: Option<String>) -> String {
     }
     if let Some(parent) = &row.helps {
         say(&format!("helper of {parent}"));
+    }
+    if let Some(pull_request) = &row.pull_request {
+        say(&format!("pull request {pull_request}"));
     }
     if let Some(project) = &row.project {
         say(&format!("in {project}"));

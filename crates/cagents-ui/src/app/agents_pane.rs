@@ -10,7 +10,7 @@ use crate::agent_execution::{
     directory::{Listed, Listing, Scope, Sessions},
 };
 use crate::{
-    agents_ui::{Action, Effect, Pane, Read, Stopped, Window},
+    agents_ui::{Action, Effect, Pane, PullRequest, Read, Stopped, Window},
     chat::latest::Mark,
 };
 
@@ -59,6 +59,24 @@ impl Cagents {
         }
         let window = self.agents_window();
         self.agents_ui.set_window(window);
+        let projects = &self.sidebar_model.projects;
+        self.agents_ui.set_pull_requests(
+            crate::sidebar::SharedRevisioned::revision(projects),
+            || {
+                projects
+                    .iter()
+                    .flat_map(|project| &project.worktrees)
+                    .filter_map(|worktree| {
+                        let row = worktree.pull_request()?;
+                        let pull_request = PullRequest {
+                            number: row.number,
+                            state: row.shown_state(),
+                        };
+                        Some((worktree.path.clone(), pull_request))
+                    })
+                    .collect()
+            },
+        );
     }
 
     /// The daemon titles a chat its provider has not named after its channel,
@@ -74,6 +92,7 @@ impl Cagents {
                 }
             }
         }
+        let now = now_ms();
         let panes = self
             .durable
             .cards
@@ -100,6 +119,7 @@ impl Cagents {
                     untitled,
                     unread: self.sidebar_state.has_card_update(card.id),
                     stopped: self.stopped_chat(card),
+                    pull_request: self.pull_request_memory.worked_on(session, now),
                 };
                 (pane != Pane::default()).then_some((session, pane))
             })

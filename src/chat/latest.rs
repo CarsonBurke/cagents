@@ -8,7 +8,7 @@ use super::{Deserialize, Serialize};
 use crate::model::TerminalId;
 
 /// A chat's latest exchange. Empty text is text nobody knows, as for a chat
-/// in a terminal.
+/// in a terminal, and one read back from history has no start.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Latest {
     /// What it was asked. What another agent or cagents itself sent is named
@@ -69,6 +69,12 @@ pub struct Reply {
     pub chats: Vec<Chat>,
 }
 
+impl Latest {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[cfg(feature = "host")]
 impl super::Snapshot {
     /// Takes note, after a provider's whole frame, of what the chat is now
@@ -79,9 +85,13 @@ impl super::Snapshot {
         let latest = &self.latest;
         let next = match self.activity() {
             ActivityState::Unknown => return false,
+            // A chat this process has seen no exchange of says the last one in
+            // the history it read back.
+            ActivityState::Idle if latest.is_empty() => match self.read_back() {
+                Some(latest) => latest,
+                None => return false,
+            },
             ActivityState::Idle => {
-                // Only what this process saw begin: history read back has
-                // no exchange to tell.
                 if latest.started_at.is_none()
                     || latest.finished_at.is_some()
                     || self.finished_at.is_none()
@@ -116,6 +126,37 @@ impl super::Snapshot {
         };
         self.latest = std::sync::Arc::new(next);
         true
+    }
+
+    fn read_back(&self) -> Option<Latest> {
+        use super::{ItemContent, Role};
+        let begun = self.items.iter().rposition(|item| {
+            item.role == Role::User
+                && !item.steered()
+                && matches!(
+                    item.content,
+                    ItemContent::Text { .. } | ItemContent::Delivery { .. }
+                )
+        })?;
+        let answer = self.items[begun..].iter().rev().find(|item| {
+            item.role == Role::Assistant
+                && matches!(
+                    item.content,
+                    ItemContent::Text {
+                        thinking: false,
+                        ..
+                    }
+                )
+        });
+        let said =
+            super::notification::Preview::read_back(&self.items[begun], answer.map(AsRef::as_ref));
+        let latest = Latest {
+            asked: said.asked().to_owned(),
+            answered: said.response(None, crate::notifications::Kind::Succeeded),
+            started_at: None,
+            finished_at: answer.and_then(|answer| answer.at),
+        };
+        (!latest.is_empty()).then_some(latest)
     }
 }
 
@@ -171,6 +212,49 @@ mod tests {
         assert_eq!(state.latest.asked, "Now cap it at a week");
         assert_eq!(state.latest.answered, "");
         assert_eq!(state.latest.started_at, Some(70));
+    }
+
+    #[test]
+    fn history_read_back_says_its_last_exchange_once() {
+        let item = |role, text: &str, at| {
+            Arc::new(Item {
+                started_at: None,
+                id: text.to_owned(),
+                role,
+                content: ItemContent::Text {
+                    text: text.to_owned(),
+                    thinking: false,
+                    phase: Phase::Final,
+                },
+                at: Some(at),
+            })
+        };
+        let mut state = Snapshot {
+            ready: true,
+            ..Snapshot::default()
+        };
+        assert!(!state.observe_latest(Some(5)), "nothing was read back");
+        state.items = vec![
+            item(Role::User, "Rank results", 1),
+            item(Role::Assistant, "Ranked.", 2),
+            item(Role::User, "Now cap it at a week", 3),
+            item(Role::Assistant, "Looking.", 4),
+            item(Role::Assistant, "Capped at a week.", 5),
+        ];
+        assert!(state.observe_latest(Some(90)));
+        assert_eq!(state.latest.asked, "Now cap it at a week");
+        assert_eq!(state.latest.answered, "Capped at a week.");
+        assert_eq!(state.latest.started_at, None);
+        assert_eq!(state.latest.finished_at, Some(5));
+        assert!(!state.observe_latest(Some(91)));
+
+        // Its next turn is one it sees.
+        say(&mut state, Role::User, "And by region");
+        state.busy = true;
+        assert!(state.observe_latest(Some(100)));
+        assert_eq!(state.latest.asked, "And by region");
+        assert_eq!(state.latest.answered, "");
+        assert_eq!(state.latest.started_at, Some(100));
     }
 
     #[test]

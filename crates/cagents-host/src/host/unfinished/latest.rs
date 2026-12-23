@@ -65,10 +65,11 @@ impl Exchanges {
         }
     }
 
-    /// What `id`'s provider process says. One that has seen no exchange, as
-    /// when it only read back its history, leaves what was saved.
+    /// What `id`'s provider process says. What one read back from its history
+    /// stands in for an exchange nobody saw, and leaves one that was saved.
     pub(super) fn observe(&mut self, id: TerminalId, latest: &Latest) {
-        if latest.started_at.is_some() {
+        let seen = latest.started_at.is_some();
+        if seen || !(latest.is_empty() || self.entries.contains_key(&id)) {
             self.put(id, latest.clone());
         }
     }
@@ -206,14 +207,24 @@ mod tests {
         let before = exchanges.since(None);
         assert!(before.chats.is_empty());
         exchanges.listed(id(1));
-        // It read back its history, which has no exchange to tell.
+        // It has read nothing, and then its history, whose times are not all
+        // known.
+        let read_back = Latest {
+            asked: "One, read back".into(),
+            ..Latest::default()
+        };
         exchanges.observe(id(1), &Latest::default());
+        exchanges.observe(id(1), &read_back);
         let after = exchanges.since(Some(before.mark));
         assert_eq!(told(&after), [id(1)]);
         assert_eq!(after.chats[0].latest.asked, "One");
         assert!(!exchanges.has_unwritten());
         exchanges.left(id(1));
         assert!(exchanges.since(None).chats.is_empty());
+        // Of a chat from before exchanges were kept, history is all there is.
+        exchanges.observe(id(3), &read_back);
+        assert_eq!(told(&exchanges.since(None)), [id(3)]);
+        assert!(exchanges.has_unwritten());
     }
 
     #[test]

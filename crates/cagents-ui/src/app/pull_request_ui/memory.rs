@@ -310,6 +310,36 @@ impl Memory {
             .filter(|held| now.saturating_sub(held.listed_at) < KEPT_FOR_MS)
     }
 
+    /// The pull request `conversation` last worked on most, when it opened,
+    /// pushed or edited one. Only a finished one's state still holds without
+    /// a later read.
+    pub(in crate::app) fn worked_on(
+        &self,
+        conversation: TerminalId,
+        now: u64,
+    ) -> Option<crate::agents_ui::PullRequest> {
+        use crate::{ui_controls::WorktreePullRequestState as State, work::Relation};
+        let row = self
+            .list(conversation, now)?
+            .list
+            .pull_requests
+            .iter()
+            .find(|row| {
+                matches!(
+                    row.relation,
+                    Relation::Created | Relation::Pushed | Relation::Edited
+                )
+            })?;
+        Some(crate::agents_ui::PullRequest {
+            number: row.number,
+            state: row
+                .pull_request
+                .as_ref()
+                .map(State::from_work)
+                .filter(|state| matches!(state, State::Merged | State::Closed)),
+        })
+    }
+
     /// Remembers what an inspector just listed for `conversation`, and says
     /// whether that changed anything worth saving. A row GitHub couldn't be
     /// read for this time keeps what was remembered of it.

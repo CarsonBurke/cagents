@@ -11,7 +11,10 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use cosmic::{
     Element,
@@ -19,8 +22,8 @@ use cosmic::{
     widget,
 };
 
-use list::{Agents, Item};
-pub use list::{Pane, Stopped, Window};
+use list::{Agents, Item, Known};
+pub use list::{Pane, PullRequest, Stopped, Window};
 
 use crate::{
     agent_execution::directory::Sessions,
@@ -174,6 +177,10 @@ pub struct State {
     latest: HashMap<TerminalId, Latest>,
     mark: Option<Mark>,
     window: Window,
+    /// The pull requests of the checkouts agents may work in, as of this
+    /// revision of the window's projects.
+    pull_requests: HashMap<PathBuf, PullRequest>,
+    projects: Option<u64>,
     now_ms: u64,
     /// The directory's read: in flight, when it last succeeded, and why it
     /// last failed while the directory shown is what was read before.
@@ -216,6 +223,23 @@ impl State {
     pub fn set_window(&mut self, window: Window) {
         if self.window != window {
             self.window = window;
+            self.rebuild();
+        }
+    }
+
+    /// Takes the pull request each checkout's branch heads. They are read out
+    /// again only for another `revision` of the window's projects.
+    pub fn set_pull_requests(
+        &mut self,
+        revision: u64,
+        read: impl FnOnce() -> HashMap<PathBuf, PullRequest>,
+    ) {
+        if self.projects.replace(revision) == Some(revision) {
+            return;
+        }
+        let pull_requests = read();
+        if self.pull_requests != pull_requests {
+            self.pull_requests = pull_requests;
             self.rebuild();
         }
     }
@@ -401,7 +425,15 @@ impl State {
             self.builds += 1;
         }
         self.agents = match &self.directory {
-            Some(directory) => Agents::new(directory, &self.window, &self.latest, self.now_ms),
+            Some(directory) => Agents::new(
+                directory,
+                &Known {
+                    window: &self.window,
+                    pull_requests: &self.pull_requests,
+                    latest: &self.latest,
+                    now_ms: self.now_ms,
+                },
+            ),
             None => Agents::default(),
         };
         self.lay_out();

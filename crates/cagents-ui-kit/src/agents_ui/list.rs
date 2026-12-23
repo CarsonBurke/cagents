@@ -8,6 +8,7 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
+    path::PathBuf,
 };
 
 use crate::{
@@ -19,6 +20,7 @@ use crate::{
     chat::{latest::Latest, unfinished::Fact},
     model::{ChannelId, TerminalId},
     sidebar::{AttentionState, fold_query},
+    ui_controls::WorktreePullRequestState,
 };
 
 /// The rows Done shows before it folds the rest. Unread rows always show.
@@ -36,6 +38,26 @@ pub struct Pane {
     pub unread: bool,
     /// It left something unfinished when it stopped.
     pub stopped: Option<Stopped>,
+    /// One its conversation opened, pushed or edited, as last listed for it.
+    pub pull_request: Option<PullRequest>,
+}
+
+/// A pull request an agent worked on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PullRequest {
+    pub number: u64,
+    /// Absent where nothing read lately says.
+    pub state: Option<WorktreePullRequestState>,
+}
+
+impl std::fmt::Display for PullRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "#{}", self.number)?;
+        match self.state {
+            Some(state) => write!(formatter, " {}", state.label_in_sentence()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A stopped chat, with what its row needs when the daemon no longer lists
@@ -56,6 +78,16 @@ pub struct Window {
     /// The titles of the channels that have one, which the listing gives
     /// each chat in them that has none.
     pub channels: HashMap<ChannelId, String>,
+}
+
+/// What the rows are worked out from, besides the listing.
+#[derive(Clone, Copy)]
+pub(super) struct Known<'a> {
+    pub window: &'a Window,
+    /// By the checkout whose branch each heads.
+    pub pull_requests: &'a HashMap<PathBuf, PullRequest>,
+    pub latest: &'a HashMap<TerminalId, Latest>,
+    pub now_ms: u64,
 }
 
 /// The view's groups, in the order they are listed.
@@ -88,6 +120,8 @@ pub(super) struct Row {
     /// opens, by its group, in one line.
     pub text: Option<String>,
     pub project: Option<String>,
+    /// The pull request a finished agent's work is in, as the row says it.
+    pub pull_request: Option<String>,
     /// How it stands, where that asks something of the person or moves; a
     /// finished agent shows its provider's icon instead.
     pub mark: Option<AttentionState>,
@@ -141,12 +175,8 @@ pub(super) struct Agents {
 }
 
 impl Agents {
-    pub(super) fn new(
-        sessions: &Sessions,
-        window: &Window,
-        latest: &HashMap<TerminalId, Latest>,
-        now_ms: u64,
-    ) -> Self {
+    pub(super) fn new(sessions: &Sessions, known: &Known) -> Self {
+        let Known { window, latest, .. } = *known;
         let mut seen = HashSet::new();
         // A shell where no agent has been seen has no provider. A new chat is
         // not in the listing until its first message starts it.
@@ -159,7 +189,7 @@ impl Agents {
             .collect();
         let mut rows: Vec<Row> = members
             .iter()
-            .map(|(member, provider)| row(member, *provider, window, latest, now_ms))
+            .map(|(member, provider)| row(member, *provider, known))
             .collect();
         // Those that stopped and are no longer listed.
         rows.extend(window.panes.iter().filter_map(|(id, pane)| {
@@ -219,7 +249,12 @@ impl Agents {
                 row.mark = Some(AttentionState::Working);
                 row.at = latest.and_then(|latest| latest.started_at);
                 row.text = latest.and_then(asked);
-                row.search = search(&row.title, row.text.as_deref(), row.project.as_deref());
+                row.pull_request = None;
+                row.search = search(&[
+                    Some(&row.title),
+                    row.text.as_deref(),
+                    row.project.as_deref(),
+                ]);
             }
         }
         heads.sort_by(|a, b| order(&rows[*a], &rows[*b]));
@@ -397,21 +432,13 @@ fn title(member: &Member, provider: Provider, window: &Window) -> String {
         })
 }
 
-fn row(
-    member: &Member,
-    provider: Provider,
-    window: &Window,
-    latest: &HashMap<TerminalId, Latest>,
-    now_ms: u64,
-) -> Row {
+fn row(member: &Member, provider: Provider, known: &Known) -> Row {
     let session = &member.session;
-    let title = title(member, provider, window);
-    let latest = latest.get(&session.id);
-    let stopped = window
-        .panes
-        .get(&session.id)
-        .and_then(|pane| pane.stopped.as_ref());
-    let (group, mark, text) = standing(member, provider, stopped, now_ms);
+    let title = title(member, provider, known.window);
+    let latest = known.latest.get(&session.id);
+    let pane = known.window.panes.get(&session.id);
+    let stopped = pane.and_then(|pane| pane.stopped.as_ref());
+    let (group, mark, text) = standing(member, provider, stopped, known.now_ms);
     let text = text.or_else(|| match group {
         Group::Working => latest.and_then(asked),
         Group::Done => latest
@@ -432,18 +459,30 @@ fn row(
             .or_else(|| stopped.and_then(|stopped| stopped.fact.at_ms))
             .or(last_asked_its_model),
     };
-    let search = search(&title, text.as_deref(), project.as_deref());
+    // The branch it works on says it best, and is read as Projects is; a chat
+    // that worked elsewhere has what its conversation shows it did.
+    let pull_request = session
+        .worktree
+        .as_ref()
+        .and_then(|checkout| known.pull_requests.get(checkout))
+        .or_else(|| pane.and_then(|pane| pane.pull_request.as_ref()))
+        .filter(|_| group == Group::Done)
+        .map(ToString::to_string);
+    let search = search(&[
+        Some(&title),
+        text.as_deref(),
+        project.as_deref(),
+        pull_request.as_deref(),
+    ]);
     Row {
         id: session.id,
         provider,
         title,
         text,
         project,
+        pull_request,
         mark,
-        unread: window
-            .panes
-            .get(&session.id)
-            .is_some_and(|pane| pane.unread),
+        unread: pane.is_some_and(|pane| pane.unread),
         helps: None,
         at,
         group,
@@ -458,10 +497,11 @@ fn unlisted(id: TerminalId, pane: &Pane, stopped: &Stopped) -> Row {
     Row {
         id,
         provider: stopped.provider,
-        search: search(&title, text.as_deref(), stopped.project.as_deref()),
+        search: search(&[Some(&title), text.as_deref(), stopped.project.as_deref()]),
         title,
         text,
         project: stopped.project.clone(),
+        pull_request: None,
         mark: Some(AttentionState::Unconfirmed),
         unread: pane.unread,
         helps: None,
@@ -471,8 +511,9 @@ fn unlisted(id: TerminalId, pane: &Pane, stopped: &Stopped) -> Row {
 }
 
 /// What the search looks in: what the row shows.
-fn search(title: &str, text: Option<&str>, project: Option<&str>) -> Box<str> {
-    fold_query(&[title, text.unwrap_or_default(), project.unwrap_or_default()].join("\n"))
+fn search(shown: &[Option<&str>]) -> Box<str> {
+    let shown: Vec<&str> = shown.iter().copied().flatten().collect();
+    fold_query(&shown.join("\n"))
 }
 
 fn asked(latest: &Latest) -> Option<String> {

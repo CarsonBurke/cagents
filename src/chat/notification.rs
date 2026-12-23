@@ -74,7 +74,7 @@ impl Preview {
                     self.pending_receipt = None;
                     self.unopened = crate::agent_execution::mailbox::may_be_frame(item)
                         .then(|| std::sync::Arc::new(item.clone()));
-                    self.topic = presentation::title(&presentation::preview(text));
+                    self.topic = presentation::preview(text);
                 } else if matches!(content, ItemContent::Delivery { .. }) {
                     if matches!(
                         content,
@@ -155,9 +155,8 @@ impl Preview {
         } = content
             && (*kind != DeliveryKind::Notice || self.topic.is_empty())
         {
-            self.topic = presentation::title(&presentation::preview(&super::delivery_heading(
-                *kind, from, sender, summary,
-            )));
+            self.topic =
+                presentation::preview(&super::delivery_heading(*kind, from, sender, summary));
         }
     }
 
@@ -169,7 +168,7 @@ impl Preview {
                 text,
                 thinking: false,
                 ..
-            } => presentation::title(&presentation::preview(text)),
+            } => presentation::preview(text),
             _ => String::new(),
         };
         self.unopened = None;
@@ -215,18 +214,31 @@ impl Preview {
         } else if self.pending_receipt.is_some() {
             "Message awaiting verification".into()
         } else {
-            self.topic.clone()
+            presentation::title(&self.topic)
         }
     }
 
-    /// The latest live prompt's label, in the words of the person or named by
-    /// who else sent it. Empty until one is known.
+    /// What the latest prompt asks, in the words of the person or named by who
+    /// else sent it. Empty until one is known.
     pub fn asked(&self) -> &str {
         if self.pending_receipt.is_some() {
             ""
         } else {
             &self.topic
         }
+    }
+
+    /// The last exchange of history read back, each side by its own item.
+    pub(super) fn read_back(asked: &super::Item, answered: Option<&super::Item>) -> Self {
+        let mut preview = Self::default();
+        for item in std::iter::once(asked).chain(answered) {
+            preview.observe(&Event::Item(item.clone()));
+        }
+        // It may be another agent's, which nothing here can check.
+        if preview.unopened.take().is_some() {
+            preview.topic.clear();
+        }
+        preview
     }
 
     /// Bounded response text for a live outcome.
