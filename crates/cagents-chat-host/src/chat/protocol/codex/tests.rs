@@ -11622,6 +11622,109 @@ fn a_sample_refused_for_a_stale_turn_says_so_and_rereads_the_thread() {
     );
 }
 
+/// The description of the file change approval `frames` end with, on
+/// `thread` of `codex`.
+fn file_change_asked(codex: &mut Codex, thread: &str, item: &Value, params: Value) -> String {
+    let mut asked = json!({"threadId":thread,"turnId":"turn","itemId":item["id"]});
+    for (key, value) in params.as_object().unwrap() {
+        asked[key] = value.clone();
+    }
+    codex
+        .receive(json!({"method":"item/started","params":{"threadId":thread,"turnId":"turn","item":item}}))
+        .unwrap();
+    codex
+        .receive(json!({"id":71,"method":"item/fileChange/requestApproval","params":asked}))
+        .unwrap()
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request.description),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_file_change_approval_shows_the_patch_it_asks_about() {
+    let mut codex = adapter();
+    let one = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]});
+    assert_eq!(
+        file_change_asked(&mut codex, "thread-exact", &one, json!({"reason":"Fix it"})),
+        "Fix it\n/work/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```"
+    );
+    // Several files, or what becomes of one, are named above their hunks.
+    let several = json!({"id":"several","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"},
+        {"path":"/work/b.rs","kind":{"type":"add"},"diff":"added\n"},
+        {"path":"/work/c.rs","kind":{"type":"update","move_path":"/work/d.rs"},"diff":""}]});
+    assert_eq!(
+        file_change_asked(
+            &mut codex,
+            "thread-exact",
+            &several,
+            json!({"grantRoot":"/work"})
+        ),
+        "Requested root: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
+         /work/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
+         /work/b.rs (new file)\n@@ -0,0 +1,1 @@\n+added\n\
+         /work/c.rs \u{2192} /work/d.rs\n```"
+    );
+}
+
+#[test]
+fn a_file_change_approval_is_not_shaped_by_what_the_model_wrote() {
+    let mut codex = adapter();
+    let item = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a\n```\nb.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-```\n+~~~\n"}]});
+    assert_eq!(
+        file_change_asked(
+            &mut codex,
+            "thread-exact",
+            &item,
+            json!({"reason":"Fix it\n```sh\ncargo fmt\n```"})
+        ),
+        "Fix it\n'''sh\ncargo fmt\n'''\n/work/a\u{fffd}'''\u{fffd}b.rs\n\n```diff\n@@ -1 +1 @@\n-```\n+~~~\n```"
+    );
+}
+
+#[test]
+fn a_file_change_too_large_to_show_says_so() {
+    let mut codex = adapter();
+    let item = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":"x".repeat(MAX_ITEM_BYTES + 1)}]});
+    assert_eq!(
+        file_change_asked(&mut codex, "thread-exact", &item, json!({})),
+        "/work/a.rs\n\n```diff\n/work/a.rs: its patch is too large to show here\n```"
+    );
+}
+
+#[test]
+fn a_childs_file_change_approval_shows_its_patch_even_while_its_history_loads() {
+    let mut codex = adapter();
+    let mut discovered = Step::default();
+    codex
+        .discover_child("child-exact", &json!({"status":"running"}), &mut discovered)
+        .unwrap();
+    let item = |id: &str| {
+        json!({"id":id,"type":"fileChange","status":"inProgress","changes":[
+            {"path":"/work/a.rs","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]})
+    };
+    let shown = "/work/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```";
+    assert!(codex.child_buffer.contains_key("child-exact"));
+    assert_eq!(
+        file_change_asked(&mut codex, "child-exact", &item("early"), json!({})),
+        shown
+    );
+    codex.receive(json!({"id":discovered.writes[0]["id"],"result":{"thread":{"id":"child-exact","status":{"type":"active"}},"initialTurnsPage":{"data":[],"nextCursor":null}}})).unwrap();
+    codex.receive(json!({"method":"turn/started","params":{"threadId":"child-exact","turn":{"id":"turn","status":"inProgress","items":[]}}})).unwrap();
+    assert!(!codex.child_buffer.contains_key("child-exact"));
+    assert_eq!(
+        file_change_asked(&mut codex, "child-exact", &item("later"), json!({})),
+        shown
+    );
+}
+
 #[test]
 fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     use crate::chat::PlainAnswer;

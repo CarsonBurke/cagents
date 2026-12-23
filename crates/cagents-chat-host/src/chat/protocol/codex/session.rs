@@ -2104,6 +2104,37 @@ impl Codex {
             }
         });
     }
+    /// What the item a file change approval names would change. The request
+    /// itself says only which item it asks about, and Codex starts the item
+    /// before it asks. A child's items are its own, and while its history
+    /// loads they wait beside it.
+    fn asked_changes(&self, params: &Value) -> Option<Vec<FileChange>> {
+        let turn = params["turnId"].as_str()?;
+        let item = params["itemId"].as_str()?;
+        let thread = params["threadId"].as_str()?;
+        let owner = self.children.get(thread).map_or(self, |child| child);
+        let changes = match owner.active_items.get(&item_key(turn, item)) {
+            Some(Item {
+                content: ItemContent::Changes { changes, .. },
+                ..
+            }) => changes.clone(),
+            _ => self
+                .child_buffer
+                .get(thread)?
+                .frames
+                .iter()
+                .rev()
+                .map(|frame| (&frame["method"], &frame["params"]))
+                .find(|(method, params)| {
+                    **method == "item/started"
+                        && params["turnId"] == turn
+                        && params["item"]["id"] == item
+                        && params["item"]["type"] == "fileChange"
+                })
+                .and_then(|(_, params)| file_changes(&params["item"]).ok())?,
+        };
+        (!changes.is_empty()).then_some(changes)
+    }
     pub(super) fn request(&mut self, frame: Value, step: &mut Step) -> Result<(), String> {
         let id = rpc_id(&frame["id"])?;
         let method = string(&frame, "method")?;
@@ -2172,10 +2203,14 @@ impl Codex {
                 ("Command approval", RequestKind::Decision)
             }
             "item/fileChange/requestApproval" => {
-                description.push_str(&format!(
-                    "\nRequested root: {}",
-                    params["grantRoot"].as_str().unwrap_or("(not supplied)")
-                ));
+                let root = params["grantRoot"].as_str();
+                description = match self.asked_changes(params) {
+                    Some(changes) => file_change_description(&description, root, &changes),
+                    None => format!(
+                        "{description}\nRequested root: {}",
+                        root.unwrap_or("(not supplied)")
+                    ),
+                };
                 for decision in ["accept", "acceptForSession", "decline", "cancel"] {
                     actions.insert(decision.into(), json!(decision));
                 }

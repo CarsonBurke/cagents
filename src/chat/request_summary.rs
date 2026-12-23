@@ -397,6 +397,12 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
                 .collect();
             match paths.split_first() {
                 Some((first, rest)) => {
+                    // Codex titles the request, not the tool; a child
+                    // agent's keeps the name of the agent asking.
+                    let tool = match tool.strip_suffix("File change approval") {
+                        Some(asker) => format!("{asker}Edit"),
+                        None => tool.to_owned(),
+                    };
                     Read::part(format!("{tool} {}", relative(first, directory)), rest.len())
                 }
                 None => Read::part(tool.to_owned(), 0),

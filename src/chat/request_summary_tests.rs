@@ -278,6 +278,24 @@ fn a_codex_approval_reads_as_its_command_not_its_reason() {
         "\nRequested root: (not supplied)",
     );
     assert_eq!(summary(&files).as_deref(), Some("File change approval"));
+    let patch = request(
+        RequestKind::Approval,
+        "File change approval",
+        "Fix the total\n/work/shop/src/invoice.rs\n/work/shop/src/tax.rs\n\n```diff\n/work/shop/src/invoice.rs\n@@ -1 +1 @@\n-old\n+new\n```",
+    );
+    assert_eq!(
+        summary(&patch).as_deref(),
+        Some("Edit src/invoice.rs (+1 more)")
+    );
+    let child_patch = request(
+        RequestKind::Approval,
+        "Child agent \u{b7} File change approval",
+        "/work/shop/a.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
+    );
+    assert_eq!(
+        summary(&child_patch).as_deref(),
+        Some("Child agent \u{b7} Edit a.rs")
+    );
     let permissions = request(
         RequestKind::Approval,
         "Additional permissions",
