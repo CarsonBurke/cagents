@@ -178,7 +178,7 @@ pub(super) fn close_attached(
 /// Ends the console of `source`, whose helper died with no resident here to
 /// name that console's worker, or refuses while nothing proves it ended.
 ///
-/// Of a console with no worker here, only the relaunch record can tell: it is
+/// Of a console that was being replaced, the relaunch record can tell: it is
 /// written once the original has proved its release, and names a replacement.
 pub(super) fn close_orphaned(
     host: &SharedHost,
@@ -216,7 +216,15 @@ pub(super) fn close_orphaned(
         })
     };
     let Some(relaunch) = relaunch else {
-        return unproved();
+        // Nothing was replacing it, so it went with its daemon or was killed:
+        // no holder has it, and no process of it is left.
+        return match require_ended(host, terminal) {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                tracing::warn!(terminal = %terminal.id, %error, "a console can still run, so its agent stays open");
+                unproved()
+            }
+        };
     };
     // A replacement publishes its holder before the record can name it.
     let socket = holder::socket(&holder::directory()?, terminal.id);

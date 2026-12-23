@@ -507,3 +507,28 @@ fn an_agent_that_moved_to_another_account_keeps_a_console_through_a_killed_daemo
     fixture.goes_on(&daemon, 2);
     fixture.close(daemon);
 }
+
+/// Closing an agent needs no prompt first when everything of it was killed.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_agent_killed_with_its_provider_and_console_can_be_closed() {
+    let Some((fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    let holders = daemon.holders(fixture.agent);
+    for holder in &holders {
+        for process in [&holder.holder, &holder.root] {
+            stop_fixture_process(process);
+            wait(|| process.exited(), "a killed process stayed alive");
+        }
+    }
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    let close = Operation::Close(fixture.agent);
+    process(&daemon.host, Authority::default(), close).unwrap();
+    assert!(daemon.agent(fixture.agent).closed);
+    assert_eq!(fixture.lines("launches").len(), 1);
+    assert_eq!(fixture.lines("prompts").len(), 1);
+    daemon.kill();
+}
