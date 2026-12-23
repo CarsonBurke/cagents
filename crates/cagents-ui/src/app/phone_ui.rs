@@ -117,7 +117,7 @@ impl Question {
 /// asked about one and beside those already paired.
 fn can(allowed: &Allowed) -> String {
     let mut can = vec![
-        "read your conversations, code and pull requests",
+        "read your chats, code and pull requests",
         "message your agents",
         "approve what they ask",
     ];
@@ -138,6 +138,29 @@ fn cannot(allowed: Option<&Allowed>) -> &'static str {
     } else {
         "Can't start agents, commit or push"
     }
+}
+
+/// What the person is asked before a phone `allowed` this gets all of
+/// [`Allowed::asked`]: everything it doesn't have yet, so the question never
+/// names less than its answer gives.
+fn allow_question(name: &str, allowed: Option<&Allowed>) -> String {
+    let Some(allowed) = allowed else {
+        return format!("Allow {name} to connect?");
+    };
+    let mut gains: Vec<_> = Ability::ALL
+        .iter()
+        .filter(|ability| !allowed.allows(**ability))
+        .flat_map(|ability| match ability {
+            Ability::StartWork => &["start agents"][..],
+            Ability::Publish => &["commit", "push", "open pull requests"],
+        })
+        .copied()
+        .collect();
+    let last = gains.pop().unwrap_or("connect");
+    if gains.is_empty() {
+        return format!("Let {name} {last}?");
+    }
+    format!("Let {name} {} and {last}?", gains.join(", "))
 }
 
 /// What the person agrees to by allowing a phone: all of [`Allowed::asked`].
@@ -1104,11 +1127,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                 ),
                 Question::Allow => (
                     vec![
-                        design::heading(match allowed {
-                            Some(_) => format!("Let {} start agents?", phone.name),
-                            None => format!("Allow {} to connect?", phone.name),
-                        })
-                        .into(),
+                        design::heading(allow_question(&phone.name, allowed.as_ref())).into(),
                         design::body(allows()).into(),
                     ]
                     .into_iter()
@@ -1643,7 +1662,7 @@ mod tests {
     fn what_a_phone_can_do_names_only_what_it_was_allowed() {
         assert_eq!(
             can(&Allowed::follow()),
-            "read your conversations, code and pull requests, message your agents and approve \
+            "read your chats, code and pull requests, message your agents and approve \
              what they ask, as you"
         );
         let asked = can(&Allowed::asked());
@@ -1655,6 +1674,14 @@ mod tests {
         let earlier: Allowed = [Ability::StartWork].into_iter().collect();
         assert!(can(&earlier).ends_with(" and start agents in your projects, as you"));
         assert_eq!(cannot(Some(&earlier)), "Can't commit or push");
+        assert_eq!(
+            allow_question("Pixel", Some(&earlier)),
+            "Let Pixel commit, push and open pull requests?"
+        );
+        assert_eq!(
+            allow_question("Pixel", Some(&Allowed::follow())),
+            "Let Pixel start agents, commit, push and open pull requests?"
+        );
         assert!(allows().contains(&asked));
     }
 }

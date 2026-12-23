@@ -95,7 +95,7 @@ fn a_first_run_offers_one_folder_button_and_a_fix_for_every_agent() {
         assert!(buttons.contains(&install), "{install}: {buttons:?}");
     }
     // What nothing can be done with yet stays away.
-    for absent in ["New conversation", "New terminal", "New browser"] {
+    for absent in ["New chat", "New terminal", "New browser"] {
         assert!(
             !buttons.iter().any(|name| name.contains(absent)),
             "{absent}"
@@ -192,7 +192,7 @@ fn a_project_opens_a_conversation_only_where_an_agent_could_answer() {
         "{buttons:?}"
     );
     assert!(
-        buttons.contains(&"New conversation".to_owned()),
+        buttons.contains(&"New chat".to_owned()),
         "it can still be tried: {buttons:?}"
     );
     assert!(
@@ -328,12 +328,8 @@ fn a_ready_agent_opens_nothing_where_conversations_are_not_the_first_pane() {
 fn this_computers_saved_conversations_appear_only_once_there_are_some() {
     let app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
     let (buttons, text) = page(&app);
-    assert!(!text.iter().any(|line| line.contains("aved conversations")));
-    assert!(
-        !buttons
-            .iter()
-            .any(|name| name.contains("aved conversations"))
-    );
+    assert!(!text.iter().any(|line| line.contains("aved chats")));
+    assert!(!buttons.iter().any(|name| name.contains("aved chats")));
 }
 
 /// The page comes back by itself once a sign-in started there works, and the

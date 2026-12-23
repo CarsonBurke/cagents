@@ -115,11 +115,6 @@ impl Runtime {
         })
     }
 
-    pub(in crate::app) fn reveal_child_find_match(&mut self, key: &str) {
-        self.reveal_failure_for_find(key);
-        self.apply_find_plan(key);
-    }
-
     pub(in crate::app) fn refresh_find(&mut self) {
         self.refresh_failure_previews();
         self.refresh_find_work();

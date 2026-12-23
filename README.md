@@ -101,7 +101,7 @@ in to or install the others. With one ready, the folder opens on a new
 conversation. Open a terminal beside it with `Ctrl+Shift+T` on Linux or
 `Cmd+Shift+T` on a Mac.
 
-Choose **New tab → Resume conversation** to reopen a saved chat, including
+Choose **New tab → Resume chat** to reopen a saved chat, including
 conversations from configured provider history. Move between panes with
 `Alt+Q` and `Alt+R` (or `Ctrl+PageUp` and `Ctrl+PageDown`). Use the command
 palette's **Cycle pane width** action to resize the focused pane, and

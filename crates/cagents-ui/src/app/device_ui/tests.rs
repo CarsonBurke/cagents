@@ -547,10 +547,15 @@ fn a_device_ssh_cannot_reach_is_reported_without_asking_it_more() {
     assert!(matches!(failure, OpenFailure::Other(message) if message == slow));
     // Any other failure is still looked into.
     let asked = std::cell::Cell::new(0);
-    let _ = diagnose_with("build-host", Some("the daemon stopped"), None, |_| {
-        asked.set(asked.get() + 1);
-        Ok((false, String::new()))
-    });
+    let _ = diagnose_with(
+        "build-host",
+        Some("the background service stopped"),
+        None,
+        |_| {
+            asked.set(asked.get() + 1);
+            Ok((false, String::new()))
+        },
+    );
     assert_eq!(asked.get(), 2);
 }
 

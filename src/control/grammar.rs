@@ -350,7 +350,7 @@ pub enum TopCommand {
     Transcript(TranscriptArgs),
     /// Reopen the conversations of sessions whose provider stopped.
     #[command(
-        after_help = "With no sessions or scope, or with --list, lists what can be resumed and why each stopped, without resuming anything. Each resumes as its pane's Resume would in the app: the exact saved conversation, in its original directory and on its original account. It then waits idle for its next message. With --device, resumes that machine's sessions, as after a reboot with no one logged in."
+        after_help = "With no sessions or scope, or with --list, lists what can be resumed and why each stopped, without resuming anything. Each resumes as its pane's Resume would in the app: the exact saved chat, in its original directory and on its original account. It then waits idle for its next message. With --device, resumes that machine's sessions, as after a reboot with no one logged in."
     )]
     Resume(ResumeArgs),
     /// Inspect native resident capacity and explicitly release completed handles.
@@ -359,11 +359,11 @@ pub enum TopCommand {
         command: ChatCommand,
     },
     /// Message another session.
-    #[command(after_help = "A live conversation receives the message once it is idle.")]
+    #[command(after_help = "A live chat receives the message once it is idle.")]
     Send(SendArgs),
     /// Compact one or more live conversations.
     #[command(
-        after_help = "A busy conversation compacts after its turn and any queued follow-ups. Submitted means the daemon handed off the command. Use --wait to report provider-confirmed outcomes. A wait timeout leaves requests queued or running."
+        after_help = "A busy chat compacts after its turn and any queued follow-ups. Submitted means the background service handed off the command. Use --wait to report provider-confirmed outcomes. A wait timeout leaves requests queued or running."
     )]
     Compact(compact::CompactArgs),
     /// Message another session and wait for its reply.
@@ -457,7 +457,7 @@ pub enum TopCommand {
     },
     /// Show pages you made, such as a report, in this session's conversation.
     #[command(
-        after_help = "The person sees each page as a card in the conversation, and opens it in a browser. A page suits numbers, comparisons, charts and before/after results; Markdown suits prose, lists and small tables."
+        after_help = "The person sees each page as a card in the chat, and opens it in a browser. A page suits numbers, comparisons, charts and before/after results; Markdown suits prose, lists and small tables."
     )]
     Artifact {
         #[command(subcommand)]
@@ -593,7 +593,7 @@ pub enum DaemonCommand {
     Start,
     /// Start the daemon when this computer boots, before anyone logs in.
     #[command(
-        after_help = "Installs a systemd user unit that runs `cagents daemon start` at boot, beside the graphical-login autostart; whichever runs first starts the daemon. The user manager starts at boot only with lingering on (`loginctl enable-linger`), which `status` reports."
+        after_help = "Installs a systemd user unit that runs `cagents daemon start` at boot, beside the graphical-login autostart; whichever runs first starts the background service. The user manager starts at boot only with lingering on (`loginctl enable-linger`), which `status` reports."
     )]
     Boot {
         #[command(subcommand)]
@@ -707,7 +707,7 @@ pub enum DaemonCommand {
     },
     /// Stop the daemon.
     #[command(
-        after_help = "Waits up to 30 seconds for the daemon to exit. Without a value, --confirm prompts on the terminal. \
+        after_help = "Waits up to 30 seconds for the background service to exit. Without a value, --confirm prompts on the terminal. \
             A service unit or script has no terminal, so it may pass a capability from \
             `daemon preflight` instead, the same counted authority \
             `cagents-ui --confirm-daemon-stop` uses."
@@ -749,13 +749,17 @@ pub enum DaemonCommand {
         yes: bool,
     },
     /// Print this executable's wire protocol version.
-    #[command(after_help = "Contacts no daemon.")]
+    #[command(after_help = "Contacts no background service.")]
     ProtocolVersion,
     /// Print the schema of the shared-model store on disk.
-    #[command(after_help = "Prints nothing if there is no store. Refuses while a daemon runs.")]
+    #[command(
+        after_help = "Prints nothing if there is no store. Refuses while a background service runs."
+    )]
     StoreSchema,
     /// Convert the shared-model store back to an older schema.
-    #[command(after_help = "Lets an older release's daemon open it. Refuses while a daemon runs.")]
+    #[command(
+        after_help = "Lets an older release's background service open it. Refuses while a background service runs."
+    )]
     DowngradeStore {
         /// The schema to convert to, such as one `daemon store-schema` printed
         /// before an update.
@@ -801,7 +805,7 @@ pub enum TerminalCommand {
     },
     /// Write UTF-8 text to a terminal.
     Write {
-        #[arg(help = "The daemon terminal ID.")]
+        #[arg(help = "The background service terminal ID.")]
         terminal_id: TerminalId,
         #[arg(help = "UTF-8 text to write.")]
         text: String,
@@ -818,7 +822,7 @@ pub enum TerminalCommand {
     },
     /// Wait until a current terminal snapshot contains text.
     Wait {
-        #[arg(help = "The daemon terminal ID.")]
+        #[arg(help = "The background service terminal ID.")]
         terminal_id: TerminalId,
         #[arg(long)]
         #[arg(help = "Text that must appear in the terminal snapshot.")]

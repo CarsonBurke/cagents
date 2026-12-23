@@ -77,7 +77,7 @@ fn read_catalog() -> Result<Vec<Summary>, String> {
         |response| match response {
             Response::Listed(rows) => Ok(rows),
             Response::Refused(error) => Err(error.to_string()),
-            _ => Err("The daemon answered the command list with something else".into()),
+            _ => Err("The background service answered the command list with something else".into()),
         },
         |row| row.id,
     )

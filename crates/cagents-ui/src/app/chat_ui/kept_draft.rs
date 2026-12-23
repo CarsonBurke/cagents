@@ -396,7 +396,7 @@ impl Cagents {
     pub(in crate::app) fn report_kept_chat_work(&mut self) {
         self.report_notice(TransientNotice::success(
             Raised::Asked,
-            "Unsent chat work kept in this window. Use Reopen closed pane or Resume conversation to get it back.",
+            "Unsent chat work kept in this window. Use Reopen closed pane or Resume chat to get it back.",
         ));
     }
 
@@ -1880,7 +1880,7 @@ mod tests {
         else {
             panic!("a chat");
         };
-        session.launch.session_id = Some("another conversation".into());
+        session.launch.session_id = Some("another chat".into());
 
         write(&mut app, card, "with a new instruction");
         let edited_in_composer = app.persistent_workspace();

@@ -54,14 +54,14 @@ pub(super) fn run_absent(arguments: Vec<OsString>) {
     let socket = daemon_socket_path().unwrap();
     assert!(
         UnixStream::connect(&socket).is_err(),
-        "the daemon must be gone"
+        "the background service must be gone"
     );
     let _fence = hold_launch_fence();
     let result = run_from_with_staged_lookup(arguments, |_, _| Ok(None));
     assert_eq!(result, ExitCode::FAILURE);
     assert!(
         UnixStream::connect(&socket).is_err(),
-        "no daemon was started"
+        "no background service was started"
     );
 }
 

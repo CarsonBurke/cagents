@@ -579,7 +579,7 @@ mod tests {
                         label: "Main".into(),
                         limit: None,
                         suffix: None,
-                        description: "Main conversation".into(),
+                        description: "Main chat".into(),
                         selected,
                         id: None,
                         on_press: Some(()),

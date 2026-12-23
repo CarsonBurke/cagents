@@ -71,7 +71,7 @@ pub(super) fn source<'a>(model: &'a DiffModel, text: &'a DiffLineText) -> &'a st
     }
 }
 
-fn line(model: &DiffModel, side: Side, row: usize) -> Option<&str> {
+pub(super) fn line(model: &DiffModel, side: Side, row: usize) -> Option<&str> {
     let text = match side {
         UNIFIED => &model.inline_rows.get(row)?.text,
         OLD => model.split_rows.get(row)?.old_text.as_ref()?,
@@ -240,6 +240,23 @@ impl RepositoryRuntime {
         lines.reference(old.as_deref().unwrap_or(&path), &path, side == OLD)
     }
 
+    /// The selected lines as the beginning of a message about them.
+    fn diff_quote(&self) -> Option<String> {
+        let (lines, side) = self.selected_diff_lines()?;
+        let path = self.diff_pathspec()?;
+        let old = self.comparison_old_path();
+        let comparison = match &self.diff_basis {
+            DiffBasis::IndexToWorktree => "the unstaged changes".to_owned(),
+            DiffBasis::HeadToIndex => "the staged changes".to_owned(),
+            DiffBasis::MergeBaseToHead { base_ref, .. } => {
+                format!("this branch compared with {}", base_ref.short_name())
+            }
+            DiffBasis::CommitToParent { oid, .. } => format!("commit {}", oid.short()),
+            DiffBasis::PullRequest { number, .. } => format!("pull request #{number}"),
+        };
+        lines.quote(old.as_deref().unwrap_or(&path), &path, side, &comparison)
+    }
+
     /// The selected rows, when some are removed lines and some aren't.
     fn rows_with_and_without_removed(&self) -> Option<(&DiffModel, &[InlineDiffRow], At, At)> {
         let model = self.diff_model()?;
@@ -286,6 +303,19 @@ impl RepositoryRuntime {
         Some(self.editor_line_for_source(line) + 1)
     }
 
+    /// Why "Open in editor" can't be used.
+    fn editor_line_refusal(&self) -> &'static str {
+        if self.reviews_pull_request() {
+            "Check out the pull request to edit its files"
+        } else if self.is_saving() {
+            "The file is being saved"
+        } else if self.diff_model().is_some_and(|model| model.absent[1]) {
+            "The file was deleted"
+        } else {
+            "This version isn’t the one in the worktree"
+        }
+    }
+
     pub(super) fn diff_text_command(
         &mut self,
         card: CardId,
@@ -302,6 +332,11 @@ impl RepositoryRuntime {
                     .editor_line()
                     .and_then(|line| self.go_to_line(card, line, None))
                     .unwrap_or_else(Task::none);
+            }
+            DiffTextCommand::AskAgent => {
+                return self.diff_quote().map_or_else(Task::none, |text| {
+                    Task::done(RepositoryAction::AskAboutLines { card, text })
+                });
             }
             DiffTextCommand::SelectAll => {
                 let side = self.selection().map_or(
@@ -345,42 +380,63 @@ impl RepositoryRuntime {
     /// The comparison's menu, for the lines selected as it opens.
     pub(super) fn diff_text_menu(&self, card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>> {
         use widget::menu::{Item, KeyBind, key_bind::Modifier};
-        let entry = |label, command, enabled| {
-            let command = DiffTextMenuCommand(card, command);
-            if enabled {
-                Item::Button(label, None, command)
-            } else {
-                Item::ButtonDisabled(label, None, command)
-            }
-        };
         let lines = self.selected_diff_lines();
-        let mut items = vec![entry("Copy", DiffTextCommand::Copy, lines.is_some())];
+        let nothing = lines.is_none().then_some("Nothing is selected");
+        let changes = lines.is_some_and(|(lines, _)| lines.has_change());
+        // Each entry with why it can't be used, if it can't, in groups.
+        let mut copies = vec![("Copy", DiffTextCommand::Copy, nothing)];
         if self.rows_with_and_without_removed().is_some() {
-            items.push(entry(
+            copies.push((
                 "Copy without removed lines",
                 DiffTextCommand::CopyWithoutRemoved,
-                true,
+                None,
             ));
         }
-        let changes = lines.is_some_and(|(lines, _)| lines.has_change());
-        items.extend([
-            // Unchanged lines make no patch.
-            entry("Copy as patch", DiffTextCommand::CopyPatch, changes),
-            entry(
+        copies.extend([
+            (
+                "Copy as patch",
+                DiffTextCommand::CopyPatch,
+                nothing.or((!changes).then_some("No changed line is selected")),
+            ),
+            (
                 "Copy line reference",
                 DiffTextCommand::CopyReference,
-                self.selection().is_some(),
+                nothing,
             ),
-            Item::Divider,
-            entry(
-                "Open in editor",
-                DiffTextCommand::OpenInEditor,
-                self.editor_line().is_some(),
-            ),
-            Item::Divider,
-            entry("Select all", DiffTextCommand::SelectAll, true),
-            entry("Find", DiffTextCommand::Find, true),
         ]);
+        let editor = nothing.or_else(|| {
+            self.editor_line()
+                .is_none()
+                .then(|| self.editor_line_refusal())
+        });
+        let groups = [
+            copies,
+            vec![
+                ("Ask an agent", DiffTextCommand::AskAgent, nothing),
+                ("Open in editor", DiffTextCommand::OpenInEditor, editor),
+            ],
+            vec![
+                ("Select all", DiffTextCommand::SelectAll, None),
+                ("Find", DiffTextCommand::Find, None),
+            ],
+        ];
+        let mut items = Vec::new();
+        let mut refused = Vec::new();
+        for group in groups {
+            if !items.is_empty() {
+                items.push(Item::Divider);
+            }
+            for (label, command, refusal) in group {
+                let command = DiffTextMenuCommand(card, command);
+                items.push(match refusal {
+                    None => Item::Button(label, None, command),
+                    Some(refusal) => {
+                        refused.push((items.len(), label, refusal));
+                        Item::ButtonDisabled(label, None, command)
+                    }
+                });
+            }
+        }
         let chord = |key: &str| KeyBind {
             modifiers: vec![Modifier::Ctrl],
             key: iced::keyboard::Key::Character(key.into()),
@@ -393,7 +449,11 @@ impl RepositoryRuntime {
             ),
             (chord("f"), DiffTextMenuCommand(card, DiffTextCommand::Find)),
         ]);
-        widget::menu::items(&keys, items)
+        let mut trees = widget::menu::items(&keys, items);
+        for (index, label, refusal) in refused {
+            trees[index] = refused_entry(label, refusal);
+        }
+        trees
     }
 
     /// Puts the caret on the change the reader stepped to, for the keys that
@@ -420,6 +480,27 @@ impl RepositoryRuntime {
     pub(super) fn reveal_diff_caret(&self) {
         self.diff_text.borrow_mut().reveal = true;
     }
+}
+
+/// A greyed menu entry with the reason it can't be used beneath its name.
+fn refused_entry(
+    label: &'static str,
+    refusal: &'static str,
+) -> widget::menu::Tree<RepositoryAction> {
+    widget::menu::Tree::from(Element::from(
+        widget::menu::menu_button(vec![
+            // The room the menu's own entries leave for an icon.
+            widget::space::horizontal()
+                .width(14.0 + f32::from(cosmic::theme::spacing().space_xxs))
+                .into(),
+            widget::column::with_children([
+                widget::text(label).into(),
+                crate::design::caption(refusal).into(),
+            ])
+            .into(),
+        ])
+        .height(Length::Fixed(48.0)),
+    ))
 }
 
 /// The columns of code in a diff `width` wide.

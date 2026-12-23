@@ -402,6 +402,13 @@ fn find_opens_a_fold_on_a_match_beneath_it_for_that_query() {
         "barrier".into(),
     ));
     let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime.opened.get(&key),
+        None,
+        "the answer holds it too, in view"
+    );
+    drop(find_navigation::step_for_test(&mut app, target, false));
+    let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.opened.get(&key), Some(&true), "find opened it");
     assert_eq!(
         runtime.find_disclosure.reader_turn(&key, &runtime.opened),
@@ -1104,7 +1111,7 @@ fn closing_find_keeps_open_the_fold_the_reader_landed_in_and_closes_the_rest() {
     ));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.find_matches.len(), 2);
-    // The reader landed on one match, and the search passed the other.
+    // The reader landed on one match, and goes on to the other.
     let landed = runtime
         .find_matches
         .get_index(runtime.find_index)
@@ -1125,8 +1132,14 @@ fn closing_find_keeps_open_the_fold_the_reader_landed_in_and_closes_the_rest() {
     );
     assert_ne!(one, two);
     assert_eq!(runtime.opened.get(&two), Some(&true), "find opened it");
-    runtime.apply_find_plan(&passed);
-    assert_eq!(runtime.opened.get(&one), Some(&true));
+    drop(app.handle_chat_ui(Action::FindNext(target, false)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.opened.get(&one), Some(&true), "find opened it");
+    assert_ne!(
+        runtime.opened.get(&two),
+        Some(&true),
+        "the match the reader left folds again"
+    );
 
     drop(app.handle_chat_ui(Action::CloseFind(target)));
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -1139,13 +1152,13 @@ fn closing_find_keeps_open_the_fold_the_reader_landed_in_and_closes_the_rest() {
                 .unwrap(),
         )
     };
-    assert!(open(&two), "the match the reader is on stays in view");
+    assert!(open(&one), "the match the reader is on stays in view");
     assert_eq!(
-        runtime.find_disclosure.reader_turn(&two, &runtime.opened),
+        runtime.find_disclosure.reader_turn(&one, &runtime.opened),
         Some(true),
         "now as the reader's own choice, which the line closes again"
     );
-    assert!(!open(&one), "what the search opened on its way closes");
+    assert!(!open(&two), "what the search opened on its way closes");
 }
 
 #[test]

@@ -53,7 +53,7 @@ pub(super) fn show(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running cagents daemon predates `cagents work show`. Restart cagents to update it.",
+                "The running cagents background service predates `cagents work show`. Restart cagents to update it.",
             )
         })?;
     let now_ms = cagents::chat::now_ms().unwrap_or_default();
@@ -230,7 +230,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
             .any(|occupant| occupant.state == Standing::Working))
     .then(|| "What an agent does shows here within a minute.".to_owned());
     let reading = shown.reading.then(|| {
-        "The daemon is still reading what earlier sessions did, so someone may be missing."
+        "The background service is still reading what earlier sessions did, so someone may be missing."
             .to_owned()
     });
     let unread = shown.forge_error.as_deref().map(|error| {
@@ -349,10 +349,7 @@ fn context(shown: &Shown, contributor: &Contributor, now_ms: u64) -> String {
         when(me, "me"),
         when(holds, "holds it"),
         cache,
-        when(
-            contributor.moved_on,
-            "has since started another conversation",
-        ),
+        when(contributor.moved_on, "has since started another chat"),
         when(contributor.by_subagent, "through a subagent"),
         titled(contributor.title.as_deref()),
     ]
@@ -393,7 +390,7 @@ fn next_step(shown: &Shown, program: &str, length: usize) -> Option<(String, &'s
         Standing::Closed => None,
         Standing::Exited => Some((
             format!("{program} transcript {id}"),
-            "reads its holder's conversation",
+            "reads its holder's chat",
         )),
         _ => Some((
             format!("{program} send {id} MESSAGE"),

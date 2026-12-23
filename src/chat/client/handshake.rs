@@ -345,15 +345,15 @@ pub(super) fn switch_withdrawn() -> StartFailure {
 }
 
 /// Opens a native chat connection with its `Connect` handshake, and returns
-/// the daemon's proof. No request has been written yet when this fails.
+/// the daemon's proof and what it answered it understands. No request has been written yet when this fails.
 pub(super) fn connect_handshake(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
     timeout: Duration,
-) -> Result<(HostSessionProof, bool), HandshakeError> {
-    use ipc::capabilities::{Capabilities, Capability, Hello};
-    use ipc::named::ResolveExistingChat;
+) -> Result<(HostSessionProof, Capabilities), HandshakeError> {
+    use ipc::capabilities::{Capability, Hello};
+    use ipc::named::{ChatFind, ResolveExistingChat};
 
     let remote = crate::device::remote_handshake(stream);
     if let Some(remote) = &remote {
@@ -369,7 +369,8 @@ pub(super) fn connect_handshake(
         .is_none()
         .then(|| crate::device::local_handshake(stream))
         .flatten();
-    let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY);
+    let mut capabilities =
+        Capabilities::only(ResolveExistingChat::CAPABILITY).with(ChatFind::CAPABILITY);
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
@@ -389,7 +390,7 @@ pub(super) fn connect_handshake(
             &capabilities.with_device_id(connect, expected_id),
         )
         .map_err(|e| e.to_string())?;
-    let mut can_resolve_existing = false;
+    let mut answered = Capabilities::default();
     let mut device_id = None;
     let response = receive_handshake_decoding(stream, codec, 1, expected, timeout, |bytes| {
         let hello = Hello::<ServerEnvelope>::decode(bytes)?;
@@ -398,11 +399,10 @@ pub(super) fn connect_handshake(
         {
             return Err(error.into());
         }
-        let answered = hello.capabilities.ok().flatten().unwrap_or_default();
+        answered = hello.capabilities.ok().flatten().unwrap_or_default();
         device_id = hello
             .device_id
             .filter(|_| answered.contains(Capability::DeviceIdentity));
-        can_resolve_existing = answered.contains(ResolveExistingChat::CAPABILITY);
         Ok(hello.envelope)
     })?;
     match response {
@@ -418,20 +418,20 @@ pub(super) fn connect_handshake(
             } else if let Some(local) = local {
                 local.record(device_id);
             }
-            Ok((proof, can_resolve_existing))
+            Ok((proof, answered))
         }
         _ => Err("Daemon did not complete native chat handshake".into()),
     }
 }
 /// Opens a native chat on `stream`, handshaking only a bare connection, and
-/// returns the stream with the daemon's proof. A proven connection meets
+/// returns the stream with the daemon's proof and what both understand. A proven connection meets
 /// `expected` as the daemon would have answered its `Connect`.
 pub(super) fn chat_handshake(
     stream: ChatStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
     intent: Intent,
-) -> Result<(UnixStream, HostSessionProof, bool), HandshakeError> {
+) -> Result<(UnixStream, HostSessionProof, Capabilities), HandshakeError> {
     let stream = match stream {
         ChatStream::Bare(stream) if intent == Intent::OpenHistory => {
             crate::control::ControlClient::from_stream_with_deadline(
@@ -443,19 +443,20 @@ pub(super) fn chat_handshake(
         }
         stream => stream,
     };
-    let (stream, proof, can_resolve_existing) = match stream {
+    let (stream, proof, capabilities) = match stream {
         ChatStream::Bare(mut stream) => {
-            let (proof, can_resolve_existing) =
+            let (proof, capabilities) =
                 connect_handshake(&mut stream, codec, expected, CHAT_ATTACH_TIMEOUT)?;
-            (stream, proof, can_resolve_existing)
+            (stream, proof, capabilities)
         }
         ChatStream::Proven {
             stream,
             proof,
-            can_open_history,
-            can_resolve_existing,
+            capabilities,
         } => {
-            if intent == Intent::OpenHistory && !can_open_history {
+            if intent == Intent::OpenHistory
+                && !capabilities.contains(ipc::named::ChatOpenHistory::CAPABILITY)
+            {
                 return Err(
                     "Update this device's daemon to open this saved conversation read-only.".into(),
                 );
@@ -464,11 +465,11 @@ pub(super) fn chat_handshake(
                 ipc::validate_proof(Some(expected), &proof)
                     .map_err(|error| HandshakeError::ProofChanged(Some(error)))?;
             }
-            (stream, proof, can_resolve_existing)
+            (stream, proof, capabilities)
         }
     };
     set_chat_timeouts(&stream)?;
-    Ok((stream, proof, can_resolve_existing))
+    Ok((stream, proof, capabilities))
 }
 
 pub(super) fn read_history_attachment(

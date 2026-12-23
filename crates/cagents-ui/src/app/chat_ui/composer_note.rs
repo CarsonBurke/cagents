@@ -13,7 +13,7 @@
 use super::*;
 
 /// Said of a draft that was being sent as its chat or window closed.
-pub(super) const MAY_HAVE_ARRIVED: &str = "This was being sent when it was last open, so it may have arrived. Check the conversation before you send it again.";
+pub(super) const MAY_HAVE_ARRIVED: &str = "This was being sent when it was last open, so it may have arrived. Check the chat before you send it again.";
 
 /// The composer's notes: one about the last try, which is shown while it
 /// lasts, that the draft may have been sent already, and one about a lasting

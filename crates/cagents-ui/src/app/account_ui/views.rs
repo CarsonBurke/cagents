@@ -254,7 +254,7 @@ impl Cagents {
             // window's own, so where it came from goes unsaid.
             let source = match snapshot.source {
                 UsageSource::Probe | UsageSource::Cache => "",
-                UsageSource::Live => " · from a running conversation",
+                UsageSource::Live => " · from a running chat",
                 UsageSource::Recorded => " · as Omp recorded it",
             };
             let checking = if checking { " · checking…" } else { "" };

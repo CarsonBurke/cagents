@@ -992,7 +992,7 @@ impl cosmic::Application for StartupWait {
         let (title, detail, note) = match &self.kind {
             StartupWaitKind::Daemon => (
                 "Starting cagents".to_owned(),
-                "The cagents daemon is still starting. Your workspace opens as soon as it is ready.".to_owned(),
+                "The background service is still starting. Your workspace opens as soon as it is ready.".to_owned(),
                 "Starting can take longer while it restores your sessions. Hiding this message does not stop cagents from opening.",
             ),
             StartupWaitKind::Update => (

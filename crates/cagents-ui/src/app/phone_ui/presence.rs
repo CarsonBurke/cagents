@@ -161,7 +161,7 @@ fn run(stop: &Stop, mut canceled: &UnixStream, counts: &watch::Sender<usize>) {
                     Ok(Some(client)) => client,
                     Ok(None) => return,
                     Err(error) => {
-                        tracing::debug!(%error, "could not watch for the local daemon socket");
+                        tracing::debug!(%error, "could not watch for the local background service socket");
                         return;
                     }
                 }
@@ -367,7 +367,7 @@ mod tests {
             ControlError::IncompleteProof,
             ControlError::Remote {
                 code: ProtocolErrorCode::UnsupportedVersion,
-                message: "incompatible daemon".into(),
+                message: "incompatible background service".into(),
                 retryable: false,
             },
         ] {

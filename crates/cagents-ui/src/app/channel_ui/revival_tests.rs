@@ -461,7 +461,7 @@ fn reopening_the_last_card_of_a_retired_channel_brings_the_channel_back() {
     fixture.reopen_pane();
 
     let resumed = fixture.resumed().clone();
-    assert_eq!(resumed.title, TITLE, "the conversation keeps its own name");
+    assert_eq!(resumed.title, TITLE, "the chat keeps its own name");
     let channel = fixture.active_channel().clone();
     assert_ne!(
         channel.id, fixture.channel,
@@ -1133,7 +1133,7 @@ fn a_deferred_reopen_refuses_another_request_and_remains_pending() {
 
     let refusal = TransientNotice::error(
         Raised::Asked,
-        "A conversation is already opening. Wait for it to open, then try again.",
+        "A chat is already opening. Wait for it to open, then try again.",
     );
     fixture.reopen_pane();
     assert_eq!(fixture.app.status.take(), Some(refusal.clone()));

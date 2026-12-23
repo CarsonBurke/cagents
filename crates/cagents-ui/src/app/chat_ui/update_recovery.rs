@@ -37,10 +37,10 @@ pub(in crate::app) enum UpdateWait {
 
 pub(super) const RESTORING_TITLE: &str = "Reopening after the update";
 pub(super) const HELD_TITLE: &str = "Held after the update";
-const RESTORING: &str = "cagents is still reopening conversations after the update.";
+const RESTORING: &str = "cagents is still reopening chats after the update.";
 /// The hold lasts as long as the daemon that holds it, so nothing here says
 /// it ends by itself.
-const HELD: &str = "The update couldn't reopen every conversation, so cagents is holding them as they were. Nothing was closed or deleted.";
+const HELD: &str = "The update couldn't reopen every chat, so cagents is holding them as they were. Nothing was closed or deleted.";
 
 /// How the reader ends a hold. A pane may learn of it after the window's
 /// retained notice is gone, so it carries the same steps. In a window showing
@@ -51,7 +51,7 @@ fn held_steps(device: Option<&str>) -> String {
         || "run \"cagents daemon stop\" and reopen cagents".to_owned(),
         |device| format!("run \"cagents daemon stop\" on {device} and reopen cagents here"),
     );
-    format!("To end the hold, let the held sessions finish or close them, then {stop}.")
+    format!("To end the hold, let what is held finish, or close it, then {stop}.")
 }
 
 /// The name of the device this window shows, if it isn't this computer.
@@ -84,18 +84,18 @@ impl UpdateWait {
                 "Your message is kept here, and you can send it once that finishes."
             }
             (Self::Held, false) => {
-                "The update couldn't reopen every conversation, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New conversations can start meanwhile."
+                "The update couldn't reopen every chat, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New chats can start meanwhile."
             }
             (Self::Held, true) => {
-                "Your message wasn't sent and is kept here: cagents is holding conversations from the update, and this one can't start during the hold."
+                "Your message wasn't sent and is kept here: cagents is holding chats from the update, and this one can't start during the hold."
             }
             // The action is on the button beside it, whose label differs
             // between a pane and a pane that has no conversation yet.
             (Self::Unconfirmed, false) => {
-                "This conversation tried to open while cagents was still reopening conversations after the update. Nothing in it changed."
+                "This chat tried to open while cagents was still reopening chats after the update. Nothing in it changed."
             }
             (Self::Unconfirmed, true) => {
-                "Your message wasn't sent: cagents was still reopening conversations after the update. It's kept here."
+                "Your message wasn't sent: cagents was still reopening chats after the update. It's kept here."
             }
         };
         if self == Self::Held {
@@ -257,7 +257,7 @@ impl Cagents {
         let wait = match &answer {
             Ok(state) => UpdateWait::of(state),
             Err(Unanswered { reason, away }) => {
-                tracing::debug!(%reason, away, "could not ask the daemon about its update restore");
+                tracing::debug!(%reason, away, "could not ask the background service about its update restore");
                 if *away {
                     self.chat_ui.update_recovery.wait
                 } else {
@@ -524,7 +524,7 @@ mod tests {
                 retryable: false,
             },
             ControlError::UnexpectedResponse {
-                expected: "daemon startup state",
+                expected: "background service startup state",
                 actual: "request acceptance",
             },
         ] {
@@ -557,11 +557,11 @@ mod tests {
     fn the_steps_for_ending_a_hold_name_the_device_the_window_shows() {
         assert_eq!(
             held_steps(Some("build-host")),
-            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents here."
+            "To end the hold, let what is held finish, or close it, then run \"cagents daemon stop\" on build-host and reopen cagents here."
         );
         assert_eq!(
             held_steps(None),
-            "To end the hold, let the held sessions finish or close them, then run \"cagents daemon stop\" and reopen cagents."
+            "To end the hold, let what is held finish, or close it, then run \"cagents daemon stop\" and reopen cagents."
         );
     }
 }

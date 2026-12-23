@@ -2,7 +2,7 @@ use super::*;
 
 /// What Resume says when the folder it needs is still gone.
 const FOLDER_STILL_MISSING: &str =
-    "That folder still isn't there. Restore it, then press Resume conversation again.";
+    "That folder still isn't there. Restore it, then press Resume chat again.";
 
 impl Cagents {
     pub(super) fn handle_chat_ready(&mut self, target: Target, ready: Ready) -> Task<Message> {
@@ -141,7 +141,7 @@ impl Cagents {
                     || handle.proof() != canonical.proof
                     || handle.snapshot().session_id != canonical.launch.session_id
                 {
-                    return Err("The daemon did not confirm the reissued conversation.".into());
+                    return Err("The background service did not confirm the reissued chat.".into());
                 }
                 Ok(handle)
             }),
@@ -182,7 +182,7 @@ impl Cagents {
             && failure.recovery == chat::Recovery::Fresh
             && let Some(named) = self.open_agent_conversation(target.card, &attempt.session)
         {
-            tracing::info!(card = %target.card, "reopening the conversation the card's agent names");
+            tracing::info!(card = %target.card, "reopening the chat the card's agent names");
             if let Some(state) = self.card_state_mut(target.card) {
                 state.kind = CardKind::Chat(named.clone());
             }
@@ -199,7 +199,7 @@ impl Cagents {
                 {
                     self.status = Some(TransientNotice::error(
                         attempt.raised(),
-                        "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
+                        "This chat didn't open: what came back wasn't your saved chat. The saved one is untouched.",
                     ));
                     return Task::none();
                 }
@@ -215,7 +215,7 @@ impl Cagents {
                     {
                         self.status = Some(TransientNotice::error(
                             attempt.raised(),
-                            "This chat didn't open: what came back wasn't your saved conversation. The saved one is untouched.",
+                            "This chat didn't open: what came back wasn't your saved chat. The saved one is untouched.",
                         ));
                         return Task::none();
                     }
@@ -260,7 +260,7 @@ impl Cagents {
                     {
                         self.status = Some(TransientNotice::error(
                             attempt.raised(),
-                            "This chat didn't reopen: what came back wasn't your saved conversation. The saved one is untouched.",
+                            "This chat didn't reopen: what came back wasn't your saved chat. The saved one is untouched.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
                     }
@@ -297,7 +297,7 @@ impl Cagents {
                             // Without a send to carry over, the person chose
                             // the account.
                             Raised::asked_if(automatic_submit.is_none()),
-                            "This chat didn't continue on the other account: what came back wasn't your saved conversation. It stays on its own account.",
+                            "This chat didn't continue on the other account: what came back wasn't your saved chat. It stays on its own account.",
                         ));
                         return self.retire_chat(target.card, Some(handle), None);
                     }
@@ -682,8 +682,7 @@ impl Cagents {
                 let reattach = cancelled == Some(Cancelled::WhileWaiting);
                 let disconnect = attempt.disconnect.filter(|_| !reattach).or_else(|| {
                     let handle = self.chat_runtime_mut(target)?.handle()?;
-                    (!reattach && !handle.is_connected())
-                        .then(|| "Conversation connection closed".into())
+                    (!reattach && !handle.is_connected()).then(|| "Chat connection closed".into())
                 });
                 // Use the ordinary disconnect path after installing
                 // the handle and any complete queue receipts, before
@@ -766,7 +765,7 @@ impl Cagents {
                         } else {
                             self.handle_chat_ui_inner(Action::Wake(
                                 target,
-                                Wake::Disconnected("Conversation connection closed".into()),
+                                Wake::Disconnected("Chat connection closed".into()),
                             ))
                         };
                     return Task::batch([
@@ -913,7 +912,7 @@ impl Cagents {
                 // is nothing to retire and no account to restore.
                 // A send the person cancelled was withdrawn as they
                 // asked, and needs no explanation.
-                tracing::info!(card = %target.card, recovery = ?failure.recovery, reason = %failure.message, "the daemon did not admit an automatic account switch");
+                tracing::info!(card = %target.card, recovery = ?failure.recovery, reason = %failure.message, "the background service did not admit an automatic account switch");
                 let cancelled = automatic_submit
                     .as_ref()
                     .is_some_and(|send| send.cancelled.is_some());
@@ -1097,7 +1096,7 @@ impl Cagents {
                         // the attempt that succeeds withdraws the notice.
                         let pane = self
                             .notice_pane_name(target.card)
-                            .unwrap_or_else(|| "a conversation".to_owned());
+                            .unwrap_or_else(|| "a chat".to_owned());
                         // A launch that names no conversation had none to
                         // reopen: starting it is what failed.
                         // An agent's conversation that ran is reopened,

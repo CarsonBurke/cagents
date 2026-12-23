@@ -290,7 +290,7 @@ fn a_stale_reread_does_not_start_a_later_run() {
 
     let _ = app.update_command_run(Action::Reread {
         key: current,
-        result: Arc::new(Err("The daemon stopped".into())),
+        result: Arc::new(Err("The background service stopped".into())),
     });
     assert!(matches!(flow(&app).stage, Stage::Failed(_)));
 }
@@ -323,7 +323,7 @@ fn a_late_reply_to_an_earlier_run_is_ignored_and_a_closed_palette_hears_it_as_a_
     assert!(app.palette.command_run.is_none());
     let _ = app.update_command_run(Action::Finished {
         key,
-        result: Arc::new(Err("The daemon stopped".into())),
+        result: Arc::new(Err("The background service stopped".into())),
     });
     assert!(app.status.is_some());
 }

@@ -1280,12 +1280,12 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
                 !texts
                     .0
                     .iter()
-                    .any(|(text, _)| text.contains("Resuming saved conversations will require"))
+                    .any(|(text, _)| text.contains("Resuming saved chats will require"))
             );
             let caption = if enabled {
                 "This only removes the home from cagents. Its login, sessions and files stay where they are."
             } else {
-                "Managed accounts can't be removed yet. This one stays, with its login, conversations and files unchanged."
+                "Managed accounts can't be removed yet. This one stays, with its login, chats and files unchanged."
             };
             let bounds = texts
                 .0
@@ -2115,12 +2115,8 @@ fn a_new_chat_says_why_it_leaves_the_default() {
     assert_eq!(
         said(&app, Hold::Preferred),
         [
-            Some(
-                "This account is out, so new conversations start on another until it has usage again."
-            ),
-            Some(
-                "Your default account is out, so new conversations start here until it has usage again."
-            ),
+            Some("This account is out, so new chats start on another until it has usage again."),
+            Some("Your default account is out, so new chats start here until it has usage again."),
         ]
     );
     // One the reader picked for the chat stays, so there is nothing to say.
@@ -2135,12 +2131,8 @@ fn a_new_chat_says_why_it_leaves_the_default() {
     assert_eq!(
         said(&app, Hold::Preferred),
         [
-            Some(
-                "This account isn't signed in, so new conversations start on another until it is."
-            ),
-            Some(
-                "Your default account isn't signed in, so new conversations start here until it is."
-            ),
+            Some("This account isn't signed in, so new chats start on another until it is."),
+            Some("Your default account isn't signed in, so new chats start here until it is."),
         ]
     );
 }

@@ -235,7 +235,7 @@ fn fetch_agents(ticket: crate::live_read::Ticket, since: Option<Mark>) -> Task<M
                 // The rows read without the words, so a daemon that refuses
                 // them still lists its agents.
                 Err(error @ crate::control::ControlError::Remote { .. }) => {
-                    tracing::debug!(%error, "the daemon did not say what its agents were asked");
+                    tracing::debug!(%error, "the background service did not say what its agents were asked");
                     None
                 }
                 Err(error) => {

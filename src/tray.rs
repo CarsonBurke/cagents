@@ -183,7 +183,7 @@ mod service {
             }
             match &self.outcome {
                 Some(outcome) => outcome.text.clone(),
-                None => "Daemon running".into(),
+                None => "Background service running".into(),
             }
         }
 
@@ -250,7 +250,7 @@ mod service {
     }
 
     fn stop_failed(error: impl std::fmt::Display) -> String {
-        format!("Could not stop the cagents daemon: {error}")
+        format!("Could not stop the background service: {error}")
     }
 
     /// What the tray says when the daemon refused a stop or its count. A busy
@@ -337,7 +337,7 @@ mod service {
         }
 
         fn title(&self) -> String {
-            format!("{} daemon", instance::APPLICATION_NAME)
+            format!("{} background service", instance::APPLICATION_NAME)
         }
 
         fn icon_name(&self) -> String {
@@ -397,7 +397,7 @@ mod service {
                 }
                 .into(),
                 StandardItem {
-                    label: "Stop daemon…".into(),
+                    label: "Stop background service…".into(),
                     icon_name: "application-exit".into(),
                     enabled: idle,
                     activate: Box::new(|tray: &mut DaemonTray| tray.run_action(true)),
@@ -539,15 +539,15 @@ mod service {
             let shown = other.to_string();
             assert_eq!(
                 stop_refused(other),
-                format!("Could not stop the cagents daemon: {shown}")
+                format!("Could not stop the background service: {shown}")
             );
         }
 
         #[test]
         fn asynchronous_command_failure_is_visible_and_not_acceptance() {
             assert_eq!(
-                child_outcome(false, b"", b"daemon restarted").unwrap_err(),
-                "daemon restarted"
+                child_outcome(false, b"", b"background service restarted").unwrap_err(),
+                "background service restarted"
             );
             assert_eq!(
                 child_outcome(false, b"refused: 2 live\n", b"daemon restarted\n").unwrap_err(),
@@ -576,7 +576,7 @@ mod service {
             // With no report, the streams explain the failure.
             assert_eq!(
                 confirmation_outcome(false, b"", b"dialog crashed\n"),
-                Err("Could not stop the cagents daemon: dialog crashed".into())
+                Err("Could not stop the background service: dialog crashed".into())
             );
             assert!(confirmation_outcome(true, b"", b"").is_err());
         }
@@ -642,7 +642,7 @@ mod service {
             tray.expire(now + ttl / 2);
             assert_eq!(tray.status(), "Opened cagents");
             tray.expire(now + ttl);
-            assert_eq!(tray.status(), "Daemon running");
+            assert_eq!(tray.status(), "Background service running");
             // A failure outlasts a success, so a later look still finds it.
             assert!(tray.finish(Err("Could not open".into()), now) > ttl);
         }
@@ -651,7 +651,7 @@ mod service {
         fn the_tooltip_keeps_a_failure_beside_the_agent_counts() {
             let (updates, _results) = mpsc::unbounded_channel();
             let mut tray = DaemonTray::new(updates);
-            assert_eq!(tray.tool_tip_description(), "Daemon running");
+            assert_eq!(tray.tool_tip_description(), "Background service running");
             tray.tally = AgentTally {
                 working: 2,
                 waiting: 0,
