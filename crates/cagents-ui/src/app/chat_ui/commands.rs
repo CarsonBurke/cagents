@@ -2592,6 +2592,14 @@ mod tests {
         }
     }
 
+    /// Whether the queue's row says its message is on its way.
+    fn queue_says_sending(app: &Cagents, card: CardId) -> bool {
+        let (_, names) = view::tests::queue_shown(chat_runtime(app, card), 900.0);
+        names
+            .iter()
+            .any(|name| name == "Sending…. On its way to the agent")
+    }
+
     /// A message for the running turn or the queue shows as on its way at
     /// once. Refused, it goes back to the composer with the reason, and
     /// leaves nothing behind: once the turn is over, an ordinary message
@@ -2604,7 +2612,7 @@ mod tests {
             assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
             let text = visible_text(&app, card);
             assert!(text.iter().any(|line| line == "And the docs"), "{text:?}");
-            assert!(text.iter().any(|line| line == "Sending…"), "{text:?}");
+            assert!(queue_says_sending(&app, card));
 
             let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
             let error = "Codex RPC error: not now";
@@ -2737,8 +2745,7 @@ mod tests {
                 assert!(!runtime.commands.stopping());
                 assert!(runtime.snapshot.items.iter().any(|item| item.id == "u-0"));
                 assert_eq!(in_flight_prompt(&app, card), ("And the docs", mode));
-                let text = visible_text(&app, card);
-                assert!(text.iter().any(|line| line == "Sending…"), "{text:?}");
+                assert!(queue_says_sending(&app, card));
 
                 let (answer, back) = if taken {
                     (Action::CommandFinished(target, message, Ok(())), "")

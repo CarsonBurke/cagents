@@ -375,6 +375,7 @@ fn create_inner(
             forced_history,
             turn_unsupported_content: false,
             turn_visible_content: false,
+            login: login::Login::new(&launch.recipe),
             cwd: launch.recipe.working_directory.clone(),
             history,
             history_error,
@@ -1653,6 +1654,7 @@ struct Claude {
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.
     turn_visible_content: bool,
+    login: login::Login,
 }
 
 impl Claude {
@@ -2972,6 +2974,7 @@ impl Claude {
                 // own, which never names this; only `system/init` speaks for
                 // the input transport.
                 if subtype == "init" {
+                    self.login.keyed_by(string(frame, "apiKeySource"));
                     self.send_now_advertised =
                         frame["capabilities"]
                             .as_array()
@@ -3561,6 +3564,7 @@ mod history;
 mod history_branches;
 #[cfg(test)]
 mod history_tests;
+mod login;
 mod narration;
 mod oversized_result;
 mod plan;

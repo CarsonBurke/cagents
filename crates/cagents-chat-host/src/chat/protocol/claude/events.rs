@@ -418,6 +418,7 @@ impl Claude {
                 compaction_failed,
                 turn_unsupported_content,
                 turn_visible_content,
+                login,
             ],
         );
 
@@ -746,6 +747,10 @@ impl Claude {
                         id: id.into(),
                         removed: false,
                     }));
+                    return Ok(step);
+                }
+                if request.get(login::CHECKS).is_some() {
+                    self.login_checked(&request, response, &mut step);
                     return Ok(step);
                 }
                 if string(response, "subtype") == "error" {
@@ -1297,6 +1302,7 @@ impl Claude {
                             format!("Claude result: {}", string(&frame, "subtype"))
                         }
                     });
+                result_error = self.login.closing(result_error);
                 if self.tracked_compaction.as_ref().is_some_and(|compaction| {
                     frame["command_uuid"]
                         .as_str()

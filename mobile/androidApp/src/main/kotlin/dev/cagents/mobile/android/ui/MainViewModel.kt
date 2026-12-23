@@ -44,6 +44,7 @@ import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.TerminalHistory
+import dev.cagents.mobile.protocol.Work
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -454,6 +455,44 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 explain(e)
             }) { read(controller.readTerminalHistory(session, above)) }?.let { refused(it, gone) }
         }
+    }
+
+    /** The computer's work in progress as last listed, and why it can't be, when it said so. */
+    internal data class InProgress(val work: Work?, val failure: String?)
+
+    /** Kept current while a screen follows it; see [watchWork]. */
+    internal val work: StateFlow<InProgress> = remote
+        .map { InProgress(it.work, it.workFailure) }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, InProgress(remote.value.work, remote.value.workFailure))
+
+    /** Follows the computer's work in progress until [unwatchWork], for one screen. */
+    fun watchWork() = controller.watchWork()
+    fun unwatchWork() = controller.unwatchWork()
+
+    suspend fun pullRequest(item: String) = controller.pullRequest(item)
+    suspend fun workChanges(item: String, range: String?) = controller.workChanges(item, range)
+    suspend fun workFile(request: Call.ReadWorkFile) = controller.workFile(request)
+
+    private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
+    private val _sectionsOpen = MutableStateFlow(workPrefs.getBoolean("sections_open", false))
+
+    /** Whether the person has descriptions open with every section, rather than folded to its first sentence. */
+    val sectionsOpen: StateFlow<Boolean> = _sectionsOpen.asStateFlow()
+
+    fun openSections(open: Boolean) {
+        _sectionsOpen.value = open
+        workPrefs.edit().putBoolean("sections_open", open).apply()
+    }
+
+    private val _showsBranches = MutableStateFlow(workPrefs.getBoolean("branches", false))
+
+    /** Whether Work shows the branches no pull request names, rather than the pull requests. */
+    val showsBranches: StateFlow<Boolean> = _showsBranches.asStateFlow()
+
+    fun showBranches(show: Boolean) {
+        _showsBranches.value = show
+        workPrefs.edit().putBoolean("branches", show).apply()
     }
 
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)

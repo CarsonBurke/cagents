@@ -83,6 +83,7 @@ impl Claude {
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
         wire.remove("_cagents_hold");
+        wire.remove(login::CHECKS);
         Ok(Step {
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
             ..Step::default()
@@ -149,6 +150,7 @@ impl Claude {
             } else {
                 step.events.push(Event::OpeningHistoryComplete);
             }
+            self.check_reopened_login(step);
         }
         Ok(())
     }

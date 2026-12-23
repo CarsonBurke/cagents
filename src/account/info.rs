@@ -74,6 +74,23 @@ impl<'de> Deserialize<'de> for UsageReading {
     }
 }
 
+impl UsageReading {
+    /// The account's resets, a line for each kind, as of `now_secs`.
+    pub fn inventory_lines(&self, now_secs: i64) -> Vec<String> {
+        super::resets::wire_inventory_lines(
+            &self.resets,
+            &self.windows,
+            self.resets_unread().is_some(),
+            now_secs,
+        )
+    }
+
+    /// Why this reading could not read every reset, if it could not.
+    pub fn resets_unread(&self) -> Option<&str> {
+        super::resets::unread_reason(self.detail.as_deref())
+    }
+}
+
 impl From<UsageSnapshot> for UsageReading {
     fn from(snapshot: UsageSnapshot) -> Self {
         Self {

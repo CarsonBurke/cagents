@@ -1,0 +1,228 @@
+//! Work in progress, as [`Feature::Work`](crate::Feature::Work) serves it:
+//! the branches and pull requests of the computer's projects, what each
+//! changes, and its pull request's description and checks.
+
+use serde::{Deserialize, Serialize};
+
+use crate::FileChange;
+
+/// What someone could read, change or land: open pull requests, and branches
+/// with commits or uncommitted changes of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Work {
+    /// Every project the computer follows work in, even with none now.
+    pub projects: Vec<WorkProject>,
+    /// Last touched first.
+    pub items: Vec<WorkItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkProject {
+    /// As [`Project::id`](crate::Project::id) names it.
+    pub id: String,
+    pub name: String,
+    /// The computer hasn't read its branches or its pull requests since it
+    /// started, so what is listed isn't all there is yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reading: bool,
+    /// Why what is listed for it may be missing something or out of date, in
+    /// words for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// A branch or a pull request, or a branch with its pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItem {
+    /// Names the item in requests. A branch keeps it when it gets a pull
+    /// request.
+    pub id: String,
+    /// Its project, by [`WorkProject::id`].
+    pub project: String,
+    /// What the work is, in the best words there are: its pull request's
+    /// title, else what someone filed it as, its first commit's subject, or
+    /// what its agent calls it, else its branch's name.
+    pub title: String,
+    /// The first sentence written about what it does, as plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// The branch as it is on the computer; absent for a pull request whose
+    /// branch isn't there, and for a checkout that is on none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<WorkPullRequest>,
+    /// What its commits change, once the computer has measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<WorkSize>,
+    /// Files with changes not yet committed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uncommitted: u32,
+    /// The computer has commits that its pull request lacks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpushed: bool,
+    /// Unix milliseconds of the last change to it, on the computer or on
+    /// GitHub, to the minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touched_at: Option<u64>,
+    /// Nothing has touched it for as long as the person's settings call
+    /// stale, so a client may fold it away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    /// The sessions at work in its checkout, by
+    /// [`Session::id`](crate::Session::id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSize {
+    pub added_lines: u64,
+    pub removed_lines: u64,
+    pub files: u64,
+}
+
+/// What a list shows of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkPullRequest {
+    pub number: u64,
+    pub url: String,
+    pub state: PullRequestState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewState>,
+    /// How many checks are in each state; absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<CheckCounts>,
+    /// It can't merge without someone resolving conflicts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicts: bool,
+    /// Unix milliseconds of the last change to it on GitHub: what
+    /// `work.pull_request` read before then may be out of date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestState {
+    Open,
+    Merged,
+    Closed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    /// The repository asks for a review it hasn't had.
+    Required,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckCounts {
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+    pub cancelled: u32,
+    pub skipped: u32,
+}
+
+/// A pull request as GitHub has it now, as `work.pull_request` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestPage {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    /// GitHub-flavoured Markdown; empty when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub state: PullRequestState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// The branch it merges, and the one it merges into.
+    pub head: String,
+    pub base: String,
+    /// The commits it is about, for `work.changes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    /// Those that failed first, then those still running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Check>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    /// The workflow it belongs to, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    pub state: CheckState,
+    /// Where its log is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    Failed,
+    Pending,
+    Passed,
+    Cancelled,
+    Skipped,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What an item changes, as `work.changes` answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkChanges {
+    /// The commits `files` compares, for `work.file`; absent when the
+    /// computer has nothing to compare the item's with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    /// Newest first, without merges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<WorkCommit>,
+    /// It has older commits that `commits` leaves out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_commits: bool,
+    /// What the commits change, by path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileChange>,
+    /// What is changed in the checkout and not committed, by path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncommitted: Vec<FileChange>,
+    /// How many files the two lists leave out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more_files: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCommit {
+    pub id: String,
+    pub subject: String,
+    /// The message below the subject, cut when very long.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub author: String,
+    /// Unix milliseconds when it was committed.
+    pub at: u64,
+}

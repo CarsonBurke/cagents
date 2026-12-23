@@ -317,6 +317,7 @@ impl Adapter for Claude {
             turn.iter()
                 .filter_map(published)
                 .for_each(|steps| plan.publish(steps));
+            self.login.resumed();
             let plan = plan.pinned();
             let mut calls = history.agent_addresses.iter().collect::<Vec<_>>();
             calls.sort_by_key(|(tool, _)| history.agent_tools.get(*tool));
@@ -756,9 +757,7 @@ impl Adapter for Claude {
             Command::Seek { .. } => {
                 Err("History positions are served by the transcript cache".into())
             }
-            Command::ResumeAfterLogin { .. } => {
-                Err("Live login verification is available for Codex chats".into())
-            }
+            Command::ResumeAfterLogin { failure, .. } => self.verify_login(failure),
             Command::Refresh => self.control(json!({"subtype":"get_context_usage"})),
             Command::LoadEarlier => {
                 let Some(mut history) = self.history.take() else {

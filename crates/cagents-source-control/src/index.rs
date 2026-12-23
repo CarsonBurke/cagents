@@ -1,15 +1,15 @@
 //! Checked index and working-tree mutations shared by each source-control surface.
 
-use crate::discard_recovery::{self, Batch, DiscardRecovery, Store};
+use crate::discard_recovery::{self, Batch, Store, TrackedEntry, TrackedStamp};
 
 use cagents::{
     fs_safety::{self, Root},
     git_marker,
     repository::{
-        CancellationToken, CommandSpec, DiscardCheckout, DiscardRequest, GITLINK_MODE,
+        CancellationToken, CommandSpec, DiscardCheckout, DiscardRequest, Discarded, GITLINK_MODE,
         GitParseError, IndexPatchRequest, MutationFailure, MutationOutcome, MutationScope, Oid,
         PathSelection, ProcessExecutor, ProcessFailureKind, ProcessOutput, RepoPath,
-        RepositoryError, RepositoryService, StageRequest, TreeEntry, UnstageRequest,
+        RepositoryError, RepositoryService, SavedDiscard, StageRequest, TreeEntry, UnstageRequest,
         ValidationError, bounded_pathspec_batches, git_failure, invalid_output, log_git_failure,
         parse_index_entries, parse_tagged_index_paths, parse_tree_entries, pathspec_input,
         physical_worktree, read_options, selection_pathspecs,
@@ -18,7 +18,7 @@ use cagents::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     path::Path,
 };
@@ -675,22 +675,34 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         Ok(Some(invalid_output(parsed, output)?))
     }
 
-    /// Restores tracked paths from the index and moves untracked files into
-    /// recovery storage. Requires confirmation and never moves a directory.
+    /// Restores tracked paths from the index and moves untracked files away,
+    /// keeping what was there in recovery storage. Requires confirmation and
+    /// never moves a directory.
     pub fn discard(
         &self,
         request: &DiscardRequest,
         cancellation: &CancellationToken,
     ) -> Result<MutationOutcome, RepositoryError> {
+        Ok(self.discard_in(request, None, cancellation)?.outcome)
+    }
+
+    /// [`Self::discard`], naming the saved copies that
+    /// [`Self::restore_discarded`] puts back.
+    pub fn discard_undoably(
+        &self,
+        request: &DiscardRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<Discarded, RepositoryError> {
         self.discard_in(request, None, cancellation)
     }
 
+    /// [`Self::discard_undoably`] in the checkout already selected.
     pub(crate) fn discard_in(
         &self,
         request: &DiscardRequest,
         selected: Option<&fs_safety::Root>,
         cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
+    ) -> Result<Discarded, RepositoryError> {
         if !request.confirmed {
             return Err(ValidationError::ConfirmationRequired.into());
         }
@@ -713,19 +725,20 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             .cloned()
             .collect();
         let mut applied = Vec::new();
+        let mut failures = Vec::new();
 
         let mut index_lock = match checkout.lock_index() {
             Ok(lock) => lock,
             Err(error) if request.tracked.is_empty() => {
-                return Ok(report_discard(
+                return Ok(Discarded::nothing_saved(report_discard(
                     applied,
                     discard_failures(&untracked, format!("cannot protect the index: {error}")),
-                ));
+                )));
             }
             Err(error) => {
-                return Ok(MutationOutcome::NotApplied {
+                return Ok(Discarded::nothing_saved(MutationOutcome::NotApplied {
                     failure: MutationFailure::Rejected { reason: error },
-                });
+                }));
             }
         };
         let scratch =
@@ -741,33 +754,81 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             "-z",
         ]);
         let tracked = self.matchable_pathspecs(&index_listing, &request.tracked, cancellation)?;
+        let saveable: Vec<_> = tracked.iter().chain(&untracked).cloned().collect();
+        let mut recovery: Option<(Store, Batch)> = None;
         if !tracked.is_empty() {
-            if let Err(reason) = index_lock.check() {
-                return Ok(MutationOutcome::NotApplied {
-                    failure: MutationFailure::Rejected { reason },
-                });
-            }
-            checkout.check_locations()?;
-            let command = checkout.restore(git, scratch.path(), &tracked)?;
-            // A failed restore can leave an unknown subset applied. Never
-            // move the untracked half when Git did not confirm success.
-            match self.repository.run_mutation(
-                &command,
-                tracked,
-                MutationScope::AtomicRefusal,
+            let (restorable, saved) = match self.save_tracked(
+                &checkout,
+                &git,
+                &tracked,
+                &saveable,
+                &mut recovery,
+                &mut failures,
                 cancellation,
             ) {
-                MutationOutcome::Applied { mut paths } => applied.append(&mut paths),
-                outcome => return Ok(outcome),
+                Ok(saved) => saved,
+                Err(reason) => {
+                    if let Some((_, batch)) = &mut recovery {
+                        batch.abandon();
+                    }
+                    finish_recovery(recovery, &mut failures);
+                    return Ok(Discarded::nothing_saved(MutationOutcome::NotApplied {
+                        failure: MutationFailure::Rejected { reason },
+                    }));
+                }
+            };
+            let refused = if restorable.is_empty() {
+                None
+            } else {
+                match index_lock.check().and_then(|()| {
+                    checkout
+                        .check_locations()
+                        .and_then(|()| checkout.restore(git.clone(), scratch.path(), &restorable))
+                        .map_err(|error| error.to_string())
+                }) {
+                    // A failed restore can leave an unknown subset applied.
+                    // Never move the untracked half when Git did not confirm
+                    // success.
+                    Ok(command) => match self.repository.run_mutation(
+                        &command,
+                        restorable,
+                        MutationScope::AtomicRefusal,
+                        cancellation,
+                    ) {
+                        MutationOutcome::Applied { mut paths } => {
+                            applied.append(&mut paths);
+                            None
+                        }
+                        outcome => Some(outcome),
+                    },
+                    Err(reason) => Some(MutationOutcome::NotApplied {
+                        failure: MutationFailure::Rejected { reason },
+                    }),
+                }
+            };
+            if let Some((_, batch)) = &mut recovery
+                && let Err(error) =
+                    batch.settle(checkout.root(), saved.iter().map(|&at| (at, &tracked[at])))
+            {
+                failures.push(MutationFailure::Rejected {
+                    reason: format!("could not finish saving the discarded files: {error}"),
+                });
+            }
+            if let Some(mut outcome) = refused {
+                let recovery = finish_recovery(recovery, &mut failures);
+                if let MutationOutcome::PartiallyApplied { failures: all, .. } = &mut outcome {
+                    all.append(&mut failures);
+                }
+                return Ok(Discarded { outcome, recovery });
             }
         }
 
-        let mut failures = (|| {
-            // The confirmation may have outlived the snapshot. Re-establish
-            // tracking under the lock, before moving any untracked file.
+        failures.extend((|| {
             if untracked.is_empty() {
                 return Vec::new();
             }
+            // The confirmation may have outlived the snapshot. Re-establish
+            // tracking under the lock, before moving any untracked file.
             if let Err(error) = checkout.check_locations() {
                 return discard_failures(&untracked, error.to_string());
             }
@@ -793,7 +854,6 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             // being attempted. Cancellation or loss of the index lock ends the
             // remaining batch, whose paths are still known untouched.
             let mut failures = Vec::new();
-            let mut recovery: Option<(Store, Batch)> = None;
             for (position, path) in untracked.iter().enumerate() {
                 let protected = if cancellation.is_cancelled() {
                     Err("discard cancelled before moving the file".to_owned())
@@ -826,23 +886,11 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                         continue;
                     }
                 };
-                let (_, batch) = match &mut recovery {
-                    Some(recovery) => recovery,
-                    None => {
-                        let prepared = Store::open(checkout.root()).and_then(|store| {
-                            let batch = store.begin(checkout.root(), &untracked)?;
-                            Ok((store, batch))
-                        });
-                        match prepared {
-                            Ok(prepared) => recovery.insert(prepared),
-                            Err(error) => {
-                                failures.extend(discard_failures(
-                                    &untracked[position..],
-                                    format!("could not prepare discard recovery: {error}"),
-                                ));
-                                break;
-                            }
-                        }
+                let batch = match prepare_recovery(&mut recovery, &checkout, &saveable) {
+                    Ok(batch) => batch,
+                    Err(reason) => {
+                        failures.extend(discard_failures(&untracked[position..], reason));
+                        break;
                     }
                 };
                 let moved = checkout
@@ -854,7 +902,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                             return Err("discard cancelled before moving the file".to_owned());
                         }
                         batch
-                            .preserve(&parent, &name, position, &metadata)
+                            .preserve(&parent, &name, tracked.len() + position, &metadata)
                             .map_err(|error| {
                                 format!("could not preserve the untracked file: {error}")
                             })
@@ -862,6 +910,9 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 match moved {
                     Ok(warning) => {
                         applied.push(path.clone());
+                        if warning.is_none() {
+                            batch.prune_empty_parents(checkout.root(), path);
+                        }
                         if let Some(reason) = warning {
                             failures.push(MutationFailure::Path {
                                 path: path.clone(),
@@ -875,15 +926,9 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     }),
                 }
             }
-            if let Some((store, batch)) = recovery
-                && let Err(error) = store.finish(batch)
-            {
-                failures.push(MutationFailure::Rejected {
-                    reason: format!("could not finish discard recovery: {error}"),
-                });
-            }
             failures
-        })();
+        })());
+        let recovery = finish_recovery(recovery, &mut failures);
         if let Err(reason) = index_lock.release() {
             let cleanup = format!("could not release the discard index lock: {reason}");
             if applied.is_empty()
@@ -897,34 +942,228 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 failures.push(MutationFailure::Rejected { reason: cleanup });
             }
         }
-        Ok(report_discard(applied, failures))
+        Ok(Discarded {
+            outcome: report_discard(applied, failures),
+            recovery,
+        })
     }
 
-    /// Lists the saved untracked paths for this checkout.
-    pub fn discard_recoveries(&self, worktree: &Path) -> io::Result<Vec<DiscardRecovery>> {
-        let checkout = Root::open(&worktree.canonicalize()?)?;
-        let mut recoveries = Vec::new();
-        for store in Store::existing(&checkout)? {
-            recoveries.extend(store.list(&checkout)?);
+    /// Copies what stands at each tracked path before Git replaces it.
+    /// Returns the paths Git may restore and the positions of the saved
+    /// ones; a path that cannot be saved is refused rather than lost.
+    #[allow(clippy::too_many_arguments)]
+    fn save_tracked(
+        &self,
+        checkout: &DiscardCheckout,
+        git: &CommandSpec,
+        tracked: &[RepoPath],
+        saveable: &[RepoPath],
+        recovery: &mut Option<(Store, Batch)>,
+        failures: &mut Vec<MutationFailure>,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<RepoPath>, Vec<usize>), String> {
+        let mut restorable = Vec::with_capacity(tracked.len());
+        let mut stamps = Vec::new();
+        // Nothing can be saved without a place to save it, so that is looked
+        // for once, however long the selection.
+        let mut unprepared = None;
+        for (position, path) in tracked.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                return Err("discard cancelled before restoring any file".into());
+            }
+            let kept = TrackedEntry::read(checkout.root(), path)
+                .map_err(|error| error.to_string())
+                .and_then(|entry| {
+                    if matches!(entry, TrackedEntry::Directory) {
+                        // Git leaves a submodule alone, and would delete any
+                        // other folder with everything in it.
+                        return if self.is_submodule(git, path, cancellation)? {
+                            Ok(None)
+                        } else {
+                            Err("a folder has taken the file's place; move it away first".into())
+                        };
+                    }
+                    if let Some(reason) = &unprepared {
+                        return Err(String::clone(reason));
+                    }
+                    prepare_recovery(recovery, checkout, saveable)
+                        .inspect_err(|reason| unprepared = Some(reason.clone()))?
+                        .save(position, &entry)
+                        .map_err(|error| format!("could not save the file for undo: {error}"))?;
+                    Ok(Some(entry.stamp()))
+                });
+            match kept {
+                Ok(stamp) => {
+                    restorable.push(path.clone());
+                    stamps.extend(stamp.map(|stamp| (position, stamp)));
+                }
+                Err(reason) => failures.push(MutationFailure::Path {
+                    path: path.clone(),
+                    reason,
+                }),
+            }
         }
-        Ok(recoveries)
+        if let Some((store, batch)) = recovery {
+            let expected = self.expected(checkout, git, store, tracked, &stamps, cancellation)?;
+            let mut written = Vec::with_capacity(expected.len());
+            for ((position, stamp), expected) in
+                std::mem::take(&mut stamps).into_iter().zip(expected)
+            {
+                if expected != discard_recovery::NOT_A_FILE {
+                    written.push((position, expected));
+                    stamps.push((position, stamp));
+                    continue;
+                }
+                // A submodule. Git makes an empty folder for a missing one,
+                // which leaves nothing to undo.
+                batch
+                    .forget(position)
+                    .map_err(|error| format!("could not drop an unneeded copy: {error}"))?;
+                if stamp != TrackedStamp::Absent {
+                    let path = &tracked[position];
+                    restorable.retain(|other| other != path);
+                    failures.push(MutationFailure::Path {
+                        path: path.clone(),
+                        reason: "a file has taken the submodule's place; move it away first".into(),
+                    });
+                }
+            }
+            batch
+                .expect(&written)
+                .map_err(|error| format!("could not save the files for undo: {error}"))?;
+        }
+        // Saving a long selection takes a while. Refuse a file written since
+        // its copy was made, which Git would otherwise replace unsaved.
+        let mut saved = Vec::with_capacity(stamps.len());
+        let mut stale = HashSet::new();
+        for (position, stamp) in stamps {
+            let path = &tracked[position];
+            if TrackedEntry::read(checkout.root(), path).is_ok_and(|now| now.stamp() == stamp) {
+                saved.push(position);
+                continue;
+            }
+            if path.as_path().file_name() == Some(OsStr::new(ATTRIBUTES)) {
+                // Git may write every other file differently than expected.
+                return Err(format!(
+                    "{path} changed while the files were being discarded; try again"
+                ));
+            }
+            if let Some((_, batch)) = recovery {
+                batch
+                    .forget(position)
+                    .map_err(|error| format!("could not drop a stale copy: {error}"))?;
+            }
+            stale.insert(path);
+            failures.push(MutationFailure::Path {
+                path: path.clone(),
+                reason: "the file changed while it was being discarded".into(),
+            });
+        }
+        restorable.retain(|path| !stale.contains(path));
+        Ok((restorable, saved))
     }
 
-    /// Restores the retained paths in one discard. Existing entries are
-    /// preserved and their corresponding recovery files remain available.
-    pub fn restore_discarded_untracked(
+    /// The [`discard_recovery::fingerprint`] of what Git will write at each
+    /// saved path, from checking them out elsewhere. Comparing the worktree
+    /// with the index afterwards would not do: a filter that doesn't round-trip
+    /// makes Git's own file look changed.
+    fn expected(
+        &self,
+        checkout: &DiscardCheckout,
+        git: &CommandSpec,
+        store: &Store,
+        tracked: &[RepoPath],
+        saved: &[(usize, TrackedStamp)],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, String> {
+        let failed = |error: String| format!("could not tell what Git will restore: {error}");
+        let export = store
+            .export_directory()
+            .map_err(|error| failed(error.to_string()))?;
+        let paths = saved
+            .iter()
+            .map(|(position, _)| tracked[*position].clone())
+            .collect::<Vec<_>>();
+        let restores_attributes = paths
+            .iter()
+            .any(|path| path.as_path().file_name() == Some(OsStr::new(ATTRIBUTES)));
+        let command = if restores_attributes {
+            rehearsed_restore(checkout, git, export.path(), &paths)
+                .map_err(|error| failed(error.to_string()))?
+        } else {
+            let mut prefix = OsString::from("--prefix=");
+            prefix.push(export.path());
+            prefix.push("/");
+            read_options(git.clone())
+                .args([
+                    "checkout-index",
+                    "--ignore-skip-worktree-bits",
+                    "-z",
+                    "--stdin",
+                ])
+                .arg(prefix)
+                .stdin(pathspec_input(&paths))
+        };
+        self.repository
+            .run_checked(&command, cancellation)
+            .map_err(|error| failed(error.to_string()))?;
+        let root = Root::open_local(export.path()).map_err(|error| failed(error.to_string()))?;
+        paths
+            .iter()
+            .map(|path| {
+                discard_recovery::fingerprint(&root, path.as_path())
+                    .map_err(|error| failed(error.to_string()))
+            })
+            .collect()
+    }
+
+    fn is_submodule(
+        &self,
+        git: &CommandSpec,
+        path: &RepoPath,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, String> {
+        let command = read_options(git.clone())
+            .args(["ls-files", "-s", "-z", "--"])
+            .arg(path.as_os_str());
+        let output = self
+            .repository
+            .run_checked(&command, cancellation)
+            .map_err(|error| error.to_string())?;
+        let entries = parse_index_entries(&output.stdout).map_err(|error| error.to_string())?;
+        Ok(entries
+            .iter()
+            .any(|entry| entry.path == *path && entry.mode == GITLINK_MODE))
+    }
+
+    /// Lists the discards saved for this checkout, latest first.
+    pub fn saved_discards(&self, worktree: &Path) -> io::Result<Vec<SavedDiscard>> {
+        let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
+        let mut recoveries = Vec::new();
+        for store in Store::existing(checkout.root(), checkout.admin())? {
+            recoveries.extend(store.list(checkout.root())?);
+        }
+        recoveries.sort_by(|(a, _), (b, _)| b.cmp(a));
+        Ok(recoveries.into_iter().map(|(_, saved)| saved).collect())
+    }
+
+    /// Puts back the paths of one discard. A path that changed since is left
+    /// as it is, and its saved copy stays available: the answer names the
+    /// discard again while there is still something to put back.
+    pub fn restore_discarded(
         &self,
         worktree: &Path,
+        selected: Option<&fs_safety::Root>,
         id: &str,
         cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        let checkout = DiscardCheckout::open(worktree, None)?;
+    ) -> Result<Discarded, RepositoryError> {
+        let checkout = DiscardCheckout::open(worktree, selected)?;
         checkout.validate_repository(self.repository, cancellation)?;
         let _protection = checkout.protect()?;
         let mut index_lock = checkout.lock_index().map_err(ValidationError::Io)?;
         let io_error = |error: io::Error| ValidationError::Io(error.to_string());
         let mut selected = None;
-        for store in Store::existing(checkout.root()).map_err(io_error)? {
+        for store in Store::existing(checkout.root(), checkout.admin()).map_err(io_error)? {
             if let Some((batch, paths)) =
                 store.for_restore(checkout.root(), id).map_err(io_error)?
             {
@@ -932,9 +1171,16 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 break;
             }
         }
-        let (store, batch, paths) = selected.ok_or_else(|| {
-            ValidationError::Io("discard recovery could not be found for this checkout".into())
-        })?;
+        let Some((store, batch, paths)) = selected else {
+            return Ok(Discarded::nothing_saved(MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected {
+                    reason: "nothing is left to put back: the files were already restored, or \
+                             their saved copies have been cleared"
+                        .into(),
+                },
+            }));
+        };
+        let left = discard_recovery::left_by_git(&batch).map_err(io_error)?;
         let mut restored = Vec::new();
         let mut failures = Vec::new();
         for (slot, path) in paths {
@@ -946,25 +1192,32 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     .map_err(|error| error.to_string())
                     .and_then(|()| index_lock.check())
                     .and_then(|()| {
-                        discard_recovery::restore_path(&batch, &slot, checkout.root(), &path)
-                            .map_err(|error| error.to_string())
+                        discard_recovery::restore_path(
+                            &batch,
+                            &slot,
+                            left.get(&slot).map(String::as_str),
+                            checkout.root(),
+                            &path,
+                        )
+                        .map_err(|error| error.to_string())
                     })
             };
             match outcome {
-                Ok(warning) => {
-                    restored.push(path.clone());
-                    if let Some(reason) = warning {
-                        failures.push(MutationFailure::Path { path, reason });
-                    }
-                }
+                Ok(()) => restored.push(path),
                 Err(reason) => failures.push(MutationFailure::Path { path, reason }),
             }
         }
-        if failures.is_empty()
-            && let Err(error) = store.remove_batch(&batch)
-        {
+        if let Err(error) = discard_recovery::sync_restored(&batch, checkout.root(), &restored) {
             failures.push(MutationFailure::Rejected {
-                reason: format!("could not retire discard recovery: {error}"),
+                reason: format!("the files were put back but could not be synced: {error}"),
+            });
+        }
+        let done = store
+            .for_restore(checkout.root(), id)
+            .is_ok_and(|kept| kept.is_none_or(|(_, paths)| paths.is_empty()));
+        if done && let Err(error) = store.remove_batch(&batch) {
+            failures.push(MutationFailure::Rejected {
+                reason: format!("the saved copies could not be cleared: {error}"),
             });
         }
         if let Err(error) = index_lock.release() {
@@ -972,7 +1225,10 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 reason: format!("could not release the restore index lock: {error}"),
             });
         }
-        Ok(report_discard(restored, failures))
+        Ok(Discarded {
+            outcome: report_discard(restored, failures),
+            recovery: (!done).then(|| id.to_owned()),
+        })
     }
 }
 
@@ -1046,6 +1302,94 @@ fn quote_patch_name(name: &[u8]) -> Vec<u8> {
     quoted
 }
 
+const ATTRIBUTES: &str = ".gitattributes";
+
+/// The restore of `paths`, run in the empty folder `export` instead of the
+/// checkout. A restored `.gitattributes` changes how Git writes the files it
+/// restores after it, but not those before it in the same folder's cache, so
+/// only the same command over the same attributes files writes the same thing.
+fn rehearsed_restore(
+    checkout: &DiscardCheckout,
+    git: &CommandSpec,
+    export: &Path,
+    paths: &[RepoPath],
+) -> io::Result<CommandSpec> {
+    let folders = paths
+        .iter()
+        .flat_map(|path| path.as_path().ancestors().skip(1))
+        .collect::<HashSet<_>>();
+    for folder in folders {
+        let attributes = folder.join(ATTRIBUTES);
+        // Git ignores one that is a link.
+        let mut current = match fs_safety::metadata_beneath(checkout.root(), &attributes) {
+            Ok(metadata) if metadata.is_file() => {
+                fs_safety::open_beneath(checkout.root(), &attributes).map_err(io::Error::other)?
+            }
+            _ => continue,
+        };
+        std::fs::create_dir_all(export.join(folder))?;
+        io::copy(
+            &mut current,
+            &mut std::fs::File::create(export.join(attributes))?,
+        )?;
+    }
+    // Restoring refreshes the index, whose copy the real restore still needs.
+    // No tracked path can be named `.git`, so nothing is written over this.
+    let git_directory = export.join(".git");
+    std::fs::create_dir(&git_directory)?;
+    let index = git_directory.join("index");
+    checkout.copy_index(&index).map_err(io::Error::other)?;
+    Ok(read_options(git.clone())
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args([
+            "restore",
+            "--worktree",
+            "--no-recurse-submodules",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ])
+        .env("GIT_WORK_TREE", export)
+        .env("GIT_INDEX_FILE", index)
+        .stdin(pathspec_input(paths)))
+}
+
+/// The batch this discard saves into, begun when the first file needs it.
+fn prepare_recovery<'a>(
+    recovery: &'a mut Option<(Store, Batch)>,
+    checkout: &DiscardCheckout,
+    saveable: &[RepoPath],
+) -> Result<&'a mut Batch, String> {
+    if recovery.is_none() {
+        let store = Store::open(checkout.root(), checkout.admin());
+        let prepared = store.and_then(|store| {
+            let batch = store.begin(checkout.root(), saveable)?;
+            Ok((store, batch))
+        });
+        *recovery =
+            Some(prepared.map_err(|error| format!("could not prepare discard recovery: {error}"))?);
+    }
+    let (_, batch) = recovery.as_mut().expect("prepared above");
+    Ok(batch)
+}
+
+/// Closes the batch and names it, if it holds anything to put back.
+fn finish_recovery(
+    recovery: Option<(Store, Batch)>,
+    failures: &mut Vec<MutationFailure>,
+) -> Option<String> {
+    let (store, batch) = recovery?;
+    let id = batch.id();
+    match store.finish(batch) {
+        Ok(kept) => kept.then_some(id),
+        Err(error) => {
+            failures.push(MutationFailure::Rejected {
+                reason: format!("could not finish discard recovery: {error}"),
+            });
+            Some(id)
+        }
+    }
+}
+
 fn discard_failures(paths: &[RepoPath], reason: String) -> Vec<MutationFailure> {
     paths
         .iter()
@@ -1084,8 +1428,12 @@ fn untracked_entry(
             "Git administrative paths cannot be discarded".into(),
         ));
     }
-    let (parent, name) = fs_safety::open_parent_beneath(root, path.as_path())
-        .map_err(|error| reject(error.to_string()))?;
+    let (parent, name) = match fs_safety::open_parent_beneath(root, path.as_path()) {
+        Ok(found) => found,
+        // Its folder is gone too, perhaps with the last file discarded.
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(reject(error.to_string())),
+    };
     match fs_safety::metadata_beneath(&parent, Path::new(&name)) {
         Ok(metadata) if metadata.is_symlink() || metadata.is_file() => {
             Ok(Some((parent, name, metadata)))

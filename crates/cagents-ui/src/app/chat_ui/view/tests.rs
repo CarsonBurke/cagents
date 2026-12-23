@@ -15360,7 +15360,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 
 /// What the queue draws at `width`: its height, and the names of what it
 /// shows and offers.
-fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
+pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
     let mut element = runtime.queue_view(false, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));

@@ -609,6 +609,9 @@ pub enum Action {
     /// Asks a conversation whose last turn ended without an outcome to
     /// check its work and carry on, as a message from the reader.
     CheckAndContinue(Target),
+    /// Sends the reader's last message again, after the sign-in that kept it
+    /// from being answered was renewed.
+    SendUnanswered(Target),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
     /// Sends the completion list away until the reader types again.
@@ -1037,6 +1040,7 @@ impl Action {
             Self::Complete(..) => "Complete",
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
             Self::CheckAndContinue(..) => "CheckAndContinue",
+            Self::SendUnanswered(..) => "SendUnanswered",
             Self::CompletionMove(..) => "CompletionMove",
             Self::CompletionDismiss(..) => "CompletionDismiss",
             Self::HandoffFinished(..) => "HandoffFinished",
@@ -1227,6 +1231,7 @@ impl Action {
             | Self::ResumeAfterSignIn(target)
             | Self::AcceptSuggestion(target, _)
             | Self::CheckAndContinue(target)
+            | Self::SendUnanswered(target)
             | Self::RetryRefusedView(target)
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)

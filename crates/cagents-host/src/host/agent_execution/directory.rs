@@ -1005,6 +1005,7 @@ mod tests {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         };
         let remaining = RemainingWindow::of(&usage, now);
         SessionAccount {
