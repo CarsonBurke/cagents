@@ -1679,6 +1679,58 @@ impl Workspace {
         Ok(self.refresh_visibility(false))
     }
 
+    /// Follows the keyboard, which Tab moved to a control of `id` that spans
+    /// `control` from the pane's leading edge: the pane takes the focus, and
+    /// the strip scrolls until all of it is in view. A pane already whole in
+    /// view leaves the strip where it is.
+    ///
+    /// A pane wider than the viewport shows its leading edge as the keyboard
+    /// arrives, or what is past it where the control would not show, and
+    /// afterwards moves no further than each control needs.
+    ///
+    /// The keyboard is already on the control, so none is asked for.
+    pub fn follow_keyboard(
+        &mut self,
+        id: CardId,
+        control: std::ops::Range<f32>,
+    ) -> Result<ViewportUpdate, WorkspaceError> {
+        let arrives = self.focused != Some(id);
+        let update = if arrives {
+            let update = self.focus_card(id, false)?;
+            self.pending_widget_focus = None;
+            self.choose(id);
+            update
+        } else {
+            ViewportUpdate::unchanged()
+        };
+        let view = self.viewport_width;
+        let current = self.camera.target();
+        let Some(card) = self.card_geometry(id) else {
+            return Ok(update);
+        };
+        if card.start >= current - WIDTH_TOLERANCE && card.end <= current + view + WIDTH_TOLERANCE {
+            return Ok(update);
+        }
+        let target = if card.width() <= view {
+            self.geometry.rest_offset(id, view, current)
+        } else {
+            let from = if arrives {
+                card.start
+            } else {
+                current.clamp(card.start, card.end - view)
+            };
+            Some(
+                from.max(card.start + control.end - view)
+                    .min(card.start + control.start)
+                    .min(self.geometry.max_offset(view)),
+            )
+        };
+        if let Some(target) = target {
+            self.camera.animate_to(target);
+        }
+        Ok(update)
+    }
+
     pub fn focus_adjacent(
         &mut self,
         direction: FocusDirection,

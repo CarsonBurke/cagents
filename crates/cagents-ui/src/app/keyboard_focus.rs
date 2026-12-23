@@ -353,6 +353,42 @@ impl Cagents {
         .map(cosmic::Action::App)
     }
 
+    /// Asks which pane Tab moved the keyboard into, for
+    /// [`Self::follow_keyboard`] to answer. Only a pane near the view is
+    /// drawn, so only one there can hold it.
+    pub(super) fn find_keyboard_pane(&self) -> Task<Message> {
+        let generation = self.workspace_view_generation;
+        let panes = self
+            .workspace
+            .mounted_visibility()
+            .map(|(card, _)| (card, self.card_container_id(card)))
+            .collect();
+        workspace_widget::keyboard_pane(panes)
+            .map(move |event| cosmic::Action::App(Message::Viewport { generation, event }))
+    }
+
+    /// The view follows the keyboard: the pane Tab moved it into takes the
+    /// focus, as a press in it does, and the strip brings all of it into
+    /// view. See [`crate::workspace::Workspace::follow_keyboard`].
+    ///
+    /// `None` when that changes nothing, as for most Tabs within a pane.
+    pub(super) fn follow_keyboard(
+        &mut self,
+        card: CardId,
+        control: std::ops::Range<f32>,
+    ) -> Option<Task<Message>> {
+        let arrives = self.workspace.focused() != Some(card);
+        let target = self.workspace.camera().target();
+        // A pane that is closing takes no focus, and shows nothing new.
+        let update = self.workspace.follow_keyboard(card, control).ok()?;
+        if !arrives {
+            return (self.workspace.camera().target() != target).then(Task::none);
+        }
+        let claim = self.claim_automation_pane(card);
+        let view = self.apply_viewport(update, false, DurableChange::None);
+        Some(Task::batch([claim, view, self.note_chosen(card)]))
+    }
+
     /// Typing in the pane the pointer focused chooses it: from then on it is
     /// where a new pane opens, and its update is read. A shortcut, or a
     /// modifier pressed on its way to one, chooses nothing. Returns whether

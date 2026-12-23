@@ -473,7 +473,8 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::FocusAdjacent(_)
             | Message::Viewport {
                 event: WorkspaceViewportEvent::PointerFocused { .. }
-                    | WorkspaceViewportEvent::PointerEntered(_),
+                    | WorkspaceViewportEvent::PointerEntered(_)
+                    | WorkspaceViewportEvent::KeyboardStepped { .. },
                 ..
             }
             | Message::ToggleContextInspector

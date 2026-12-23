@@ -1187,6 +1187,23 @@ pub fn window_input<'a, Message: 'a>(
     .into()
 }
 
+/// [`window_input`], publishing `on_step` for a Tab that continued from a
+/// closed popover's opener. The runtime hears of the Tabs it moves focus for
+/// itself, but never of this one.
+pub fn window_input_reporting_steps<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    keyboard_nav: bool,
+    on_step: Message,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::WindowInput { keyboard_nav },
+        tip: None,
+        on_focused_key: Some(Box::new(move |_| Some(on_step.clone()))),
+    }
+    .into()
+}
+
 /// Where `event` presses, by mouse or touch, for an overlay told `cursor`:
 /// `None` when it is no press, or one on something raised over the overlay.
 pub(crate) fn press_position(event: &Event, cursor: mouse::Cursor) -> Option<Point> {
@@ -2842,6 +2859,8 @@ struct Effect<'a, Message> {
     content: Element<'a, Message>,
     kind: Kind,
     tip: Option<Tip<'a, Message>>,
+    /// Asked about a key pressed while the content has the keyboard, and by
+    /// [`Kind::WindowInput`] about a Tab it answered itself.
     on_focused_key: Option<Box<dyn Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a>>,
 }
 
@@ -3973,6 +3992,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                     renderer,
                 ) {
                     shell.invalidate_layout();
+                }
+                if let Event::Keyboard(key) = event
+                    && let Some(message) = self.on_focused_key.as_ref().and_then(|step| step(key))
+                {
+                    shell.publish(message);
                 }
                 shell.request_redraw();
                 shell.capture_event();
