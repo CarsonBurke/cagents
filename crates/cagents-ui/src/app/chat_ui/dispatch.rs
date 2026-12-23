@@ -2767,6 +2767,12 @@ impl Cagents {
                 }
             }
             Action::CommandFinished(target, id, result) => {
+                // It went, so the save it waited for has landed.
+                if self.chat_ui.held_until_saved.get(&target.card) == Some(&(target, id))
+                    && !result.as_ref().is_err_and(|error| error == HELD_NOT_SAVED)
+                {
+                    self.chat_ui.held_until_saved.remove(&target.card);
+                }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };

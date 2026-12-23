@@ -1435,10 +1435,8 @@ impl Runtime {
                 Some((_, SentAfter::Different))
             )
         } else if self.may_have_arrived() {
-            matches!(
-                &self.draft_echo,
-                Some((revision, DraftEcho::Latest)) if *revision == self.revision
-            )
+            matches!(&self.draft_echo, Some((_, DraftEcho::Latest)))
+                && self.begins_with_maybe_sent()
         } else {
             return None;
         };
@@ -1457,7 +1455,7 @@ impl Runtime {
         let (revision, DraftEcho::Repeat(delivery)) = self.draft_echo.as_ref()? else {
             return None;
         };
-        (*revision == self.revision
+        ((*revision == self.revision || self.may_have_arrived())
             && attachments.is_empty()
             && !self.attachment_inserts.has_jobs()
             && delivery.matches_session(&self.session)
@@ -1469,16 +1467,23 @@ impl Runtime {
     /// conversation already has, so it is not offered again: the whole text
     /// where it is exactly that message, or, for one still being sent as its
     /// chat closed, the lines it leads. Any other text is the reader's own
-    /// and stays.
+    /// and stays. An edit ends the check, except while the draft still holds
+    /// a message that may have arrived.
     pub(in crate::app) fn settle_draft_echo(&mut self) {
         let Some((revision, mut echo)) = self.draft_echo.take() else {
             return;
         };
-        if revision != self.revision
+        let in_doubt = !matches!(echo, DraftEcho::First) && self.may_have_arrived();
+        if revision != self.revision && !in_doubt {
+            // The original composer has changed.
+            return;
+        }
+        if self.history.draft().is_some()
             || !self.attachments.is_empty()
             || self.attachment_inserts.has_jobs()
         {
-            // The original composer has changed.
+            // Not that message as the composer stands, though it may be again.
+            self.draft_echo = in_doubt.then_some((revision, echo));
             return;
         }
         if let DraftEcho::Repeat(delivery) = &mut echo
@@ -1545,6 +1550,7 @@ impl Runtime {
             // which is the reader's own however it went.
             let composer = self.composer.text();
             if matches!(&echo, DraftEcho::Repeat(delivery) if !delivery.matches_draft(&composer)) {
+                self.draft_echo = in_doubt.then_some((revision, echo));
                 return;
             }
             match &echo {
@@ -1556,7 +1562,7 @@ impl Runtime {
         };
         if let Some(rest) = repeated {
             self.replace_draft(text_editor::Content::with_text(&rest));
-            self.end_standing(&composer_note::Standing::MayHaveArrived);
+            self.end_may_have_arrived();
             self.draft_echo_settled = true;
         }
     }
