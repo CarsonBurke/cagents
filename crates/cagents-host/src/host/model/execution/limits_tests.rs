@@ -124,6 +124,8 @@ fn said(text: &str, input_tokens: u64, output_tokens: u64) -> ResultSummary {
         usage: crate::chat::Usage {
             input_tokens,
             output_tokens,
+            // The conversation has all it read and said so far.
+            context_tokens: input_tokens + output_tokens,
             ..Default::default()
         },
         ..Default::default()
@@ -185,10 +187,35 @@ fn a_count_of_the_whole_conversation_is_not_added_up() {
         (whole.usage.input_tokens, whole.usage.output_tokens),
         (300, 30)
     );
-    // Nor is one repeated by a turn that did nothing.
-    let whole = left("before").followed_by(Provider::Claude, said("", 100, 10));
-    assert_eq!(whole.text, "before");
-    assert_eq!(whole.usage.input_tokens, 100);
+    // Nor is one repeated by a turn that did nothing, whatever it said.
+    for text in ["", LIMIT] {
+        let whole = left("before").followed_by(Provider::Claude, said(text, 100, 10));
+        assert_eq!(whole.usage.input_tokens, 100, "{text:?}");
+    }
+    // A turn can work without a word.
+    for (before, after) in [("", "after"), ("before", ""), ("", "")] {
+        let whole = left(before).followed_by(Provider::Claude, said(after, 300, 30));
+        assert_eq!(
+            (whole.usage.input_tokens, whole.usage.output_tokens),
+            (400, 40)
+        );
+    }
+}
+
+/// Each process of the provider counts what it cost from nothing.
+#[test]
+fn a_run_that_went_on_elsewhere_costs_what_both_processes_did() {
+    let cost = |earlier, later| {
+        let usage = |cost_microusd| crate::chat::Usage {
+            cost_microusd,
+            ..Default::default()
+        };
+        used_by_both(Provider::Claude, &usage(earlier), usage(later)).cost_microusd
+    };
+    assert_eq!(cost(Some(500), Some(200)), Some(700));
+    assert_eq!(cost(Some(500), Some(800)), Some(800));
+    assert_eq!(cost(Some(500), None), Some(500));
+    assert_eq!(cost(None, Some(200)), Some(200));
 }
 
 /// Where not all of it fits, how it ended is kept.
