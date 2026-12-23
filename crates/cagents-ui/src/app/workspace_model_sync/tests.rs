@@ -5965,7 +5965,7 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     );
     let session = notification_ui::card_session(app.card_state(pane.id).unwrap()).unwrap();
     assert_eq!(
-        app.agents_panes()[&session].name.as_ref(),
+        app.agents_window().panes[&session].name.as_ref(),
         Some(&label),
         "the Agents view tells a helper from the agent it helps"
     );

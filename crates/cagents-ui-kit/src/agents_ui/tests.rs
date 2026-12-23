@@ -11,7 +11,7 @@ use crate::{
         },
     },
     chat::{RequestKind, RequestSummary},
-    model::AgentId,
+    model::{AgentId, ChannelId},
     sidebar::AttentionState,
 };
 
@@ -97,18 +97,27 @@ fn listing(members: Vec<Member>) -> State {
     state
 }
 
-fn unread(ids: impl IntoIterator<Item = u128>) -> HashMap<TerminalId, Pane> {
-    ids.into_iter()
-        .map(|id| {
-            (
-                session(id),
-                Pane {
-                    name: None,
-                    unread: true,
-                },
-            )
-        })
-        .collect()
+/// A window with these sessions open.
+fn window(panes: impl IntoIterator<Item = (u128, Pane)>) -> Window {
+    Window {
+        panes: panes
+            .into_iter()
+            .map(|(id, pane)| (session(id), pane))
+            .collect(),
+        channels: HashMap::new(),
+    }
+}
+
+fn unread(ids: impl IntoIterator<Item = u128>) -> Window {
+    window(ids.into_iter().map(|id| {
+        (
+            id,
+            Pane {
+                unread: true,
+                ..Pane::default()
+            },
+        )
+    }))
 }
 
 /// An arrow key the view answers with no row in focus.
@@ -295,21 +304,91 @@ fn a_shell_and_a_chat_nobody_used_are_not_agents() {
     let mut shell = chat(1, "vim", ActivityState::Unknown, 1);
     shell.session.surface = Surface::Terminal;
     shell.session.provider = None;
-    let mut unused = chat(2, "", ActivityState::Idle, 1);
-    unused.session.title = None;
-    unused.context = None;
-    let mut terminal = chat(3, "", ActivityState::Idle, 1);
+    let unused = |id, title: Option<&str>| {
+        let mut unused = chat(id, "", ActivityState::Idle, 1);
+        unused.session.title = title.map(str::to_owned);
+        unused.context = None;
+        unused.cache = None;
+        unused
+    };
+    let mut terminal = unused(3, None);
     terminal.session.surface = Surface::Terminal;
-    terminal.session.title = None;
-    terminal.context = None;
-    let state = listing(vec![shell, unused, terminal]);
+    let mut state = listing(vec![
+        shell,
+        unused(2, None),
+        // The listing titles a chat with no name after its channel, which may
+        // have none either.
+        unused(4, Some("")),
+        unused(5, Some("Search chores")),
+        terminal,
+    ]);
+    let untitled = || Pane {
+        untitled: true,
+        ..Pane::default()
+    };
+    state.set_window(window([(5, untitled())]));
     assert_eq!(lines(&state), ["Done 1", "Claude Code in a terminal"]);
+
+    // One that was asked something is an agent whatever it is called.
+    let mut state = listing(vec![
+        chat(1, "", ActivityState::Working, 0),
+        chat(5, "Search chores", ActivityState::Idle, 1),
+    ]);
+    state.set_window(window([(5, untitled())]));
+    assert_eq!(
+        lines(&state),
+        ["Working 1", "Claude chat", "Done 1", "Search chores"]
+    );
+}
+
+#[test]
+fn an_agent_in_a_terminal_that_does_not_say_what_it_does_is_not_done() {
+    let mut quiet = chat(1, "Migrate", ActivityState::Unknown, 0);
+    quiet.session.surface = Surface::Terminal;
+    let state = listing(vec![
+        quiet.clone(),
+        chat(2, "Lead", ActivityState::Idle, 1),
+        helper_of(2, {
+            quiet.session.id = session(3);
+            quiet.session.lineage = Lineage(session(3));
+            quiet
+        }),
+    ]);
+    // It holds up nobody, as it may well have nothing to do.
+    assert_eq!(lines(&state), ["Working 1", "Migrate", "Done 1", "Lead +1"]);
+    assert_eq!(row(&state, "Migrate").mark, None);
+}
+
+#[test]
+fn a_helper_with_no_name_is_not_called_what_its_channel_is() {
+    let channel = ChannelId::new();
+    let within = |mut member: Member| {
+        member.session.channel = Some(channel);
+        member
+    };
+    let mut state = listing(vec![
+        within(chat(1, "Search chores", ActivityState::Idle, 1)),
+        within(helper_of(
+            1,
+            chat(2, "Search chores", ActivityState::Idle, 2),
+        )),
+        within(helper_of(1, chat(3, "Survey", ActivityState::Idle, 3))),
+    ]);
+    state.set_window(Window {
+        channels: HashMap::from([(channel, "Search chores".to_owned())]),
+        ..Window::default()
+    });
+    state.update(Action::ToggleHelpers(session(1)));
+    assert_eq!(
+        lines(&state),
+        ["Done 1", "Search chores +2", "> Claude chat", "> Survey"]
+    );
 }
 
 #[test]
 fn helpers_fold_into_the_agent_they_work_for() {
     let mut state = State::default();
-    state.set_panes(unread([1]));
+    state.set_window(unread([1]));
     state.take(
         sessions(vec![
             chat(1, "Lead", ActivityState::Idle, 5),
@@ -369,6 +448,8 @@ fn an_agent_waits_for_a_helper_that_asks_and_says_when_one_stopped() {
             .iter()
             .any(|text| text == "1 helper, 1 not finished")
     );
+    // A pane with no room for the words shows the icon for them.
+    assert!(draw(&state, 480.0).iter().any(|text| text == "1 helper"));
     // Answered and finished, nothing is left to wait for.
     members[2].session.state = ActivityState::Idle;
     assert_eq!(lines(&listing(members)), ["Done 1", "Lead +2"]);
@@ -390,7 +471,7 @@ fn done_lists_unread_then_recent_and_folds_the_rest() {
         .map(|id| chat(id, &format!("Chat {id:02}"), ActivityState::Idle, id as u64))
         .collect();
     let mut state = State::default();
-    state.set_panes(unread([15, 18]));
+    state.set_window(unread([15, 18]));
     state.take(sessions(members), NOW);
     let shown = lines(&state);
     assert_eq!(shown[..4], ["Done 20", "Chat 15", "Chat 18", "Chat 01"]);
@@ -409,7 +490,7 @@ fn done_lists_unread_then_recent_and_folds_the_rest() {
             .map(|id| chat(id, &format!("Chat {id:02}"), ActivityState::Idle, id as u64))
             .collect(),
     );
-    state.set_panes(unread(1..=15));
+    state.set_window(unread(1..=15));
     assert_eq!(lines(&state).last().unwrap(), "5 older");
 
     // A single row isn't folded behind a line of the same height.
@@ -426,17 +507,18 @@ fn done_lists_unread_then_recent_and_folds_the_rest() {
 fn a_row_has_its_pane_s_name_and_reads_unread_until_it_is_read() {
     let mut state = listing(vec![chat(1, "Provider title", ActivityState::Idle, 1)]);
     let named = |unread| {
-        HashMap::from([(
-            session(1),
+        window([(
+            1,
             Pane {
                 name: Some("Given name".into()),
                 unread,
+                ..Pane::default()
             },
         )])
     };
-    state.set_panes(named(true));
+    state.set_window(named(true));
     assert!(row(&state, "Given name").unread);
-    state.set_panes(named(false));
+    state.set_window(named(false));
     assert!(!row(&state, "Given name").unread);
 }
 
@@ -474,6 +556,14 @@ fn a_search_lists_what_it_finds_and_opens_an_agent_for_its_helpers() {
     assert_eq!(
         state.update(enter()),
         Some(Effect::FocusSession(session(2)))
+    );
+
+    // The arrows start from the top of what a new search finds, not from the
+    // row they were on.
+    state.update(Action::Filter(SearchEvent::Input("s".into())));
+    assert_eq!(
+        state.update(step(1)),
+        Some(Effect::Focus(row_id(Spot::Agent(session(1)))))
     );
 
     state.update(Action::Filter(SearchEvent::Input("nothing".into())));
@@ -514,6 +604,24 @@ fn the_keyboard_walks_rows_and_keeps_its_agent_when_the_list_moves() {
     state.take(sessions(vec![second()]), NOW + 6_000);
     assert_eq!(state.update(Action::OpenCurrent), None);
     assert_eq!(state.update(step(-1)), reveals(2));
+
+    // From a row that has gone, the arrows go to the ones around it.
+    let all = |ids: &[u128]| {
+        sessions(
+            ids.iter()
+                .map(|id| chat(*id, &format!("Chat {id}"), ActivityState::Idle, *id as u64))
+                .collect(),
+        )
+    };
+    for (by, next) in [(1, 4), (-1, 2)] {
+        let mut state = State::default();
+        state.take(all(&[1, 2, 3, 4]), NOW);
+        state.update(Action::FocusSession(session(3)));
+        state.take(all(&[1, 2, 4]), NOW + 3_000);
+        // Another read changes nothing of that.
+        state.take(all(&[1, 2, 4, 5]), NOW + 6_000);
+        assert_eq!(state.update(step(by)), reveals(next));
+    }
 }
 
 #[test]

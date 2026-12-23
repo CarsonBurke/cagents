@@ -89,11 +89,11 @@ impl<'a> Rows<'a> {
             Item::Helper { row } => self.agent(&state.agents.rows[row], None, true),
             Item::Older { count, open } => self.older(count, open),
         };
-        let spot = state.spot(index);
+        let spot = state.spot(&state.items[index]);
         crate::ui_controls::listbox::option_of(
             owned(spot, content),
             spot.is_some() && spot == state.cursor,
-            state.stops.partition_point(|stop| *stop < index),
+            state.stops.partition_point(|(stop, _)| *stop < index),
             state.stops.len(),
         )
     }
@@ -159,7 +159,11 @@ impl<'a> Rows<'a> {
                 .spacing(space::S)
                 .align_y(Alignment::Center),
             Spot::Agent(row.id),
-            row_name(row),
+            row_name(
+                row,
+                beneath,
+                self.at(row).map(|(calendar, at)| calendar.compact(at).text),
+            ),
             Padding::from([0.0, list::INSET]).left(list::INSET + indent),
             Action::FocusSession(row.id),
         )
@@ -186,24 +190,35 @@ impl<'a> Rows<'a> {
         } else {
             format!("{count} helpers")
         };
-        // One that stopped has nowhere else to say so while it is folded.
-        if unfinished > 0 && self.room.text {
-            label.push_str(&format!(", {unfinished} not finished"));
-        }
-        let name = format!(
+        let mut name = format!(
             "{} {label} of {}",
             if open { "Hide" } else { "Show" },
             row.title
         );
+        let mut children = Vec::with_capacity(3);
+        // One that stopped has nowhere else to say so while it is folded.
+        if unfinished > 0 {
+            let stopped = format!(", {unfinished} not finished");
+            name.push_str(&stopped);
+            if self.room.text {
+                label.push_str(&stopped);
+            } else {
+                children.push(crate::sidebar::attention_mark(
+                    crate::sidebar::AttentionState::Failed,
+                    design::COMPACT_ICON_SIZE,
+                ));
+            }
+        }
+        children.push(
+            design::caption(label)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        );
+        children.push(chevron(open));
         widget::button::custom(
-            widget::row::with_children(vec![
-                design::caption(label)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .into(),
-                chevron(open),
-            ])
-            .spacing(space::XXS)
-            .align_y(Alignment::Center),
+            widget::row::with_children(children)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center),
         )
         .name(name)
         .class(control_style(false, None))
@@ -212,9 +227,14 @@ impl<'a> Rows<'a> {
         .into()
     }
 
+    /// When the agent last did something, and the calendar that says so.
+    fn at(self, row: &Row) -> Option<(Calendar, jiff::Timestamp)> {
+        let at = row.at.and_then(timestamp_ms)?;
+        Some((Calendar::at_unix_ms(self.state.now_ms), at))
+    }
+
     fn time(self, row: &Row) -> Element<'a, Action> {
-        let calendar = Calendar::at_unix_ms(self.state.now_ms);
-        let Some(at) = row.at.and_then(timestamp_ms) else {
+        let Some((calendar, at)) = self.at(row) else {
             return iced::widget::Space::new().width(Length::Fixed(TIME)).into();
         };
         widget::container(crate::interaction::tooltip(
@@ -304,7 +324,7 @@ fn chevron<'a>(open: bool) -> Element<'a, Action> {
 
 /// What a screen reader says for a row: everything it shows, and the state
 /// its icon stands for.
-fn row_name(row: &Row) -> String {
+fn row_name(row: &Row, beneath: bool, time: Option<String>) -> String {
     let mut name = format!("Open {}", row.title);
     let mut say = |part: &str| {
         name.push_str(", ");
@@ -319,6 +339,9 @@ fn row_name(row: &Row) -> String {
     if row.unread {
         say("unread");
     }
+    if beneath {
+        say("helper");
+    }
     if let Some(text) = &row.text {
         say(text);
     }
@@ -327,6 +350,9 @@ fn row_name(row: &Row) -> String {
     }
     if let Some(project) = &row.project {
         say(&format!("in {project}"));
+    }
+    if let Some(time) = time {
+        say(&time);
     }
     name
 }

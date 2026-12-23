@@ -16,7 +16,7 @@ use crate::{
         Lineage,
         directory::{Member, Owner, Sessions, Surface},
     },
-    model::TerminalId,
+    model::{ChannelId, TerminalId},
     sidebar::{AttentionState, fold_query},
 };
 
@@ -26,10 +26,23 @@ pub(super) const DONE_SHOWN: usize = 10;
 /// What the window knows of a session it has open, which the daemon doesn't.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pane {
-    /// What its tab calls it, when it was given a name or started with one.
+    /// What its tab calls it, unless that is only what the listing says too.
     pub name: Option<String>,
+    /// A chat nobody and nothing has named. The listing titles it after its
+    /// channel, which it may share with others.
+    pub untitled: bool,
     /// It has news the person has not read.
     pub unread: bool,
+}
+
+/// What the window knows that the daemon's listing doesn't say.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Window {
+    /// The sessions it has open.
+    pub panes: HashMap<TerminalId, Pane>,
+    /// The titles of the channels that have one, which the listing gives
+    /// each chat in them that has none.
+    pub channels: HashMap<ChannelId, String>,
 }
 
 /// The view's groups, in the order they are listed.
@@ -115,18 +128,18 @@ pub(super) struct Agents {
 }
 
 impl Agents {
-    pub(super) fn new(sessions: &Sessions, panes: &HashMap<TerminalId, Pane>, now_ms: u64) -> Self {
+    pub(super) fn new(sessions: &Sessions, window: &Window, now_ms: u64) -> Self {
         let mut seen = HashSet::new();
         let members: Vec<(&Member, Provider)> = sessions
             .caller
             .iter()
             .chain(&sessions.sessions)
-            .filter_map(|member| Some((member, listed(member)?)))
+            .filter_map(|member| Some((member, listed(member, window)?)))
             .filter(|(member, _)| seen.insert(member.session.id))
             .collect();
         let mut rows: Vec<Row> = members
             .iter()
-            .map(|(member, provider)| row(member, *provider, panes.get(&member.session.id), now_ms))
+            .map(|(member, provider)| row(member, *provider, window, now_ms))
             .collect();
         let by_lineage: HashMap<Lineage, usize> = members
             .iter()
@@ -160,12 +173,17 @@ impl Agents {
             };
             if rows[index].group == Group::NeedsYou {
                 let parent = rows[parent].title.clone();
-                rows[index].helps = Some(parent);
+                let row = &mut rows[index];
+                row.search = format!("{}\n{}", row.search, fold_query(&parent)).into();
+                row.helps = Some(parent);
             }
             // An agent whose helpers are at work, or wait for the person, is
-            // not done: what they find comes back to it.
+            // not done: what they find comes back to it. One that only may be
+            // at work doesn't hold it up.
             let owner = head(parent, &rows, &parents);
-            if matches!(rows[index].group, Group::NeedsYou | Group::Working)
+            if rows[index]
+                .mark
+                .is_some_and(|mark| mark == AttentionState::Working || mark.waits_on_user())
                 && owner != index
                 && rows[owner].group == Group::Done
             {
@@ -330,11 +348,17 @@ fn order(a: &Row, b: &Row) -> std::cmp::Ordering {
 
 /// The agent `member` is, unless it is a shell where none has been seen or a
 /// chat nobody has asked anything of.
-fn listed(member: &Member) -> Option<Provider> {
+///
+/// A chat is named for its first request, or by its provider soon after, so
+/// one with no name of its own and nothing read or spent has had none.
+fn listed(member: &Member, window: &Window) -> Option<Provider> {
     let provider = member.session.provider?;
+    let pane = window.panes.get(&member.session.id);
     let unasked = member.session.surface == Surface::Chat
-        && member.session.title.is_none()
+        && (pane.is_some_and(|pane| pane.untitled && !pane.unread)
+            || member.session.title.as_deref().is_none_or(str::is_empty))
         && member.context.is_none()
+        && member.cache.is_none()
         && member.failure.is_none()
         && matches!(
             member.session.state,
@@ -343,15 +367,29 @@ fn listed(member: &Member) -> Option<Provider> {
     (!unasked).then_some(provider)
 }
 
-fn row(member: &Member, provider: Provider, pane: Option<&Pane>, now_ms: u64) -> Row {
+/// What an agent is called: as its tab, or as the listing has it. A helper
+/// that has no name isn't given its channel's, which would be that of the
+/// agent it helps.
+fn title(member: &Member, provider: Provider, window: &Window) -> String {
     let session = &member.session;
-    let title = pane
-        .and_then(|pane| pane.name.clone())
-        .or_else(|| session.title.clone())
+    let pane = window.panes.get(&session.id);
+    let channel = session
+        .channel
+        .filter(|_| session.delegation.is_some() && pane.is_none_or(|pane| pane.untitled))
+        .and_then(|channel| window.channels.get(&channel));
+    pane.and_then(|pane| pane.name.as_ref())
+        .or(session.title.as_ref())
+        .filter(|title| !title.is_empty() && Some(*title) != channel)
+        .cloned()
         .unwrap_or_else(|| match session.surface {
             Surface::Chat => provider.chat_title().to_owned(),
             Surface::Terminal => format!("{} in a terminal", provider.label()),
-        });
+        })
+}
+
+fn row(member: &Member, provider: Provider, window: &Window, now_ms: u64) -> Row {
+    let session = &member.session;
+    let title = title(member, provider, window);
     let (group, mark, text) = standing(member, provider, now_ms);
     let project = session.project_name.clone();
     let search = fold_query(
@@ -369,7 +407,10 @@ fn row(member: &Member, provider: Provider, pane: Option<&Pane>, now_ms: u64) ->
         text,
         project,
         mark,
-        unread: pane.is_some_and(|pane| pane.unread),
+        unread: window
+            .panes
+            .get(&session.id)
+            .is_some_and(|pane| pane.unread),
         helps: None,
         at: (group != Group::Working)
             .then(|| {
@@ -408,10 +449,16 @@ fn standing(
     if member.session.state == ActivityState::Working && !member.exited {
         return (Group::Working, Some(AttentionState::Working), None);
     }
-    match stopped(member, provider, now_ms) {
-        Some((mark, why)) => (Group::NotFinished, Some(mark), Some(why)),
-        None => (Group::Done, None, None),
+    if let Some((mark, why)) = stopped(member, provider, now_ms) {
+        return (Group::NotFinished, Some(mark), Some(why));
     }
+    // An agent in a terminal that hasn't said what it is doing is running, so
+    // it isn't done; nor is it known to be at work, which its mark would say.
+    let running = member.session.surface == Surface::Terminal
+        && member.session.state == ActivityState::Unknown
+        && !member.exited;
+    let group = if running { Group::Working } else { Group::Done };
+    (group, None, None)
 }
 
 /// Why an agent stopped before finishing, in words that stay true while the

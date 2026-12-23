@@ -18,8 +18,8 @@ use cosmic::{
     widget,
 };
 
-pub use list::Pane;
 use list::{Agents, Item};
+pub use list::{Pane, Window};
 
 use crate::{
     agent_execution::directory::Sessions,
@@ -148,8 +148,7 @@ impl Default for DirectoryRead {
 #[derive(Debug, Default)]
 pub struct State {
     directory: Option<Sessions>,
-    /// What the window knows of the sessions it has open.
-    panes: HashMap<TerminalId, Pane>,
+    window: Window,
     now_ms: u64,
     /// The directory's read: in flight, when it last succeeded, and why it
     /// last failed while the directory shown is what was read before.
@@ -160,10 +159,12 @@ pub struct State {
     helpers_open: HashSet<TerminalId>,
     older_open: bool,
     cursor: Option<Spot>,
+    /// Where among the stops the cursor's row is, or was last listed.
+    cursor_at: usize,
     agents: Agents,
     items: Vec<Item>,
     /// The lines the keyboard stops at, by their place in `items`.
-    stops: Vec<usize>,
+    stops: Vec<(usize, Spot)>,
     /// How often the agents were worked out again, for tests: never while
     /// drawing, or for a read that changed nothing.
     #[cfg(test)]
@@ -183,11 +184,10 @@ impl State {
         self.filter.fold();
     }
 
-    /// Takes what the window knows of the sessions it has open: a pane was
-    /// named, or its news was read.
-    pub fn set_panes(&mut self, panes: HashMap<TerminalId, Pane>) {
-        if self.panes != panes {
-            self.panes = panes;
+    /// Takes what the window knows: a pane was named, or its news was read.
+    pub fn set_window(&mut self, window: Window) {
+        if self.window != window {
+            self.window = window;
             self.rebuild();
         }
     }
@@ -218,7 +218,7 @@ impl State {
     /// before is dropped.
     pub fn reset(&mut self) {
         self.directory = None;
-        self.panes = HashMap::new();
+        self.window = Window::default();
         self.helpers_open = HashSet::new();
         self.older_open = false;
         self.cursor = None;
@@ -256,7 +256,7 @@ impl State {
                 let before = self.filter.query().to_owned();
                 let focus = self.filter.update(event, FILTER).map(Effect::Focus);
                 if self.filter.query() != before {
-                    self.lay_out();
+                    self.searched();
                 }
                 focus
             }
@@ -264,7 +264,7 @@ impl State {
                 let focus = self.filter.update(SearchEvent::Open, FILTER);
                 let query = format!("{}{text}", self.filter.query());
                 self.filter.update(SearchEvent::Input(query), FILTER);
-                self.lay_out();
+                self.searched();
                 focus.map(Effect::Focus)
             }
             Action::Step { from, by } => {
@@ -338,14 +338,24 @@ impl State {
             self.builds += 1;
         }
         self.agents = match &self.directory {
-            Some(directory) => Agents::new(directory, &self.panes, self.now_ms),
+            Some(directory) => Agents::new(directory, &self.window, self.now_ms),
             None => Agents::default(),
         };
         self.lay_out();
     }
 
+    /// The search changed. The arrows start from the first thing it finds,
+    /// wherever they were before.
+    fn searched(&mut self) {
+        if !self.filter.query().trim().is_empty() {
+            self.cursor = None;
+        }
+        self.lay_out();
+    }
+
     /// Lays the list out again for what is searched and what is open.
     fn lay_out(&mut self) {
+        self.cursor_at = self.place().unwrap_or(self.cursor_at);
         self.items = self
             .agents
             .items(self.filter.query(), &self.helpers_open, self.older_open);
@@ -353,17 +363,16 @@ impl State {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !matches!(item, Item::Heading { .. }))
-            .map(|(index, _)| index)
+            .filter_map(|(index, item)| Some((index, self.spot(item)?)))
             .collect();
     }
 
-    /// The line at `index`, unless it is a heading.
-    fn spot(&self, index: usize) -> Option<Spot> {
-        match self.items[index] {
+    /// Where the keyboard is on `item`, unless it is a heading.
+    fn spot(&self, item: &Item) -> Option<Spot> {
+        match item {
             Item::Heading { .. } => None,
             Item::Agent { row, .. } | Item::Helper { row } => {
-                Some(Spot::Agent(self.agents.rows[row].id))
+                Some(Spot::Agent(self.agents.rows[*row].id))
             }
             Item::Older { .. } => Some(Spot::Older),
         }
@@ -373,15 +382,13 @@ impl State {
     /// listed.
     fn place(&self) -> Option<usize> {
         let cursor = self.cursor?;
-        self.stops
-            .iter()
-            .position(|index| self.spot(*index) == Some(cursor))
+        self.stops.iter().position(|(_, spot)| *spot == cursor)
     }
 
     /// Shows or hides what folds into the keyboard's row. On a helper, hiding
     /// goes to the agent it is listed beneath.
     fn show_helpers(&mut self, open: bool) -> Option<Effect> {
-        let at = self.stops[self.place()?];
+        let (at, _) = self.stops[self.place()?];
         match self.items[at] {
             Item::Agent { row, helpers, .. } if helpers > 0 => {
                 let session = self.agents.rows[row].id;
@@ -395,7 +402,7 @@ impl State {
                 let parent = self.items[..at]
                     .iter()
                     .rposition(|item| matches!(item, Item::Agent { .. }))?;
-                let spot = self.spot(parent)?;
+                let spot = self.spot(&self.items[parent])?;
                 self.cursor = Some(spot);
                 return Some(Effect::Focus(row_id(spot)));
             }
@@ -408,10 +415,15 @@ impl State {
 
     fn step(&mut self, step: isize) -> Option<Effect> {
         let last = self.stops.len().checked_sub(1)?;
-        let next = self
-            .place()
-            .map_or(0, |place| place.saturating_add_signed(step).min(last));
-        let spot = self.spot(self.stops[next])?;
+        let next = match (self.place(), self.cursor) {
+            (Some(place), _) => place.saturating_add_signed(step),
+            // Its row has gone, and the one below has taken its place.
+            (None, Some(_)) => self
+                .cursor_at
+                .saturating_add_signed(step - (step > 0) as isize),
+            (None, None) => 0,
+        };
+        let (_, spot) = self.stops[next.min(last)];
         self.cursor = Some(spot);
         Some(Effect::Focus(row_id(spot)))
     }
@@ -553,7 +565,7 @@ impl State {
         let keys = self.items.iter().map(|item| self.key_of(item)).collect();
         let kept = self
             .place()
-            .map(|place| self.key_of(&self.items[self.stops[place]]));
+            .map(|place| self.key_of(&self.items[self.stops[place].0]));
         // The rows are the options of a list box, which the keyboard moves
         // focus through; only those near view are built, so each says where
         // it is among them all.

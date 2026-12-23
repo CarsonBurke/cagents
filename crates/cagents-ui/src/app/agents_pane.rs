@@ -9,7 +9,7 @@ use crate::agent_execution::{
     Operation, Reply,
     directory::{Listed, Listing, Scope, Sessions},
 };
-use crate::agents_ui::{Action, Effect, Pane};
+use crate::agents_ui::{Action, Effect, Pane, Window};
 
 impl Cagents {
     /// Reads the daemon's session directory again when it falls due, while
@@ -43,20 +43,22 @@ impl Cagents {
             .map_or_else(Task::none, fetch_agents)
     }
 
-    /// Hands the view what this window calls its panes and which hold unread
-    /// news, while it is on screen: a row says what its tab does.
+    /// Hands the view what this window calls its panes and channels and which
+    /// panes hold unread news, while it is on screen: a row says what its tab
+    /// does.
     pub(super) fn sync_agents_panes(&mut self) {
         if !self.work_ui.shows_agents() || !self.work_pane_visible() {
             return;
         }
-        let panes = self.agents_panes();
-        self.agents_ui.set_panes(panes);
+        let window = self.agents_window();
+        self.agents_ui.set_window(window);
     }
 
     /// The daemon titles a chat its provider has not named after its channel,
     /// so an agent started by another would read as the one it helps. Its tab
-    /// says what it was started as.
-    pub(super) fn agents_panes(&self) -> HashMap<crate::model::TerminalId, Pane> {
+    /// says what it was started as, and a renamed channel's first chat has the
+    /// channel's name there.
+    pub(super) fn agents_window(&self) -> Window {
         let mut titled_channels = HashMap::new();
         for channel in &self.durable.channels {
             if !channel.title.is_empty() {
@@ -65,7 +67,8 @@ impl Cagents {
                 }
             }
         }
-        self.durable
+        let panes = self
+            .durable
             .cards
             .iter()
             .filter(|card| card.existence.is_open())
@@ -73,18 +76,34 @@ impl Cagents {
                 let session = notification_ui::card_session(card)?;
                 let named = self.given_pane_name(card.id).is_some()
                     || self.managed_agent_title(card).is_some();
+                let titled = match &card.kind {
+                    CardKind::Chat(chat) => {
+                        Some(named || card.title != chat.launch.provider.chat_title())
+                    }
+                    _ => None,
+                };
+                let untitled = titled == Some(false);
                 let pane = Pane {
-                    name: named.then(|| {
+                    name: titled.unwrap_or(named).then(|| {
                         self.card_display_title_with_chat_title(card, || {
                             self.chat_channel_title(card, titled_channels.get(&card.id).copied())
                         })
                         .to_owned()
                     }),
+                    untitled,
                     unread: self.sidebar_state.has_card_update(card.id),
                 };
                 (pane != Pane::default()).then_some((session, pane))
             })
-            .collect()
+            .collect();
+        let channels = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| !channel.title.is_empty())
+            .map(|channel| (channel.id, channel.title.clone()))
+            .collect();
+        Window { panes, channels }
     }
 
     /// Triggers an immediate refresh when the Agents view comes on screen.
@@ -206,6 +225,55 @@ mod tests {
 
     fn send(app: &mut Cagents, event: keyboard::Event, captured: bool) {
         drop(app.update(Message::KeyEvent { event, captured }));
+    }
+
+    #[test]
+    fn a_row_is_called_what_its_tab_is() {
+        use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
+        let provider = crate::agent::Provider::Codex;
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let mut chat =
+            || super::super::chat_ui::tests::live_chat_for_provider(&mut app, provider, None);
+        let (first, second, unnamed) = (chat(), chat(), chat());
+        for (card, title) in [
+            (first, "Rank results"),
+            (second, "Count tokens"),
+            (unnamed, provider.chat_title()),
+        ] {
+            app.card_state_mut(card).unwrap().title = title.into();
+        }
+        let channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+            id: channel,
+            project_id: ProjectId::new(),
+            title: "Search chores".into(),
+            title_source: ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: true,
+            cards: vec![first, second, unnamed],
+            focused: Some(first),
+            checkout: None,
+        }];
+        let window = app.agents_window();
+        let pane = |card| {
+            let session = notification_ui::card_session(app.card_state(card).unwrap()).unwrap();
+            window.panes[&session].clone()
+        };
+        let named = |card| {
+            let name = pane(card).name.unwrap();
+            assert_eq!(
+                name,
+                app.card_display_title(app.card_state(card).unwrap()),
+                "its tab says the same"
+            );
+            name
+        };
+        // The first chat of a channel the person renamed has its name.
+        assert_eq!(named(first), "Search chores");
+        assert_eq!(named(second), "Count tokens");
+        // The listing calls this one what its channel is.
+        assert!(pane(unnamed).untitled && pane(unnamed).name.is_none());
+        assert_eq!(window.channels[&channel], "Search chores");
     }
 
     #[test]
