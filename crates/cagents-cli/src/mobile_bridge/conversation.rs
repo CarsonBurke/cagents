@@ -48,6 +48,8 @@ pub enum Command {
     Chat {
         id: u64,
         command: chat::Command,
+        /// What a message is delivered once under.
+        key: Option<chat::DeliveryKey>,
     },
     Detail {
         id: u64,
@@ -61,6 +63,7 @@ pub enum Command {
         images: Vec<api::ImageUpload>,
         files: files::Taken,
         mode: api::SendMode,
+        key: Option<chat::DeliveryKey>,
         slot: Arc<()>,
     },
     RefreshReadCheckpoint {
@@ -335,6 +338,9 @@ enum Pending {
     Chat {
         id: u64,
         attached: Option<Attached>,
+        /// Whether it changes something, so that losing its answer leaves
+        /// open whether it did.
+        changes: bool,
     },
     Detail {
         id: u64,
@@ -512,8 +518,8 @@ impl Connection {
             };
             let handled = match input {
                 Err(()) | Ok(Input::Command(Command::Stop)) => return End::Phone,
-                Ok(Input::Command(Command::Chat { id, command })) => {
-                    self.command(&mut followed, id, command, None)
+                Ok(Input::Command(Command::Chat { id, command, key })) => {
+                    self.command(&mut followed, id, command, key, None)
                 }
                 Ok(Input::Command(Command::Detail { id, request, slot })) => {
                     self.detail(&followed, id, request, slot)
@@ -524,6 +530,7 @@ impl Connection {
                     images,
                     files,
                     mode,
+                    key,
                     slot,
                 })) => {
                     let staged = files.attachments();
@@ -533,7 +540,7 @@ impl Connection {
                                 _slot: slot,
                                 files: files.sent(),
                             };
-                            self.command(&mut followed, id, command, Some(attached))
+                            self.command(&mut followed, id, command, key, Some(attached))
                         }
                         Err(error) => {
                             // Staged again before the phone hears, so it can
@@ -590,7 +597,8 @@ impl Connection {
     }
 
     /// Answer every phone request the watch is ending without finishing:
-    /// those sent to the daemon and those still waiting behind the end.
+    /// those sent to the daemon and those still waiting behind the end. Only
+    /// a change the daemon was given may have been made.
     fn abandon(&mut self, end: &End) {
         let message = match end {
             End::Phone => "The chat stopped being followed before the computer answered.",
@@ -600,8 +608,17 @@ impl Connection {
             }
         };
         let pending = std::mem::take(&mut self.pending);
-        let requests = pending
+        let (given, pending): (Vec<_>, Vec<_>) = pending
             .into_values()
+            .partition(|pending| matches!(pending, Pending::Chat { changes: true, .. }));
+        // The daemon has these, and may still carry them out.
+        for pending in given {
+            if let Pending::Chat { id, .. } = pending {
+                self.outbox.error(Some(id), outcome_unknown());
+            }
+        }
+        let requests = pending
+            .into_iter()
             .filter_map(|pending| match pending {
                 Pending::Chat { id, .. }
                 | Pending::ReadCheckpoint { id }
@@ -674,6 +691,7 @@ impl Connection {
         followed: &mut Followed,
         id: u64,
         command: chat::Command,
+        key: Option<chat::DeliveryKey>,
         attached: Option<Attached>,
     ) -> Result<(), End> {
         let command = match admissible(&followed.snapshot, followed.provider, command) {
@@ -686,16 +704,30 @@ impl Connection {
                 return Ok(());
             }
         };
-        match self.request(ClientRequest::ChatCommand {
-            chat_id: self.chat_id,
-            command,
-        }) {
+        let changes = !matches!(command, chat::Command::LoadEarlier);
+        let chat_id = self.chat_id;
+        let request = match key {
+            Some(delivery) => ClientRequest::ChatDeliver {
+                chat_id,
+                command,
+                delivery,
+            },
+            None => ClientRequest::ChatCommand { chat_id, command },
+        };
+        match self.request(request) {
             Ok(request_id) => {
-                self.pending
-                    .insert(request_id, Pending::Chat { id, attached });
+                self.pending.insert(
+                    request_id,
+                    Pending::Chat {
+                        id,
+                        attached,
+                        changes,
+                    },
+                );
                 Ok(())
             }
             Err(error) => {
+                // The daemon never reads a frame that wasn't written whole.
                 self.outbox.error(Some(id), unavailable(&error));
                 Err(End::Daemon(lost(&error)))
             }
@@ -945,8 +977,14 @@ impl Connection {
                     if let Some(notice) = notice {
                         match self.request(ClientRequest::AcknowledgeNotification { id: notice }) {
                             Ok(request) => {
-                                self.pending
-                                    .insert(request, Pending::Chat { id, attached: None });
+                                self.pending.insert(
+                                    request,
+                                    Pending::Chat {
+                                        id,
+                                        attached: None,
+                                        changes: false,
+                                    },
+                                );
                             }
                             Err(error) => {
                                 self.outbox.error(Some(id), unavailable(&error));
@@ -963,8 +1001,13 @@ impl Connection {
                     internal("The background service answered a read unexpectedly."),
                 ),
             },
-            Some(Pending::Chat { id, attached }) => match envelope.message {
-                ServerMessage::Response { .. } => self.outbox.ok(id),
+            Some(Pending::Chat { id, attached, .. }) => match envelope.message {
+                ServerMessage::Response { .. } => {
+                    if let Some(attached) = attached {
+                        attached.files.delivered();
+                    }
+                    self.outbox.ok(id);
+                }
                 ServerMessage::Error(error) => {
                     // Staged again before the phone hears, so it can drop
                     // them. Any other failure leaves it open whether the
@@ -977,7 +1020,7 @@ impl Connection {
                     {
                         attached.files.refused();
                     }
-                    self.outbox.error(Some(id), refused(&error));
+                    self.outbox.error(Some(id), not_done(&error));
                 }
                 _ => self.outbox.error(
                     Some(id),
@@ -1372,6 +1415,28 @@ pub fn refused(error: &ProtocolError) -> api::Error {
         | ProtocolErrorCode::StoreBusy => api::ErrorCode::Unavailable,
     };
     api_error(code, &error.message)
+}
+
+/// How a chat command the daemon didn't carry out reads on the phone: the
+/// provider may still have taken one it never confirmed, which read as a
+/// refusal would be asked for twice.
+fn not_done(error: &ProtocolError) -> api::Error {
+    let unknown = error.code == ProtocolErrorCode::TerminalUnavailable
+        && (error.message == chat::failure::COMMAND_UNACKNOWLEDGED
+            || chat::failure::DeliveryOutcome::parse(&error.message)
+                .is_some_and(|outcome| outcome.unknown));
+    if unknown {
+        outcome_unknown()
+    } else {
+        refused(error)
+    }
+}
+
+fn outcome_unknown() -> api::Error {
+    api_error(
+        api::ErrorCode::OutcomeUnknown,
+        "The computer didn't confirm it, so it may have gone through. Check the chat before trying again.",
+    )
 }
 
 fn unavailable(error: &dyn std::fmt::Display) -> api::Error {

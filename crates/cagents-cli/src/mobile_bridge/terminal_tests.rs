@@ -107,7 +107,7 @@ pub(in crate::mobile_bridge) fn next_line(lines: &Lines) -> api::ServerLine {
         .recv_timeout(WAIT)
         .expect("a line for the phone")
     {
-        Outgoing::Line(line) => line,
+        Outgoing::Line(line) => *line,
         Outgoing::TerminalScreen(pending) => api::ServerLine::Event(api::Event::TerminalScreen(
             pending.lock().unwrap().take().unwrap(),
         )),

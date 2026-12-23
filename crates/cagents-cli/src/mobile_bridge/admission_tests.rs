@@ -132,7 +132,7 @@ impl Phone {
 
     fn told(&self) -> api::ServerLine {
         match self.told.outgoing.recv_timeout(PATIENCE).unwrap() {
-            Outgoing::Line(line) => line,
+            Outgoing::Line(line) => *line,
             _ => panic!("expected a line for the phone"),
         }
     }

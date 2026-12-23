@@ -62,6 +62,8 @@ sealed interface ServerLine {
         val done: WorkDone? = null,
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
+        val received: Long? = null,
+        val message: MessageOutcome? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -114,6 +116,8 @@ fun decodeServerLine(line: String): ServerLine {
             done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
+            received = obj.long("received"),
+            message = obj["message"]?.let { WireJson.decodeFromJsonElement<MessageOutcome>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -431,6 +435,8 @@ sealed class Call(val op: String) {
         val text: String,
         val mode: SendMode,
         val image: ImageAttachment,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_image") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -438,6 +444,7 @@ sealed class Call(val op: String) {
             put("mode", mode.wire)
             put("name", image.name)
             put("png_base64", image.pngBase64)
+            key?.let { put("key", it) }
         }
     }
 
@@ -451,12 +458,15 @@ sealed class Call(val op: String) {
         val text: String,
         val mode: SendMode,
         val images: List<ImageAttachment>,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_images") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
             put("images", imageUploads(images))
+            key?.let { put("key", it) }
         }
     }
 
@@ -484,6 +494,20 @@ sealed class Call(val op: String) {
         }
     }
 
+    /**
+     * Asks how much of a file the computer has from an earlier connection,
+     * before its first part on this one, under [Feature.ResumeUploads]. The
+     * answer is [ServerLine.Ok.received]: the offset of the next part.
+     */
+    data class ResumeFile(val upload: String, val name: String, val total: Long, val sha256: String) : Call("file.resume") {
+        override fun params() = buildJsonObject {
+            put("upload", upload)
+            put("name", name)
+            put("total", total)
+            put("sha256", sha256)
+        }
+    }
+
     /** Has the computer drop files no message will carry. */
     data class DiscardFiles(val uploads: List<String>) : Call("file.discard") {
         override fun params() = buildJsonObject {
@@ -498,6 +522,8 @@ sealed class Call(val op: String) {
         val mode: SendMode,
         val images: List<ImageAttachment>,
         val files: List<String>,
+        /** As in [Send]. */
+        val key: String? = null,
     ) : OnSession("conversation.send_files") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -505,15 +531,30 @@ sealed class Call(val op: String) {
             put("mode", mode.wire)
             put("images", imageUploads(images))
             put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
+            key?.let { put("key", it) }
         }
     }
 
-    data class Send(override val session: String, val text: String, val mode: SendMode) :
-        OnSession("conversation.send") {
+    data class Send(
+        override val session: String,
+        val text: String,
+        val mode: SendMode,
+        /** A UUID the computer delivers the message at most once under, for [MessageOutcome], under [Feature.MessageKeys]. */
+        val key: String? = null,
+    ) : OnSession("conversation.send") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("text", text)
             put("mode", mode.wire)
+            key?.let { put("key", it) }
+        }
+    }
+
+    /** Asks what became of the message sent under [key] on a connection to [service], its [Welcome.service]. */
+    data class MessageOutcome(val key: String, val service: String) : Call("message.outcome") {
+        override fun params() = buildJsonObject {
+            put("key", key)
+            put("service", service)
         }
     }
 

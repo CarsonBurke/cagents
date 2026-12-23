@@ -328,6 +328,9 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                 if (navigator.top !is PairingRoute) navigator.push(PairingRoute())
             })
         }
+        if (settings.isComplete && top !is PairingRoute) {
+            UnsentMessageDialog(vm, onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) })
+        }
         NavigationSuiteScaffold(
             layoutType = layout,
             navigationSuiteItems = {

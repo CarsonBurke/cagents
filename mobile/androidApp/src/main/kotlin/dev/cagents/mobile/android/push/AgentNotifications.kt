@@ -366,7 +366,7 @@ class AgentNotifications(
         )
     }
 
-    /** What shows while [doing] something as a foreground service, before Android 12. */
+    /** What shows while [doing] something as a foreground service. */
     fun working(doing: String): Notification = builder(CHECKING)
         .setContentTitle(doing)
         .setOngoing(true)
@@ -635,6 +635,9 @@ class AgentNotifications(
 
         /** The foreground service's while an answer is given. */
         const val ANSWERING_ID = 7
+
+        /** [UploadWorker]'s, while a message's files are on their way. */
+        const val UPLOADING_ID = 8
 
         private val AGENTS_IDS = setOf(AGENT, AGENT_SECRET)
         private val CHROME = setOf(SUMMARY, LOCKED_NOTICE)

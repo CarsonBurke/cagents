@@ -59,6 +59,46 @@ class OutgoingMessagesTest {
         assertFalse(outgoing.sending(S))
     }
 
+    /** As when the chat moves to another account while its message is on its way. */
+    @Test
+    fun aMessageGoesAlongWithItsConversation() {
+        val first = screen("first")
+        val second = screen("second")
+        val job = Job()
+        outgoing.opened(S, first)
+        outgoing.begin(S, draft)
+        outgoing.stoppedBy(S, job)
+        outgoing.progress(S, 0.2f)
+        outgoing.moved(S, "moved")
+        outgoing.moved("moved", "again")
+
+        outgoing.opened("again", second)
+        outgoing.closed(S, first)
+        assertTrue(outgoing.sending("again"))
+        assertFalse(outgoing.begin("again", draft), "it isn't sent twice")
+        // Whoever sends it still knows the conversation as it was.
+        outgoing.progress(S, 0.7f)
+        assertEquals(0.7f, outgoing.filesSent("again"))
+        outgoing.cancel("again")
+        assertTrue(job.isCancelled)
+
+        outgoing.ended(S, delivered = true)
+        assertEquals(listOf("second"), taken.map { it.first })
+        assertFalse(outgoing.sending("again"))
+        assertFalse(outgoing.sending(S))
+    }
+
+    @Test
+    fun aConversationCanGoBackToTheSessionItCameFrom() {
+        outgoing.begin(S, draft)
+        outgoing.moved(S, "moved")
+        outgoing.moved("moved", S)
+        assertTrue(outgoing.sending(S))
+        assertTrue(outgoing.sending("moved"))
+        outgoing.ended(S, delivered = false)
+        assertFalse(outgoing.sending("moved"))
+    }
+
     @Test
     fun onlyFilesOnTheirWayCanBeStopped() {
         val job = Job()
