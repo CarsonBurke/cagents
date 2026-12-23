@@ -1551,6 +1551,60 @@ fn a_message_lined_up_before_the_limit_follows_the_old_task() {
     });
 }
 
+/// The courier reads the limits before it looks at the turns they stopped. A
+/// turn the person began and finished in between is not the one that ran out.
+#[test]
+fn a_turn_finished_since_the_limits_were_read_is_not_carried_on() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_finished_since_the_limits_were_read_is_not_carried_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    let id = chat.chat.id;
+    let limits = std::collections::BTreeMap::from([(
+        id,
+        UsageLimit {
+            summary: "Claude usage limit reached".into(),
+            reset: None,
+            resets_at: None,
+        },
+    )]);
+    let ran_out = Turn::of(&chat.host, id).unwrap();
+    chat.prompt(id, "something else");
+    let handle = chat.handle(id);
+    eventually("the person's turn finishing", || {
+        Turn::of(&chat.host, id) != Some(ran_out) && handle.finished_at().is_some()
+    });
+    chat.hold(false);
+    let courier = chat.continuations();
+    courier
+        .continuations()
+        .step(&courier, &chat.host, &limits, now());
+    chat.assert_stays(2);
+}
+
+/// A pass that saw the person's window hold a message looks again once the
+/// window lets go of it, not at the end of the longest wait for one.
+#[test]
+fn a_released_hold_lets_the_conversation_go_on_at_once() {
+    if isolated("host::agent_execution::continuation::tests::a_released_hold_lets_the_conversation_go_on_at_once").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("the turn settling", || handle.finished_at().is_some());
+    eventually("the stop being followed", || {
+        chat.scan();
+        chat.wait().is_some()
+    });
+    chat.hold(false);
+    chat.assert_moved();
+}
+
 /// The person's own switch can end the original while a move that was not yet
 /// admitted waits. What runs next is theirs, so that move opens nothing.
 #[test]
@@ -1568,6 +1622,8 @@ fn a_move_never_admitted_reopens_nothing() {
     let original = chat.handle(id);
     let snapshot = original.snapshot(None).unwrap();
     let courier = chat.continuations();
+    // The turn settles after its failure is known.
+    eventually("the turn settling", || original.finished_at().is_some());
     let turn = Turn::of(&chat.host, id).unwrap();
     courier.continuations().state().moving = Some(Moving {
         source: id,

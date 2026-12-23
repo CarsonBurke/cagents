@@ -3692,10 +3692,11 @@ pub mod fixture {
     /// visibility and follow-up hold it is told.
     pub fn restore_watched(
         session: Session,
+        resolved: Session,
         seen: std::sync::mpsc::Sender<ClientRequest>,
         answer: impl FnOnce(ClientRequest) -> ServerMessage + Send + 'static,
     ) -> Result<ClientHandle, StartFailure> {
-        restore_through(session, None, true, answer, move |request| {
+        restore_through(session, Some(resolved), true, answer, move |request| {
             let _ = seen.send(request.clone());
         })
     }
