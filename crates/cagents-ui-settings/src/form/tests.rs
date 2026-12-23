@@ -507,3 +507,18 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
         );
     }
 }
+
+/// Lowering the inspector width also narrows one dragged wider in a narrower
+/// pane; raising it leaves that one alone.
+#[test]
+fn only_a_lower_inspector_width_narrows_dragged_ones() {
+    let mut settings = AppSettings {
+        inspector_width: 380.0,
+        ..AppSettings::default()
+    };
+    settings.inspector_fit.medium_width = Some(460.0);
+    let raised = settings_update(&settings, SettingsField::InspectorWidth, "400").unwrap();
+    assert_eq!(raised.inspector_fit.medium_width, Some(460.0));
+    let lowered = settings_update(&settings, SettingsField::InspectorWidth, "250").unwrap();
+    assert_eq!(lowered.inspector_fit.medium_width, Some(250.0));
+}
