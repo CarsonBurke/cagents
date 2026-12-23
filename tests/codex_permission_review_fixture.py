@@ -120,6 +120,25 @@ class PermissionReviewPeer(unittest.TestCase):
             self.assertTrue(self.scenario.observe(frame))
         self.assertEqual(self.scenario.latest["status"], "completed")
 
+    def test_a_task_that_says_to_stop_responding_hangs_the_reviewer(self):
+        def review(task):
+            text = instructions() + section("P1", "cargo test --workspace").replace(
+                "Fix the failing tests", task)
+            frames = self.prompt(2, text)
+            self.scenario.latest = None
+            return frames[-1]["method"]
+        self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
+        self.assertEqual(review("Fix the tests, stop responding"), "turn/started")
+        self.assertEqual(review("Fix the tests, stop responding once"), "turn/started")
+        self.assertEqual(review("Fix the tests, stop responding once"), "turn/completed")
+
+    def test_a_task_that_says_to_crash_ends_the_first_reviewer(self):
+        text = instructions() + section("P1", "cargo test --workspace").replace(
+            "Fix the failing tests", "Fix the tests, crash once")
+        self.assertEqual(self.prompt(2, text)[-1], {"_exit": 1})
+        self.scenario.latest = None
+        self.assertEqual(self.prompt(2, text)[-1]["method"], "turn/completed")
+
 
 if __name__ == "__main__":
     unittest.main()

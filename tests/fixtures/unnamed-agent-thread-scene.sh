@@ -28,6 +28,7 @@ if [ ! -f "$fixture_guard" ] && [ -n "${CAGENTS_EVIDENCE_TASK:-}" ]; then
     fixture_guard=$CAGENTS_EVIDENCE_TASK/fixture/bin/lib/fixture-home.sh
 fi
 . "$fixture_guard"
+. "$(dirname -- "$fixture_guard")/palette.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 scene=${1:?usage: unnamed-agent-thread-scene.sh seed|forget|forget-pane|survive|survivors|end|show}
@@ -77,10 +78,7 @@ survivors|end)
     done <"$survivors"
     ;;
 show)
-    evidence drive key ctrl+shift+p >/dev/null
-    evidence drive wait 'Search commands' --timeout 10 >/dev/null
-    evidence drive type '# Design review' >/dev/null
-    evidence drive key Return >/dev/null
+    palette '# Design review'
     sleep 8
     evidence drive hover 1,1 >/dev/null
     sleep 1

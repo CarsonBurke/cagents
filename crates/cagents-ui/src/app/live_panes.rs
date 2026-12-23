@@ -571,12 +571,11 @@ mod tests {
         drop(
             app.update_candidates_ui(crate::candidates_ui::Action::Listed(
                 ticket,
-                Ok(Some(crate::candidates_ui::Listed {
-                    candidates: Vec::new(),
-                    sessions: Vec::new(),
-                    truncated: false,
-                    revision: None,
-                })),
+                Ok(Some(crate::candidates_ui::Listed::new(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ))),
             )),
         );
         let list_settled = identities(app.candidates_subscription());
@@ -587,7 +586,7 @@ mod tests {
         // LIST_POLL = 10 s), so `min(list_due_at, page_due_at)` stays on the
         // earlier list deadline while Show is in flight.
         let candidate_id = crate::candidates::CandidateId::from(uuid::Uuid::from_u128(1));
-        drop(app.update_candidates_ui(crate::candidates_ui::Action::Open(candidate_id)));
+        drop(app.candidates_ui.open_page(candidate_id));
         assert_eq!(identities(app.candidates_subscription()), list_settled);
 
         // Once Show settles, the page's PAGE_POLL (5 s) is earlier than
@@ -613,12 +612,11 @@ mod tests {
         drop(
             app.update_candidates_ui(crate::candidates_ui::Action::Listed(
                 first_ticket,
-                Ok(Some(crate::candidates_ui::Listed {
-                    candidates: Vec::new(),
-                    sessions: Vec::new(),
-                    truncated: false,
-                    revision: None,
-                })),
+                Ok(Some(crate::candidates_ui::Listed::new(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ))),
             )),
         );
         assert!(!app.candidates_ui.reading());
@@ -638,12 +636,11 @@ mod tests {
         drop(
             app.update_candidates_ui(crate::candidates_ui::Action::Listed(
                 second_ticket,
-                Ok(Some(crate::candidates_ui::Listed {
-                    candidates: Vec::new(),
-                    sessions: Vec::new(),
-                    truncated: false,
-                    revision: None,
-                })),
+                Ok(Some(crate::candidates_ui::Listed::new(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ))),
             )),
         );
         assert!(
@@ -656,12 +653,11 @@ mod tests {
         drop(
             app.update_candidates_ui(crate::candidates_ui::Action::Listed(
                 third_ticket,
-                Ok(Some(crate::candidates_ui::Listed {
-                    candidates: Vec::new(),
-                    sessions: Vec::new(),
-                    truncated: false,
-                    revision: None,
-                })),
+                Ok(Some(crate::candidates_ui::Listed::new(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ))),
             )),
         );
         assert!(!app.candidates_ui.reading());
@@ -669,7 +665,7 @@ mod tests {
         // 3. Open candidate page receiving CandidatesChanged mid-Show catches
         // up immediately once the wrapped Action::Answer(..., Shown(Ok)) lands.
         let candidate_id = crate::candidates::CandidateId::from(uuid::Uuid::from_u128(9));
-        drop(app.update_candidates_ui(crate::candidates_ui::Action::Open(candidate_id)));
+        drop(app.candidates_ui.open_page(candidate_id));
         let visit = app.candidates_ui.page_visit().unwrap();
         let first_page_ticket = app.candidates_ui.page_reading_ticket().unwrap();
         drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
@@ -767,12 +763,11 @@ mod tests {
         drop(
             app.update_candidates_ui(crate::candidates_ui::Action::Listed(
                 fourth_ticket,
-                Ok(Some(crate::candidates_ui::Listed {
-                    candidates: Vec::new(),
-                    sessions: Vec::new(),
-                    truncated: false,
-                    revision: None,
-                })),
+                Ok(Some(crate::candidates_ui::Listed::new(
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ))),
             )),
         );
 

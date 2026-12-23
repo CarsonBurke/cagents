@@ -1002,6 +1002,7 @@ prepare_fixture() {
     fi
     mkdir -p "$fixture/bin/lib" "$fixture/scripts"
     install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.sh" "$fixture/bin/lib/fixture-home.sh"
+    install -m 644 "$tool_root/tests/fixtures/lib/palette.sh" "$fixture/bin/lib/palette.sh"
     install -m 644 "$tool_root/scripts/fixture_home.py" "$fixture/scripts/fixture_home.py"
     # The Codex peers refuse a root others can read; so would a seed's mode.
     chmod 700 -- "$fixture"

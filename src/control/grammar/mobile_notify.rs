@@ -3,6 +3,26 @@ use clap::{Subcommand, ValueEnum};
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum MobileCommand {
+    /// List the phones set up on this computer and what each may do.
+    Phones,
+    /// Allow a phone to act for you here: read your conversations, answer
+    /// approvals, send messages and start agents in your projects.
+    ///
+    /// Pairing from the phone menu does this for you. A phone set up by hand
+    /// can't connect until you allow it. A phone you already allowed is
+    /// allowed exactly this, more or less than before.
+    Allow {
+        /// Its key's SSH fingerprint, or its name once it is allowed.
+        phone: String,
+        /// Let it follow and answer agents, but not start any.
+        #[arg(long)]
+        follow_only: bool,
+    },
+    /// Remove a phone, and end its connection if it has one.
+    Remove {
+        /// The phone's name or its key's SSH fingerprint.
+        phone: String,
+    },
     /// Manage optional phone alerts through an ntfy relay.
     Notify {
         #[command(subcommand)]
@@ -12,12 +32,10 @@ pub enum MobileCommand {
 
 impl MobileCommand {
     pub fn uses_daemon(&self) -> bool {
-        matches!(
-            self,
-            Self::Notify {
-                command: NotifyCommand::Test
-            }
-        )
+        match self {
+            Self::Phones | Self::Allow { .. } | Self::Remove { .. } => true,
+            Self::Notify { command } => matches!(command, NotifyCommand::Test),
+        }
     }
 }
 
