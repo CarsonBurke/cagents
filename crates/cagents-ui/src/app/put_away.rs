@@ -307,6 +307,12 @@ impl Cagents {
         let next = self
             .durable
             .active_channel
+            .and_then(|id| {
+                self.durable
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == id)
+            })
             .and_then(|channel| self.nearest_channel_with_a_tab(channel));
         let Some(next) = next else {
             return Task::none();
