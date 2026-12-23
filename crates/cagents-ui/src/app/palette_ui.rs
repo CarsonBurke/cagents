@@ -2366,7 +2366,7 @@ impl Cagents {
         ));
         entries.push((
             "Open Agents".into(),
-            "Live multi-agent lineages, approvals, and usage rollups".into(),
+            "Who needs you, what stopped, what is running and what is done".into(),
             Message::AgentsUi(crate::agents_ui::Action::Open),
         ));
         let context = self.command_context();

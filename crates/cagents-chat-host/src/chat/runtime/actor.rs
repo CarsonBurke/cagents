@@ -3001,6 +3001,9 @@ impl Actor {
                 .clone_from(&state.background_commands);
             state.background_commands.clone()
         });
+        let latest = state
+            .observe_latest(observed_at())
+            .then(|| state.latest.clone());
         drop(state);
         self.adapter.maintain_turn_outcome(unknown);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
@@ -3033,6 +3036,10 @@ impl Actor {
         }
         if let Some(commands) = commands {
             (self.notify)(Update::BackgroundCommands(commands));
+        }
+        if let Some(latest) = latest {
+            self.resident_dirty = true;
+            (self.notify)(Update::Latest(latest));
         }
         if became_ready {
             (self.notify)(Update::Ready);

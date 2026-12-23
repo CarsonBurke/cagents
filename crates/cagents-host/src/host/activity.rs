@@ -618,11 +618,16 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
             }
         });
     }
-    candidate.handle.apply_agent_activity(
+    let activity = candidate.handle.apply_agent_activity(
         candidate.process.clone(),
         observation.activity,
         observation.title,
     );
+    if let Some(activity) = activity
+        && let Some(record) = host.services().unfinished()
+    {
+        record.terminal(candidate.id, activity.state);
+    }
     outcome
 }
 

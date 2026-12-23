@@ -351,6 +351,10 @@ pub struct Resident {
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worked_at_exit: Option<bool>,
+    /// See [`chat::Snapshot::latest`]. Worded once, when it changed, not for
+    /// each reply. A helper that predates it knows none.
+    #[serde(default)]
+    pub latest: Arc<chat::latest::Latest>,
     /// Until when what the provider scheduled may still start a turn; see
     /// [`chat::Schedule::pending_until`]. A helper that predates it reports
     /// none, as does one with nothing scheduled.
@@ -919,6 +923,7 @@ impl RemoteActor {
             background_tasks: Some(0),
             background_commands: Vec::new(),
             worked_at_exit: None,
+            latest: Default::default(),
             schedule_pending_until: None,
             schedule: Default::default(),
             stops_schedule: false,
@@ -2228,6 +2233,9 @@ impl RemoteActor {
                 updates.push(Update::BackgroundCommands(
                     resident.background_commands.clone(),
                 ));
+            }
+            if resident.latest != state.latest {
+                updates.push(Update::Latest(resident.latest.clone()));
             }
             if resident.failure != state.failure {
                 updates.push(Update::FailureChanged);

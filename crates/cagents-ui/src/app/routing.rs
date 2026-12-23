@@ -244,7 +244,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
             crate::agents_ui::Action::Loaded { .. }
                 | crate::agents_ui::Action::Refresh
                 | crate::agents_ui::Action::Due
-                | crate::agents_ui::Action::Tick(_)
         ),
         Message::DecisionInbox(_) => true,
         Message::UpdateUi(update_ui::Action::Apply) => true,
