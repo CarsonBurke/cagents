@@ -1439,6 +1439,14 @@ impl<'a> Attempt<'a> {
                     if withdrawn() {
                         return Err(Outcome::after(After::Over).into());
                     }
+                    if self.reopened.is_some()
+                        && original
+                            .snapshot(None)
+                            .is_some_and(|shown| shown.generation != generation)
+                    {
+                        // A provider just opened still reports on itself.
+                        return Err(Outcome::after(After::Look).into());
+                    }
                     if ours {
                         tracing::info!(%chat, error = %failure.message, "a limited conversation could not move to another account yet");
                     }
@@ -1541,8 +1549,9 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    /// No process was opened for `conversation`, so what an earlier one was
-    /// owed still is, unless the person chose another mode since.
+    /// No process that was opened for `conversation` is left, so what an
+    /// earlier one was owed still is, unless the person chose another mode
+    /// since.
     fn owe_as_before(&self, conversation: &str, owing: Owing) {
         if self.host.services().owed_modes().get(conversation) == owing.mode {
             self.note_owed(conversation, owing.before.as_deref());

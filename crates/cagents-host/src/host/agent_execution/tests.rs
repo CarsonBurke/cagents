@@ -7288,10 +7288,48 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     let root = path.parent().unwrap();
     request.prompt = "USAGE_LIMIT".into();
     let accepted = {
-        // The courier decides that the run can't go on elsewhere.
-        let _courier = super::mailbox::Courier::start(&host).unwrap();
+        let courier = super::mailbox::Courier::start(&host).unwrap();
         let accepted = submit(&host, &Authority::default(), request).unwrap();
-        assert_eq!(settled(&host, accepted.run.id).state, State::Failed);
+        // The run waits for its account's reset, until its owner ends it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run_is_held(accepted.run.id)
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline, "the limit holds the run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent: accepted.agent.id,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Cancelled);
+        // What waited for the run is over as well.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            courier.wake_and_wait_for_scan();
+            let waits = registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .limit_waits()
+                .unwrap();
+            if waits.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the wait ends with its run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         accepted
     };
     let session = registry(&host)

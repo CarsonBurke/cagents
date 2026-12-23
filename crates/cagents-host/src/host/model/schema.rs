@@ -14,9 +14,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// Schema 66 has 149 named objects, the most yet. Keep room to diagnose a small
+// Schema 68 has 151 named objects, the most yet. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
-const MAX_SCHEMA_OBJECTS: usize = 151;
+const MAX_SCHEMA_OBJECTS: usize = 154;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {

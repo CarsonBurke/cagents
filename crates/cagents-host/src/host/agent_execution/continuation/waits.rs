@@ -25,7 +25,7 @@ use super::{
 use crate::{
     account::AccountId,
     agent::Provider,
-    agent_execution::{HostedSession, directory::UsageLimit},
+    agent_execution::{HostedSession, directory::UsageLimit, same_chat_process},
     chat::{Launch, Session, Snapshot},
     host::{
         chat::Availability,
@@ -775,6 +775,11 @@ impl Attempt<'_> {
             Ok(None) => return Err(Outcome::after(After::Look).into()),
             Err(error) => {
                 tracing::warn!(chat = %session.id, %error, "a limited conversation doesn't have the settings it had yet");
+                let ended = handle.is_completed()
+                    || handle.snapshot(None).is_none_or(|snapshot| snapshot.exited);
+                if !runs && ended {
+                    self.owe_as_before(&conversation, owing);
+                }
                 return Err(Outcome::refused().into());
             }
         };
@@ -821,6 +826,15 @@ impl Attempt<'_> {
                 };
                 let Some(HostedSession::Chat(source)) = &agent.session else {
                     return Err("its agent has no conversation".into());
+                };
+                // The agent's record can lack the ID its provider confirmed,
+                // as a Claude agent's does, and no pane may show it.
+                let source = if source.launch.session_id.is_none()
+                    && same_chat_process(source, &self.wait.session)
+                {
+                    &self.wait.session
+                } else {
+                    source
                 };
                 Some(resume(host, &registry, &agent, source)?.id)
             } else {
