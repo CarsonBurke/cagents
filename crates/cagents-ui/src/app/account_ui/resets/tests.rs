@@ -730,6 +730,7 @@ fn cleared_limits_follow_the_login_across_plan_changes() {
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -996,6 +997,7 @@ fn multiple_credits_render_one_scope_count_and_choose_earliest_expiry() {
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -1253,7 +1255,7 @@ fn unknown_scope_and_partial_expiry_details_remain_understandable() {
     let mut unknown = reset(ResetScope::Account);
     unknown.scopes.clear();
     snapshot.resets = vec![known, count_only, unknown];
-    let groups = account::resets::inventory_groups(&snapshot.resets, unix_seconds(now));
+    let groups = account::resets::inventory_groups(&snapshot.resets, false, unix_seconds(now));
     assert_eq!(groups.len(), 2);
     let account = groups
         .iter()
@@ -1328,6 +1330,7 @@ fn a_new_recurring_period_retires_only_expired_uncertainty_from_a_fresh_report()
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -1456,6 +1459,7 @@ fn confirmation_can_choose_each_actionable_scope_and_cannot_change_a_submitted_a
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -1787,6 +1791,7 @@ fn simultaneous_account_and_popover_controls_have_distinct_ids_and_keyboard_orig
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -1909,6 +1914,7 @@ fn limit_card_pending_and_feedback_only_describe_the_reset_that_covers_it() {
             now,
             enabled: false,
             recovery_enabled: false,
+            recheck: Some(Recheck::Ready),
             checking: false,
             limit_context: false,
             surface: "accounts".into(),
@@ -2342,6 +2348,7 @@ fn a_new_same_scope_incident_inherits_neither_cleared_proof_nor_success_feedback
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -2422,6 +2429,7 @@ fn authoritative_codex_denial_prevents_a_cleared_card_despite_low_windows() {
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -2507,6 +2515,7 @@ fn a_limit_event_forces_fresh_reset_inventory_instead_of_recent_cached_windows()
             assert_eq!(
                 account::resets::inventory_groups(
                     &controls.snapshot.resets,
+                    false,
                     unix_seconds(controls.now)
                 )[0]
                 .count,
@@ -2848,6 +2857,7 @@ fn account_buttons_name_the_selected_grant_while_limit_buttons_keep_the_generic_
             now,
             enabled: true,
             recovery_enabled: true,
+            recheck: Some(Recheck::Ready),
             checking: false,
             limit_context: false,
             surface: "accounts".into(),
@@ -2939,12 +2949,90 @@ fn held_inventory_stays_scope_first_without_an_available_or_spend_action() {
         .windows
         .push(window(account::WindowKind::Weekly, "weekly_all", 1.0));
     snapshot.resets.push(held.clone());
-    let lines = account::resets::inventory_lines(&snapshot.resets, unix_seconds(now));
+    let lines = account::resets::inventory_lines(&snapshot.resets, false, unix_seconds(now));
     assert_eq!(lines.len(), 1);
-    assert!(lines[0].starts_with("1 Session + Weekly reset · not usable now · expires "));
+    assert!(
+        lines[0]
+            .starts_with("1 Session + Weekly reset · not offered by the provider now · expires ")
+    );
     assert!(!lines[0].contains("available"));
     assert_eq!(scope_count(&snapshot, &held, now), 0);
     assert!(next_reset(&snapshot, &State::default(), now, None).is_none());
+}
+
+#[test]
+fn a_reset_that_could_not_be_checked_says_why_and_offers_another_check() {
+    let now = now_ms();
+    let id = Account::system(Provider::Claude).id();
+    let reason = "Claude is limiting checks (HTTP 429)";
+    let mut earlier = reset(ResetScope::AccountWeekly);
+    earlier.available_count = 1;
+    earlier.usable = false;
+    let mut app = context_inspector_test_app(false);
+    let show = |app: &mut Cagents, resets: Vec<UsageReset>, unread: bool| {
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", now);
+        snapshot.windows = vec![window(account::WindowKind::Weekly, "weekly_all", 1.0)];
+        snapshot.resets = resets;
+        snapshot.resets_unread = unread.then(|| reason.to_owned());
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = Some(snapshot);
+        app.usage_reset_controls(app.account_ui.account(&id).unwrap())
+    };
+
+    // The caption texts, less the button's own label.
+    let check_button = |controls: Controls| {
+        let (pressable, mut captions) = recovery_button(controls, "Check ");
+        captions.retain(|caption| caption != "Check again");
+        (pressable, captions)
+    };
+
+    let unread = show(&mut app, vec![earlier.clone()], true).unwrap();
+    assert!(
+        next_reset(&unread.snapshot, &unread.state, now, None).is_none(),
+        "a reset that was not read is never offered for spending"
+    );
+    let (pressable, captions) = check_button(unread.clone());
+    assert!(pressable);
+    assert_eq!(
+        captions,
+        [
+            "1 Weekly reset · couldn't be checked".to_owned(),
+            format!("{reason}."),
+        ]
+    );
+    for waiting in [Recheck::Running, Recheck::Recent] {
+        let mut waits = unread.clone();
+        waits.recheck = Some(waiting);
+        assert_ne!(waits.fingerprint(), unread.fingerprint());
+        assert!(!check_button(waits).0, "{waiting:?}");
+    }
+
+    // Whether there is a reset at all is what an account out of usage needs
+    // to know, so it hears that this is unknown.
+    let (_, captions) = check_button(show(&mut app, vec![], true).unwrap());
+    assert_eq!(captions, [format!("Resets couldn't be checked. {reason}.")]);
+    assert!(show(&mut app, vec![], false).is_none());
+
+    // One the same check did read keeps its own action.
+    let mut session = earlier.clone();
+    session.usable = true;
+    let partly = show(&mut app, vec![session], true).unwrap();
+    assert!(next_reset(&partly.snapshot, &partly.state, now, None).is_some());
+    let (_, captions) = check_button(partly);
+    assert_eq!(
+        captions,
+        [
+            "1 Weekly reset".to_owned(),
+            format!("Some resets couldn't be checked. {reason}."),
+        ]
+    );
+
+    // A failed check already offers Try again beside its own reason.
+    let state = app.account_ui.account_mut(&id).unwrap();
+    state.usage_for_test().failure = Some("Claude did not answer".into());
+    let failed = app.usage_reset_controls(app.account_ui.account(&id).unwrap());
+    assert!(failed.is_none_or(|controls| controls.recheck.is_none()));
 }
 
 #[test]
@@ -2983,7 +3071,7 @@ fn reset_copy_counts_only_usable_grants_and_explains_the_effect_on_every_surface
     held_combined.usable = false;
     snapshot.resets = vec![grant.clone(), paused, combined, held_combined];
     assert_eq!(scope_count(&snapshot, &grant, now), 2);
-    let groups = account::resets::inventory_groups(&snapshot.resets, unix_seconds(now));
+    let groups = account::resets::inventory_groups(&snapshot.resets, false, unix_seconds(now));
     assert!(
         groups
             .iter()
@@ -3005,6 +3093,7 @@ fn reset_copy_counts_only_usable_grants_and_explains_the_effect_on_every_surface
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),
@@ -3025,9 +3114,9 @@ fn reset_copy_counts_only_usable_grants_and_explains_the_effect_on_every_surface
             .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
         for expected in [
             "2 Fable resets",
-            "9 Fable resets · not usable now",
+            "9 Fable resets · not offered by the provider now",
             "1 Session + Weekly reset",
-            "1 Session + Weekly reset · not usable now",
+            "1 Session + Weekly reset · not offered by the provider now",
             "Use a Fable reset for fixture@example.test?",
             "This clears the Fable weekly limit now. 2 available; this can’t be undone.",
         ] {
@@ -3060,6 +3149,7 @@ fn actionable_limit_guidance_offers_only_a_reset_covering_the_current_limit() {
         now,
         enabled: true,
         recovery_enabled: true,
+        recheck: Some(Recheck::Ready),
         checking: false,
         limit_context: false,
         surface: "accounts".into(),

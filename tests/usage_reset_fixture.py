@@ -225,6 +225,29 @@ class UsageResetFixture(unittest.TestCase):
                 other_grant = next(item for item in program["grants"] if item["id"] == other)
                 self.assertTrue(other_grant["usable_now"])
 
+    def test_unread_modes_refuse_the_chosen_reads_until_another_mode(self):
+        server = FIXTURE.server(self.root)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=HANG_GUARD)
+        self.addCleanup(connection.close)
+        headers = {"Authorization": f"Bearer {FIXTURE.FAKE_TOKEN}", "User-Agent": CLI_AGENT}
+        before = self.read(self.claude)
+        for mode, statuses in (("unread", [429, 429]), ("partly-unread", [429, 200]), ("success", [200, 200])):
+            with self.subTest(mode=mode):
+                FIXTURE.configure(self.root, "claude", mode)
+                self.assertEqual(self.read(self.claude)["usage"], before["usage"])
+                answers = []
+                for read in ("cedar_ember", "at_wall"):
+                    connection.request("GET", f"/api/oauth/usage?{read}=1&skip_spend=1", headers=headers)
+                    response = connection.getresponse()
+                    response.read()
+                    answers.append(response.status)
+                self.assertEqual(answers, statuses)
+        with self.assertRaisesRegex(ValueError, "Claude-only"):
+            FIXTURE.configure(self.root, "codex", "unread")
+
     def test_a_paused_or_unusable_grant_is_refused_without_spending(self):
         for change in ("paused", "unusable"):
             with self.subTest(change=change):

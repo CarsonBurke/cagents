@@ -1380,6 +1380,11 @@ without changing grants, so the Fable reset has nothing to refill and is shown
 as "nothing to refill yet" while the account reset stays available.
 Use `mode claude availability` to add paused, future, limit-required,
 unexplained and unknown-scope resets to the same inventory.
+`mode claude unread` answers both reset reads with HTTP 429 while usage still
+reads, so an account keeps its earlier resets as "couldn't be checked";
+`partly-unread` refuses only the reset list and still answers the read at a
+limit. Any other mode ends that. `mode claude many-limits` uses up the week on
+an account whose one reset clears every weekly limit.
 Codex then fails a turn only while ordinary usage is blocked; after a fake
 reset it emits an ordinary completed assistant reply, so the native flow can
 verify that work continues. Mode changes share the service's state lock.

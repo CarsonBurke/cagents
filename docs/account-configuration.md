@@ -131,10 +131,14 @@ refills Fable, but `--scope Fable` never spends that Weekly reset. To spend a
 reset that clears more account limits than you named, give its full label,
 such as `--scope 'Weekly + Fable'` or `--scope 'Session + Weekly'`. A Claude
 reset with nothing to refill, such as a Fable reset while Fable is unused,
-can't be spent. The app marks it "nothing to refill yet" and the command line
-marks it "not usable now". The app also shows when Claude has paused a reset,
-when its window starts, and whether it requires reaching a limit. A reset
-with no recognized limits reads "can't be used from cagents".
+can't be spent, and reads "nothing to refill yet". The app also shows when
+Claude has paused a reset, when it can first be used, and whether it requires
+reaching a limit. A reset with no recognized limits reads "can't be used from
+cagents".
+If cagents couldn't read a reset, it reads "couldn't be checked", with the
+reason. It may still be usable: select **Check again** in the app, or run
+`cagents account info --account ACCOUNT --refresh`. cagents checks again
+before spending and never spends a reset it couldn't read.
 Spending a reset cannot be undone.
 A hosted agent may spend a reset when you ask it to, using the full account
 ID and `--yes`. It must select the scope if the available grants differ. The
