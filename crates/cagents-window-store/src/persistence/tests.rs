@@ -160,6 +160,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
+        chat_unconfirmed: HashMap::new(),
         recovered_chat_prompts: Vec::new(),
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
@@ -2108,6 +2109,7 @@ fn kept_chat_drafts_survive_a_restart() {
         sent_after: SentAfter::Same("user-1".into()),
         closed_at_unix_ms: at,
         returned_terminal: None,
+        unconfirmed: Vec::new(),
     };
     let returned = KeptChatDraft {
         returned_terminal: Some(returned_terminal),

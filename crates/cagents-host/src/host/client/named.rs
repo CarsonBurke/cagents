@@ -9,13 +9,13 @@ use crate::terminal_ipc::named::{
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatLatest, ChatLatestReply, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatRunningCommands,
-    ChatRunningCommandsReply, ChatUnfinished, ChatUnfinishedReply, MobileSession, MobileSessions,
-    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WorkHolders, WorkHoldersReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatUnfinished, ChatUnfinishedReply,
+    MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
+    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal,
+    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact,
+    UsageReport, UsageReportReply, WorkHolders, WorkHoldersReply, WorkShow, WorkShowReply,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -185,6 +185,7 @@ fn dispatch(
         Some(ChatRunningCommands::CAPABILITY) => {
             chats::running_commands(host, client_id, frame, proof)
         }
+        Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }

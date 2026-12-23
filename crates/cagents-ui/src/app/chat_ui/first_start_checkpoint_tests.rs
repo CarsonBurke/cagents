@@ -2667,6 +2667,14 @@ fn accepted_first_prompt_transport_disconnect_before(
                         Command::Prompt {
                             text, attachments, ..
                         },
+                }
+                | ClientRequest::ChatDeliver {
+                    chat_id,
+                    command:
+                        Command::Prompt {
+                            text, attachments, ..
+                        },
+                    ..
                 } => {
                     assert_eq!(chat_id, actor);
                     assert_eq!(text, peer_text);

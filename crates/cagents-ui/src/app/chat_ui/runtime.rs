@@ -1540,23 +1540,35 @@ impl Runtime {
     /// their way the provider has not taken yet, and the held follow-ups,
     /// each part on its own line, every attachment once.
     pub(super) fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
-        self.unsent_with(queued, |_| true)
+        self.unsent_with(queued, commands::Leaving::Chat, |_| true)
     }
 
-    /// [`Self::unsent_with_held`], with only the held follow-ups `kept`.
+    /// [`Self::unsent_with_held`] as `leaving` saves it, with only the held
+    /// follow-ups `kept`.
     pub(super) fn unsent_with(
         &self,
         queued: Option<&Queued>,
+        leaving: commands::Leaving,
         kept: impl Fn(&Followup) -> bool,
     ) -> (String, Vec<Attachment>) {
+        let kept = |followup: &Followup| {
+            kept(followup)
+                && !self
+                    .commands
+                    .followup_left_unconfirmed(followup.id, leaving)
+        };
         let followups =
-            self.followups.iter().any(&kept).then(|| {
+            self.followups.iter().any(kept).then(|| {
                 combine_followups(self.followups.iter().filter(|followup| kept(followup)))
             });
         let held = queued
             .map(|queued| &queued.prompt)
             .into_iter()
-            .chain(self.commands.unsent().map(|outgoing| &outgoing.prompt))
+            .chain(
+                self.commands
+                    .unsent_to_save(leaving)
+                    .map(|outgoing| &outgoing.prompt),
+            )
             .map(|prompt| (prompt.text(), prompt.attachments.as_slice()))
             .chain(
                 followups

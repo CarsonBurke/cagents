@@ -392,6 +392,19 @@ impl Operation for ChatRunningCommands {
     type Reply = ChatRunningCommandsReply;
 }
 
+/// Asks what became of a message whose answer was lost; see
+/// [`crate::chat::sent`]. As JSON, so either side can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSent(#[serde(with = "automation_reply_json")] pub crate::chat::sent::Question);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSentReply(#[serde(with = "automation_reply_json")] pub crate::chat::sent::Became);
+
+impl Operation for ChatSent {
+    const CAPABILITY: Capability = Capability::ChatSent;
+    type Reply = ChatSentReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1448,6 +1461,46 @@ mod tests {
             "feature".into(),
             ChatRunningCommands::CAPABILITY.name().into(),
         );
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_sent_frames_match_the_recording() {
+        use crate::chat::sent::{Became, Question};
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. Both payloads are JSON,
+        // so they can gain fields without changing how these frames read.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/chat.sent.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let question = ChatSent(Question {
+            key: uuid::Uuid::from_u128(1),
+            service: proof.clone(),
+        });
+        let reply = ChatSentReply(Became::NotSent);
+        let request =
+            NamedEnvelope::new(319, 46, proof.clone(), ChatSent::CAPABILITY, &question).unwrap();
+        assert_eq!(request.decode_payload::<ChatSent>().unwrap(), question);
+        let response = NamedEnvelope::new(319, 46, proof, ChatSent::CAPABILITY, &reply).unwrap();
+        assert_eq!(response.decode_payload::<ChatSentReply>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), ChatSent::CAPABILITY.name().into());
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
