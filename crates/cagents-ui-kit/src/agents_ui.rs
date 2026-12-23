@@ -1046,7 +1046,14 @@ impl State {
                 ActivityState::Waiting => {
                     crate::sidebar::attention_mark(AttentionState::Waiting, design::ROW_ICON_SIZE)
                 }
-                ActivityState::Idle | ActivityState::Unknown => match member.session.provider {
+                ActivityState::Background => crate::sidebar::attention_mark(
+                    AttentionState::Background,
+                    design::ROW_ICON_SIZE,
+                ),
+                ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => match member
+                    .session
+                    .provider
+                {
                     Some(provider) => widget::icon(crate::ui_controls::provider_icon(provider))
                         .size(design::ROW_ICON_SIZE)
                         .into(),
@@ -1475,7 +1482,8 @@ fn state_label(member: &Member) -> &'static str {
         ActivityState::Question => "waiting for answer",
         ActivityState::Plan => "waiting for plan review",
         ActivityState::Waiting => "waiting",
-        ActivityState::Idle | ActivityState::Unknown => "idle",
+        ActivityState::Background => "running something in the background",
+        ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => "idle",
     }
 }
 

@@ -134,6 +134,8 @@ pub enum Activity {
     /// Waiting on the user, for permission, an answer or a plan's review.
     Waiting,
     Working,
+    /// Doing nothing itself while something it left running goes on.
+    Background,
 }
 
 /// Whether the user has seen a candidate as it is now.
@@ -1485,7 +1487,7 @@ fn search_text(candidate: &Candidate) -> String {
 /// Who works on the candidate now, most in need of the user first: its
 /// author's sessions, and any session in its worktree.
 pub fn activity(candidate: &Candidate, sessions: &[Session]) -> Option<Activity> {
-    let mut working = false;
+    let mut working = None;
     for session in sessions.iter().filter(|session| {
         candidate
             .author
@@ -1497,9 +1499,15 @@ pub fn activity(candidate: &Candidate, sessions: &[Session]) -> Option<Activity>
         if session.state.waits_on_user() {
             return Some(Activity::Waiting);
         }
-        working |= session.state == ActivityState::Working;
+        match session.state {
+            ActivityState::Working => working = Some(Activity::Working),
+            ActivityState::Background => {
+                working.get_or_insert(Activity::Background);
+            }
+            _ => {}
+        }
     }
-    working.then_some(Activity::Working)
+    working
 }
 
 pub fn author_name(candidate: &Candidate, sessions: &[Session]) -> Option<String> {
@@ -2209,6 +2217,10 @@ impl<'a> View<'a> {
                 crate::ui_controls::activity_spinner(12.0, design::activity_color),
                 "An agent is working on this candidate",
             )),
+            Some(Activity::Background) => marks.push(crate::sidebar::attention_mark(
+                crate::sidebar::AttentionState::Background,
+                design::COMPACT_ICON_SIZE,
+            )),
             None => {}
         }
         if Tab::Open.admits(&candidate.state) {
@@ -2267,6 +2279,9 @@ fn row_name(candidate: &Candidate, state: &State) -> String {
     match state.activity.get(&candidate.id) {
         Some(Activity::Waiting) => name.push_str(", an agent waits for you"),
         Some(Activity::Working) => name.push_str(", an agent is working"),
+        Some(Activity::Background) => {
+            name.push_str(", an agent is running something in the background");
+        }
         None => {}
     }
     match Seen::of(candidate) {

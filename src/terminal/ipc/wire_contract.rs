@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use super::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,
-    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY,
+    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BACKGROUND_WORK, BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY,
     COMPACTION_STATUS, CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING,
     ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS,
     IMAGE_REFUSAL, IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES,
@@ -143,6 +143,22 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::chat::ItemContent::Image",
         &["steered"],
         IMAGE_STEERS,
+    ),
+    (
+        "cagents::chat::Snapshot",
+        &["left_running"],
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent_execution::directory::Member",
+        &["background"],
+        BACKGROUND_WORK,
+    ),
+    ("cagents::work::Session", &["background"], BACKGROUND_WORK),
+    (
+        "cagents::terminal::ipc::ServerMessage::chat_activity",
+        &["background"],
+        BACKGROUND_WORK,
     ),
     (
         "cagents::chat::Capabilities",
@@ -378,6 +394,22 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         IMAGE_STEERS,
     ),
     (
+        "cagents::chat::Snapshot",
+        &["left_running"],
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent_execution::directory::Member",
+        &["background"],
+        BACKGROUND_WORK,
+    ),
+    ("cagents::work::Session", &["background"], BACKGROUND_WORK),
+    (
+        "cagents::terminal::ipc::ServerMessage::chat_activity",
+        &["background"],
+        BACKGROUND_WORK,
+    ),
+    (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
         SEND_QUEUED_NOW,
@@ -478,6 +510,16 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
     ("cagents::agent::ActivityState", "Question", WAIT_KINDS),
     ("cagents::chat::RequestKind", "Plan", PLAN_REQUESTS),
     ("cagents::agent::ActivityState", "Plan", PLAN_WAITS),
+    (
+        "cagents::agent::ActivityState",
+        "Background",
+        BACKGROUND_WORK,
+    ),
+    (
+        "cagents::agent::ActivityState",
+        "Scheduled",
+        BACKGROUND_WORK,
+    ),
     ("cagents::notifications::RequestType", "Plan", PLAN_WAITS),
     (
         "cagents::terminal::ipc::ProtocolErrorCode",

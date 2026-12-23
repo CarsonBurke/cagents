@@ -2962,6 +2962,17 @@ impl ClientHandle {
             .state
     }
 
+    /// The activity, with what goes on for an agent that does nothing
+    /// itself, leaving the edge for [`Self::take_activity`].
+    pub fn status(&self) -> (ActivityState, Option<Background>) {
+        let activity = self
+            .inner
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        (activity.state, activity.background.clone())
+    }
+
     /// Drains one coalesced activity edge without touching presentation
     /// state, with what goes on for an agent that does nothing itself.
     pub fn take_activity(&self) -> (ActivityState, Option<Background>) {

@@ -19,7 +19,7 @@ use cosmic::{
 };
 
 use crate::{
-    agent::ActivityState,
+    agent::{ActivityState, background::Background},
     design::{self, space},
     model::{HostSessionProof, TerminalId},
     ui_controls::{
@@ -1926,7 +1926,7 @@ impl State {
         let lead = format!(
             "Focus {}, {}",
             name_of(&names, first),
-            session_state(first.state)
+            session_state(first, self.now_unix_ms)
         );
         // Every session is a hover away, the most urgent first, within what
         // a tooltip can show.
@@ -1937,7 +1937,7 @@ impl State {
                 format!(
                     "{}: {}",
                     name_of(&names, session),
-                    session_state(session.state)
+                    session_state(session, self.now_unix_ms)
                 )
             })
             .collect::<Vec<_>>();
@@ -1980,13 +1980,13 @@ impl State {
                     crate::ui_controls::provider_icon,
                 );
                 let label = format!("Focus {}", name_of(&names, session));
-                let state = session_state(session.state);
+                let state = session_state(session, self.now_unix_ms);
                 items.push(owned(
                     MenuTarget::Session(session.id),
                     popover_item(
                         icon,
                         label.clone(),
-                        state,
+                        state.clone(),
                         Action::FocusSession(card.clone(), session.id),
                     )
                     .name(format!("{label}, {state}")),
@@ -2301,12 +2301,16 @@ fn status_glyph_is_pull_request(item: &Item) -> bool {
     matches!(Leading::of(item), Leading::PullRequest(_))
 }
 
-/// What the card's leading glyph says at a glance: a working agent, else an
-/// agent waiting, else the pull request's state, else a branch.
+/// What the card's leading glyph says at a glance: an agent waiting, else a
+/// working one, else one whose background work it will carry on from, else
+/// the pull request's state, else anything an agent left running, else a
+/// branch.
 enum Leading<'a> {
     Working,
     /// The most urgent wait among the card's agents.
     Waiting(crate::sidebar::AttentionState),
+    /// Something an agent left running, with nobody at work.
+    Background,
     PullRequest(&'a crate::work::PullRequest),
     Branch,
 }
@@ -2324,8 +2328,15 @@ impl<'a> Leading<'a> {
             Self::Waiting(state)
         } else if most_urgent == Some(crate::sidebar::AttentionState::Working) {
             Self::Working
+        } else if item.sessions.iter().any(|session| {
+            session.state == ActivityState::Background
+                && session.background.as_ref().is_some_and(Background::is_awaited)
+        }) {
+            Self::Background
         } else if let Some(pull_request) = &item.pull_request {
             Self::PullRequest(pull_request)
+        } else if most_urgent == Some(crate::sidebar::AttentionState::Background) {
+            Self::Background
         } else {
             Self::Branch
         }
@@ -2361,6 +2372,10 @@ fn open_name(item: &Item, holds: Holds) -> String {
     let glyph = match Leading::of(item) {
         Leading::Working => "An agent is working".to_owned(),
         Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
+        Leading::Background => format!(
+            "An agent is {}",
+            crate::sidebar::AttentionState::Background.in_sentence()
+        ),
         Leading::PullRequest(pull_request) => pull_request_words_in_sentence(
             crate::sidebar::WorktreePullRequestState::from_work(pull_request),
             holds,
@@ -2406,8 +2421,20 @@ fn session_label(session: &crate::work::Session) -> &str {
     })
 }
 
-fn session_state(state: ActivityState) -> &'static str {
-    crate::sidebar::AttentionState::of_activity(state).map_or("Idle", |state| state.look().label)
+/// What a session does, naming what an agent that does nothing itself left
+/// running, or when it runs again.
+fn session_state(session: &crate::work::Session, now: u64) -> Cow<'static, str> {
+    match &session.background {
+        Some(background)
+            if matches!(
+                session.state,
+                ActivityState::Background | ActivityState::Scheduled
+            ) =>
+        {
+            background.sentence(now).into()
+        }
+        _ => session.state.words().unwrap_or("Idle").into(),
+    }
 }
 
 fn status_glyph<'a>(item: &Item, holds: Holds) -> Element<'a, Action> {
@@ -2469,6 +2496,10 @@ fn status_words(item: &Item, holds: Holds) -> String {
     let glyph = match Leading::of(item) {
         Leading::Working => "An agent is working".to_owned(),
         Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
+        Leading::Background => format!(
+            "An agent is {}",
+            crate::sidebar::AttentionState::Background.in_sentence()
+        ),
         Leading::PullRequest(pull_request) => pull_request_words(
             crate::sidebar::WorktreePullRequestState::from_work(pull_request),
             holds,
@@ -2489,6 +2520,10 @@ fn leading_glyph<'a>(item: &Item, holds: Holds) -> Element<'a, Action> {
         .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
         .into(),
         Leading::Waiting(state) => crate::sidebar::attention_mark(state, design::ROW_ICON_SIZE),
+        Leading::Background => crate::sidebar::attention_mark(
+            crate::sidebar::AttentionState::Background,
+            design::ROW_ICON_SIZE,
+        ),
         Leading::PullRequest(pull_request) => pull_request_glyph(pull_request, holds),
         // A checked-out branch is a worktree, drawn as the sidebar draws it.
         Leading::Branch if item.worktree.is_some() => glyph(Icon::Worktree, design::muted_color),

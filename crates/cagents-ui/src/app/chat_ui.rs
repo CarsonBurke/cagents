@@ -561,9 +561,9 @@ pub(super) struct ProjectionInputs {
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
-    /// The revision of what panes' agents will run by themselves, which
-    /// their channels' rows mark.
-    schedules: u64,
+    /// The revision of what panes' agents will run by themselves and left
+    /// running, which their channels' rows mark.
+    resting: u64,
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
@@ -607,7 +607,7 @@ impl ProjectionInputs {
                 app.sidebar_state.card_attention(card)
             }),
             decisions: app.sidebar_state.decisions(),
-            schedules: app.sidebar_state.schedules_revision(),
+            resting: app.sidebar_state.resting_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
             update: card.is_some_and(|card| app.sidebar_state.has_card_update(card)),
@@ -643,7 +643,7 @@ impl ProjectionInputs {
             && self.activity == after.activity
             && self.attention == after.attention
             && self.decisions == after.decisions
-            && self.schedules == after.schedules
+            && self.resting == after.resting
             && self.attention_stale == after.attention_stale
             && self.update == after.update
             && self.preview == after.preview

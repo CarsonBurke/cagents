@@ -608,18 +608,37 @@ impl Cagents {
         card: CardId,
         activity: Option<crate::agent::Activity>,
     ) {
+        self.observe_agent_status_for_card(card, activity, None);
+    }
+
+    /// As [`Self::observe_agent_activity_for_card`], with what the agent
+    /// left going while it does nothing itself.
+    pub(super) fn observe_agent_status_for_card(
+        &mut self,
+        card: CardId,
+        activity: Option<crate::agent::Activity>,
+        background: Option<crate::agent::background::Background>,
+    ) {
         let previous = self
             .sidebar_state
             .card_activity(card)
             .map(|activity| activity.state);
         let next = activity.map(|activity| activity.state);
+        // One held open by what it left running has not finished, and is news
+        // once that ends.
+        let went_on = previous.is_some_and(|previous| {
+            !previous.waits_on_user()
+                && previous.is_unfinished(self.sidebar_state.card_background(card))
+        });
+        let has_finished =
+            next.is_some_and(|next| next.at_rest() && !next.is_unfinished(background.as_ref()));
+        self.sidebar_state.set_card_background(card, background);
         // Only an agent that carries on was answered. One that disconnects,
         // fails, or closes while waiting reports no state at all.
         if previous.is_some_and(crate::agent::ActivityState::waits_on_user)
-            && matches!(
-                next,
-                Some(crate::agent::ActivityState::Working | crate::agent::ActivityState::Idle)
-            )
+            && next.is_some_and(|next| {
+                next == crate::agent::ActivityState::Working || next.at_rest()
+            })
         {
             let listed = self.attention_listed_rows();
             let placement = self.attention_placement(card, &listed);
@@ -628,8 +647,7 @@ impl Cagents {
         // A wait that changes what it waits for is still the one wait.
         if (next.is_some_and(crate::agent::ActivityState::waits_on_user)
             && !previous.is_some_and(crate::agent::ActivityState::waits_on_user))
-            || (previous == Some(crate::agent::ActivityState::Working)
-                && next == Some(crate::agent::ActivityState::Idle))
+            || (went_on && has_finished)
         {
             self.observe_agent_update_for_card(card);
         }

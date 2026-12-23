@@ -284,7 +284,6 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
-            None,
         ),
     );
     assert!(
@@ -1253,7 +1252,6 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
-            None,
         ),
     );
     assert!(
@@ -1291,7 +1289,6 @@ fn compact_project_initials_paint_bright_inside_the_colored_chip() {
                 false,
                 &NavigationListState::default(),
                 Some(AttentionSummary::default()),
-                None,
                 None,
             );
             let mut tree = Tree::new(&element);
@@ -5675,6 +5672,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             has_panes: true,
             scheduled: None,
             unfinished: None,
+            background: None,
         };
         let name = worktree_accessible_name(&row, &state).into_owned();
         assert_eq!(

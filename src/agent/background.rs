@@ -109,6 +109,12 @@ pub struct Background {
 }
 
 impl Background {
+    /// Whether the agent goes on by itself once what it left running ends,
+    /// as one waiting for a build does and one that left a server up doesn't.
+    pub fn is_awaited(&self) -> bool {
+        self.unfinished || self.subagents > 0 || self.tasks.reports_back
+    }
+
     /// What goes on, without naming which tasks: "Waiting for a background
     /// command".
     pub fn headline(&self, now: u64) -> String {
@@ -129,8 +135,8 @@ impl Background {
             count => return format!("Waiting for {count} subagents' background work"),
         }
         match self.wakes_at {
+            _ if self.unfinished => "Waiting for background work".into(),
             Some(at) if !overdue(at, now) => format!("Runs again at {}", when(at, now)),
-            None if self.unfinished => "Waiting for background work".into(),
             _ => "Runs again by itself".into(),
         }
     }

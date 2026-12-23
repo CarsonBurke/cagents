@@ -1136,7 +1136,7 @@ pub(super) fn in_progress_rows<'a>(
         rows.extend(
             channels_in_display_order(project.channels.iter().filter(|channel| {
                 channel.deletion != Some(RowDeletion::Deleting)
-                    && channel.attention.only_working()
+                    && channel.attention.only_in_progress()
                     && !nav.lists_channel(channel)
                     && matches(&channel.folded_title)
             }))
@@ -1151,7 +1151,7 @@ pub(super) fn in_progress_rows<'a>(
                 project,
                 nav.worktree_sort,
                 project.panes.iter().filter(|card| {
-                    card.attention.only_working()
+                    card.attention.only_in_progress()
                         && !nav.lists_card(card)
                         && (project_matches || card.search_rank(project, query.as_ref()).is_some())
                 }),

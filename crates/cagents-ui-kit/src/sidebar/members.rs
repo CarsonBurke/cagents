@@ -5,8 +5,8 @@
 //! The row model keeps a [`Members`] tally rather than a list of sessions.
 //! It is a few counters, so the navigation cache compares it as cheaply as the
 //! row's other fields, and its display order follows from the counts alone:
-//! working agents, then those waiting for input, stopped by a usage limit or
-//! idle, then terminals. Within one state, providers keep their declaration
+//! working agents, then those waiting for input, stopped by a usage limit,
+//! with something running in the background or idle, then terminals. Within one state, providers keep their declaration
 //! order, so a row does not reshuffle when an unrelated card moves.
 //!
 //! Which member the mark stands for is the caller's to name with
@@ -56,19 +56,22 @@ pub enum MemberState {
     /// Waiting on the user for something its provider does not name.
     Waiting,
     Limited,
+    /// Doing nothing itself while something it left running goes on.
+    Background,
     Idle,
     /// The provider runs but has not said what it is doing.
     Running,
 }
 
 impl MemberState {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Working,
         Self::Approval,
         Self::Plan,
         Self::Question,
         Self::Waiting,
         Self::Limited,
+        Self::Background,
         Self::Idle,
         Self::Running,
     ];
@@ -85,7 +88,9 @@ impl MemberState {
             ActivityState::Plan => Self::Plan,
             ActivityState::Question => Self::Question,
             ActivityState::Waiting => Self::Waiting,
-            ActivityState::Idle => Self::Idle,
+            ActivityState::Background => Self::Background,
+            // Its turn has yet to start; the row's clock says when.
+            ActivityState::Idle | ActivityState::Scheduled => Self::Idle,
             ActivityState::Unknown => Self::Running,
         }
     }
@@ -99,6 +104,7 @@ impl MemberState {
             Self::Question => "waiting for your answer",
             Self::Waiting => "waiting for your input",
             Self::Limited => "stopped by a usage limit",
+            Self::Background => "running something in the background",
             Self::Idle => "idle",
             Self::Running => "running",
         }
@@ -667,6 +673,7 @@ mod tests {
             (MemberState::Waiting, AttentionState::Waiting),
             (MemberState::Working, AttentionState::Working),
             (MemberState::Limited, AttentionState::Limited),
+            (MemberState::Background, AttentionState::Background),
         ] {
             assert_eq!(member.label(), attention.in_sentence(), "{member:?}");
         }
