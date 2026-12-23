@@ -902,7 +902,7 @@ private fun Lead(decision: Decision) {
             decision.prose.isBlank() -> Unit
             decision.proseIsMarkdown -> WholeText(decision.prose)
             // Plain, so nothing the agent wrote is drawn as anything else.
-            else -> SelectionContainer { Text(decision.prose, style = MaterialTheme.typography.bodyLarge) }
+            else -> SelectionContainer { Text(withAddresses(decision.prose), style = MaterialTheme.typography.bodyLarge) }
         }
     }
     if (!decision.answerable) {
@@ -982,7 +982,7 @@ private fun Fields(
 private fun WholeText(text: String) {
     val blocks = remember(text) { wholeMarkdown(text) }
     if (blocks == null) {
-        SelectionContainer { Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth()) }
+        SelectionContainer { Text(withAddresses(text), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth()) }
     } else {
         MarkdownBlocks(blocks, Modifier.fillMaxWidth(), MaterialTheme.typography.bodyLarge, whole = true)
     }
