@@ -162,12 +162,12 @@ impl Server {
             initial,
             store,
             startup.source.clone(),
-            move |update, confirmed: Option<String>| {
+            move |update, confirmed: Option<String>, turn| {
                 if matches!(update, Update::PromptAvailable) {
                     available.fetch_add(1, Ordering::Release);
                 }
                 let mut journal = outcomes.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(error) = journal.append(&update, confirmed.as_deref()) {
+                if let Err(error) = journal.record(&update, confirmed.as_deref(), turn) {
                     let _ = journal.record_loss(&format!(
                         "Retained actor outcome continuity is unconfirmed: {error}"
                     ));

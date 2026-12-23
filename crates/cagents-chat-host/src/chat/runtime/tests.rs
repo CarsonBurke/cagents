@@ -10426,9 +10426,91 @@ fn start_local(spec: ProcessSpec, mut adapter: Box<dyn Adapter>) -> LocalHandle 
         None,
         None,
         Default::default(),
-        |_| {},
+        |_, _| {},
     )
     .unwrap()
+}
+
+/// The daemon saves a run's outcome some time after it, when the provider can
+/// have begun the next turn.
+#[test]
+fn a_runs_outcome_names_the_turn_it_ended() {
+    use crate::{agent_execution::ProviderEvent, model::RunId};
+    struct Turns(RunId, bool);
+    impl Adapter for Turns {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            let first = !std::mem::replace(&mut self.1, true);
+            let execution = |event| Event::Execution { run: self.0, event };
+            Ok(Step {
+                events: if first {
+                    vec![
+                        Event::TurnStarted,
+                        execution(ProviderEvent::Started {
+                            key: "first".into(),
+                        }),
+                        Event::TurnSettled,
+                        execution(ProviderEvent::Settled),
+                        execution(ProviderEvent::Finished {
+                            outcome: crate::notifications::Kind::Failed,
+                        }),
+                    ]
+                } else {
+                    vec![Event::TurnStarted]
+                },
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    });
+    let mut adapter: Box<dyn Adapter> = Box::new(Turns(RunId::new(), false));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (publish, published) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start_with_scope(
+        spec,
+        adapter,
+        initial,
+        store,
+        None,
+        None,
+        None,
+        None,
+        Default::default(),
+        move |update, turn| {
+            if let Update::Execution {
+                update: crate::agent_execution::Update::Finished { .. },
+                ..
+            } = update
+            {
+                let _ = publish.send(turn);
+            }
+        },
+    )
+    .unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    handle.command(Command::Refresh).unwrap();
+    handle.command(Command::Refresh).unwrap();
+    assert_eq!(handle.turn_generation(), 2);
+    assert_eq!(
+        published.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Some(1)
+    );
+    handle.close().unwrap();
 }
 
 #[test]
