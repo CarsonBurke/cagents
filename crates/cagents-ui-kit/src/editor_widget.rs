@@ -2180,16 +2180,6 @@ where
         }
     }
 
-    /// Measures a whole-document replacement against the native line map,
-    /// including boundaries which serializing and reparsing would change.
-    pub fn replacement_to_text(&self, replacement: &str) -> Option<TextChange> {
-        history::replacement(
-            &self.excerpt(0, self.line_count().saturating_sub(1)),
-            &Excerpt::document(replacement),
-            usize::MAX,
-        )
-    }
-
     pub fn replace_range_recorded(
         &mut self,
         start: Position,
