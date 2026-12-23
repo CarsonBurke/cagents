@@ -76,6 +76,8 @@ pair="Invoices now show how many days they are overdue, and the overdue ones com
 | ![Before]($shots/invoices-before.png) | ![After]($shots/invoices-after.png) |"
 
 printf '%s\n' "$pair" >"$config/fixture-reply.md"
+# The first turn ends as the later ones do, so the next question isn't queued behind it.
+printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
 "$ne" cli project open "$project" >/dev/null 2>&1 || log 'project open failed'
 sleep 2
 agent=$("$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
