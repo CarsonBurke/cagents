@@ -488,6 +488,14 @@ pub enum BrowserEvent {
         current: usize,
     },
     TitleChanged(Option<String>),
+    /// Match `current` of `total`, counted from one, is selected in the page;
+    /// none is while `current` is zero.
+    Found {
+        current: u32,
+        total: u32,
+    },
+    /// The page shows at this percentage of its own size.
+    Zoomed(u32),
     /// The page's main frame was scrolled to `x`, `y` CSS pixels, said once
     /// the scrolling pauses, or a new page started at its top. Only CEF
     /// says so.

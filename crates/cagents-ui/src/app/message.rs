@@ -507,6 +507,9 @@ pub enum Message {
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]
     FocusBrowserAddress(CardId),
+    /// Finds text in the page, or zooms it.
+    #[cfg(target_os = "linux")]
+    BrowserView(CardId, browser_view::Action),
     #[cfg(target_os = "linux")]
     BrowserImport(browser_import_ui::Action),
     #[cfg(target_os = "linux")]
@@ -543,9 +546,10 @@ pub enum Message {
     #[cfg(target_os = "linux")]
     BrowserDocumentOpened(Result<(), String>),
     #[cfg(target_os = "linux")]
-    BrowserAddressFocus {
+    /// Which of the pane's own controls has the keyboard now.
+    BrowserTyping {
         card: CardId,
-        focused: bool,
+        control: Option<ChromeControl>,
     },
     #[cfg(target_os = "linux")]
     BrowserEvent {

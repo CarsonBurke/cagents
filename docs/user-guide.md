@@ -152,11 +152,12 @@ determine which models and permission modes are available.
   **Alt+R**. Shortcuts with **Ctrl+Shift** still work there, as do
   **Ctrl+PageUp** and **Ctrl+PageDown**: **Ctrl+Shift+W** closes the pane and
   **Ctrl+Shift+F** finds in the terminal. A shortcut you choose in place of a
-  default works there too. To have cagents take all of its shortcuts first, turn off **Send shell
-  shortcuts to the terminal** in **Settings → Keyboard**.
-- Elsewhere, **Ctrl+F** finds in the focused chat transcript or editor, and
-  in a pane with nothing to find in searches projects. The review chords act
-  in pull request and local diff panes.
+  default works there too. To have cagents take all of its shortcuts first,
+  turn off **Send shell shortcuts to the terminal** in **Settings → Keyboard**.
+- Elsewhere, **Ctrl+F** finds in the focused chat transcript, editor or web
+  page, in settings, and on a board; in a pane with nothing to find in it
+  searches projects. The review chords act in pull request and local diff
+  panes.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -1331,6 +1332,13 @@ The address bar keeps the complete URL and accepts local addresses such as
 **Ctrl+L** focuses the address bar; **Ctrl+R** or **F5** reloads, and **Alt+Left**
 and **Alt+Right** navigate history. The loading indicator reserves its space,
 and Stop cancels navigation. Search input uses the configured search URL.
+
+**Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
+and previous match, and **Escape** closes the find bar with the match still
+selected. Reloading the page or opening another also closes the bar.
+**Ctrl++** and **Ctrl+-** zoom the page and **Ctrl+0** puts it back to its own
+size, as does the percentage the toolbar shows while a page is zoomed. Each
+site keeps its zoom.
 
 ## Native agent chat
 

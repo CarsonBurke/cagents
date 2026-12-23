@@ -1,0 +1,172 @@
+//! A provider's accounts as the phone shows them: called what the desktop
+//! calls them, with the figure its summaries lead with, all read from the
+//! daemon's Accounts.
+
+use std::{collections::BTreeMap, path::Path};
+
+use cagents::account::{
+    Account, AccountHome, AccountId, UsageStatus,
+    observations::{Entry, cli_name},
+    plan_display,
+    registry::Registry,
+};
+use cagents_mobile_api as api;
+
+/// What the computer knows of its accounts.
+pub(super) struct AccountView<'a> {
+    pub registry: &'a Registry,
+    /// Each account's last reading, where it has one.
+    pub entries: &'a BTreeMap<AccountId, Entry>,
+    /// Unix milliseconds.
+    pub now: u64,
+}
+
+/// What an account has left to run on.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Standing {
+    pub allowance: Option<api::Allowance>,
+    pub limited: bool,
+    pub signed_out: bool,
+}
+
+impl AccountView<'_> {
+    /// What the desktop calls each of `accounts`, which are one provider's:
+    /// the name the person gave it, else the address it is signed in as,
+    /// else what kind of account it is. A linked one whose address another
+    /// has too also says which folder it is in. Any that would still read
+    /// alike are numbered, since the phone shows nothing else to tell them by.
+    pub(super) fn names(&self, accounts: &[Account]) -> Vec<String> {
+        let names: Vec<_> = accounts
+            .iter()
+            .map(|account| self.name(account, accounts))
+            .collect();
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let alike = |names: &[String]| names.iter().filter(|other| *other == name).count();
+                if alike(&names) == 1 {
+                    name.clone()
+                } else {
+                    format!("{name} {}", alike(&names[..index]) + 1)
+                }
+            })
+            .collect()
+    }
+
+    fn name(&self, account: &Account, accounts: &[Account]) -> String {
+        if let Some(label) = self.registry.label(account) {
+            return label.to_owned();
+        }
+        let folder = linked_folder(account);
+        if let Some(address) = self.address(account) {
+            let login = match self.disputed_by(account) {
+                Some(other) => format!("{address} or {other}"),
+                None => address.to_owned(),
+            };
+            let shared = accounts
+                .iter()
+                .any(|other| other.id() != account.id() && self.address(other) == Some(address));
+            return match folder.filter(|_| shared) {
+                Some(folder) => format!("{folder} · {login}"),
+                None => login,
+            };
+        }
+        let provider = account.provider.label();
+        if account.is_system() {
+            format!("{}'s own login", cli_name(account.provider))
+        } else if let Some(folder) = folder {
+            format!("{provider} · {folder}")
+        } else {
+            format!("{provider} account")
+        }
+    }
+
+    /// The address `account` was added with, and otherwise the one its CLI
+    /// last reported.
+    fn address(&self, account: &Account) -> Option<&str> {
+        account
+            .registry_key()
+            .and_then(|key| self.registry.find(key)?.email.as_deref())
+            .or_else(|| {
+                let entry = self.entries.get(&account.id())?;
+                entry.identity.as_ref()?.email.as_deref()
+            })
+    }
+
+    /// The other login the account's records name, when they disagree.
+    fn disputed_by(&self, account: &Account) -> Option<&str> {
+        let entry = self.entries.get(&account.id())?;
+        entry.identity.as_ref()?.disputed_by.as_deref()
+    }
+
+    /// The plan `account` is on, as the desktop's badge names it.
+    pub(super) fn plan(&self, account: &Account) -> Option<String> {
+        let entry = self.entries.get(&account.id())?;
+        let usage = &entry.snapshot;
+        plan_display(
+            account.provider,
+            usage
+                .plan
+                .as_deref()
+                .or_else(|| entry.identity.as_ref()?.plan.as_deref()),
+            usage.plan_display_name.as_deref(),
+            usage.rate_limit_tier.as_deref(),
+        )
+    }
+
+    /// What `account` has left, as the desktop's summaries say it.
+    pub(super) fn standing(&self, account: &Account) -> Standing {
+        let Some(usage) = self
+            .entries
+            .get(&account.id())
+            .map(|entry| &entry.snapshot)
+            .filter(|usage| usage.status != UsageStatus::Unavailable)
+        else {
+            return Standing::default();
+        };
+        if usage.status == UsageStatus::NeedsLogin {
+            return Standing {
+                signed_out: true,
+                ..Standing::default()
+            };
+        }
+        let lead = usage.lead_window(self.now);
+        Standing {
+            limited: usage.summary_status(self.now) == UsageStatus::Limited,
+            allowance: lead
+                .filter(|_| !usage.limited_beyond(lead, self.now))
+                .map(|window| api::Allowance {
+                    label: window.label.clone(),
+                    left_percent: left_percent(window.used),
+                    resets_at: window.reset_ms(),
+                }),
+            signed_out: false,
+        }
+    }
+}
+
+/// What is left where the fraction `used` is gone, rounded down, so that
+/// 42.4% used reads as 57% left. Float noise doesn't make an exact figure
+/// one less.
+fn left_percent(used: f32) -> u8 {
+    let used = (used * 100.0 - 0.001).ceil().clamp(0.0, 100.0);
+    100 - used as u8
+}
+
+/// The folder the desktop names a linked account by, whose `home` folder
+/// would say nothing. `None` for one in a home the person didn't choose.
+fn linked_folder(account: &Account) -> Option<String> {
+    let AccountHome::Linked { path, .. } = &account.home else {
+        return None;
+    };
+    let folder = match path.file_name() {
+        Some(name) if name == "home" => path.parent().and_then(Path::file_name),
+        name => name,
+    };
+    folder.map(|name| name.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+#[path = "account_view_tests.rs"]
+mod tests;

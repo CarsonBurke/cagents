@@ -3083,6 +3083,12 @@ impl Cagents {
                         {
                             return self.handle_terminal_find(terminal_ui::Action::Open(card));
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(card) = self.workspace.focused()
+                            && matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)))
+                        {
+                            return self.update_browser_view(card, browser_view::Action::OpenFind);
+                        }
                         // A pane with nothing of its own to find in.
                         self.dispatch(Message::FocusProjectSearch)
                     }

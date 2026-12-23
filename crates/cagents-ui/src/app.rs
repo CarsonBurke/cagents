@@ -11,6 +11,8 @@ mod browser_clipboard;
 mod browser_import_ui;
 #[cfg(target_os = "linux")]
 mod browser_menu;
+#[cfg(target_os = "linux")]
+mod browser_view;
 mod browser_window;
 mod candidates_pane;
 mod card_index;
@@ -2705,7 +2707,7 @@ fn spawn_browser(
             driven,
             agent_connected: false,
             opener: None,
-            address_focused: false,
+            typing: None,
             address_error: false,
             cursor: None,
             handle,
@@ -2721,6 +2723,8 @@ fn spawn_browser(
             ),
             load_state: None,
             document: None,
+            find: None,
+            zoom: cagents_browser::zoom::FULL,
         })
         .map_err(|error| error.to_string())
 }

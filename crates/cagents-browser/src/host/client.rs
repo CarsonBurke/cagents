@@ -864,6 +864,26 @@ wrap_frame_handler! {
     }
 }
 
+wrap_find_handler! {
+    struct FindBuilder {
+        pane: Pane,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            final_update: ::std::os::raw::c_int,
+        ) {
+            host::found(self.pane.0, active_match_ordinal, count, final_update == 1);
+        }
+    }
+}
+
 wrap_dialog_handler! {
     struct DialogBuilder {
         pane: Pane,
@@ -1167,6 +1187,7 @@ wrap_client! {
         permission: PermissionHandler,
         context_menu: ContextMenuHandler,
         download: DownloadHandler,
+        find: FindHandler,
     }
 
     impl Client {
@@ -1181,6 +1202,7 @@ wrap_client! {
         fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permission.clone()) }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(self.context_menu.clone()) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(self.download.clone()) }
+        fn find_handler(&self) -> Option<FindHandler> { Some(self.find.clone()) }
 
         fn on_process_message_received(
             &self,
@@ -1255,6 +1277,7 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         PermissionBuilder::new(pane),
         ContextMenuBuilder::new(pane),
         DownloadBuilder::new(pane),
+        FindBuilder::new(pane),
     )
 }
 
