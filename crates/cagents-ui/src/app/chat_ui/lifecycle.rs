@@ -153,6 +153,24 @@ impl Cagents {
         self.new_native_chat(self.preferred_chat_provider(), Some(directory))
     }
 
+    /// [`Self::new_native_thread_at`] with `text` written for the person to
+    /// change and send.
+    pub(in crate::app) fn draft_native_thread_at(
+        &mut self,
+        directory: PathBuf,
+        text: &str,
+    ) -> Task<Message> {
+        let (card, opened) =
+            self.place_new_chat(self.preferred_chat_provider(), Some(directory), false);
+        if let Some(CardRuntime::Chat(runtime)) = card.and_then(|card| self.cards.get_mut(&card)) {
+            let mut composer = text_editor::Content::with_text(text);
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            runtime.replace_draft(composer);
+            self.persist();
+        }
+        opened
+    }
+
     pub(super) fn preferred_chat_provider(&self) -> Provider {
         self.available_chat_provider().unwrap_or(Provider::Codex)
     }
@@ -1024,11 +1042,21 @@ impl Cagents {
         directory: Option<PathBuf>,
         ephemeral: bool,
     ) -> Task<Message> {
+        self.place_new_chat(provider, directory, ephemeral).1
+    }
+
+    /// Opens a new conversation's card, and says which, unless it is refused.
+    fn place_new_chat(
+        &mut self,
+        provider: Provider,
+        directory: Option<PathBuf>,
+        ephemeral: bool,
+    ) -> (Option<CardId>, Task<Message>) {
         if self.refuse_launch_in_history_workspace() {
-            return Task::none();
+            return (None, Task::none());
         }
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
-            return cosmic::task::message(Message::OpenRepository);
+            return (None, cosmic::task::message(Message::OpenRepository));
         };
         // The conversation joins the view the window shows, if any, rather
         // than its directory's (see `new_pane_view`), so that view's writes
@@ -1041,10 +1069,10 @@ impl Cagents {
             && (self.durable.active_channel.is_some() || self.worktree_view_scope(view).is_some())
             && self.refuse_workspace_write()
         {
-            return Task::none();
+            return (None, Task::none());
         }
         if self.refuse_in_deleting_worktree(&working_directory) {
-            return Task::none();
+            return (None, Task::none());
         }
         let session = match self.new_draft_session(provider, working_directory.clone()) {
             Ok(session) => session,
@@ -1058,17 +1086,16 @@ impl Cagents {
                     ),
                     error,
                 ));
-                return Task::none();
+                return (None, Task::none());
             }
         };
         let scope = self.new_pane_view_with_redirect(
             &working_directory,
             !ephemeral && self.shared_views.creating_default.is_none(),
         );
-        Task::batch([
-            scope,
-            self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),
-        ])
+        let (card, opened) =
+            self.insert_chat_card_as(session, None, ephemeral, None, None, None, false);
+        (Some(card), Task::batch([scope, opened]))
     }
 
     pub(in crate::app) fn new_draft_session(

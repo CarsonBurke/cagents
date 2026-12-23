@@ -68,6 +68,7 @@ pub enum Capability {
     ChatSent,
     WorkHolders,
     WorkShow,
+    WorkSentBack,
     StartAgent,
 }
 
@@ -128,6 +129,7 @@ impl Capability {
         Self::ChatSent,
         Self::WorkHolders,
         Self::WorkShow,
+        Self::WorkSentBack,
         Self::StartAgent,
     ];
 
@@ -188,6 +190,7 @@ impl Capability {
             Self::ChatSent => "chat.sent.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
+            Self::WorkSentBack => "work.sent_back.v1",
             Self::StartAgent => "agent.start.v1",
         }
     }

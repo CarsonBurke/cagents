@@ -949,9 +949,14 @@ can't tell for certain which agent a pull request belongs to, it tells nobody.
 Each computer counts its own messages, so two computers with agents on the same
 pull request can each send that many.
 
-`cagents work` says beside the pull request how it stands, such as "Sent back to
-its agent" or "Needs you: `test` still fails after two tries". To stop all of it,
-turn off **Settings → General → Pull requests → Send problems back to the agent**.
+The Work board and `cagents work` say with the pull request how it stands, such as
+"Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
+you closed the agent, **Start an agent** on the board drafts a chat about the pull
+request in its worktree, or in a new channel of its project when it has none.
+Nothing starts until you send it, and as a chat started in the window, it is not
+told of later problems.
+
+To stop all of it, turn off **Settings → General → Pull requests → Send problems back to the agent**.
 
 ### How the board stays current
 
