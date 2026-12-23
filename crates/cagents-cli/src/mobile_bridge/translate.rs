@@ -1017,7 +1017,7 @@ impl Mirror {
                 continue;
             }
             let mut current = item(source, &self.place);
-            let known = match &held {
+            let known: &[api::Picture] = match &held {
                 Some((_, held)) if !look_again => &held.pictures[..],
                 _ => &[],
             };
