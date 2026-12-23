@@ -36,7 +36,7 @@ class MarkdownTest {
     fun aPlanIsSetAsMarkdownOnlyWhereThatShowsAllOfIt() {
         assertNotNull(
             wholeMarkdown(
-                "# Dark mode\n\nFollow *the* **theme:** in `a.rs`, for Vec<String>.\n\n1. Move the colors\n2. Read them\n   - nested\n\n" +
+                "# Dark mode\n\nFollow the **theme:** in `a.rs`, for Vec<String>.\n\n1. Move the colors\n2. Read them\n   - nested\n\n" +
                     "> A quote\n\n```rust\nlet a = 1;\n```\n\n| a | b |\n| --- | :-: |\n| one | `x` |\n\n---\n\nSee https://a.example/b. Caf\u00e9.\n",
             ),
         )
@@ -48,6 +48,8 @@ class MarkdownTest {
             "3. First\n7. Second",
             "Delete [the folder](/)",
             "Run rm *.log *.tmp",
+            "Run rm -rf *cache*",
+            "Run rm *cache tmp*",
             "Run rm src/**/a docs/**/b",
             "| a |\n| --- |\n| b | * |\n",
             "```sh /\nls\n```",

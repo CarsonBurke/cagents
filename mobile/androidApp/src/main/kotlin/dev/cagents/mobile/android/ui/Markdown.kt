@@ -114,16 +114,17 @@ private fun MarkdownBlock.drawsAll(): Boolean = when (this) {
 /** Whether the marks [inlineRuns] drops from [text] are surely marks. */
 private fun inlineDrawsAll(text: String): Boolean = inlinePattern.findAll(text).all { match ->
     val (_, bold, emphasis, link) = match.destructured
-    val set = bold + emphasis
     when {
         // Where it leads can't be seen on a phone.
         link.isNotEmpty() -> false
-        set.isEmpty() -> true
-        // Around whole words, as a person sets them; a glob's star touches a dot, a slash or a space.
-        else -> set.first().opensWords() && set.last().closesWords() &&
+        // `*cache*` may be a glob as well as emphasis, and nothing tells which.
+        emphasis.isNotEmpty() -> false
+        bold.isEmpty() -> true
+        // Around whole words, as a person sets them; the stars of a path touch a slash or a dot.
+        else -> bold.first().opensWords() && bold.last().closesWords() &&
             text.getOrNull(match.range.first - 1).let { it == null || it.isWhitespace() || it in "([\"'" } &&
             text.getOrNull(match.range.last + 1).let { it == null || it.isWhitespace() || it in ")]\"'.,;:!?" } &&
-            inlineDrawsAll(set)
+            inlineDrawsAll(bold)
     }
 }
 
