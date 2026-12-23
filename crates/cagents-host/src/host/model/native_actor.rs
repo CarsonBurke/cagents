@@ -147,9 +147,9 @@ impl Registry {
             {
                 return Err("Native actor loss does not belong to this exact open agent".into());
             }
-            // A run waiting to carry on a turn an update stopped is not under
-            // way with this actor.
-            if execution::awaits_continuation(&tx, *id)? {
+            // A run waiting to go on after an update or a usage limit stopped
+            // it is not under way with this actor.
+            if execution::waits_to_go_on(&tx, *id)? {
                 continue;
             }
             execution::update_agent_run_in(
@@ -265,9 +265,9 @@ impl Registry {
             // A user may have cancelled the run while an outcome was pending.
             // Its committed terminal decision is retained; no old event can
             // mutate the next accepted run or resurrect the cancelled one.
-            // Nor is one waiting to carry on a turn an update stopped: the
-            // event is about that turn, which already ended.
-            if !current.state.is_terminal() && !execution::awaits_continuation(&tx, *run)? {
+            // Nor is one waiting to go on after an update or a usage limit
+            // stopped it: the event is about the turn that already ended.
+            if !current.state.is_terminal() && !execution::waits_to_go_on(&tx, *run)? {
                 execution::update_agent_run_in(
                     &tx,
                     *run,

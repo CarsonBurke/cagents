@@ -650,6 +650,17 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
         "{failing}"
     );
+    // GitHub was asked whether it conflicts, and doesn't know yet.
+    set(&mut item, |pull_request| {
+        pull_request.created_at = Some("2026-10-20T00:00:00Z".to_owned());
+    });
+    let checking = name(&item);
+    assert!(
+        checking.contains(
+            "#48, 2 checks fail, Checks: 2 failing, 3 passed, Checking for merge conflicts, "
+        ),
+        "{checking}"
+    );
     set(&mut item, |pull_request| {
         pull_request.mergeable = Some(false);
     });
@@ -676,6 +687,9 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     set(&mut item, |pull_request| pull_request.read = None);
     let lapsed = name(&item);
     assert!(lapsed.contains(", Labels stay upright"), "{lapsed}");
+    set(&mut item, |pull_request| pull_request.mergeable = None);
+    let lapsed = name(&item);
+    assert!(!lapsed.contains("merge conflicts"), "{lapsed}");
 }
 
 /// A page on `candidate`, read once.
