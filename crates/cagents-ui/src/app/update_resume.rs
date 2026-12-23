@@ -11,7 +11,10 @@ use crate::model::TerminalId;
 use crate::persistence::{Taken, UpdateResumeStore};
 use crate::update::UpdateJob;
 use crate::update::in_flight::{InFlight, Outcome, ResumePoint, TaskKind};
-use crate::{device::DeviceKey, terminal_ipc::named::{LimitWaitChange, LimitWaitState}};
+use crate::{
+    device::DeviceKey,
+    terminal_ipc::named::{LimitWaitChange, LimitWaitState},
+};
 
 pub(super) mod out_of_usage;
 
@@ -927,7 +930,7 @@ fn header<'a>(
     ])
     .spacing(space::XXS)
     .width(Length::Fill);
-    widget::row::with_children(std::iter::once(words.into()).chain(buttons).collect())
+    widget::row::with_children(std::iter::once(words.into()).chain(buttons))
         .spacing(space::S)
         .align_y(Alignment::Center)
         .into()
