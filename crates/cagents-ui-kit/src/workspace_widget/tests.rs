@@ -1368,6 +1368,8 @@ fn the_pane_with_the_keyboard_is_found_by_the_control_in_it() {
             });
         }
         let _ = operation.finish();
+        // The answer ends once nothing can add to it.
+        drop(operation);
         match block_on(stream.next()) {
             Some(cosmic::iced::runtime::Action::Output(event)) => Some(event),
             _ => None,
