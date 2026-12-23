@@ -50,12 +50,94 @@ fn the_ordinary_merged_worktree_takes_one_line() {
         }];
     });
     assert_eq!(
-        consequences(&merged),
+        consequences(&merged, false),
         Consequences {
             kept: vec!["Its work is merged in #12. The branch feature is kept.".into()],
             lost: Vec::new(),
         }
     );
+}
+
+/// The branch can go only once all of it is somewhere else, and goes unasked
+/// only when its pull request merged at that very commit.
+#[test]
+fn a_landed_branch_can_go_with_its_worktree() {
+    let landed = inspected(|_, inspection| {
+        inspection.verdict = Verdict::Landed;
+        inspection.landed_in = Some("refs/remotes/origin/main".into());
+    });
+    let merged = Review {
+        merged_pull_request: Some(12),
+        ..landed.clone()
+    };
+    let kept = inspected(|_, inspection| inspection.verdict = Verdict::CommitsKept);
+    let dirty = unsaved(|_| {});
+    fn choices(review: &Review) -> (Option<&str>, bool) {
+        (landed_branch(review), deletes_branch_by_default(review))
+    }
+    assert_eq!(choices(&merged), (Some("feature"), true));
+    assert_eq!(choices(&landed), (Some("feature"), false));
+    assert_eq!(choices(&kept), (None, false));
+    assert_eq!(choices(&dirty), (None, false));
+    assert_eq!(
+        consequences(&merged, true).kept,
+        ["Its work is merged in #12."]
+    );
+
+    // A choice made about an earlier review never reaches a branch that has
+    // commits of its own now.
+    for (review, deletes) in [(landed, true), (kept, false), (dirty, false)] {
+        let Some(Consent::Review { delete_branch, .. }) =
+            Answer::Reviewed(Arc::new(review)).consent(true)
+        else {
+            panic!("a reviewed worktree can be confirmed")
+        };
+        assert_eq!(delete_branch, deletes);
+    }
+}
+
+#[test]
+fn the_notice_says_what_became_of_the_branch() {
+    let review = inspected(|_, inspection| inspection.verdict = Verdict::Landed);
+    let delete = |deleted_branch: Option<&str>, branch_error: Option<&str>| {
+        delete_reviewed(
+            &subject(),
+            &review,
+            true,
+            |request| {
+                assert!(matches!(&request, Request::Delete(confirmed) if confirmed.delete_branch));
+                Ok(Some(Reply::Deleted(Box::new(Deleted {
+                    worktree: None,
+                    snapshot: None,
+                    deleted_branch: deleted_branch.map(Into::into),
+                    branch_error: branch_error.map(Into::into),
+                }))))
+            },
+            || panic!("an answer needs no second look"),
+        )
+        .unwrap()
+        .branch
+    };
+    let said = |branch| report(&[], &branch).message.to_string();
+    assert_eq!(
+        said(delete(Some("feature"), None)),
+        "Worktree and branch deleted."
+    );
+    assert_eq!(
+        said(delete(
+            None,
+            Some("Branch feature is checked out at /other")
+        )),
+        "Worktree deleted, but its branch was kept: Branch feature is checked out at /other."
+    );
+    let lost = delete_reviewed(
+        &subject(),
+        &review,
+        true,
+        |_| Err(WorktreeDeletionError::Unanswered("connection lost".into())),
+        || Ok(false),
+    );
+    assert_eq!(lost.unwrap().branch, BranchOutcome::Unknown);
 }
 
 #[test]
@@ -73,7 +155,7 @@ fn unsaved_work_is_named_with_where_it_goes() {
     });
     review.unpushed = Some(1);
     assert_eq!(
-        consequences(&review),
+        consequences(&review, false),
         Consequences {
             kept: vec![
                 "The branch feature is kept, with 1 commit not pushed.".into(),
@@ -95,7 +177,7 @@ fn what_no_snapshot_keeps_is_called_lost() {
         };
         inspection.nested = vec!["vendor/tool".into()];
     });
-    let said = consequences(&review);
+    let said = consequences(&review, false);
     assert_eq!(
         said.lost,
         ["The Git repository inside it, vendor/tool, can't be saved and will be lost."]
@@ -118,6 +200,7 @@ fn only_a_shown_loss_is_consent_to_discard() {
         let sent = delete_reviewed(
             &subject(),
             &review,
+            false,
             |request| {
                 assert!(
                     matches!(&request, Request::Delete(confirmed) if confirmed.discard == loses)
@@ -147,7 +230,7 @@ fn an_older_device_deletes_only_the_checkout_it_checked() {
         |_| Ok(None),
         |_, _| Ok(CheckResult::Removable(Some(identity.clone()))),
     );
-    let Some(Consent::Device(consented)) = answer.consent() else {
+    let Some(Consent::Device(consented)) = answer.consent(false) else {
         panic!("{answer:?}")
     };
     let delete = |reply: Result<(), String>, listed| {
@@ -191,14 +274,16 @@ fn the_notice_names_the_worktree_whose_work_was_saved() {
         (label.to_owned(), saved.unwrap())
     };
     assert_eq!(
-        report(&[saved("feature")]).message.to_string(),
+        report(&[saved("feature")], &BranchOutcome::Kept)
+            .message
+            .to_string(),
         "Worktree deleted. Unsaved changes from feature are in a Git snapshot."
     );
     assert_eq!(
-        report(&[saved("feature"), saved("other")])
+        report(&[saved("feature"), saved("other")], &BranchOutcome::Deleted)
             .message
             .to_string(),
-        "Worktree deleted. Unsaved work from 2 worktrees is in Git snapshots."
+        "Worktree and branch deleted. Unsaved work from 2 worktrees is in Git snapshots."
     );
 }
 
@@ -214,6 +299,7 @@ fn the_deletion_sends_what_was_shown() {
     let done = delete_reviewed(
         &subject(),
         &review,
+        false,
         |request| {
             let Request::Delete(confirmed) = request else {
                 panic!("{request:?}")
@@ -236,6 +322,7 @@ fn the_deletion_sends_what_was_shown() {
     let changed = delete_reviewed(
         &subject(),
         &review,
+        false,
         |_| {
             Ok(Some(Reply::Changed {
                 reason: "It changed.".into(),
@@ -255,6 +342,7 @@ fn a_lost_answer_is_settled_by_what_git_lists() {
         delete_reviewed(
             &subject(),
             &review,
+            false,
             |_| Err(WorktreeDeletionError::Unanswered("connection lost".into())),
             || listed,
         )
@@ -262,7 +350,7 @@ fn a_lost_answer_is_settled_by_what_git_lists() {
     let done = settle(Ok(false)).unwrap();
     let saved = done.saved.unwrap();
     assert_eq!(saved.refname, None);
-    let notice = report(&[("feature".into(), saved)]);
+    let notice = report(&[("feature".into(), saved)], &done.branch);
     assert!(
         notice
             .details
@@ -279,6 +367,7 @@ fn a_lost_answer_is_settled_by_what_git_lists() {
         delete_reviewed(
             &subject(),
             &review,
+            false,
             |_| Err(WorktreeDeletionError::Unreachable("no service".into())),
             || panic!("nothing was sent"),
         ),
@@ -309,7 +398,7 @@ fn a_service_from_before_reviews_is_asked_what_it_understands() {
             Ok(CheckResult::Removable(None))
         },
     );
-    assert_eq!(answer.consent(), Some(Consent::Device(None)));
+    assert_eq!(answer.consent(false), Some(Consent::Device(None)));
 
     let refused = review_with(
         &device,
@@ -322,7 +411,7 @@ fn a_service_from_before_reviews_is_asked_what_it_understands() {
             "the device won't delete this worktree. It has uncommitted changes.".into()
         )
     );
-    assert_eq!(refused.consent(), None);
+    assert_eq!(refused.consent(false), None);
 }
 
 /// Applying the snapshot brings no commits back, and the person was promised
@@ -330,10 +419,16 @@ fn a_service_from_before_reviews_is_asked_what_it_understands() {
 #[test]
 fn the_notice_says_how_to_get_back_what_was_saved() {
     let saved = |review: Review| Saved::from_review(&review, Some("refs/snapshot".into()));
+    // A branch that wasn't deleted is worth a warning, not worth losing these.
+    let kept = BranchOutcome::DeletionFailed("it moved".into());
     let details = |saved: Saved| {
-        let notice = report(&[("feature".into(), saved)]);
         // It is the only place that says so, so it waits to be read.
-        assert!(stays(notice.clone()));
+        assert!(stays(report(
+            &[("feature".into(), saved.clone())],
+            &BranchOutcome::Kept
+        )));
+        let notice = report(&[("feature".into(), saved)], &kept);
+        assert!(notice.message.contains("its branch was kept"), "{notice:?}");
         notice.details.unwrap()
     };
     let detached = |files| {
@@ -367,7 +462,7 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
         inspection.nested = vec!["vendor/".into()];
     });
     assert_eq!(saved(discarded), None);
-    assert!(!stays(report(&[])));
+    assert!(!stays(report(&[], &BranchOutcome::Kept)));
 }
 
 /// Whether the notice is still there however long nobody dismisses it.
@@ -426,7 +521,7 @@ fn a_group_totals_what_each_member_loses() {
         ]
     );
     assert!(
-        consequences(&missing)
+        consequences(&missing, false)
             .lost
             .iter()
             .any(|said| said.contains("disk isn't connected, cancel"))
