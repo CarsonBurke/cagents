@@ -244,6 +244,8 @@ pub enum Popup {
     Phone,
     /// The status bar's list of accounts, and the details of one of them.
     Accounts,
+    /// The chats of the channel whose tabs are closed.
+    PutAway,
 }
 
 impl Popup {
@@ -256,6 +258,7 @@ impl Popup {
             Self::Device => super::device_ui::MENU_CONTROL_ID,
             Self::Phone => super::phone_ui::CONTROL_ID,
             Self::Accounts => super::account_ui::BAR_CONTROL_ID,
+            Self::PutAway => super::put_away::CONTROL_ID,
         })
     }
 
@@ -271,6 +274,7 @@ impl Popup {
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
             Self::Accounts => Some(widget::Id::new("account.popover")),
+            Self::PutAway => Some(widget::Id::new("chrome.put-away.list")),
         }
     }
 
@@ -373,6 +377,8 @@ pub enum Action {
     Reveal(CardId),
     ToggleProjects,
     ToggleNewTab,
+    /// Opens or closes the list of chats without a tab.
+    TogglePutAway,
     ToggleNotices,
     MergedWorktreeNoticeVisible(u64),
     /// Opens or closes the waiting update's popover.
@@ -418,6 +424,7 @@ enum PaneMenuCommand {
     CloseOthers,
     CloseToRight,
     Close,
+    EndChat,
     Switch,
     Fork(chat_ui::Target),
     ReviewChanges(chat_ui::Target),
@@ -496,6 +503,7 @@ impl widget::menu::Action for PaneMenu {
             PaneMenuCommand::CloseOthers => Action::CloseOthers(id),
             PaneMenuCommand::CloseToRight => Action::CloseToRight(id),
             PaneMenuCommand::Close => return Message::CloseCard(id),
+            PaneMenuCommand::EndChat => return Message::EndCard(id),
             PaneMenuCommand::OpenInChannel => {
                 return Message::Slots(slots::Action::OpenInChannel(id));
             }
@@ -762,7 +770,9 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => Vec::new(),
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts | Popup::PutAway => {
+                Vec::new()
+            }
         }
     }
 
@@ -1154,7 +1164,7 @@ impl Cagents {
             }
             Action::CloseOthers(id) | Action::CloseToRight(id) => {
                 let to_right = matches!(action, Action::CloseToRight(_));
-                let order: Vec<_> = self.workspace.order().collect();
+                let order: Vec<_> = self.workspace.shown().collect();
                 let index = order
                     .iter()
                     .position(|candidate| *candidate == id)
@@ -1243,11 +1253,14 @@ impl Cagents {
                 }
             }
             Action::ToggleNewTab
+            | Action::TogglePutAway
             | Action::ToggleNotices
             | Action::ToggleUpdate
             | Action::ShowNoticesFor(_) => {
                 let popup = if matches!(action, Action::ToggleNewTab) {
                     Popup::NewTab
+                } else if matches!(action, Action::TogglePutAway) {
+                    Popup::PutAway
                 } else if matches!(action, Action::ToggleUpdate) {
                     if self.idle_wait().is_none() {
                         return Task::none();
@@ -1463,7 +1476,7 @@ impl Cagents {
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => 0,
+            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts | Popup::PutAway => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -1527,6 +1540,11 @@ impl Cagents {
                 .id(Popup::Phone
                     .focus_scope()
                     .expect("the phone popover has a scope"))
+                .into(),
+            Popup::PutAway => widget::container(self.put_away_list())
+                .id(Popup::PutAway
+                    .focus_scope()
+                    .expect("the list of chats without a tab has a scope"))
                 .into(),
             Popup::Accounts => widget::container(self.account_popover_content())
                 .id(Popup::Accounts
@@ -2410,7 +2428,12 @@ impl Cagents {
         });
         // The new tab control follows the tabs, after the gap that follows
         // every tab.
-        let available = (strip - design::PRIMARY_CONTROL_SIZE).max(0.0);
+        let put_away = if self.put_away_here().next().is_some() {
+            super::put_away::PUT_AWAY_CONTROL_WIDTH
+        } else {
+            0.0
+        };
+        let available = (strip - design::PRIMARY_CONTROL_SIZE - put_away).max(0.0);
         // The tabs share one width, as a browser's do, so a title that
         // changes as its agent works moves no other tab, and the tab that
         // slides into a closed one's place comes to rest under the pointer.
@@ -2470,6 +2493,7 @@ impl Cagents {
             .workspace
             .shown()
             .map(|id| self.column_header(id, self.workspace.focused() == Some(id), tab_width))
+            .chain(self.put_away_control())
             .chain(std::iter::once(self.new_tab_control()))
             .collect();
         let generation = self.workspace_view_generation;
@@ -3329,6 +3353,7 @@ impl Cagents {
                 Some(Icon::Close.handle()),
                 PaneMenu(id, PaneMenuCommand::Close),
             ));
+            entries.extend(self.end_chat_entry(id));
             return entries;
         }
         entries.extend([
@@ -3348,7 +3373,19 @@ impl Cagents {
                 PaneMenu(id, PaneMenuCommand::Close),
             ),
         ]);
+        entries.extend(self.end_chat_entry(id));
         entries
+    }
+
+    /// End chat, below the closes, which leave a chat at work running.
+    fn end_chat_entry(&self, id: CardId) -> Option<widget::menu::Item<PaneMenu, String>> {
+        self.holds_agent(id).then(|| {
+            widget::menu::Item::Button(
+                "End chat".into(),
+                Some(Icon::Stop.handle()),
+                PaneMenu(id, PaneMenuCommand::EndChat),
+            )
+        })
     }
 
     /// The navigation row the context rail speaks for: the active worktree's

@@ -3440,6 +3440,9 @@ impl Cagents {
         card: CardId,
         replacement: Option<LaunchRecipe>,
     ) -> Option<Task<Message>> {
+        if replacement.is_none() && !self.workspace.order().any(|id| id == card) {
+            return self.remove_offstrip_chat(card);
+        }
         let replacement = match replacement {
             Some(launch) => {
                 // The return completed asynchronously. Deletion may have

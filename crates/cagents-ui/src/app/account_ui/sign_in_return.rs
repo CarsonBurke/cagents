@@ -224,7 +224,11 @@ impl Cagents {
 
     /// Brings `origin` forward for a reader whose sign-in started there.
     fn go_back_to(&mut self, origin: CardId) -> Task<Message> {
-        let shown = self.open_in_slot(origin).unwrap_or_else(Task::none);
+        let shown = Task::batch([
+            // Its tab may have been closed while it carried on.
+            self.bring_back(origin),
+            self.open_in_slot(origin).unwrap_or_else(Task::none),
+        ]);
         let focus = match self.workspace.focus(origin) {
             Ok(update) => {
                 let focus = self.apply_viewport(update, true, DurableChange::None);

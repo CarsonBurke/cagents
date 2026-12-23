@@ -411,6 +411,15 @@ impl Cagents {
             return Task::none();
         };
         self.terminal_close_state.hidden.insert(card);
+        self.settle_hidden_pane(card, update)
+    }
+
+    /// Settles the strip and the keyboard once `card` was taken out of sight.
+    pub(super) fn settle_hidden_pane(
+        &mut self,
+        card: CardId,
+        update: ViewportUpdate,
+    ) -> Task<Message> {
         let viewport = self.apply_viewport(update, false, DurableChange::None);
         match self.workspace.focused() {
             // The keyboard went to the pane beside it, or is owed to a chat
@@ -444,6 +453,7 @@ impl Cagents {
             // A pane in another strip is hidden again when its strip is built.
             let _ = self.workspace.hide_card(*card);
         }
+        self.rehide_put_away();
     }
 
     /// Returns a pane hidden for a close that didn't complete. The strip
@@ -453,9 +463,44 @@ impl Cagents {
         if !self.terminal_close_state.hidden.remove(&card) {
             return;
         }
+        // One ended without its tab shows what kept it.
+        self.put_away.remove(card);
         if let Some(update) = self.workspace.show_card(card) {
             self.terminal_close_state.kept_panes.push(update);
         }
+    }
+
+    /// Lists `card` among the panes Reopen closed pane brings back.
+    fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
+        self.recently_closed.push((card, destination));
+        if self.recently_closed.len() > 32 {
+            self.recently_closed.remove(0);
+        }
+    }
+
+    /// Closes the chat `card` when the strip on screen isn't its own, as one
+    /// put away in another channel is. Its conversation ends separately, as
+    /// for any chat close.
+    pub(super) fn remove_offstrip_chat(&mut self, card: CardId) -> Option<Task<Message>> {
+        let closed = self
+            .card_state(card)
+            .filter(|state| state.existence.is_open())?
+            .clone();
+        let destination = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .map(|channel| WorkspaceDestination::Channel(channel.id));
+        let retired = self.retire_offstrip_card(card);
+        if self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+        {
+            return None;
+        }
+        self.log_closed_pane(closed, destination);
+        Some(retired)
     }
 
     /// Whether something is still working towards removing `card` once its
@@ -710,7 +755,8 @@ impl Cagents {
                 self.update(if unasked {
                     Message::CloseCardUnasked(card)
                 } else {
-                    Message::CloseCard(card)
+                    // Its close was decided when it was asked for.
+                    Message::EndCard(card)
                 })
             });
             // Both stand: neither pane's reason may go unsaid.
@@ -1586,11 +1632,8 @@ impl Cagents {
                     }
             };
             self.recently_closed.retain(|(closed, _)| !again(closed));
-            self.recently_closed
-                .push((card, self.closed_pane_destination(id)));
-            if self.recently_closed.len() > 32 {
-                self.recently_closed.remove(0);
-            }
+            let destination = self.closed_pane_destination(id);
+            self.log_closed_pane(card, destination);
         }
         // Its daemon's answer was only for this close. A pane the registry
         // keeps after all comes back as one that hasn't been closed, so
