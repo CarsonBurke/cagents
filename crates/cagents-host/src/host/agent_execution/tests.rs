@@ -7911,7 +7911,14 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     let competing_host = host.clone();
     crate::host::state::AFTER_SPAWN_RESERVATION.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
-            let error = process_request(&competing_host, FULL, request).unwrap_err();
+            // On a thread of its own, as each connection has: unoptimized,
+            // two requests nested on one overflow a test's stack.
+            let error = std::thread::spawn(move || {
+                process_request(&competing_host, FULL, request).map(|_| ())
+            })
+            .join()
+            .unwrap()
+            .unwrap_err();
             assert_eq!(error.code, ProtocolErrorCode::TerminalAlreadyExists);
         }));
     });

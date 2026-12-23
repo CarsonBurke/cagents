@@ -6466,6 +6466,306 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
 }
 
 #[test]
+fn rows_take_clicks_behind_a_running_stage_and_show_the_ones_already_made() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .into_iter()
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                None,
+            )
+        })
+        .collect();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let enabled = |source: &SourceControlModel, row: usize| {
+        let group = source.group(ChangeArea::Unstaged).unwrap();
+        row_commands(source, ChangeArea::Unstaged, &group.rows()[row], false)
+            .into_iter()
+            .map(|command| command.action.is_some())
+            .collect::<Vec<_>>()
+    };
+    source.set_mutation(Some(MutationKind::Stage));
+    assert_eq!(
+        enabled(&source, 1),
+        [false, false],
+        "an owner that queues nothing would lose the click"
+    );
+
+    let mut clicks = IndexClicks::default();
+    clicks.extend(false, [repo_path("a.rs")]);
+    source.set_index_clicks(Some(Arc::new(clicks)));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    assert_eq!(
+        enabled(&source, 1),
+        [true, false],
+        "a discard still waits for the index"
+    );
+    source.set_mutation(Some(MutationKind::Commit));
+    assert_eq!(enabled(&source, 1), [false, false]);
+
+    // Settled, the click stays marked until a read shows what it did, which
+    // the next one on another row must not end.
+    source.set_mutation(None);
+    source.settle_index_clicks();
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(Some(MutationKind::Stage));
+    source.set_index_clicks(Some(Arc::default()));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(None);
+    let mut read = SourceControlModel::ready(main_key(), &snapshot);
+    source.carry_mutation_into(&mut read);
+    assert_eq!(enabled(&read, 0), [true, true]);
+    source.set_reloading(false);
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), [true, true]);
+}
+
+#[test]
+fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
+    let key = main_key();
+    let model = panel_model();
+    let source = |head: &str| {
+        let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+        source.head_oid = Some(head.into());
+        source
+    };
+    let amend = |amend| SidebarAction::AmendChanged {
+        key: main_key(),
+        amend,
+    };
+    let read = |head: &str, message: &str| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: head.into(),
+        message: Some(message.into()),
+    };
+    let first = source("1111111111111111111111111111111111111111");
+    let second = source("2222222222222222222222222222222222222222");
+    let first_head = first.head_oid.as_deref().unwrap();
+    let second_head = second.head_oid.as_deref().unwrap();
+
+    let mut state = panel_state(&model);
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(true));
+    assert_eq!(
+        state.wants_amended_message(&first).as_deref(),
+        Some(first_head)
+    );
+    assert_eq!(state.wants_amended_message(&first), None, "asked once");
+    state.apply(&read(first_head, "Subject\n\nBody\n\nmore"));
+    assert_eq!(state.commit_message(), "Subject\n\nBody\n\nmore");
+    assert_eq!(state.commit_draft_for(&key).subject, "Subject");
+
+    // A new last commit brings its own message; the old one would be
+    // written over it.
+    assert_eq!(
+        state.wants_amended_message(&second).as_deref(),
+        Some(second_head)
+    );
+    assert_eq!(state.commit_message(), "");
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "", "a late answer is dropped");
+    state.apply(&read(second_head, "Second"));
+    assert_eq!(state.commit_message(), "Second");
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "", "unticking takes it back");
+
+    // An edited message is the user's.
+    state.apply(&amend(true));
+    state.wants_amended_message(&second).unwrap();
+    state.apply(&read(second_head, "Second"));
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: "Second, better".into(),
+    });
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "Second, better");
+
+    // So is one typed before Amend was ticked, or while the read ran.
+    state.apply(&amend(true));
+    assert_eq!(state.wants_amended_message(&first), None);
+    assert_eq!(state.commit_message(), "Second, better");
+    let mut state = panel_state(&model);
+    state.apply(&amend(true));
+    state.wants_amended_message(&first).unwrap();
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key,
+        message: "mine".into(),
+    });
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "mine");
+}
+
+#[test]
+fn a_message_read_to_amend_never_reaches_another_commit() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    source.head_oid = Some("1111111111111111111111111111111111111111".into());
+    let read = |message: Option<&str>| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: "1111111111111111111111111111111111111111".into(),
+        message: message.map(Into::into),
+    };
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert!(state.wants_amended_message(&source).is_some());
+    state.apply(&read(None));
+    assert!(
+        state.wants_amended_message(&source).is_some(),
+        "one that couldn't be read is asked for again"
+    );
+    state.apply(&read(Some("Last commit")));
+
+    // Words of the user's own stay with the commit they were written for.
+    let mut other = source.clone();
+    other.head_oid = Some("3333333333333333333333333333333333333333".into());
+    let mut written = state.clone();
+    written.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: "Last commit, better".into(),
+    });
+    assert_eq!(written.wants_amended_message(&other), None);
+    assert_eq!(written.amended_commit(&key), source.head_oid.as_deref());
+    assert!(written.amends_another_commit(&other));
+    assert!(!written.amends_another_commit(&source));
+    for amend in [false, true] {
+        written.apply(&SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend,
+        });
+    }
+    assert_eq!(written.wants_amended_message(&other), None);
+    assert_eq!(written.commit_message(), "Last commit, better");
+    assert!(!written.amends_another_commit(&other), "ticked again");
+    written.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: String::new(),
+    });
+    assert_eq!(written.wants_amended_message(&other), None, "left empty");
+
+    // The commit itself moves HEAD before it settles the draft.
+    let mut committing = source.clone();
+    committing.set_mutation(Some(MutationKind::Commit));
+    committing.head_oid = Some("2222222222222222222222222222222222222222".into());
+    assert_eq!(state.wants_amended_message(&committing), None);
+    assert_eq!(state.commit_message(), "Last commit");
+
+    let mut merging = source.clone();
+    merging.operation = Some(merge_in_progress(Some("Merge branch 'feature'")));
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message(), "Merge branch 'feature'");
+}
+
+#[test]
+fn a_group_command_leaves_out_the_rows_already_clicked() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Deleted,
+                None,
+            )
+        })
+        .to_vec();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let stage_all = |source: &SourceControlModel| {
+        let action = SidebarAction::ChangeGroup {
+            key: main_key(),
+            area: ChangeArea::Unstaged,
+            command: ChangeGroupCommand::Stage,
+        };
+        match resolve_group_command(source, &action) {
+            Some(SidebarAction::Stage { selection, .. }) => selection
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let clicked = |paths: &[&str]| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(false, paths.iter().map(|path| repo_path(path)));
+        Some(Arc::new(clicks))
+    };
+    source.set_mutation(Some(MutationKind::Push));
+    source.set_index_clicks(clicked(&["a.rs"]));
+    assert_eq!(stage_all(&source), [repo_path("b.rs")]);
+    assert_eq!(
+        source.pending_index_change(ChangeArea::Unstaged, &repo_path("a.rs")),
+        Some("Waiting…"),
+        "nothing is staged until the push ends"
+    );
+    source.set_index_clicks(clicked(&["a.rs", "b.rs"]));
+    assert_eq!(stage_all(&source), []);
+}
+
+#[test]
+fn reports_of_different_operations_each_say_which_they_are() {
+    use crate::repository::{MutationFailure, MutationOutcome, PushOutcome};
+    let rejected = || MutationFailure::Rejected {
+        reason: "gone.rs: no such path".into(),
+    };
+    let stage = mutation_report(
+        MutationOperation::Stage,
+        Ok(MutationOutcome::NotApplied {
+            failure: rejected(),
+        }),
+    )
+    .unwrap();
+    assert!(stage.refused);
+    let unknown = push_report(Ok(PushOutcome::OutcomeUnknown {
+        failure: rejected(),
+    }))
+    .unwrap();
+    let both = unknown.and(stage.clone()).problem();
+    assert_eq!(both.headline, "Couldn't stage changes.");
+    assert!(
+        both.cause
+            .contains("may or may not have reached the remote"),
+        "{both:?}"
+    );
+    let twice = stage.clone().and(stage.clone());
+    assert_eq!(twice.problem(), stage.problem());
+}
+
+#[test]
+fn amending_a_pushed_commit_says_so() {
+    let renderer = headless_renderer();
+    let warning = |ahead, amend| {
+        let mut snapshot = snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead,
+            behind: 0,
+        };
+        let mut model = panel_model();
+        model.source_control = Some(SourceControlModel::ready(main_key(), &snapshot));
+        let mut state = panel_state(&model);
+        state.changes_tab = ChangesTab::Changes;
+        state.apply(&SidebarAction::AmendChanged {
+            key: main_key(),
+            amend,
+        });
+        accessible_names(&renderer, git_panel(&model, &state, 380.0, false))
+            .iter()
+            .any(|name| name.contains("already pushed"))
+    };
+    assert!(warning(0, true));
+    assert!(!warning(0, false));
+    assert!(!warning(1, true));
+}
+
+#[test]
 fn project_reorder_preserves_new_projects_and_handles_forward_moves() {
     let projects = (1..=4)
         .map(|id| {
@@ -15687,6 +15987,74 @@ fn a_discard_is_raised_unconfirmed_and_only_the_dialog_can_confirm_it() {
 }
 
 #[test]
+fn a_discard_offers_undo_until_its_files_are_back() {
+    use crate::repository::MutationOutcome;
+    let key = main_key();
+    let mut source = source_control();
+    let mut state = SidebarState::default();
+    let undo = |recovery: &str, names: &[&str]| SavedDiscard {
+        recovery: recovery.into(),
+        paths: names
+            .iter()
+            .map(|name| RepoPath::parse(name).unwrap())
+            .collect(),
+    };
+    let offered = |state: &SidebarState, source: &SourceControlModel| {
+        frame_enter_presses(
+            &headless_renderer(),
+            worktree_panel::source_control_notices(state, source, false, PanelScope::default())
+                .into(),
+        )
+    };
+    let said = |state: &SidebarState, source: &SourceControlModel| {
+        laid_out_texts(
+            worktree_panel::source_control_notices(state, source, false, PanelScope::default())
+                .into(),
+            Size::new(300.0, 200.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect::<Vec<_>>()
+    };
+    let undo_action = SidebarAction::UndoDiscard { key: key.clone() };
+    assert!(!offered(&state, &source).contains(&undo_action));
+
+    state.offer_discard_undo(&key, undo("first", &["src/a.rs"]));
+    state.offer_discard_undo(&key, undo("second", &["b.rs", "c.rs"]));
+    assert!(offered(&state, &source).contains(&undo_action));
+    assert!(said(&state, &source).contains(&"Discarded 2 files.".to_owned()));
+
+    // A command already running against the worktree holds it.
+    source.set_mutation(Some(MutationKind::Stage));
+    assert!(!offered(&state, &source).contains(&undo_action));
+    source.set_mutation(None);
+
+    // What an undo refused stays on offer, then the discard before it.
+    state.settle_discard_undo(
+        &key,
+        "second",
+        &Discarded {
+            outcome: MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("b.rs").unwrap()],
+                failures: Vec::new(),
+            },
+            recovery: Some("second".into()),
+        },
+    );
+    assert!(said(&state, &source).contains(&"Discarded c.rs.".to_owned()));
+    // One whose copies are gone cannot block the one before it.
+    state.settle_discard_undo(
+        &key,
+        "second",
+        &Discarded::nothing_saved(MutationOutcome::Applied { paths: Vec::new() }),
+    );
+    assert!(said(&state, &source).contains(&"Discarded a.rs.".to_owned()));
+
+    state.apply(&SidebarAction::DismissDiscardUndo { key: key.clone() });
+    assert!(state.discard_undo(&key).is_none());
+}
+
+#[test]
 fn sidebar_worktree_and_tab_headers_share_the_same_separator_baseline() {
     use cosmic::iced::Point;
     let renderer = headless_renderer();
@@ -17156,6 +17524,40 @@ fn panel_texts(model: &SidebarModel, state: &SidebarState) -> Vec<String> {
     .into_iter()
     .map(|(text, _)| text)
     .collect()
+}
+
+/// Someone who wrote a message to amend one commit must see that another came
+/// after it, and can't put the message on that one by pressing the button.
+#[test]
+fn an_amend_stops_when_the_last_commit_changes() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    let (mut model, mut state) = operation_panel(&snapshot);
+    let warned = |model: &SidebarModel, state: &SidebarState| {
+        panel_texts(model, state)
+            .iter()
+            .any(|text| text.starts_with("The last commit has changed"))
+    };
+    let amends = |model: &SidebarModel, state: &SidebarState| {
+        frame_enter_presses(&headless_renderer(), git_panel(model, state, 380.0, false))
+            .iter()
+            .any(|action| matches!(action, SidebarAction::Commit { amend: true, .. }))
+    };
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: "Better words".into(),
+    });
+    state.apply(&SidebarAction::AmendChanged {
+        key: main_key(),
+        amend: true,
+    });
+    for (head, changed) in [("1".repeat(40), false), ("2".repeat(40), true)] {
+        model.source_control.as_mut().unwrap().head_oid = Some(head.into());
+        let source = model.source_control.as_ref().unwrap();
+        assert_eq!(state.wants_amended_message(source), None);
+        assert_eq!(warned(&model, &state), changed);
+        assert_eq!(amends(&model, &state), !changed);
+    }
 }
 
 /// A cherry-pick or revert whose changes are already present has nothing to

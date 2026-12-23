@@ -137,6 +137,48 @@ fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
 }
 
 #[test]
+fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
+    let report = chat::failure::claude_error_report(
+        "authentication_failed",
+        "Failed to authenticate: this login reached its time limit and cannot be renewed. Run \
+         `claude auth login` to sign in again.",
+    );
+    let shown = |provider, error: &str| {
+        let mut failed = snapshot(Vec::new());
+        failed.error = Some(error.into());
+        Mirror::new(provider, place())
+            .update("s", &failed, true)
+            .unwrap()
+            .state
+            .error
+            .unwrap()
+    };
+    assert_eq!(
+        shown(cagents::agent::Provider::Claude, &report),
+        "Claude sign-in expired. Sign in to the account on your computer to continue."
+    );
+    assert_eq!(
+        shown(cagents::agent::Provider::Claude, "The model is overloaded"),
+        "The model is overloaded"
+    );
+    assert_eq!(shown(cagents::agent::Provider::Codex, &report), report);
+
+    // The transcript has the same report, in the terminal's words.
+    let mut said = text("refused", chat::failure::reported_text(&report));
+    assert!(chat::failure::mark_provider_error(
+        cagents::agent::Provider::Claude,
+        &mut said
+    ));
+    let update = Mirror::new(cagents::agent::Provider::Claude, place())
+        .update("s", &snapshot(vec![said]), true)
+        .unwrap();
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, "Claude sign-in expired.");
+}
+
+#[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
     let held = snapshot(vec![text("a", "Hello")]);

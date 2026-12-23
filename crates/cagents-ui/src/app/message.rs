@@ -76,6 +76,30 @@ pub enum Message {
         key: ActiveWorktreeKey,
         operation: uuid::Uuid,
     },
+    /// A discard finished, and `undo` names what it kept, or how to find that
+    /// when its answer was lost.
+    SourceControlDiscarded {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        report: Option<sidebar::MutationReport>,
+        undo: Result<
+            Option<crate::repository::SavedDiscard>,
+            Box<source_control_binding::LostDiscard>,
+        >,
+    },
+    /// What the worktree still keeps, to look for the `lost` discards in.
+    LostDiscardsRead {
+        key: ActiveWorktreeKey,
+        lost: Vec<source_control_binding::LostDiscard>,
+        result: Result<Vec<crate::repository::SavedDiscard>, String>,
+    },
+    /// Undoing the discard `recovery` names finished.
+    SourceControlDiscardUndone {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        recovery: String,
+        outcome: Result<Box<crate::repository::Discarded>, String>,
+    },
     /// A stage Git was not asked to run, because conflicted paths in it still
     /// hold conflict markers. The mutation ends as if it reported nothing,
     /// and the user is asked whether to mark them resolved regardless.
