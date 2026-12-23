@@ -890,16 +890,27 @@ fn committed_branch(line: &str) -> Option<(&str, &str)> {
     (abbreviated && plausible_branch(branch)).then_some((branch, subject.trim()))
 }
 
-/// Whether a push only says what it would do. Short options may be given
-/// together, as in `-fn`.
+/// Whether a push only says what it would do.
 fn only_tries(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "--dry-run" || has_switch(arg, 'n'))
 }
 
+/// The short options in one argument of a push, which may be given together,
+/// as in `-fn`. What follows an `o` among them is its value, which is the next
+/// argument where nothing does: that is what the second part says.
+fn short_options(arg: &str) -> Option<(&str, bool)> {
+    let flags = arg
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))?;
+    Some(match flags.split_once('o') {
+        Some((flags, value)) => (flags, value.is_empty()),
+        None => (flags, false),
+    })
+}
+
 fn has_switch(arg: &str, option: char) -> bool {
-    arg.strip_prefix('-')
-        .is_some_and(|flags| !flags.starts_with(['-', 'o']) && flags.contains(option))
+    short_options(arg).is_some_and(|(flags, _)| flags.contains(option))
 }
 
 /// The branches a push's arguments name, `None` being the current one.
@@ -911,7 +922,10 @@ fn push_destinations(args: &[String]) -> Vec<Option<String>> {
         match arg.as_str() {
             "--delete" | "--tags" | "--mirror" | "--all" => return Vec::new(),
             arg if has_switch(arg, 'd') => return Vec::new(),
-            "--repo" | "--push-option" | "-o" | "--receive-pack" | "--exec" => {
+            "--repo" | "--push-option" | "--receive-pack" | "--exec" => {
+                iter.next();
+            }
+            arg if short_options(arg).is_some_and(|(_, value_follows)| value_follows) => {
                 iter.next();
             }
             arg if arg.starts_with('-') => {}
