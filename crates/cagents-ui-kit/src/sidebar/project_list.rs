@@ -794,9 +794,15 @@ pub(super) fn utilities<'a>(
     let inset = |extent: f32, padding: f32| (extent - padding).max(0.0);
     let toggle = crate::ui_controls::icon_button(
         Icon::Sidebar,
-        crate::workspace_widget::shortcut_tooltip(
+        crate::workspace_widget::shortcut_tooltip_named(
             crate::workspace_widget::GlobalShortcut::ToggleProjects,
             shortcuts,
+            // The rail is what is left of it.
+            if compact {
+                "Show Projects sidebar"
+            } else {
+                "Hide Projects sidebar"
+            },
         ),
     )
     .on_press_maybe(gated(SidebarAction::ToggleProjects, modal_open))
@@ -861,9 +867,10 @@ fn utility_controls<'a>(
     let label = shortcuts.map_or_else(
         || crate::interaction::TipBody::from("Settings"),
         |shortcuts| {
-            crate::workspace_widget::shortcut_tooltip(
+            crate::workspace_widget::shortcut_tooltip_named(
                 crate::workspace_widget::GlobalShortcut::OpenSettings,
                 shortcuts,
+                "Settings",
             )
             .into()
         },
@@ -879,10 +886,14 @@ fn utility_controls<'a>(
             .id(stable_id("automations")),
         automation_attention,
     );
-    let work = crate::ui_controls::icon_button(Icon::Board, "Work board")
-        .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
-        .id(stable_id("work"))
-        .into();
+    let work = crate::ui_controls::icon_button(
+        Icon::Board,
+        crate::interaction::RichTip::new("Work board")
+            .note("Every worktree and branch in progress"),
+    )
+    .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
+    .id(stable_id("work"))
+    .into();
     [settings, automations, work]
 }
 

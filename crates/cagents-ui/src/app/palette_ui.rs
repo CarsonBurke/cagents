@@ -2419,7 +2419,9 @@ impl Cagents {
                 focused.is_some_and(|card| self.chat_control_opens(card, command))
             }
             Command::Dictate => crate::dictation::available(),
-            Command::FilterAttention => !self.sidebar_model.projects.is_empty(),
+            Command::FilterAttention | Command::ToggleCheckouts => {
+                !self.sidebar_model.projects.is_empty()
+            }
             Command::FocusProjectSearch => {
                 sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
             }

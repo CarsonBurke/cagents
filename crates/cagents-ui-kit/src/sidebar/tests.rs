@@ -10468,7 +10468,7 @@ fn projects_header_keeps_its_title_and_controls_within_the_minimum_width() {
         assert!(
             accessible_descriptions(&renderer, utilities(false, false, 0, &shortcuts, None))
                 .contains(&(
-                    "Toggle Projects sidebar".to_owned(),
+                    "Hide Projects sidebar".to_owned(),
                     "Shortcut: Alt+B".to_owned()
                 ))
         );
