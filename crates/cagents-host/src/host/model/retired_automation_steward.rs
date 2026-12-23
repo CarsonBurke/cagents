@@ -28,7 +28,8 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 
 /// Schema 67 retires the feature, as an older daemon that never knew it is
 /// left without it: an automation it started is removed with its history kept,
-/// on a schedule it never runs on, and its runs read as started by hand.
+/// on a schedule it never runs on, and its runs read as started by hand. It is
+/// removed as of now, so its history stays as long as that of any other.
 pub(super) fn remove(tx: &Transaction<'_>) -> Result<(), String> {
     let key = "candidate-steward";
     let steward = |column: &str, path: &str| {
@@ -36,6 +37,18 @@ pub(super) fn remove(tx: &Transaction<'_>) -> Result<(), String> {
             "json_valid({column}) AND json_type({column}, '{path}.candidate_steward') = 'object'"
         )
     };
+    let removed: u32 = tx
+        .query_row(
+            &format!(
+                "SELECT count(*) FROM automations WHERE deleted_ms IS NULL AND {}",
+                steward("record", "$.definition")
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let now_ms =
+        crate::chat::now_ms().map_or_else(|| "updated_ms".to_owned(), |now| now.to_string());
     let mut batch = format!(
         "DROP TABLE automation_steward_receipts;
          ALTER TABLE automation_firings DROP COLUMN target_override;
@@ -45,7 +58,7 @@ pub(super) fn remove(tx: &Transaction<'_>) -> Result<(), String> {
              WHERE json_valid(record)
                AND json_type(record, '$.trigger.candidate_steward') IS NOT NULL;
          UPDATE automations SET enabled = 0, next_due_ms = NULL, active_firing = NULL,
-             deleted_ms = COALESCE(deleted_ms, updated_ms),
+             deleted_ms = COALESCE(deleted_ms, {now_ms}),
              record = json_set(record, '$.enabled', json('false'), '$.next', NULL,
                  '$.active_firing', NULL),
              summary = CASE WHEN json_valid(summary) THEN json_set(summary,
@@ -73,7 +86,15 @@ pub(super) fn remove(tx: &Transaction<'_>) -> Result<(), String> {
             never = super::automations::NEVER,
         ));
     }
-    tx.execute_batch(&batch).map_err(|error| error.to_string())
+    tx.execute_batch(&batch)
+        .map_err(|error| error.to_string())?;
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "removed the automations that stewarded queued candidates and kept their history"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -201,6 +222,7 @@ mod tests {
         .unwrap();
         drop(db);
 
+        let upgraded_ms = crate::chat::now_ms().unwrap();
         let registry = Registry::at(&path).unwrap();
         assert_eq!(
             registry.automation(kept.id).unwrap().definition,
@@ -216,6 +238,16 @@ mod tests {
         );
         drop(registry);
         let db = schema::open_readonly(&path).unwrap();
+        // Last edited long ago, it is still removed only now: its history is
+        // kept from here on, not already past its time.
+        let removed_ms: u64 = db
+            .query_row(
+                "SELECT deleted_ms FROM automations WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(removed_ms >= upgraded_ms, "{removed_ms} < {upgraded_ms}");
         let trigger: String = db
             .query_row(
                 "SELECT json_extract(record, '$.trigger.manual.request')
