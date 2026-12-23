@@ -1523,7 +1523,7 @@ fn panel_section<'a>(
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
     let header = RowInteraction::listed(
-        crate::interaction::tooltip(row, parts.action_name),
+        crate::interaction::keyboard_list_row(crate::interaction::tooltip(row, parts.action_name)),
         change_row_mark(key, section, RowKind::Heading, ()),
         None,
         None,

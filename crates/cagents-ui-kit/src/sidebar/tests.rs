@@ -6467,6 +6467,9 @@ fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
         panel.focused(&source).unwrap().mark.kind,
         crate::interaction::RowKind::Heading
     );
+    // From there the arrow keys go on into the staged files.
+    panel.press(&source, Key::Named(Named::ArrowDown));
+    assert_eq!(panel.space(&source), Some(("unstage", "a.rs".to_owned())));
 }
 
 #[test]
