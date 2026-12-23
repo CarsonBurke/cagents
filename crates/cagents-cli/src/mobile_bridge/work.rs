@@ -100,6 +100,7 @@ pub enum Request {
     Options {
         project: String,
         worktree: Option<String>,
+        fresh: bool,
     },
     CreateWorktree {
         project: String,
@@ -129,7 +130,15 @@ impl Request {
     /// a call that isn't one of these.
     pub fn of(call: api::Call) -> Option<Result<Self, api::Error>> {
         Some(match call {
-            api::Call::WorkOptions { project, worktree } => Ok(Self::Options { project, worktree }),
+            api::Call::WorkOptions {
+                project,
+                worktree,
+                fresh,
+            } => Ok(Self::Options {
+                project,
+                worktree,
+                fresh,
+            }),
             api::Call::CreateWorktree { project, branch } => {
                 branch_folder(&branch).map(|_| Self::CreateWorktree { project, branch })
             }
@@ -209,6 +218,11 @@ impl Request {
         !matches!(self, Self::Options { .. })
     }
 
+    /// Whether it waits for provider CLIs, which can take most of a minute.
+    pub fn waits_for_providers(&self) -> bool {
+        matches!(self, Self::Options { fresh: true, .. })
+    }
+
     /// Carries the request out over `control`, as the person, and says what
     /// the phone is told: the fields of its `ok`, or why not.
     pub fn run(
@@ -217,7 +231,11 @@ impl Request {
         settings: &AppSettings,
     ) -> Result<Done, api::Error> {
         match self {
-            Self::Options { project, worktree } => {
+            Self::Options {
+                project,
+                worktree,
+                fresh,
+            } => {
                 let model = read_model(control)?;
                 let project = open_project(&model, &project)?;
                 let main = main_checkout(project);
@@ -225,7 +243,10 @@ impl Request {
                     Some(name) => Some(self::worktree(project, &name)?),
                     None => main.clone(),
                 };
-                let accounts = Accounts::read(control);
+                let mut accounts = Accounts::read(control);
+                if fresh {
+                    accounts.renew_models(control, settings, &project.repository);
+                }
                 Ok(Done::Options(options(
                     project,
                     main.is_some(),
@@ -508,9 +529,53 @@ struct Accounts {
 
 impl Accounts {
     fn read(control: &mut ControlClient) -> Self {
+        Self::answered(control).unwrap_or_default()
+    }
+
+    /// What the daemon says of them, where it does.
+    fn answered(control: &mut ControlClient) -> Option<Self> {
         match control.device_operation(device_service::Operation::AccountsRead) {
-            Ok(device_service::Reply::Accounts(snapshot)) => Self::of(&snapshot),
-            _ => Self::default(),
+            Ok(device_service::Reply::Accounts(snapshot)) => Some(Self::of(&snapshot)),
+            _ => None,
+        }
+    }
+
+    /// Has the daemon ask again for the models of every account a new agent in
+    /// `repository` can run as or the phone can choose, where its lists are
+    /// out of date. One it can't read keeps what it last listed.
+    fn renew_models(
+        &mut self,
+        control: &mut ControlClient,
+        settings: &AppSettings,
+        repository: &std::path::Path,
+    ) {
+        let accounts: std::collections::BTreeSet<AccountId> = offered(settings, self)
+            .into_iter()
+            .flat_map(|provider| {
+                // Omp's own sign-ins are no account of the registry's.
+                let runs_as = match self.runs_as(repository, provider) {
+                    RunsAs::Fixed(account) => vec![account],
+                    RunsAs::Switched(accounts) => accounts,
+                    RunsAs::Unknown => Vec::new(),
+                };
+                runs_as.into_iter().chain(self.of_provider(provider))
+            })
+            .map(|account| account.id())
+            .collect();
+        if accounts.is_empty() {
+            return;
+        }
+        match control.account_models(accounts.into_iter().collect()) {
+            Ok(Some(listed)) => {
+                // These lists also stand in for those of accounts that have
+                // none, and a start is checked against that.
+                if let Some(renewed) = Self::answered(control) {
+                    *self = renewed;
+                }
+                self.account_catalogs.extend(listed);
+            }
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, "account models not read"),
         }
     }
 
