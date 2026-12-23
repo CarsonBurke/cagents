@@ -752,6 +752,7 @@ fn saved_chats(
                 title: Some(pane.shown_title().to_owned()).filter(|title| !title.is_empty()),
                 terminal_title: None,
                 state: ActivityState::Idle,
+                background: None,
                 hook_work_expires_at: None,
                 directory: session.launch.recipe.working_directory.clone(),
                 exited: true,

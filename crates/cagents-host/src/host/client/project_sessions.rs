@@ -2,7 +2,6 @@
 //! resident sources without making the displaying computer attach to them.
 use super::{ClientRequest, ProtocolError, ProtocolErrorCode, ServerResponse, SharedHost};
 use crate::{
-    agent::ActivityState,
     agent_execution::{Agent, HostedSession},
     device_service::{PreparedWorktreeRemoval, Reply, SessionCloseScope},
     host::{chat, state::ClientId, workspace, worktree_removal::Reservation},

@@ -327,7 +327,7 @@ mod tests {
             .into_iter()
             .find(|session| session.id == stopped)
             .unwrap()
-            .project(true, 0)
+            .project(&host.services().sandbox_approvals(), true, 0)
             .unwrap();
         assert!(stopped.exited);
         assert_eq!(stopped.state, ActivityState::Idle);
