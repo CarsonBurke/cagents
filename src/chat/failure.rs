@@ -467,6 +467,9 @@ impl<'a> Failure<'a> {
         let reset = (kind == FailureKind::AccountLimit)
             .then(|| reported_reset(&signal))
             .flatten();
+        let retry = (kind == FailureKind::Capacity)
+            .then(|| reported_retry(&signal))
+            .flatten();
         let (mut summary, action) = match (kind, claude_login) {
             (FailureKind::Authentication, Some(login)) => {
                 (login.summary().to_owned(), login.action())
@@ -495,7 +498,8 @@ impl<'a> Failure<'a> {
             ),
             (FailureKind::Capacity, _) => (
                 format!("{name} is temporarily at capacity"),
-                "Try again in a few minutes.",
+                // How long it lasts is said only when the provider does.
+                "",
             ),
             (FailureKind::Connection, _) => (
                 format!("{name} connection was interrupted"),
@@ -537,6 +541,10 @@ impl<'a> Failure<'a> {
         if let Some(reset) = &reset {
             summary.push_str(" · resets ");
             summary.push_str(reset);
+        }
+        if let Some(retry) = &retry {
+            summary.push_str(" · try again ");
+            summary.push_str(retry);
         }
         let key = match &reset {
             // Distinct limits that happen to reset together stay distinct.
@@ -844,6 +852,23 @@ pub fn account_wide_limit(summary: &str) -> bool {
         .split_once(' ')
         .and_then(|(_, text)| text.strip_suffix(" limit reached"))
         .is_some_and(|name| !name.is_empty() && !model_limit(name))
+}
+
+/// When a provider at capacity says to try again, in its words: "in 30
+/// seconds", "at 11:11 AM".
+fn reported_retry(message: &str) -> Option<String> {
+    const MARKER: &str = "try again ";
+    let lower = message.to_ascii_lowercase();
+    let at = ["try again in ", "try again at "]
+        .into_iter()
+        .filter_map(|marker| lower.find(marker))
+        .min()?;
+    let said = first_sentence(&message[at + MARKER.len()..]);
+    let said = said.trim_end_matches(['.', '!', '?']);
+    (said.chars().count() <= 64
+        && said.chars().any(|c| c.is_ascii_digit())
+        && !said.chars().any(char::is_control))
+    .then(|| said.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// Keep the actual provider message's reported clock/date/zone rather than
@@ -1371,6 +1396,33 @@ mod tests {
         let mut user = item.clone();
         user.role = super::super::Role::User;
         assert!(provider_error_text(Provider::Claude, &user).is_none());
+    }
+
+    #[test]
+    fn capacity_gives_a_time_only_when_the_provider_does() {
+        for (message, summary) in [
+            (
+                "API Error: 529 overloaded_error",
+                "Claude is temporarily at capacity",
+            ),
+            (
+                "Server is overloaded. Please try again later.",
+                "Claude is temporarily at capacity",
+            ),
+            (
+                "Server is overloaded. Try again in 30 seconds.",
+                "Claude is temporarily at capacity · try again in 30 seconds",
+            ),
+            (
+                "Server is overloaded. Try again at 11:11 AM. Request 4.",
+                "Claude is temporarily at capacity · try again at 11:11 AM",
+            ),
+        ] {
+            let failure = Failure::parse(Provider::Claude, message).unwrap();
+            assert_eq!(failure.kind, FailureKind::Capacity);
+            assert_eq!(failure.summary, summary);
+            assert_eq!(failure.action, "");
+        }
     }
 
     #[test]

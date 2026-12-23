@@ -1811,6 +1811,15 @@ use `--device local`; the command always addresses this physical device.
 Provider history that does not retain verifiable image data cannot reconstruct
 a trusted reference from its label alone.
 
+## When a reply fails
+
+A card in the conversation says what went wrong and what was kept. **Try
+again** sends your message again if the agent did nothing for it. If it had
+begun, **Try again** asks it to check what it did, then carry on without
+repeating it. Either request appears in the conversation as your message. While
+the composer holds a draft, the card leaves **Try again** out: sending the
+draft continues the conversation.
+
 ## Messages, branches, and child agents
 
 Chat loads recent image previews first. **Load preview** gives the selected image

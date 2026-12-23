@@ -4295,6 +4295,7 @@ impl Cagents {
                 return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
             }
             Action::SendUnanswered(target) => return self.send_unanswered_again(target),
+            Action::TryAgain(target) => return self.try_reply_again(target),
             Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();

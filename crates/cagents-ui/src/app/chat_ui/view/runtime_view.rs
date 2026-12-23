@@ -1180,6 +1180,10 @@ impl Runtime {
         let caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
         let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        // What failed it is drawn right above, and says so.
+        if again.is_none() && self.failure_closes() {
+            return None;
+        }
         Some((caption, stamp.full.clone(), again))
     }
 

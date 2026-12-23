@@ -261,6 +261,18 @@ impl Incident {
             .any(|source| matches!(source, Source::Snapshot | Source::Local(_)))
     }
 
+    /// Whether the provider reports it as the conversation's state.
+    pub(super) fn reported_by_provider(&self) -> bool {
+        self.sources.contains(&Source::Snapshot)
+    }
+
+    /// Whether the transcript's item `id` reports it.
+    pub(super) fn reported_in(&self, id: &str) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source, Source::Item(item) if item == id))
+    }
+
     /// This failure as of its latest attempt, each of which is a reason to
     /// read the account again.
     fn occurrence(&self) -> (String, Option<String>) {
@@ -2015,7 +2027,10 @@ impl Runtime {
                 false,
             );
         }
-        if !notice_blocks(incident, cleared, blocked_start.is_some()) {
+        let failed_reply = self
+            .failed_reply_of(incident)
+            .filter(|_| blocked_start.is_none());
+        if failed_reply.is_none() && !notice_blocks(incident, cleared, blocked_start.is_some()) {
             return (
                 self.notice_line(incident, summary, cleared, Line::Incident),
                 false,
@@ -2042,7 +2057,10 @@ impl Runtime {
         if let Some(reason) = incident.reason.as_ref().filter(|_| blocked_start.is_none()) {
             body.push(card_text(reason.clone()));
         }
-        if !cleared && blocked_start.is_none() {
+        if let Some(failed) = failed_reply {
+            body.push(card_text(self.failed_reply_text(failed, incident.guidance)));
+            controls.extend(self.try_again_button(failed));
+        } else if !cleared && blocked_start.is_none() {
             let guidance = reset_controls.as_ref().map_or_else(
                 || incident.guidance.to_owned(),
                 |controls| controls.limit_guidance(&incident.summary, incident.guidance),
@@ -2069,14 +2087,11 @@ impl Runtime {
                     .view(),
             );
         }
+        // What failed a reply is often a sentence the heading already gives.
+        let detailed = !incident.explained
+            && (failed_reply.is_none() || self.notice_has_details(incident, &incident.summary));
         (
-            self.failure_card(
-                mark,
-                heading,
-                body,
-                controls,
-                (!incident.explained).then_some(incident),
-            ),
+            self.failure_card(mark, heading, body, controls, detailed.then_some(incident)),
             true,
         )
     }
@@ -2466,7 +2481,8 @@ fn notice_advice(incident: &Incident, cleared: bool) -> Option<&'static str> {
 /// and the notice holds what they can do about it, such as a usage limit's
 /// resets or an account to open. Everything else happened in the
 /// conversation and reads in order with it; the composer keeps its own
-/// controls, such as Retry, Resume or Sign in.
+/// controls, such as Retry, Resume or Sign in. What ended the last reply is a
+/// card too, since it holds Try again (see [`Runtime::failed_reply_of`]).
 fn notice_blocks(incident: &Incident, cleared: bool, blocked_start: bool) -> bool {
     blocked_start
         || (incident.current()
