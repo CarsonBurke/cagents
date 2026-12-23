@@ -54,6 +54,13 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
   skipped_tests  [{test, says}]: each test that passed without checking what it is
                  for, by what it printed, as when a tool it needs is missing.
                  A lane may still pass, but these tests need the build host
+  repeats        [{program, test, says}]: each failure that then ran again with
+                 nothing beside it. `says` is "failed both times", or "failed
+                 beside others, passed alone" where only its timing or what it
+                 shares with another program is wrong. The lane fails either
+                 way. `test` is null for a program that crashed naming none,
+                 which ran again whole: "failed both times", or "crashed
+                 beside others, passed alone"
   hidden_scripts what `hide-scripts` took away and a failed lane's log names
 
 Only the lanes in LANES run here. The rest still need the build host.
@@ -111,6 +118,10 @@ TEMPORARY = Path("/var/tmp/ct/t")
 HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # How many test programs run at once, and what makes Cargo run them through `program`.
 PROGRAMS = 4
+# How many failed tests of a program run again alone. More are no accident of timing.
+REPEATS = 20
+# Marks what they print then.
+REPEAT = "alone| "
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # Each test program runs in a unit of the user's own systemd manager, as the build gate
 # runs them. One moves a process between cgroups, which its user may do only
@@ -456,6 +467,35 @@ def program(folder, command):
     return status
 
 
+def repeat(words, status, output, once):
+    """Runs what failed in a test program that ended with STATUS again, alone,
+    each test by itself, or all of a program that crashed. Adds to OUTPUT, what it
+    printed, how each did and what it printed this time, marked so that no
+    reader takes that for the program's own. ONCE runs a command to a file."""
+    printed = read(output)
+    named = FAILURES.findall(printed) if status == CARGO_FAILED else []
+    # A test may run its own program again; the last list is the program's.
+    tests = [line.strip() for line in named[-1].splitlines()] if named else [None]
+    program, alone = output.stem, output.with_suffix(".alone.log")
+    with open(output, "a") as copy:
+        copy.write("" if printed.endswith("\n") else "\n")
+        if len(tests) > REPEATS:
+            print(f"rust-ci: {program}: {len(tests)} tests failed, too many to run again alone", file=copy)
+            return
+        for test in tests:
+            ended = once([*words, "--exact", test] if test else words, alone)
+            said = read(alone)
+            if ended:
+                says = "failed both times"
+            elif not test:
+                says = "crashed beside others, passed alone"
+            else:
+                says = "failed beside others, passed alone" if ALONE.search(said) else "failed beside others, was not found alone"
+            copy.writelines(f"{REPEAT}{line}\n" for line in said.splitlines())
+            print(f"rust-ci: {program}: {f'{test} ' if test else ''}{says}", file=copy)
+            print(f"{program}: {f'{test} ' if test else ''}{says}", flush=True)
+
+
 def side_by_side(command, log, environment):
     """Runs the test programs of COMMAND, a `cargo test`, PROGRAMS at a time,
     where Cargo runs one after another. LOG and the exit status are Cargo's own:
@@ -477,20 +517,33 @@ def side_by_side(command, log, environment):
         programs.sort(key=lambda entry: -os.path.getsize(entry[1][0][0]))
         open_files()
 
-        def start(entry):
-            noted, (words, where, its_own) = entry
-            output, started, began = printed / f"{Path(words[0]).name}.log", noted.with_suffix(".started"), time.monotonic()
+        def once(words, where, its_own, output):
+            """Runs one program as Cargo would have, but in a scope; returns its exit status."""
+            started = folder / f"{output.name}.started"
+            started.unlink(missing_ok=True)
             with open(output, "wb") as copy:
                 status = subprocess.run([*USER_SCOPE, "sh", "-c", ': > "$0" && exec "$@"', started, *words], cwd=where,
                                         env=its_own, stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT).returncode
             if not started.exists():
                 raise Refused(f"{output.stem} could not be started: {read(output).strip()}")
+            return status
+
+        def start(entry):
+            noted, (words, where, its_own) = entry
+            output, began = printed / f"{Path(words[0]).name}.log", time.monotonic()
+            status = once(words, where, its_own, output)
             noted.with_suffix(".log").symlink_to(output)
             noted.with_suffix(".exit").write_text(f"{status}\n")
             print(f"{time.monotonic() - began:6.1f} s, status {status}: {output.stem}", flush=True)
+            return status
 
         with ThreadPoolExecutor(PROGRAMS) as pool:
-            list(pool.map(start, programs))
+            statuses = list(pool.map(start, programs))
+        # Nothing else runs now, which tells a test that is wrong from one that others disturbed.
+        for (_, (words, where, its_own)), status in zip(programs, statuses):
+            if status:
+                repeat(words, status, printed / f"{Path(words[0]).name}.log",
+                       lambda again, output: once(again, where, its_own, output))
         (folder / "ran").touch()
         status = run(command, log, noting)
     shutil.rmtree(printed)
@@ -502,6 +555,10 @@ DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(
 FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
 # Cargo ends with every harness that failed, in the order they ran.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
+# A harness that ran the one test it was asked for, and passed it.
+ALONE = re.compile(r"^test result: ok\. 1 passed", re.MULTILINE)
+# How a failure that ran again alone did, by test, or by program where that crashed.
+REPEATED = re.compile(r"^rust-ci: (\S+): (?:(\S+) )?(failed both times|(?:failed|crashed) beside others, .+)$", re.MULTILINE)
 # Cargo says this of a harness that ended other than by reporting failed tests.
 CRASHED = "process didn't exit successfully"
 # How Cargo ends when a compile or a test failed.
@@ -554,7 +611,7 @@ def skips(log):
     for line in log.splitlines():
         if heading := PRINTED.match(line):
             test = heading[1]
-        elif test and not line.startswith("test ") and SKIPPED.search(line):
+        elif test and not line.startswith(("test ", REPEAT)) and SKIPPED.search(line):
             found.setdefault(test, line.strip())
     return [{"test": test, "says": says} for test, says in found.items()]
 
@@ -593,6 +650,8 @@ def verdict(sha, lane, out):
     tests, targets = failures(test_log)
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
             "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
+            "repeats": [{"program": program, "test": test or None, "says": says}
+                        for program, test, says in REPEATED.findall(test_log)],
             "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
             if result == "failed" else []}
 
@@ -605,6 +664,7 @@ def summary(found):
               for entry in found["failed_tests"]]
     named = {entry["target"] for entry in found["failed_tests"]}
     lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
+    lines += [f"- `{entry['test'] or entry['program']}` {entry['says']}" for entry in found["repeats"]]
     lines += [f"- skipped `{entry['test']}`, which still needs the build host: {entry['says']}"
               for entry in found["skipped_tests"]]
     lines += [f"- the log names `{script}`, which this checkout lacks because the lane was not known to use it; if a "
