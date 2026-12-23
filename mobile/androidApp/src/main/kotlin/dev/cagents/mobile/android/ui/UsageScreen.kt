@@ -76,15 +76,15 @@ import dev.cagents.mobile.protocol.UsageWindow
 import java.util.TimeZone
 import kotlin.time.Duration.Companion.milliseconds
 
-/** Moments as this phone's zone and clock show them at [now]. */
+/** Moments as this phone's zone and way of writing time show them at [now], on the computer's clock. */
 internal fun localClock(context: Context, now: Long): LocalClock =
     LocalClock(now, DateFormat.is24HourFormat(context)) { TimeZone.getDefault().getOffset(it) }
 
-/** [localClock], kept current to the minute. */
+/** [localClock], kept current to the minute, by a computer's clock [ahead] of the phone's. */
 @Composable
-internal fun rememberLocalClock(): LocalClock {
+internal fun rememberLocalClock(ahead: Long = LocalClockAhead.current): LocalClock {
     val context = LocalContext.current
-    val now = rememberNow()
+    val now = rememberNow() + ahead
     return remember(context, now) { localClock(context, now) }
 }
 
@@ -99,7 +99,7 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
     val computer by vm.name.collectAsStateWithLifecycle()
     val reading = vm.accountsReading
     val shown by reading.shown.collectAsStateWithLifecycle()
-    val clock = rememberLocalClock()
+    val clock = rememberLocalClock(link.clockAhead)
     val readable = link.usage && link.startWork
     // The computer keeps its readings current, so they are looked at again while they show.
     LaunchedEffect(reading, readable, link.live, clock) { if (readable && link.live) reading.read() }

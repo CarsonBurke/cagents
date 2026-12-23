@@ -30,6 +30,8 @@ data class Welcome(
     val withheld: Set<String> = emptySet(),
     /** Names what this connection's messages go to, for [Call.MessageOutcome], under [Feature.MessageKeys]. */
     val service: String? = null,
+    /** The computer's clock as it answered, which every moment it sends is on; null from one that doesn't say. */
+    val now: Long? = null,
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =

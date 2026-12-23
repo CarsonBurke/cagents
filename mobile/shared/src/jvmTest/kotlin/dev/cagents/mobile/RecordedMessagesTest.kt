@@ -263,6 +263,8 @@ class RecordedMessagesTest {
         assertNull(accounts.revision)
         assertNull(work.id)
 
+        assertNull(welcome.now)
+        assertEquals(1_700_000_000_000, assertIs<ServerLine.WelcomeLine>(server("welcome with its clock")).welcome.now)
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome account default")).welcome.supports(Feature.AccountDefault))
         val chosen = assertNotNull(assertIs<ServerLine.Ok>(server("ok accounts with a default chosen")).accounts)
         assertEquals(13L, chosen.revision)

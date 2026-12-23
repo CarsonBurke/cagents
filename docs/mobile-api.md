@@ -233,6 +233,10 @@ computer, by the name the person knows it by, rather than offering an action
 that fails.
 Decide by features, never by comparing `server_version`.
 
+`now` in the welcome is the computer's clock as it answered, in Unix
+milliseconds, when it says so. Every moment the computer sends is on that
+clock, so count how long until one from it: the phone's own may be off.
+
 | Feature | Capability |
 | --- | --- |
 | `conversation_details` | `conversation.output`, `conversation.diff`, `conversation.image` and `conversation.send_image`. |

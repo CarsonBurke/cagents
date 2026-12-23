@@ -163,3 +163,4 @@
 {"direction":"client","message":{"id":96,"op":"accounts.set_default","params":{"account":"codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46","provider":"codex","revision":12},"type":"request"},"name":"accounts.set_default"}
 {"direction":"client","message":{"id":96,"op":"accounts.set_default","params":{"provider":"codex","revision":12},"type":"request"},"name":"accounts.set_default to automatic"}
 {"direction":"server","message":{"accounts":{"providers":[{"accounts":[{"default":true,"id":"codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46","name":"Work","state":"unread"}],"id":"codex","label":"Codex","shells":true}],"read_at":1700000000000,"revision":13},"id":96,"type":"ok"},"name":"ok accounts with a default chosen"}
+{"direction":"server","message":{"api":1,"conversation_details":true,"features":["conversation_details"],"host":"desktop","now":1700000000000,"server_version":"0.4.0","type":"welcome"},"name":"welcome with its clock"}

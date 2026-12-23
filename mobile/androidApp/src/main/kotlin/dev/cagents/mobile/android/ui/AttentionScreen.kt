@@ -428,7 +428,8 @@ private fun AttentionCard(
     val live = on.live
     val computer = on.standing.name.takeIf { on.named }
     // A limit says until when, rather than only that something stopped it.
-    val clock = LocalContext.current.let { context -> remember(context, now) { localClock(context, now) } }
+    val there = now + on.standing.link.clockAhead
+    val clock = LocalContext.current.let { context -> remember(context, there) { localClock(context, there) } }
     val limited = session?.takeIf { entry.ask == Ask.Problem || entry.ask == Ask.Failed }?.let { limitHeadline(it, clock) }
     val accent: Color = when {
         entry.ask.needsAnswer -> status.attention

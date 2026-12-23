@@ -159,7 +159,7 @@ fun ChannelScreen(
         )
     }
 
-    CompositionLocalProvider(LocalLive provides link.live) {
+    CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         when {
             place != null && place.tabs.isNotEmpty() -> key(place.key) {
                 Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere?.let { { it(null) } })

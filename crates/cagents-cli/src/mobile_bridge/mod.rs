@@ -506,6 +506,7 @@ fn welcome(
         push,
         withheld,
         service: None,
+        now: chat::now_ms(),
     }
 }
 

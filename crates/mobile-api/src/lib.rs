@@ -1000,6 +1000,11 @@ pub struct Welcome {
     /// [`Feature::MessageKeys`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// Unix milliseconds on the computer's clock as it answered, which every
+    /// moment it sends is on, so that a phone whose own clock is off still
+    /// says rightly how long until one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<u64>,
 }
 
 /// The key a phone registers with its push distributor, so that only this

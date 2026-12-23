@@ -264,7 +264,7 @@ fun WorkItemScreen(
             live = link.live,
         )
     }
-    CompositionLocalProvider(LocalLive provides link.live) {
+    CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
             snackbarHost = { SnackbarHost(snackbar) },

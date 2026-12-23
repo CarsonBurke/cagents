@@ -102,6 +102,7 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert!(welcome.features.contains(&api::Feature::PushWake));
     assert!(welcome.features.contains(&api::Feature::AnswerUnwatched));
     assert_eq!(welcome.push, Some(push));
+    assert!(welcome.now.is_some());
     let bare = super::welcome(api::API_VERSION, ALL, None, Daemon::default());
     assert!(!bare.features.contains(&api::Feature::PushWake));
     // A daemon that doesn't take answers outside a conversation leaves the

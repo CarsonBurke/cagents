@@ -75,7 +75,8 @@ internal fun LimitNoticeBar(
     }
     val state by waits.state.collectAsStateWithLifecycle()
     if (busy) return
-    val clock = rememberLocalClock()
+    val link by vm.link.collectAsStateWithLifecycle()
+    val clock = rememberLocalClock(link.clockAhead)
     val allowed = caps.can(Feature.StartWork)
     val provider = view.providerLabel ?: "provider"
     val wait = state.wait.takeIf { follows }

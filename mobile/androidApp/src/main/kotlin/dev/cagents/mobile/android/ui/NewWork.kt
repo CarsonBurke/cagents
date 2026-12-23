@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -721,10 +722,12 @@ internal fun NewWorkSheet(
             return@ModalBottomSheet
         }
         if (open != null && options != null && resolved != null) {
-            StartPicker(open, options, resolved, choices, where, onChoose = {
-                if (it.checkout == CheckoutChoice.New && choices.checkout != it.checkout) revealed = Revealed.Branch
-                choices = it
-            }, onBack = { run.picking = null }, content)
+            CompositionLocalProvider(LocalClockAhead provides link.clockAhead) {
+                StartPicker(open, options, resolved, choices, where, onChoose = {
+                    if (it.checkout == CheckoutChoice.New && choices.checkout != it.checkout) revealed = Revealed.Branch
+                    choices = it
+                }, onBack = { run.picking = null }, content)
+            }
             return@ModalBottomSheet
         }
         LaunchedEffect(run.restored) {
@@ -911,7 +914,9 @@ internal fun NewWorkSheet(
                     Hint("No agent can start here. Install one, or turn one on in cagents' settings on $where.")
                 else -> {
                     // A computer that can't take a choice still says what would start.
-                    AgentControls(resolved, where, enabled = !agentFixed, choosesModel = !remote.lacks(Feature.StartChoices), pick)
+                    CompositionLocalProvider(LocalClockAhead provides link.clockAhead) {
+                        AgentControls(resolved, where, enabled = !agentFixed, choosesModel = !remote.lacks(Feature.StartChoices), pick)
+                    }
                     if (progress.memory.agentFixed && !busy) {
                         Hint("Kept as it was, in case it started. Trying again finds out without starting a second.")
                     }
@@ -1038,7 +1043,7 @@ internal fun AgentControls(shown: ResolvedStart, computer: String, enabled: Bool
         }
     }
     shown.account?.takeIf { it.signedOut || it.limited }?.let { account ->
-        Hint("${account.label}: ${account.standing(rememberNow()).orEmpty()}")
+        Hint("${account.label}: ${account.standing(rememberNow() + LocalClockAhead.current).orEmpty()}")
     }
     shown.automaticAccountProblem?.let { Hint("$it.") }
     if (provider != null && !choosesModel) Hint("Update cagents on ${computer.ifBlank { "the computer" }} to choose the model and account from here.")
@@ -1193,7 +1198,7 @@ internal fun StartPicker(
             search = null, onBack, modifier,
         )
         Picking.Account -> {
-            val now = rememberNow()
+            val now = rememberNow() + LocalClockAhead.current
             val unnamed = choices.copy(account = null).resolve(options)
             // Where the computer keeps to one account, that account is listed as the one chosen.
             val automatic = PickerOption("automatic", unnamed.automaticAccountLabel, unnamed.automaticAccountDetail, shown.account == null) {

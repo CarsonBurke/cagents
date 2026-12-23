@@ -73,6 +73,27 @@ class RemoteControllerTest {
     private suspend fun RemoteController.await(predicate: (RemoteState) -> Boolean): RemoteState =
         state.first(predicate)
 
+    /** What is due is counted on the computer's clock, whatever the phone's says. */
+    @Test
+    fun aClockThatIsOffFromTheComputersIsKnown() = runTest {
+        var phone = 1_700_000_000_000
+        val controller = RemoteController(
+            backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), testScheduler.timeSource, phoneClock = { phone },
+        )
+        controller.start()
+        val connection = bridge.acceptWelcomed("usage", now = phone + 3)
+        // How long the answer took is no difference between them.
+        assertEquals(0L, controller.await { it.connection == ConnectionState.Connected }.clockAhead)
+
+        // The phone's is set back a while, which reading the accounts finds, also of a computer whose welcome doesn't say.
+        phone -= 40 * 60_000
+        val reading = async { controller.readAccounts() }
+        val request = connection.expect("accounts.read")
+        connection.send("""{"type":"ok","id":${request.id},"accounts":{"read_at":1700000000000,"providers":[]}}""")
+        reading.await()
+        assertEquals(40 * 60_000L, controller.state.value.clockAhead)
+    }
+
     @Test
     fun connectsAndFollowsSessionsAndNotifications() = runTest {
         val controller = controller()
