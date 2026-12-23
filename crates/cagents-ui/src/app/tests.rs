@@ -3837,12 +3837,12 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     }));
     assert_eq!(
         latest_notice(&app).message,
-        "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+        "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
     );
     assert_eq!(
         app.settings_ui.save_error.as_deref(),
         Some(
-            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings to start over."
+            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
         )
     );
 
@@ -6425,7 +6425,7 @@ fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origi
     let card = app.workspace.focused().unwrap();
     app.cards.insert(card, CardRuntime::Settings);
     app.card_state_mut(card).unwrap().kind = CardKind::Settings;
-    app.settings_ui.category = SettingsCategory::General;
+    app.settings_ui.category = SettingsCategory::About;
     app.core.set_keyboard_nav(true);
     let task = app.update(Message::ResetSettings);
     assert_eq!(

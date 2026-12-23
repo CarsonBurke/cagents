@@ -350,7 +350,7 @@ project's waits for its plan's approval; the rest have finished, unread. The
 busy turns hold for 50 minutes, through Codex's `running` script in
 [`codex-tool-rows.py`](../tests/fixtures/codex-tool-rows.py) and Claude Code's
 `fixture-turn-seconds`. Relaunch once, so the linked accounts and every
-allowance show, then open the channel, turn on **Show checkouts**, and expand
+allowance show, then open the channel, turn on **Show worktrees**, and expand
 Codex's running `cargo test --workspace` row, its tool group, and Claude
 Code's **Ran 3 commands**. The row expansions don't survive a relaunch, so
 expand them again after each theme change.

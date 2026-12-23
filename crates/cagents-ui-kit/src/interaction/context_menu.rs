@@ -574,7 +574,7 @@ mod tests {
                 entries.insert(
                     folder_index,
                     Item::Folder(
-                        "Checkouts in sidebar".to_owned(),
+                        "Worktrees in the sidebar".to_owned(),
                         ["Use default (Grouped)", "Grouped", "Expanded", "Hidden"]
                             .into_iter()
                             .enumerate()
@@ -634,7 +634,7 @@ mod tests {
                 let label = texts
                     .0
                     .iter()
-                    .find(|(text, _)| text == "Checkouts in sidebar")
+                    .find(|(text, _)| text == "Worktrees in the sidebar")
                     .expect("folder label is visible")
                     .1;
                 let folder = Layout::new(&measured)

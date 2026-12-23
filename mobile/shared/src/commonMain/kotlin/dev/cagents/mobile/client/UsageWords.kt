@@ -80,9 +80,9 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
     val back = wait.back || (until != null && clock.passed(until))
     val moment = until?.let(clock::inSentence)
     val out = when {
-        wait.own -> "${wait.account ?: "This conversation’s account"} is out of usage."
+        wait.own -> "${wait.account ?: "This chat’s account"} is out of usage."
         // Only while it waits has the computer looked for one with room.
-        !allowed || wait.state != LimitWaitState.Waiting -> "This conversation ran out of usage."
+        !allowed || wait.state != LimitWaitState.Waiting -> "This chat ran out of usage."
         else -> "Every $provider account is out of usage."
     }
     fun start(label: String) = LimitOffer(label, LimitWaitChange.Start)
@@ -100,23 +100,31 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
             "$out $goesOn" to listOf(start("Try now"), stop)
         }
         LimitWaitState.Ended -> if (back) {
-            "Usage is due back. This conversation stays stopped until you start it." to listOf(start("Start now"))
+            "Usage is due back. This chat stays stopped until you start it." to listOf(start("Start now"))
         } else {
             val again = LimitOffer("Continue by itself again", LimitWaitChange.Again)
             val resets = moment?.let { " Usage resets $it." }.orEmpty()
-            "$out$resets This conversation won’t continue by itself." to
+            "$out$resets This chat won’t continue by itself." to
                 listOf(again, start("Try now"))
         }
         LimitWaitState.Overdue -> {
             val since = moment?.let { "Usage came back $it" } ?: "Usage has been back for more than a day"
-            "$since, so this conversation waits for you to start it." to listOf(start("Start now"))
+            "$since, so this chat waits for you to start it." to listOf(start("Start now"))
         }
         LimitWaitState.Unsure ->
-            "cagents can’t tell whether this conversation was already asked to continue. Look at its last messages before you start it." to
+            "cagents can’t tell whether this chat was already asked to continue. Look at its last messages before you start it." to
                 listOf(start("Start now"))
-        LimitWaitState.Unknown -> "This conversation ran out of usage. Look on your computer for how it goes on." to emptyList<LimitOffer>()
+        LimitWaitState.Unknown -> "This chat ran out of usage. Look on your computer for how it goes on." to emptyList<LimitOffer>()
     }
     return LimitNotice(text, if (allowed) offers else emptyList())
+}
+
+/** What a chat's notice says of a [change] whose answer was lost, until the computer says how it stands. */
+fun limitUnsure(change: LimitWaitChange): String = when (change) {
+    LimitWaitChange.Start ->
+        "The answer was lost, so its agent may have been asked to go on. Look at its last messages before you start it again."
+    LimitWaitChange.Stop -> "The answer was lost, so it may still continue by itself. This shows how it stands once the computer answers."
+    LimitWaitChange.Again -> "The answer was lost, so it may not continue by itself. This shows how it stands once the computer answers."
 }
 
 /** What starting [title] now does, said before it is asked for; [unsure] when an earlier start may have been carried out. */

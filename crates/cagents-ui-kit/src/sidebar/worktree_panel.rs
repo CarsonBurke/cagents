@@ -3211,17 +3211,17 @@ pub fn resolve_group_command(
     if group.is_empty() {
         return None;
     }
-    let selection = || group.rows().iter().map(ChangeRow::selection).collect();
     // Git would refuse to stage or unstage some of those already clicked a
-    // second time, and the rest with them.
+    // second time, and the rest with them. A discard would lose the work
+    // the person had just asked to stage, or what they unstaged and can't
+    // see in this group yet.
+    let discards = *command == ChangeGroupCommand::Discard;
     let unclicked = || {
+        let clicked =
+            |area, row: &ChangeRow| source.pending_index_change(area, &row.entry.path).is_some();
         let rows = group.rows().iter();
         let selection: Vec<_> = rows
-            .filter(|row| {
-                source
-                    .pending_index_change(*area, &row.entry.path)
-                    .is_none()
-            })
+            .filter(|row| !clicked(*area, row) && !(discards && clicked(ChangeArea::Staged, row)))
             .map(ChangeRow::selection)
             .collect();
         (!selection.is_empty()).then_some(selection)
@@ -3242,7 +3242,7 @@ pub fn resolve_group_command(
         {
             Some(SidebarAction::RequestDiscard {
                 key: key.clone(),
-                request: discard_request(key, *area, selection(), group),
+                request: discard_request(key, *area, unclicked()?),
             })
         }
         _ => None,
@@ -3317,7 +3317,12 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     request: single_discard_request(key, area, row),
                 },
-                modal_open || source.busy(),
+                // Work being unstaged comes back to this row, unseen as yet.
+                modal_open
+                    || source.busy()
+                    || source
+                        .pending_index_change(ChangeArea::Staged, &row.entry.path)
+                        .is_some(),
             ),
             key: Some(DISCARD_KEY),
             id: scope.id(&chrome.discard_id, "panel.change.discard", &suffix),
@@ -3326,12 +3331,11 @@ fn row_commands_scoped<'a>(
     commands
 }
 
-/// An unconfirmed discard for a whole group's visible rows.
+/// An unconfirmed discard of a group's rows in `selection`.
 fn discard_request(
     key: &ActiveWorktreeKey,
     area: ChangeArea,
     selection: Vec<PathSelection>,
-    _group: &ChangeGroup,
 ) -> DiscardRequest {
     match area {
         // Untracked paths exist nowhere but the worktree, so discarding them
@@ -4460,7 +4464,7 @@ pub fn discard_confirmation_dialog(
             design::body(detail.join(". "))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-            design::caption("You can undo this from the Changes panel.").into(),
+            design::caption("You can undo this afterwards.").into(),
         ])
         .spacing(space::M),
         crate::dialog_ui::confirmation_actions(

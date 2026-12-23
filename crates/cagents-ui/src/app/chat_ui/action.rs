@@ -622,6 +622,15 @@ pub enum Action {
     /// Files or text dropped on the conversation.
     Dropped(Target, file_drop::Payload),
     RemoveAttachment(Target, usize, Removal),
+    /// Puts quoted lines in the draft.
+    Quote(Target, String),
+    /// Takes the draft's `index`th quoted lines off it.
+    RemoveQuote(Target, usize, Removal),
+    /// Shows the lines of the draft's `index`th quote, or folds them again.
+    ToggleQuote(Target, usize),
+    /// Shows a message not yet in the conversation whole, or its quotes
+    /// folded again.
+    ToggleLocalQuotes(Target, u64),
     /// Undo in the composer, or redo when `true`.
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
@@ -1126,6 +1135,10 @@ impl Action {
             Self::Attached(..) => "Attached",
             Self::Dropped(..) => "Dropped",
             Self::RemoveAttachment(..) => "RemoveAttachment",
+            Self::Quote(..) => "Quote",
+            Self::RemoveQuote(..) => "RemoveQuote",
+            Self::ToggleQuote(..) => "ToggleQuote",
+            Self::ToggleLocalQuotes(..) => "ToggleLocalQuotes",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
             Self::OpenAttachment(..) => "OpenAttachment",
@@ -1388,6 +1401,8 @@ impl Action {
             | Self::Paste(target)
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
+            | Self::Quote(target, _)
+            | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)
             | Self::TakeBackAllQueued(target)

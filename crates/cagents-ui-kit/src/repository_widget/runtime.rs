@@ -3934,6 +3934,47 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Takes the comparison Git read for the live one when the buffer holds
+    /// what Git read, as it does when a file has just been opened: comparing
+    /// it again would give the same rows.
+    fn adopt_saved_comparison(&mut self) {
+        let Some(wanted) = self.wanted_working_diff() else {
+            return;
+        };
+        let (
+            DocumentState::Editable(document),
+            Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)),
+        ) = (&self.document, self.diff_state(&DiffBasis::IndexToWorktree))
+        else {
+            return;
+        };
+        if document.dirty || *model.after != *document.saved_text {
+            return;
+        }
+        self.working_diff.additions = self.editor_lines(added_source_lines(model));
+        self.working_diff.applied = Some(wanted.clone());
+        self.working_diff.gutter_applied = Some(wanted);
+        self.working_diff.presentation = self.diff_presentation;
+        if self.source_surface == SourceSurface::Diff {
+            self.settle_pending_diff_source();
+        }
+    }
+
+    /// The buffer's own lines for `source` ones, which a bare carriage return
+    /// splits.
+    fn editor_lines(&self, source: Vec<usize>) -> Vec<usize> {
+        let DocumentState::Editable(document) = &self.document else {
+            return source;
+        };
+        let lines = document.content.source_line_ranges();
+        source
+            .into_iter()
+            .filter_map(|line| lines.get(line))
+            .cloned()
+            .flatten()
+            .collect()
+    }
+
     pub(super) fn wanted_working_diff_mode(&self) -> WorkingDiffMode {
         match self.source_surface {
             SourceSurface::Diff => WorkingDiffMode::Full,
@@ -3998,6 +4039,7 @@ impl RepositoryRuntime {
             if let Some(active) = &self.working_diff.active {
                 active.cancellation.cancel();
             }
+            self.adopt_saved_comparison();
         }
         if mode == WorkingDiffMode::Full
             && let Some(active) = &self.working_diff.active
@@ -4155,18 +4197,7 @@ impl RepositoryRuntime {
         {
             match result {
                 Ok(Some(WorkingDiffOutcome::Gutter(additions))) => {
-                    self.working_diff.additions = additions;
-                    if let DocumentState::Editable(document) = &self.document {
-                        let lines = document.content.source_line_ranges();
-                        self.working_diff.additions = self
-                            .working_diff
-                            .additions
-                            .iter()
-                            .filter_map(|line| lines.get(*line))
-                            .cloned()
-                            .flatten()
-                            .collect();
-                    }
+                    self.working_diff.additions = self.editor_lines(additions);
                     self.working_diff.gutter_applied = completed;
                     self.working_diff.error = None;
                 }
@@ -4179,18 +4210,7 @@ impl RepositoryRuntime {
                         self.diff_model().is_some_and(|baseline| baseline.absent[0]),
                         false,
                     ];
-                    self.working_diff.additions = added_source_lines(&model);
-                    if let DocumentState::Editable(document) = &self.document {
-                        let lines = document.content.source_line_ranges();
-                        self.working_diff.additions = self
-                            .working_diff
-                            .additions
-                            .iter()
-                            .filter_map(|line| lines.get(*line))
-                            .cloned()
-                            .flatten()
-                            .collect();
-                    }
+                    self.working_diff.additions = self.editor_lines(added_source_lines(&model));
                     self.working_diff.applied = completed.clone();
                     self.working_diff.gutter_applied = completed;
                     self.working_diff.presentation = self.diff_presentation;

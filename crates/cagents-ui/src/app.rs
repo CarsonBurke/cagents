@@ -829,7 +829,7 @@ impl Cagents {
                     Some(path),
                     true,
                     Some(StartupFailure {
-                        headline: "Couldn't read your settings, so cagents is using its defaults and won't save changes. Use Reset all settings in Settings to start over.",
+                        headline: "Couldn't read your settings, so cagents is using its defaults and won't save changes. Use Reset all settings in Settings > About to start over.",
                         cause: error.to_string(),
                     }),
                 ),

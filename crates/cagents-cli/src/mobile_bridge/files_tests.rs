@@ -5,6 +5,8 @@ use super::*;
 /// A store that keeps whole files as the daemon's does.
 struct Store {
     root: tempfile::TempDir,
+    /// What is kept of files to resume, whichever connection they came on.
+    copies: tempfile::TempDir,
     arriving: Vec<u8>,
 }
 
@@ -12,6 +14,7 @@ impl Store {
     fn new() -> Self {
         Self {
             root: tempfile::tempdir().unwrap(),
+            copies: tempfile::tempdir().unwrap(),
             arriving: Vec::new(),
         }
     }
@@ -21,6 +24,7 @@ impl Store {
         Ledger {
             held: Mutex::default(),
             store: Some(self.root.path().into()),
+            partials: Partials::at(self.copies.path().join("phone-uploads")),
         }
     }
 
@@ -48,6 +52,35 @@ impl Store {
     fn files(&self) -> usize {
         std::fs::read_dir(self.root.path()).unwrap().count()
     }
+}
+
+#[test]
+fn a_phone_that_connects_clears_what_another_left_a_day_ago() {
+    let store = Store::new();
+    let copies = store.copies.path().join("phone-uploads");
+    let digest = "a".repeat(64);
+    let [old, new] =
+        [Uuid::new_v4(), Uuid::new_v4()].map(|upload| Partial::new(upload, 6, &digest).unwrap());
+    let left = store.ledger();
+    left.partials.keep(&old, 0, b"abc");
+    for entry in std::fs::read_dir(&copies).unwrap() {
+        std::fs::File::options()
+            .write(true)
+            .open(entry.unwrap().path())
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60),
+            )
+            .unwrap();
+    }
+    left.partials.keep(&new, 0, b"abc");
+    drop(left);
+
+    // It sends no file.
+    let connected = store.ledger();
+    connected.forget_abandoned();
+    assert_eq!(connected.partials.held(&old), 0);
+    assert_eq!(connected.partials.held(&new), 3);
 }
 
 fn part(upload: Uuid, total: u64, offset: u64, bytes: &[u8]) -> api::FilePart {
@@ -182,7 +215,7 @@ fn a_part_out_of_place_ends_its_file() {
 
 #[test]
 fn a_file_too_large_or_one_too_many_is_refused_before_it_is_stored() {
-    let ledger = Ledger::default();
+    let ledger = Store::new().ledger();
     let refuse = |part| refused(store_part(part, &ledger, |_| panic!("nothing is stored")));
     let new = |total| part(Uuid::new_v4(), total, 0, b"abc");
     assert_eq!(refuse(new(0)), "build.log is empty.");
@@ -231,4 +264,128 @@ fn the_store_speaks_of_the_computer() {
         "The computer doesn't have room for build.log (9 MB needed, 1 MB free). Free some space \
          on the computer. Attach the file again."
     );
+}
+
+fn to_resume(upload: Uuid, total: u64) -> api::FileToResume {
+    let api::FilePart {
+        upload,
+        name,
+        total,
+        sha256,
+        ..
+    } = part(upload, total, 0, b"");
+    api::FileToResume {
+        upload,
+        name,
+        total,
+        sha256,
+    }
+}
+
+/// Asks how much of a file there is, against `store`.
+fn resume(ledger: &Ledger, store: &mut Store, upload: Uuid, total: u64) -> u64 {
+    resume_file(to_resume(upload, total), ledger, |operation| {
+        Ok(store.receive(operation))
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_file_goes_on_where_the_last_connection_left_it() {
+    let mut store = Store::new();
+    let upload = Uuid::new_v4();
+    let first = store.ledger();
+    assert_eq!(resume(&first, &mut store, upload, 9), 0);
+    for (offset, bytes) in [(0, b"abc"), (3, b"def")] {
+        store_part(part(upload, 9, offset, bytes), &first, |operation| {
+            Ok(store.receive(operation))
+        })
+        .unwrap();
+    }
+    // The store forgets an unfinished file with its connection.
+    first.close();
+    store.arriving.clear();
+
+    let second = Arc::new(store.ledger());
+    assert_eq!(resume(&second, &mut store, upload, 9), 6);
+    assert_eq!(resume(&second, &mut store, upload, 9), 6, "asked again");
+    store_part(part(upload, 9, 6, b"ghi"), &second, |operation| {
+        Ok(store.receive(operation))
+    })
+    .unwrap();
+    second.close();
+
+    // Whole, but the connection went before the message did.
+    let third = Arc::new(store.ledger());
+    assert_eq!(resume(&third, &mut store, upload, 9), 9);
+    let sent = third.take(&[upload.to_string()]).unwrap();
+    let [attachment] = sent.attachments().try_into().unwrap();
+    assert_eq!(std::fs::read(&attachment.path).unwrap(), b"abcdefghi");
+    sent.sent().delivered();
+    assert_eq!(resume(&store.ledger(), &mut store, upload, 9), 0);
+}
+
+/// Its uploads have a new name each time, so a copy would never be read.
+#[test]
+fn a_phone_that_doesnt_resume_leaves_no_copy() {
+    let mut store = Store::new();
+    let ledger = store.ledger();
+    let upload = Uuid::new_v4();
+    store_part(part(upload, 9, 0, b"abc"), &ledger, |operation| {
+        Ok(store.receive(operation))
+    })
+    .unwrap();
+    ledger.close();
+    store.arriving.clear();
+    assert_eq!(resume(&store.ledger(), &mut store, upload, 9), 0);
+}
+
+#[test]
+fn a_file_dropped_or_refused_starts_over() {
+    let mut store = Store::new();
+    let dropped = Uuid::new_v4();
+    let ledger = store.ledger();
+    resume(&ledger, &mut store, dropped, 9);
+    store_part(part(dropped, 9, 0, b"abc"), &ledger, |operation| {
+        Ok(store.receive(operation))
+    })
+    .unwrap();
+    ledger.discard(dropped);
+    store.arriving.clear();
+    assert_eq!(resume(&store.ledger(), &mut store, dropped, 9), 0);
+
+    // Whole and not what its digest says.
+    let ledger = store.ledger();
+    let refused = Uuid::new_v4();
+    resume(&ledger, &mut store, refused, 6);
+    store_part(part(refused, 6, 0, b"abc"), &ledger, |operation| {
+        Ok(store.receive(operation))
+    })
+    .unwrap();
+    store_part(part(refused, 6, 3, b"xyz"), &ledger, |_| {
+        Err(bad_request("The file didn't arrive whole."))
+    })
+    .unwrap_err();
+    store.arriving.clear();
+    assert_eq!(resume(&store.ledger(), &mut store, refused, 6), 0);
+}
+
+/// Another connection finds the rest, once the daemon is back.
+#[test]
+fn a_copy_outlasts_the_daemon_being_away() {
+    let mut store = Store::new();
+    let ledger = store.ledger();
+    let upload = Uuid::new_v4();
+    resume(&ledger, &mut store, upload, 9);
+    store_part(part(upload, 9, 0, b"abc"), &ledger, |operation| {
+        Ok(store.receive(operation))
+    })
+    .unwrap();
+    let away = || Err(error(api::ErrorCode::Unavailable, "restarting"));
+    store_part(part(upload, 9, 3, b"def"), &ledger, |_| away()).unwrap_err();
+    store.arriving.clear();
+    let next = store.ledger();
+    let asked = resume_file(to_resume(upload, 9), &next, |_| away());
+    assert_eq!(asked.unwrap_err().code, api::ErrorCode::Unavailable);
+    assert_eq!(resume(&next, &mut store, upload, 9), 3);
 }

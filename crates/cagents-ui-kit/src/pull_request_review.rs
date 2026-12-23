@@ -1641,6 +1641,7 @@ impl State {
             Action::RetryCacheSave => {
                 self.cache_dirty = true;
                 self.cache_save_error = None;
+                self.drop_unsaved_notice();
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -3467,8 +3468,16 @@ impl State {
         widget::column::with_capacity(3)
             .push_maybe(self.discussion_notice(modal_open))
             .push_maybe(self.unsaved_draft_reason().map(|reason| {
+                // This row says what a refused press would, with the reason.
+                let held = if self.held_by_unsaved_draft() {
+                    ", so this review has to stay open"
+                } else {
+                    ""
+                };
                 Self::notice_row(
-                    Cow::Owned(format!("Your review draft couldn't be saved. {reason}")),
+                    Cow::Owned(format!(
+                        "Your review draft couldn't be saved{held}. {reason}"
+                    )),
                     widget::Space::new(),
                 )
             }))
@@ -3577,6 +3586,9 @@ impl State {
                 self.notice
                     .as_deref()
                     .filter(|_| !matches!(self.load, LoadState::Failed(_)))
+                    .filter(|_| {
+                        !(self.held_by_unsaved_draft() && self.unsaved_draft_reason().is_some())
+                    })
                     .map(|notice| {
                         Self::notice_row(
                             Cow::Borrowed(notice),

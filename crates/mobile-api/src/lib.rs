@@ -254,6 +254,9 @@ pub enum Call {
         png_base64: String,
         #[serde(default)]
         mode: SendMode,
+        /// As in [`Call::Send`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// Send a message with 1 to [`MAX_UPLOAD_IMAGES`] PNGs, in order. Under
     /// [`Feature::MultipleImages`], which a client checks first: a server
@@ -267,6 +270,9 @@ pub enum Call {
         images: Vec<ImageUpload>,
         #[serde(default)]
         mode: SendMode,
+        /// As in [`Call::Send`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// Send the computer one part of a file to go with a message, in order,
     /// each once the one before it was answered. The computer keeps the file
@@ -275,6 +281,13 @@ pub enum Call {
     /// Under [`Feature::AttachFiles`].
     #[serde(rename = "file.stage")]
     StageFile(FilePart),
+    /// Ask how much of a file the computer still has from a connection that
+    /// ended, before sending its first part on this one. Answers with
+    /// [`Reply::received`], from where `file.stage` goes on: 0 to start over,
+    /// or the whole size when nothing is missing. The file is then staged on
+    /// this connection as far as that. Under [`Feature::ResumeUploads`].
+    #[serde(rename = "file.resume")]
+    ResumeFile(FileToResume),
     /// Drop files staged on this connection that no message will carry,
     /// whole or in part. One it doesn't know is already gone. Under
     /// [`Feature::AttachFiles`].
@@ -294,6 +307,9 @@ pub enum Call {
         files: Vec<String>,
         #[serde(default)]
         mode: SendMode,
+        /// As in [`Call::Send`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// Send the user's message to a watched conversation, as the desktop
     /// composer sends it: sent outright, a message that is one of the
@@ -308,6 +324,21 @@ pub enum Call {
         text: String,
         #[serde(default)]
         mode: SendMode,
+        /// A fresh UUID naming this message, under which it is delivered at
+        /// most once and `message.outcome` later finds it. Under
+        /// [`Feature::MessageKeys`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// Ask what became of the message sent under `key`, whose answer never
+    /// came. Answers with [`Reply::message`]. A message the computer never
+    /// got can't arrive any more once this has said so. Under
+    /// [`Feature::MessageKeys`].
+    #[serde(rename = "message.outcome")]
+    MessageOutcome {
+        key: String,
+        /// The [`Welcome::service`] of the connection it was sent on.
+        service: String,
     },
     /// Stop a watched conversation's current turn.
     #[serde(rename = "conversation.interrupt")]
@@ -628,8 +659,10 @@ impl Call {
         "conversation.send_image",
         "conversation.send_images",
         "file.stage",
+        "file.resume",
         "file.discard",
         "conversation.send_files",
+        "message.outcome",
         "conversation.send",
         "conversation.interrupt",
         "conversation.remove_queued",
@@ -699,8 +732,10 @@ impl Call {
             | Self::SendImage { .. }
             | Self::SendImages { .. }
             | Self::StageFile(_)
+            | Self::ResumeFile(_)
             | Self::DiscardFiles { .. }
             | Self::SendFiles { .. }
+            | Self::MessageOutcome { .. }
             | Self::Interrupt { .. }
             | Self::RemoveQueued { .. }
             | Self::SendQueuedNow { .. }
@@ -770,6 +805,21 @@ pub enum SendMode {
     Unknown,
 }
 
+/// What became of a message, as `message.outcome` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOutcome {
+    /// The conversation has it.
+    Sent,
+    /// The conversation never got it and never will under that key.
+    NotSent,
+    /// The provider was given it and has yet to answer: ask again.
+    Pending,
+    /// The conversation may have it, or the outcome is from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
 /// One PNG of a `conversation.send_images` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageUpload {
@@ -783,7 +833,9 @@ pub struct ImageUpload {
 /// One part of a file, for `file.stage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePart {
-    /// Names the file on this connection: a fresh UUID for each.
+    /// Names the file on this connection: a fresh UUID for each. Under
+    /// [`Feature::ResumeUploads`] the client keeps it for as long as it tries
+    /// to send the same file, so the computer knows it again.
     pub upload: String,
     /// What the file is called, up to [`MAX_FILE_NAME_BYTES`]. Shown to the
     /// person and the agent; never a path.
@@ -796,6 +848,15 @@ pub struct FilePart {
     pub offset: u64,
     /// 1 to [`MAX_FILE_PART_BYTES`] in standard padded base64.
     pub base64: String,
+}
+
+/// A file `file.resume` asks after, as each [`FilePart`] of it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileToResume {
+    pub upload: String,
+    pub name: String,
+    pub total: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,6 +942,12 @@ pub struct Reply {
     /// The `limit.read` or `limit.change` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<Box<LimitWait>>,
+    /// How many bytes of a file `file.resume` found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<u64>,
+    /// The `message.outcome` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<MessageOutcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,6 +979,11 @@ pub struct Welcome {
     /// the computer allows them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<Feature>,
+    /// Names what this connection's messages are sent to, for a later
+    /// `message.outcome`, which hands it back as it is. Under
+    /// [`Feature::MessageKeys`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 /// The key a phone registers with its push distributor, so that only this
@@ -1024,6 +1096,12 @@ pub enum Feature {
     /// The `file.stage`, `file.discard` and `conversation.send_files` ops: a
     /// message with files that aren't images, such as a log or a PDF.
     AttachFiles,
+    /// The `file.resume` op: a file whose connection ended before it was
+    /// whole goes on from what the computer has, for a day.
+    ResumeUploads,
+    /// [`Welcome::service`], the messages' `key` and the `message.outcome`
+    /// op: finding out what became of a message whose answer was lost.
+    MessageKeys,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,

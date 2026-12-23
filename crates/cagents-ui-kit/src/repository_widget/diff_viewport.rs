@@ -254,6 +254,11 @@ impl RepositoryRuntime {
                 cancellation: cancellation.clone(),
             },
         );
+        // Rows that are on screen in colour stay until these have theirs.
+        let plain_first = !matches!(
+            self.displayed_diff_state(),
+            Some(DiffState::Ready(RenderedDiff::Text { .. }, _))
+        );
         diff_task(
             self.host.clone(),
             self.git.clone(),
@@ -264,6 +269,7 @@ impl RepositoryRuntime {
             pathspec,
             self.syntax_theme,
             self.editor_font,
+            plain_first,
             cancellation,
         )
     }
@@ -1312,6 +1318,7 @@ impl RepositoryRuntime {
         // The reader is acting on what is on screen, not on a position that
         // was still waiting to be placed.
         self.pending_diff_anchor = None;
+        self.pending_diff_source = None;
         let anchor = self.current_diff_viewport();
         let basis = self.diff_basis.clone();
         let Some((_, DiffState::Ready(RenderedDiff::Text { model, .. }, layout))) = self

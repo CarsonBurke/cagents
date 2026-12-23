@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.LimitNotice
 import dev.cagents.mobile.client.LimitWaits
 import dev.cagents.mobile.client.limitNotice
+import dev.cagents.mobile.client.limitUnsure
 import dev.cagents.mobile.client.outOfUsage
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.startWarning
@@ -79,14 +80,14 @@ internal fun LimitNoticeBar(
     val provider = view.providerLabel ?: "provider"
     val wait = state.wait.takeIf { follows }
     val notice = when {
-        state.starting && wait != null -> LimitNotice("This conversation is about to go on.", emptyList())
+        state.starting && wait != null -> LimitNotice("This chat is about to go on.", emptyList())
         wait != null -> limitNotice(wait, provider, allowed, clock)
         // It isn't said how it goes on, as by an older cagents: only when its usage is back.
         limit != null && limit.resetsAt?.let(clock::passed) != true -> LimitNotice("${outOfUsage(limit.resetsAt, clock)}.", emptyList())
         else -> return
     }
     val said = listOfNotNull(
-        "The answer was lost, so its agent may have been asked to go on. Look at its last messages before you start it again.".takeIf { state.unsure },
+        state.unsure?.let(::limitUnsure),
         state.refused?.let(vm::explainReading),
         notice.text,
         pairAgainToStartWork(caps.computer).takeIf { wait != null && view.startWorkWithheld },
@@ -100,7 +101,7 @@ internal fun LimitNoticeBar(
         AlertDialog(
             onDismissRequest = { confirming = false },
             title = { Text("${start.label}?") },
-            text = { Text(startWarning(wait, title, provider, state.unsure), Modifier.verticalScroll(rememberScrollState())) },
+            text = { Text(startWarning(wait, title, provider, state.unsure == LimitWaitChange.Start), Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 TextButton(
                     onClick = {

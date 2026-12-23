@@ -197,7 +197,7 @@ internal fun Composer(
             PhotoStrip(images, watch.preparing, removable = !sending, onRemove = watch::remove)
         }
         if (images.isNotEmpty() && !canAttach && connected) {
-            Hint(if (images.size == 1) "This conversation can’t take a photo now. Remove it to send." else "This conversation can’t take photos now. Remove them to send.")
+            Hint(if (images.size == 1) "This chat can’t take a photo now. Remove it to send." else "This chat can’t take photos now. Remove them to send.")
         }
         if (files.isNotEmpty() || readingFiles) {
             FileStrip(files, watch.preparingFiles, removable = !sending, onRemove = watch::remove)
@@ -207,8 +207,8 @@ internal fun Composer(
             Hint(
                 when {
                     outdated != null -> fileHint(outdated)
-                    files.size == 1 -> "This conversation can’t take a file now. Remove it to send."
-                    else -> "This conversation can’t take files now. Remove them to send."
+                    files.size == 1 -> "This chat can’t take a file now. Remove it to send."
+                    else -> "This chat can’t take files now. Remove them to send."
                 },
             )
         }

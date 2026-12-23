@@ -1328,12 +1328,12 @@ impl Cagents {
             // What a deletion would lose says nothing while it cannot run.
             if blocked == 0 {
                 rows.extend(
-                    self.worktree_deletion_rows(
+                    self.listed_worktree_deletion_rows(
                         &dialog
                             .worktrees()
                             .map(|(_, worktree, path)| (worktree, path))
                             .collect::<Vec<_>>(),
-                        false,
+                        dialog.targets.len(),
                     ),
                 );
             }

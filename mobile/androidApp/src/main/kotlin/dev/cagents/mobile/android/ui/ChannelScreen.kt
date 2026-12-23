@@ -176,7 +176,7 @@ fun ChannelScreen(
                     )
                     place == null -> EmptyState(
                         DesktopMark.Channel,
-                        if (route.place.startsWith("channel/")) "This channel is closed" else "This session is closed",
+                        if (route.place.startsWith("channel/")) "This channel is closed" else "This chat or terminal is closed",
                         "It's no longer open on $computer.",
                         Modifier.navigationBarsPadding().clearOfSides(),
                     )
@@ -536,14 +536,14 @@ internal fun openLabel(channel: String?): String = channel?.let { "Open in $it" 
 
 /** What a place is called: its channel's title, or its session's. */
 private fun placeTitle(place: ChannelPlace): String =
-    place.channel?.let { it.title.ifBlank { "New channel" } } ?: place.tabs.firstOrNull()?.let(::sessionTitle) ?: "Session"
+    place.channel?.let { it.title.ifBlank { "New channel" } } ?: place.tabs.firstOrNull()?.let(::sessionTitle) ?: "Chat"
 
 /** The bar's title: the place's name, and beneath it its project and worktree. */
 @Composable
 private fun PlaceTitle(place: ChannelPlace?, key: String, short: Boolean) {
     Column {
         Text(
-            place?.let(::placeTitle) ?: if (key.startsWith("channel/")) "Channel" else "Session",
+            place?.let(::placeTitle) ?: if (key.startsWith("channel/")) "Channel" else "Chat",
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

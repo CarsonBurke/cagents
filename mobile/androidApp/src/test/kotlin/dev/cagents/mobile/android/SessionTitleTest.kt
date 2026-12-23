@@ -52,10 +52,10 @@ class SessionTitleTest {
         assertEquals("Claude Code in journal", sessionTitle(terminal.copy(directory = null)))
         assertEquals("Claude Code in journal", sessionTitle(terminal.copy(directory = "/")))
         assertEquals(SessionName("Claude Code", provider = "Claude Code"), sessionName(terminal.copy(directory = null, project = null)))
-        assertEquals(SessionName("Untitled session in journal", folder = "journal"), sessionName(terminal.copy(providerLabel = " ")))
-        assertEquals(SessionName("Untitled session in tools", folder = "tools"), sessionName(terminal.copy(providerLabel = " ", project = null)))
-        assertEquals(SessionName("Untitled session"), sessionName(Session(id = "s2")))
-        assertNull(SessionName("Untitled session").besideIt(" "))
+        assertEquals(SessionName("Untitled in journal", folder = "journal"), sessionName(terminal.copy(providerLabel = " ")))
+        assertEquals(SessionName("Untitled in tools", folder = "tools"), sessionName(terminal.copy(providerLabel = " ", project = null)))
+        assertEquals(SessionName("Untitled"), sessionName(Session(id = "s2")))
+        assertNull(SessionName("Untitled").besideIt(" "))
     }
 
     @Test

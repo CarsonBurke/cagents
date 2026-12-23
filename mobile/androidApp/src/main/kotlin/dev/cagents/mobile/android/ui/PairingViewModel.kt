@@ -174,7 +174,10 @@ class PairingViewModel(app: Application, link: String? = null) : AndroidViewMode
                     // In the app's scope: leaving this screen, which comes next, mustn't cancel it.
                     val changed = !before.sameComputer(graph.settings.settings.value)
                     // Drafts were written to the old computer's conversations.
-                    if (changed && before.isComplete) graph.drafts.clear()
+                    if (changed && before.isComplete) {
+                        graph.drafts.clear()
+                        graph.sends.forgetAll(before.computer)
+                    }
                     graph.scope.launch { graph.controller.restart(computerChanged = changed) }
                     PairingState.Paired(code)
                 }

@@ -3,6 +3,7 @@ package dev.cagents.mobile.client
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Welcome
@@ -12,6 +13,7 @@ import dev.cagents.mobile.protocol.encodeRequest
 import dev.cagents.mobile.protocol.WireJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -20,6 +22,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
 import kotlin.time.Duration
@@ -37,6 +40,17 @@ class ConnectionLost(
     /** Whether the request was never sent: there was no connection to send it on. */
     val unsent: Boolean = false,
 ) : Exception(message)
+
+/**
+ * Whether what was asked for may have been done although it failed: its
+ * answer was lost on the way, or the computer itself can't tell. Any other
+ * failure means that it wasn't.
+ */
+fun mayHaveBeenDone(e: Throwable?): Boolean = when (e) {
+    is RequestFailed -> e.code == ErrorCode.OutcomeUnknown
+    is ConnectionLost -> !e.unsent
+    else -> false
+}
 
 /**
  * One connection's protocol: the handshake, numbered requests and their
@@ -58,10 +72,16 @@ class BridgeSession(
     @kotlin.concurrent.Volatile
     private var lastSent: TimeMark = timeSource.markNow()
 
+    /** What its messages go to, as the computer names it, once it has answered; null when it can't be asked after one. */
+    @kotlin.concurrent.Volatile
+    var service: String? = null
+        private set
+
     private val lock = Mutex()
     private var nextId = 1L
     private val pending = HashMap<Long, CompletableDeferred<ServerLine.Ok>>()
     private var ended: String? = null
+    private val over = CompletableDeferred<Unit>()
 
     /** Sends `hello` and reads `welcome`, or throws [ConnectFailure.Refused] or [ConnectFailure.Network]. */
     suspend fun handshake(): Welcome {
@@ -71,7 +91,9 @@ class BridgeSession(
                 ?: throw ConnectFailure.Network("The computer closed the connection before cagents answered.")
             if (line.isBlank()) continue
             return when (val decoded = decode(line)) {
-                is ServerLine.WelcomeLine -> decoded.welcome
+                is ServerLine.WelcomeLine -> decoded.welcome.also { welcome ->
+                    service = welcome.service.takeIf { welcome.supports(Feature.MessageKeys) }
+                }
                 is ServerLine.Error -> throw ConnectFailure.Refused(
                     decoded.error.message,
                     passing = decoded.error.code == ErrorCode.Unavailable || decoded.error.code == ErrorCode.Internal,
@@ -191,6 +213,13 @@ class BridgeSession(
             pending.values.toList().also { pending.clear() }
         }
         waiting.forEach { it.completeExceptionally(ConnectionLost(reason)) }
+        over.complete(Unit)
+    }
+
+    /** Waits for [settled], or throws [ConnectionLost] once the connection has ended without it. */
+    suspend fun awaitUnlessOver(settled: Deferred<Unit>) = select {
+        settled.onAwait { }
+        over.onAwait { throw ConnectionLost("The connection was lost.", unsent = true) }
     }
 
     /** How long nothing has arrived from the computer: no line, and no part of one. */

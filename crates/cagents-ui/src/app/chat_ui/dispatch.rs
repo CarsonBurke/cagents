@@ -3961,6 +3961,34 @@ impl Cagents {
                     _ => return iced::widget::operation::focus(composer).map(cosmic::Action::App),
                 }
             }
+            Action::Quote(target, quote) => self.quote_in_draft(target, &quote),
+            Action::RemoveQuote(target, index, removal) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                if !runtime.change_quotes(|composer| composer.remove_quote(index)) {
+                    return Task::none();
+                }
+                // As for an attachment: a key keeps the keyboard on the tile
+                // that took its place, and the × returns it to the message.
+                let next = runtime.composer.quotes().len().checked_sub(1);
+                let focused = match (removal, next) {
+                    (Removal::Key, Some(last)) => view::quote_tile_id(target.card, index.min(last)),
+                    _ => card_control_id(target.card, "chat-composer"),
+                };
+                return iced::widget::operation::focus(focused).map(cosmic::Action::App);
+            }
+            Action::ToggleQuote(target, index) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.composer.toggle_quote(index);
+                }
+            }
+            Action::ToggleLocalQuotes(target, source) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.open_local_prompt =
+                        (runtime.open_local_prompt != Some(source)).then_some(source);
+                }
+            }
             Action::ComposerCopied(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     let copied = runtime

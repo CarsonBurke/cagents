@@ -2917,17 +2917,17 @@ fn the_checkouts_toggle_says_what_it_does_in_every_project() {
             (
                 crate::settings::SidebarWorktrees::Grouped,
                 Toggled::True,
-                "Hide checkouts",
+                "Hide worktrees",
             ),
             (
                 crate::settings::SidebarWorktrees::Expanded,
                 Toggled::True,
-                "Hide checkouts",
+                "Hide worktrees",
             ),
             (
                 crate::settings::SidebarWorktrees::Hidden,
                 Toggled::False,
-                "Show checkouts in every project",
+                "Show worktrees in every project",
             ),
         ] {
             state.set_sidebar_worktrees(mode);
@@ -2959,7 +2959,7 @@ fn the_checkouts_toggle_says_what_it_does_in_every_project() {
             let toggle = buttons.get(bell + 1).expect("beside the bell");
             assert_eq!(
                 (toggle.label(), toggle.toggled()),
-                (Some("Show checkouts"), Some(pressed)),
+                (Some("Show worktrees"), Some(pressed)),
                 "{mode:?}, compact {compact}: the name stays and it is pressed while they show"
             );
             assert!(
@@ -2994,11 +2994,11 @@ fn the_checkouts_toggle_names_the_all_view_from_attention() {
     for (mode, tooltip) in [
         (
             crate::settings::SidebarWorktrees::Grouped,
-            "Hide checkouts in the All view",
+            "Hide worktrees in the All view",
         ),
         (
             crate::settings::SidebarWorktrees::Hidden,
-            "Show checkouts in the All view",
+            "Show worktrees in the All view",
         ),
     ] {
         state.set_sidebar_worktrees(mode);
@@ -6141,6 +6141,7 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
             Some(&RowDeletion::Failed {
                 reason: "busy".into(),
                 can_keep: false,
+                review: false,
             }),
             AttentionSummary::default(),
             true
@@ -7626,6 +7627,60 @@ fn a_group_command_leaves_out_the_rows_already_clicked() {
     assert_eq!(stage_all(&source), []);
 }
 
+/// A discard of the whole group leaves alone the files the person has just
+/// asked to stage, which it would throw away. Their rows say so until Git is
+/// read again, after the staging itself has ended.
+#[test]
+fn a_discard_leaves_out_what_is_being_staged_or_unstaged() {
+    let mut source = changed_files(&[], &["a.rs", "b.rs"]);
+    let discard = SidebarAction::ChangeGroup {
+        key: source.key.clone(),
+        area: ChangeArea::Unstaged,
+        command: ChangeGroupCommand::Discard,
+    };
+    let discarded = |source: &SourceControlModel| match resolve_group_command(source, &discard) {
+        Some(SidebarAction::RequestDiscard { request, .. }) => {
+            assert!(!request.confirmed && request.untracked.is_empty());
+            request
+                .tracked
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect()
+        }
+        other => {
+            assert!(other.is_none(), "{other:?}");
+            Vec::new()
+        }
+    };
+    assert_eq!(discarded(&source), [repo_path("a.rs"), repo_path("b.rs")]);
+
+    let click = |source: &mut SourceControlModel, unstage, path: &str| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(unstage, [repo_path(path)]);
+        source.set_index_clicks(Some(Arc::new(clicks)));
+        source.settle_index_clicks();
+    };
+    click(&mut source, false, "a.rs");
+    assert!(!source.busy(), "the staging has ended");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    click(&mut source, false, "b.rs");
+    assert_eq!(discarded(&source), []);
+
+    // Partly staged: what was unstaged is back in the file, but this row
+    // doesn't show it yet.
+    let mut source = changed_files(&["a.rs"], &["a.rs", "b.rs"]);
+    let offers_discard = |source: &SourceControlModel| {
+        let row = &source.group(ChangeArea::Unstaged).unwrap().rows()[0];
+        worktree_panel::row_commands(source, ChangeArea::Unstaged, row, false)
+            .iter()
+            .any(|command| matches!(command.action, Some(SidebarAction::RequestDiscard { .. })))
+    };
+    assert!(offers_discard(&source));
+    click(&mut source, true, "a.rs");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    assert!(!offers_discard(&source));
+}
+
 #[test]
 fn reports_of_different_operations_each_say_which_they_are() {
     use crate::repository::{MutationFailure, MutationOutcome, PushOutcome};
@@ -8386,7 +8441,7 @@ fn cached_sidebar_project_submenu_opens_over_expanded_rows_at_label_and_arrow() 
             let label = probe
                 .texts
                 .iter()
-                .find(|(text, _)| text == "Checkouts in sidebar")
+                .find(|(text, _)| text == "Worktrees in the sidebar")
                 .unwrap_or_else(|| panic!("{case}: project menu missing: {:?}", probe.texts))
                 .1;
             let folder = probe
@@ -8441,7 +8496,7 @@ fn cached_sidebar_project_submenu_opens_over_expanded_rows_at_label_and_arrow() 
             let show_entries = probe
                 .texts
                 .iter()
-                .filter(|(text, _)| text == "Show checkouts in every project")
+                .filter(|(text, _)| text == "Show worktrees in every project")
                 .count();
             assert_eq!(
                 show_entries,
@@ -15005,10 +15060,12 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
     entry.worktrees[1].deletion = Some(RowDeletion::Failed {
         reason: "The worktree has changes".into(),
         can_keep: true,
+        review: false,
     });
     entry.channels[0].deletion = Some(RowDeletion::Failed {
         reason: "Daemon unreachable".into(),
         can_keep: true,
+        review: false,
     });
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
@@ -15056,9 +15113,27 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
             .any(|name| name.ends_with("could not be deleted: The worktree has changes")),
         "{names:?}"
     );
+    // One that changed after it was confirmed didn't fail.
+    entry.worktrees[1].deletion = Some(RowDeletion::Failed {
+        reason: "It changed.".into(),
+        can_keep: true,
+        review: true,
+    });
+    let changed = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+    let names = accessible_names(&renderer, body(&changed, &state, false, false));
+    for expected in ["Review deleting fix-sidebar again", "Keep fix-sidebar"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+    assert!(
+        names
+            .iter()
+            .any(|name| name.ends_with(", not deleted: It changed.")),
+        "{names:?}"
+    );
     entry.channels[0].deletion = Some(RowDeletion::Failed {
         reason: "Daemon unreachable".into(),
         can_keep: false,
+        review: false,
     });
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
