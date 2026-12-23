@@ -14656,6 +14656,14 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     let mut app = context_inspector_test_app(false);
     let path = writable_settings(&mut app, directory.path());
     let project = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "Fixture".into(),
+        "/fixture".into(),
+        Vec::new(),
+        Vec::new(),
+    ));
     let offers_toggle = |app: &Cagents| {
         app.palette_entries().iter().any(|(_, _, message)| {
             matches!(

@@ -892,7 +892,7 @@ fn selected_no_op_command_restores_retained_settings_input() {
     let renderer = super::super::tests::headless_renderer();
     let mut tree = Tree::new(focus_fixture_view(&app).as_widget());
     let open = app.update_palette(Action::Open);
-    let _ = app.update_palette(Action::Query("move pane left".into()));
+    let _ = app.update_palette(Action::Query("toggle projects sidebar".into()));
     assert_eq!(app.palette_entries().len(), 1);
     let _ = focus_fixture_step(&app, &mut tree, &renderer, open, false);
     let submit = app.update_palette(Action::Submit);
@@ -1071,7 +1071,8 @@ fn palette_filter_scores_each_entry_once() {
         (
             label.into(),
             String::new().into(),
-            Message::RunCommand(Command::OpenSettings),
+            // It goes by no other name.
+            Message::RunCommand(Command::MovePaneLeft),
         )
     };
     let entries = vec![entry("Settings"), entry("New session"), entry("Unmatched")];
@@ -1114,8 +1115,224 @@ fn typing_and_drawing_reuse_the_entries_the_palette_built() {
     );
 }
 
+/// A repository's terminal in front, beside a chat, with channels whose
+/// titles hold the words commands go by.
+fn ranked_app() -> (Cagents, tempfile::TempDir) {
+    let (mut app, card) = super::super::pane_inspector::tests::worktree_app();
+    let directory = tempfile::tempdir().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(super::super::tests::unconnected_surface(
+            directory.path(),
+            crate::model::TerminalId::new(),
+        )),
+    );
+    app.account_ui
+        .add_managed_fixture(crate::agent::Provider::Codex, 22);
+    let project = app.sidebar_model.projects[0].id;
+    let mut other = super::super::tests::terminal_card_state();
+    other.title = "Terminal colours".into();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(other.clone());
+    for (ordinal, (title, cards)) in [
+        ("Commit palette work", vec![other.id]),
+        ("settings", Vec::new()),
+        ("New onboarding", Vec::new()),
+        ("Fix the login page", Vec::new()),
+        ("keyboard shortcuts rewrite", Vec::new()),
+        ("rename everything", Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        durable.channels.push(crate::model::ProjectChannel {
+            title_source: Default::default(),
+            id: crate::model::ChannelId::new(),
+            project_id: project,
+            title: title.into(),
+            ordinal: ordinal as u32,
+            shared: false,
+            cards,
+            focused: None,
+            checkout: None,
+        });
+    }
+    app.index_cards();
+    app.refresh_sidebar_channels();
+    drop(app.update_palette(Action::Open));
+    (app, directory)
+}
+
+/// What a person types, and what Enter must then do. A command comes before
+/// a chat or a channel whose title holds the same words; a title nothing
+/// else answers to still leads.
 #[test]
-fn palette_filter_order_is_unchanged() {
+fn what_is_typed_finds_what_it_means_first() {
+    let (mut app, _directory) = ranked_app();
+    let mut wrong = Vec::new();
+    for (query, expected) in [
+        ("commit", "Commit changes"),
+        ("Commit", "Commit changes"),
+        ("git commit", "Commit changes"),
+        ("comm", "Commit changes"),
+        ("#commit", "Open channel: Commit palette work · cagents"),
+        (
+            "commit palette",
+            "Open channel: Commit palette work · cagents",
+        ),
+        (
+            "palette commit",
+            "Open channel: Commit palette work · cagents",
+        ),
+        ("settings", "Open settings"),
+        ("preferences", "Open settings"),
+        ("theme", "Settings: Appearance"),
+        ("dark mode", "Settings: Appearance"),
+        ("appearance", "Settings: Appearance"),
+        ("shortcuts", "Settings: Keyboard"),
+        ("keyboard", "Settings: Keyboard"),
+        ("settings keyboard", "Settings: Keyboard"),
+        ("notif", "Settings: Notifications"),
+        ("version", "Settings: About"),
+        ("terminal", "New terminal"),
+        ("term", "New terminal"),
+        ("newterm", "New terminal"),
+        (
+            "terminal col",
+            "Focus pane: Terminal colours · Commit palette work · cagents",
+        ),
+        ("chat", "New thread"),
+        ("new chat", "New thread"),
+        ("channel", "New channel"),
+        ("rename", "Rename focused pane"),
+        ("close", "Close focused pane"),
+        ("account", "Open Accounts"),
+        ("accounts", "Open Accounts"),
+        ("usage", "Open Accounts"),
+        ("find", "Find in pane"),
+        ("resume", "Resume conversation"),
+        ("history", "Resume conversation"),
+        ("add project", "New project"),
+        ("fix login", "Open channel: Fix the login page · cagents"),
+        ("onboard", "Open channel: New onboarding · cagents"),
+        ("fix-sidebar", "Open workspace: fix-sidebar · cagents"),
+    ] {
+        drop(app.update_palette(Action::Query(query.into())));
+        let found = app
+            .palette
+            .results()
+            .next()
+            .map(|entry| entry.label.clone());
+        if found.as_deref() != Some(expected) {
+            wrong.push(format!("{query:?} found {found:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A command that would do nothing isn't offered, and comes back with what
+/// it needs.
+#[test]
+fn a_command_is_offered_only_while_it_would_do_something() {
+    let offers = |app: &Cagents, wanted: &str| {
+        app.palette_entries()
+            .iter()
+            .any(|(label, ..)| label.as_str() == wanted)
+    };
+    let (mut app, _directory) = ranked_app();
+    for idle in [
+        "Move pane left",
+        "Move pane right",
+        "Previous pane",
+        "Next pane",
+        "Focus pane 1",
+        "Focus pane 2",
+        "Reopen closed pane",
+        "Next decision",
+        "Choose chat model",
+        "Choose chat account",
+        "Choose chat permission mode",
+    ] {
+        assert!(!offers(&app, idle), "{idle}");
+    }
+    for ready in [
+        "Close focused pane",
+        "Rename focused pane",
+        "Find in pane",
+        "Commit changes",
+    ] {
+        assert!(offers(&app, ready), "{ready}");
+    }
+    super::super::chat_ui::tests::draft_chat(&mut app);
+    assert!(offers(&app, "Choose chat model"));
+    assert!(offers(&app, "Choose chat account"), "there are two");
+
+    // The first of four panes is in front.
+    let (four, _) = super::super::tests::four_terminals();
+    for ready in [
+        "Move pane right",
+        "Next pane",
+        "Focus pane 2",
+        "Focus pane 4",
+    ] {
+        assert!(offers(&four, ready), "{ready}");
+    }
+    for idle in [
+        "Move pane left",
+        "Previous pane",
+        "Focus pane 1",
+        "Focus pane 5",
+    ] {
+        assert!(!offers(&four, idle), "{idle}");
+    }
+
+    let empty = super::super::tests::context_inspector_test_app(false);
+    for idle in [
+        "Close focused pane",
+        "Rename focused pane",
+        "Clone focused pane",
+        "Find in pane",
+        "Cycle pane width",
+        "Commit changes",
+        "Next workspace",
+        "Show projects needing attention",
+    ] {
+        assert!(!offers(&empty, idle), "{idle}: nothing is open");
+    }
+    assert!(offers(&empty, "New project"));
+}
+
+/// A page of Settings opens on the page, whichever was shown last.
+#[test]
+fn a_settings_result_opens_its_page() {
+    let (mut app, _directory) = ranked_app();
+    drop(app.update_palette(Action::Query("theme".into())));
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(!app.palette.is_open());
+    let front = app.workspace.focused().unwrap();
+    assert!(matches!(app.cards.get(&front), Some(CardRuntime::Settings)));
+    assert_eq!(app.settings_ui.category, SettingsCategory::Appearance);
+    assert_eq!(app.settings.palette_recents[0], "settings:Appearance");
+}
+
+/// Commit changes shows the worktree's changes and, once they are read, puts
+/// the keyboard in the box above them.
+#[test]
+fn commit_changes_opens_source_control_on_its_message() {
+    let (mut app, _directory) = ranked_app();
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.update_palette(Action::Query("commit".into())));
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(!app.palette.is_open());
+    assert_eq!(app.workspace.focused(), Some(card));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(card));
+    assert_eq!(app.settings.palette_recents[0], "command:commit");
+}
+
+#[test]
+fn a_picker_orders_by_match_then_recent_use() {
     let mut app = settings_focus_fixture();
     let card = app.workspace.focused().unwrap();
     let other = CardId::new();
@@ -1169,52 +1386,45 @@ fn palette_filter_order_is_unchanged() {
             .map(|(label, hint, message)| (label, hint, EntryIdentity::capture(&message)))
             .collect::<Vec<_>>()
     };
-    for move_pane in [None, Some(card)] {
-        app.palette.move_pane = move_pane;
-        for raw_query in ["", "set", ">set", "@", "#rel", "ΟΣ"] {
-            app.palette.query = Some(raw_query.into());
-            let moving = move_pane.is_some();
-            let (category, query) = palette_mode_query(raw_query, moving);
-            // Reference the previous retain + cached-key sort, including both scores.
-            let mut expected = entries.clone();
-            expected.retain(|(label, _, message)| {
-                category.is_none_or(|category| entry_category(message) == category)
-                    && match_score(search_label(label, moving), query).is_some()
-            });
-            expected.sort_by_cached_key(|(label, _, message)| {
-                let recent = entry_key(message)
-                    .and_then(|key| {
-                        app.settings
-                            .palette_recents
-                            .iter()
-                            .position(|recent| *recent == key)
+    app.palette.move_pane = Some(card);
+    for raw_query in ["", "set", ">set", "@", "#rel", "ΟΣ"] {
+        app.palette.query = Some(raw_query.into());
+        let (_, query) = palette_mode_query(raw_query, true);
+        let mut expected = entries.clone();
+        expected.retain(|(label, ..)| match_score(search_label(label, true), query).is_some());
+        expected.sort_by_cached_key(|(label, _, message)| {
+            let recent = entry_key(message)
+                .and_then(|key| {
+                    app.settings
+                        .palette_recents
+                        .iter()
+                        .position(|recent| *recent == key)
+                })
+                .unwrap_or(usize::MAX);
+            let common = match message {
+                Message::RunCommand(Command::NewTerminal) => 0,
+                Message::RunCommand(Command::NewThread) => 1,
+                Message::RunCommand(Command::OpenSettings) => 2,
+                _ => 3,
+            };
+            (
+                match_score(search_label(label, true), query).unwrap_or(usize::MAX),
+                recent,
+                common,
+            )
+        });
+        assert_eq!(
+            identities(app.filter_palette_entries(entries.clone())),
+            identities(
+                expected
+                    .into_iter()
+                    .map(|(label, hint, message)| {
+                        (label, app.palette_detail(&hint).into_owned(), message)
                     })
-                    .unwrap_or(usize::MAX);
-                let common = match message {
-                    Message::RunCommand(Command::NewTerminal) => 0,
-                    Message::RunCommand(Command::NewThread) => 1,
-                    Message::RunCommand(Command::OpenSettings) => 2,
-                    _ => 3,
-                };
-                (
-                    match_score(search_label(label, moving), query).unwrap_or(usize::MAX),
-                    recent,
-                    common,
-                )
-            });
-            assert_eq!(
-                identities(app.filter_palette_entries(entries.clone())),
-                identities(
-                    expected
-                        .into_iter()
-                        .map(|(label, hint, message)| {
-                            (label, app.palette_detail(&hint).into_owned(), message)
-                        })
-                        .collect()
-                ),
-                "query {raw_query:?}, moving {moving}"
-            );
-        }
+                    .collect()
+            ),
+            "query {raw_query:?}"
+        );
     }
 }
 
@@ -1754,7 +1964,7 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
         "Archive held agent with a complete accessible name".into();
     let mut other = app.card_state(original).unwrap().clone();
     other.id = CardId::new();
-    other.title = "Unrelated archive held agent".into();
+    other.title = "Unrelated archive held agent with an even longer accessible name".into();
     let replacement = other.id;
     app.worktree_owners.insert(replacement, path.clone());
     Arc::make_mut(&mut app.durable)
@@ -1774,7 +1984,11 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
         original,
         "Archive held agent with a complete accessible name",
     );
-    assert_button(&before, replacement, "Unrelated archive held agent");
+    assert_button(
+        &before,
+        replacement,
+        "Unrelated archive held agent with an even longer accessible name",
+    );
     app.card_state_mut(replacement).unwrap().title = "Held new agent".into();
     // As the projection after the rename rebuilds them.
     app.refresh_palette();
@@ -2348,6 +2562,9 @@ fn recent_ranks_match_entry_key_for_every_entry_kind() {
         Message::Palette(Action::SavedCommand(command_run::Action::Choose(saved))),
         Message::Palette(Action::SavedCommand(command_run::Action::New)),
         Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
+        Message::ContextSection(context_sections::Action::Commit(card)),
+        Message::AccountUi(account_ui::Action::OpenPane),
+        Message::Palette(Action::OpenSettingsPage(SettingsCategory::Keyboard)),
     ];
     let recents: Vec<String> = messages.iter().filter_map(entry_key).collect();
     let ranks = RecentRanks::from_recents(&recents);

@@ -6,6 +6,7 @@ use sidebar::{
 use workspace_widget::GlobalShortcut as Command;
 
 pub(super) mod command_run;
+mod ranking;
 mod row;
 
 #[derive(Debug, Default)]
@@ -136,6 +137,9 @@ struct Entry {
     /// What a query is matched against: the label without its kind's prefix,
     /// lowercased.
     search: String,
+    /// Other words that find it, lowercased; see [`ranking::other_names`].
+    also: &'static [&'static str],
+    kind: ranking::Kind,
     detail: Detail,
     message: Message,
     identity: Option<EntryIdentity>,
@@ -217,6 +221,8 @@ pub enum Action {
     /// in a new slot of the workspace, as it does on a sidebar row.
     SubmitInNewSlot,
     FocusPane(CardId),
+    /// Opens Settings on one of its pages.
+    OpenSettingsPage(SettingsCategory),
     /// Opens the palette as the slot picker for `pick`.
     PickSlotPane(slots::Pick),
 }
@@ -261,6 +267,9 @@ enum EntryIdentity {
     SavedCommand(uuid::Uuid),
     NewCommand,
     ManageCommands,
+    Commit(CardId),
+    Accounts,
+    SettingsPage(SettingsCategory),
 }
 
 impl EntryIdentity {
@@ -295,6 +304,9 @@ impl EntryIdentity {
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
                 Self::ManageCommands
             }
+            Message::ContextSection(context_sections::Action::Commit(card)) => Self::Commit(*card),
+            Message::AccountUi(account_ui::Action::OpenPane) => Self::Accounts,
+            Message::Palette(Action::OpenSettingsPage(page)) => Self::SettingsPage(*page),
             _ => return None,
         })
     }
@@ -342,6 +354,14 @@ impl EntryIdentity {
                 Self::ManageCommands,
                 Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
             ) => true,
+            (
+                Self::Commit(expected),
+                Message::ContextSection(context_sections::Action::Commit(actual)),
+            ) => expected == actual,
+            (Self::Accounts, Message::AccountUi(account_ui::Action::OpenPane)) => true,
+            (Self::SettingsPage(expected), Message::Palette(Action::OpenSettingsPage(actual))) => {
+                expected == actual
+            }
             _ => false,
         }
     }
@@ -407,10 +427,15 @@ fn search_label(label: &str, moving: bool) -> &str {
             .strip_prefix("Move pane to channel: ")
             .unwrap_or(label);
     }
-    ["Focus pane: ", "Open workspace: ", "Open channel: "]
-        .into_iter()
-        .find_map(|prefix| label.strip_prefix(prefix))
-        .unwrap_or(label)
+    [
+        "Focus pane: ",
+        "Open workspace: ",
+        "Open channel: ",
+        "Settings: ",
+    ]
+    .into_iter()
+    .find_map(|prefix| label.strip_prefix(prefix))
+    .unwrap_or(label)
 }
 
 fn entry_category(message: &Message) -> char {
@@ -452,6 +477,9 @@ enum RecentKey {
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
     ManageSavedCommands,
+    Commit,
+    OpenAccounts,
+    SettingsPage(SettingsCategory),
 }
 
 impl RecentKey {
@@ -477,6 +505,9 @@ impl RecentKey {
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
             Self::ManageSavedCommands => "command:manage_saved_commands".into(),
+            Self::Commit => "command:commit".into(),
+            Self::OpenAccounts => "command:open_accounts".into(),
+            Self::SettingsPage(page) => format!("settings:{page:?}"),
         }
     }
     fn from_message(message: &Message) -> Option<Self> {
@@ -508,6 +539,9 @@ impl RecentKey {
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
                 Some(Self::ManageSavedCommands)
             }
+            Message::ContextSection(context_sections::Action::Commit(_)) => Some(Self::Commit),
+            Message::AccountUi(account_ui::Action::OpenPane) => Some(Self::OpenAccounts),
+            Message::Palette(Action::OpenSettingsPage(page)) => Some(Self::SettingsPage(*page)),
             _ => None,
         }
     }
@@ -526,6 +560,8 @@ impl RecentKey {
                 "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
+                "commit" => Some(Self::Commit),
+                "open_accounts" => Some(Self::OpenAccounts),
                 _ => KeyboardShortcuts::action_names()
                     .iter()
                     .position(|candidate| *candidate == name)
@@ -552,6 +588,11 @@ impl RecentKey {
         }
         if let Some(id) = key.strip_prefix("saved-command:") {
             return parse_uuid(id).map(Self::SavedCommand);
+        }
+        if let Some(name) = key.strip_prefix("settings:") {
+            return SettingsCategory::listed()
+                .find(|page| format!("{page:?}") == name)
+                .map(Self::SettingsPage);
         }
         None
     }
@@ -603,7 +644,8 @@ fn match_score_lowered(label: &str, lowered_query: &str) -> Option<usize> {
     score_prepared(&matching::lowercase(label), &prepared)
 }
 
-/// How well an entry's lowercased search text matches a compiled lowercased query.
+/// How well an entry's lowercased search text matches a compiled lowercased
+/// query, in the pickers, whose results are all of one kind.
 fn score_prepared(
     lowered_label: &str,
     query: &crate::search_match::PreparedQuery<'_>,
@@ -995,6 +1037,10 @@ impl Cagents {
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
+            Action::OpenSettingsPage(page) => {
+                let open = self.dispatch(Message::Sidebar(SidebarAction::OpenSettings));
+                open.chain(self.dispatch(Message::SelectSettingsCategory(page)))
+            }
             Action::FocusPane(id) => {
                 if self.modal_is_open() || self.focused_repository_is_saving() {
                     return Task::none();
@@ -1878,6 +1924,8 @@ impl Cagents {
         };
         Entry {
             search: matching::lowercase(search_label(&label, moving)),
+            also: ranking::other_names(&message),
+            kind: ranking::Kind::of(&message),
             label,
             detail: match message {
                 Message::Palette(Action::FocusPane(card))
@@ -1901,13 +1949,14 @@ impl Cagents {
     }
 
     /// The indices of the `entries` the query matches, best first; equal
-    /// matches keep their order.
+    /// matches keep their order. See [`ranking`] for what comes first.
     fn palette_matches(&self, entries: &[Entry]) -> Vec<usize> {
         let moving = self.palette_is_picker();
         let (category, query) =
             palette_mode_query(self.palette.query.as_deref().unwrap_or(""), moving);
         let query = matching::lowercase(query);
-        let prepared = crate::search_match::PreparedQuery::new(&query);
+        let picked = moving.then(|| crate::search_match::PreparedQuery::new(&query));
+        let ranked = ranking::Query::new(&query);
         let mut scored: Vec<_> = entries
             .iter()
             .enumerate()
@@ -1915,8 +1964,27 @@ impl Cagents {
                 if category.is_some_and(|category| entry.category != category) {
                     return None;
                 }
-                let score = score_prepared(&entry.search, &prepared)?;
-                Some(((score, entry.rank.0, entry.rank.1), index))
+                let (recent, common) = entry.rank;
+                let score = match &picked {
+                    Some(picked) => score_prepared(&entry.search, picked)?,
+                    None => 0,
+                };
+                let ((quality, lead), kind) = if moving || query.is_empty() {
+                    // Nothing typed says what kind of thing is wanted: what
+                    // was used last leads.
+                    ((ranking::Quality::Named, 0), ranking::Kind::Command)
+                } else {
+                    #[cfg(test)]
+                    SCORES.with(|scores| scores.set(scores.get() + 1));
+                    (ranked.rate(&entry.search, entry.also)?, entry.kind)
+                };
+                // Of two that answer alike, the shorter is the closer.
+                let length = if query.is_empty() || moving {
+                    0
+                } else {
+                    entry.search.len()
+                };
+                Some(((score, quality, kind, lead, recent, common, length), index))
             })
             .collect();
         scored.sort_by_key(|(key, _)| *key);
@@ -2198,6 +2266,7 @@ impl Cagents {
                 )
             })
             .filter(|descriptor| descriptor.scope.applies_to(self.focused_pane()))
+            .filter(|descriptor| self.command_can_run(descriptor.action))
             // Offered only where some pane has an inspector, and named for
             // what it would do now.
             .filter_map(|descriptor| {
@@ -2252,11 +2321,37 @@ impl Cagents {
                 ));
             }
         }
+        if let Some(card) = self
+            .workspace
+            .focused()
+            .filter(|card| self.pane_can_commit(*card))
+        {
+            entries.push((
+                "Commit changes".into(),
+                "Write the message in source control".into(),
+                Message::ContextSection(context_sections::Action::Commit(card)),
+            ));
+        }
+        let decisions = self.sidebar_state.decisions();
+        if decisions.pending > 0 || decisions.needs_refresh > 0 {
+            entries.push((
+                "Next decision".into(),
+                super::decision_inbox::palette_detail(decisions).into(),
+                Message::Sidebar(SidebarAction::NextDecision),
+            ));
+        }
         entries.push((
-            "Next decision".into(),
-            super::decision_inbox::palette_detail(self.sidebar_state.decisions()).into(),
-            Message::Sidebar(SidebarAction::NextDecision),
+            "Open Accounts".into(),
+            "Sign in, usage and defaults".into(),
+            Message::AccountUi(account_ui::Action::OpenPane),
         ));
+        entries.extend(SettingsCategory::listed().map(|page| {
+            (
+                format!("Settings: {}", page.label()),
+                String::new().into(),
+                Message::Palette(Action::OpenSettingsPage(page)),
+            )
+        }));
         entries.push((
             "Next failed chat".into(),
             super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
@@ -2327,6 +2422,116 @@ impl Cagents {
             }
         }
         entries
+    }
+
+    /// Whether `command` would do something now. One that would not is left
+    /// out of the results rather than offered and then ignored. Only what
+    /// the pane in front doesn't already decide is asked here; see
+    /// [`workspace_widget::ShortcutScope`].
+    fn command_can_run(&self, command: Command) -> bool {
+        let focused = self.workspace.focused();
+        // Where the pane in front is among those shown, and how many are.
+        let place = || {
+            let position = self
+                .workspace
+                .shown()
+                .position(|card| Some(card) == focused)?;
+            Some((position, self.workspace.shown().count()))
+        };
+        match command {
+            Command::ChatAccount | Command::ChatModel | Command::ChatPermissions => {
+                focused.is_some_and(|card| self.chat_control_opens(card, command))
+            }
+            Command::Dictate => crate::dictation::available(),
+            Command::FilterAttention | Command::ToggleCheckouts => {
+                !self.sidebar_model.projects.is_empty()
+            }
+            Command::FocusProjectSearch => {
+                sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
+            }
+            Command::RenamePane | Command::CloseFocusedCard => focused.is_some(),
+            Command::ClonePane => focused
+                .and_then(|card| self.card_state(card))
+                .is_some_and(|card| card.existence.is_open() && !card.kind.is_utility()),
+            Command::MovePaneLeft
+            | Command::FocusAdjacent(crate::workspace::FocusDirection::Left) => {
+                place().is_some_and(|(position, _)| position > 0)
+            }
+            Command::MovePaneRight
+            | Command::FocusAdjacent(crate::workspace::FocusDirection::Right) => {
+                place().is_some_and(|(position, shown)| position + 1 < shown)
+            }
+            Command::ReopenPane => self.latest_reopen_candidate().is_some(),
+            Command::FocusPane1
+            | Command::FocusPane2
+            | Command::FocusPane3
+            | Command::FocusPane4
+            | Command::FocusPane5
+            | Command::FocusPane6
+            | Command::FocusPane7
+            | Command::FocusPane8
+            | Command::FocusPane9 => self
+                .pane_named_by(command)
+                .is_some_and(|card| Some(card) != focused),
+            Command::CyclePaneWidth => focused.is_some_and(|card| {
+                self.workspace
+                    .next_width_preset(card, self.panes_side_by_side())
+                    .is_some()
+            }),
+            Command::FitPanes => self
+                .workspace
+                .fitted_width(self.panes_side_by_side())
+                .is_some(),
+            Command::CycleWorkspace(_) => {
+                let places = self.sidebar_model.projects.iter().map(|project| {
+                    usize::from(project.kind == ProjectKind::Folder)
+                        + project.channels.len()
+                        + project.worktrees.len()
+                });
+                places.sum::<usize>() > 1
+            }
+            Command::FindInPane => self.focused_pane_can_find(),
+            _ => true,
+        }
+    }
+
+    /// The pane a Focus pane shortcut goes to, if the window shows as many.
+    fn pane_named_by(&self, command: Command) -> Option<CardId> {
+        let index = match command {
+            Command::FocusPane1 => 0,
+            Command::FocusPane2 => 1,
+            Command::FocusPane3 => 2,
+            Command::FocusPane4 => 3,
+            Command::FocusPane5 => 4,
+            Command::FocusPane6 => 5,
+            Command::FocusPane7 => 6,
+            Command::FocusPane8 => 7,
+            Command::FocusPane9 => 8,
+            _ => return None,
+        };
+        self.workspace.shown().nth(index)
+    }
+
+    /// Whether the pane in front has something Find in pane searches.
+    fn focused_pane_can_find(&self) -> bool {
+        if self.focused_findable_repository_card().is_some() {
+            return true;
+        }
+        let runtime = self
+            .workspace
+            .focused()
+            .and_then(|card| self.cards.get(&card));
+        match runtime {
+            Some(
+                CardRuntime::Settings
+                | CardRuntime::Work
+                | CardRuntime::Chat(_)
+                | CardRuntime::Terminal(_),
+            ) => true,
+            #[cfg(target_os = "linux")]
+            Some(CardRuntime::Browser(_)) => true,
+            _ => false,
+        }
     }
 
     /// The slot picker's results: every open pane no slot shows, with its
@@ -2767,6 +2972,11 @@ impl Cagents {
             Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
+            Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
+            Message::AccountUi(account_ui::Action::OpenPane) => Icon::Users,
+            Message::Palette(Action::OpenSettingsPage(page)) => {
+                cagents_ui_settings::category_icon(*page)
+            }
             _ => Icon::Jump,
         }
         .handle()
@@ -3163,21 +3373,9 @@ impl Cagents {
             | Command::FocusPane6
             | Command::FocusPane7
             | Command::FocusPane8
-            | Command::FocusPane9 => {
-                let index = match command {
-                    Command::FocusPane1 => 0,
-                    Command::FocusPane2 => 1,
-                    Command::FocusPane3 => 2,
-                    Command::FocusPane4 => 3,
-                    Command::FocusPane5 => 4,
-                    Command::FocusPane6 => 5,
-                    Command::FocusPane7 => 6,
-                    Command::FocusPane8 => 7,
-                    _ => 8,
-                };
-                let card = self.workspace.shown().nth(index);
-                card.map_or_else(Task::none, |id| self.dispatch(Message::FocusCard(id)))
-            }
+            | Command::FocusPane9 => self
+                .pane_named_by(command)
+                .map_or_else(Task::none, |id| self.dispatch(Message::FocusCard(id))),
             Command::ReviewToggleViewed
             | Command::ReviewNextFile
             | Command::ReviewPreviousFile
