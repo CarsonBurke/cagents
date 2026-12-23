@@ -75,7 +75,7 @@ remember() {
 # when it is no longer in STATE.
 chat() {
     local project=$projects/$1 channel agent listing state spawned_json
-    channel=$(channel_id "$project" "$2")
+    channel=$(channel_id "$project" "$2") || channel=
     [ -n "$channel" ] || { printf 'mobile-scene: no channel %s in %s; run sidebar-rail-scene.sh seed\n' "$2" "$1" >&2; return 1; }
     agent=$(awk -F '\t' -v prompt="$3" '$1 == prompt { id = $2 } END { print id }' "$spawned" 2>/dev/null || true)
     if [ -n "$agent" ]; then
