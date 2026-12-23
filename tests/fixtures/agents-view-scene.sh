@@ -18,10 +18,11 @@
 # `many` puts its chats in a channel for each project and marks them read, so
 # most of them fold into the view's last line, as finished work does.
 #
-# Every other chat has a channel of its own, which names it. The agents are synthetic
-# (tests/fixtures/chat-composer-claude.sh) and every name is invented. They
-# all start as the scene runs, so their times are minutes apart at most. A
-# stopped session keeps no running agent, so `live` runs in every session.
+# Every other chat has a channel of its own, which names it. The agents are
+# synthetic (tests/fixtures/chat-composer-claude.sh) and every name is
+# invented. They all start as the scene runs, so their times are minutes apart
+# at most. A stopped session keeps no running agent, so `live` runs in every
+# session.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -223,7 +224,7 @@ cmd_theme() {
 }
 
 cmd_many() {
-    local count=${1:-200} before n channel=()
+    local count=${1:-200} before n tries channel=()
     local verbs=(cache document test simplify trace validate batch rename retry log)
     local things=(session-tokens invoice-totals colour-ramp proxy-headers note-editor
         search-filters refund-emails icon-sizes rate-limits export-queue
@@ -242,9 +243,17 @@ cmd_many() {
     before=$(taken)
     written finished 'It is in place, with tests.' "$frames"
     for ((n = 0; n < count; n++)); do
-        evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-            --name "${verbs[n / 20 % 10]}-${things[n % 20]}" --repository "$projects/${names[n % 5]}" \
-            --channel "${channel[n % 5]}" --prompt "Work on item $n" >/dev/null
+        # One caller may have eight runs unsettled, which `live` half fills.
+        for tries in $(seq 60); do
+            evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+                --name "${verbs[n / 20 % 10]}-${things[n % 20]}" --repository "$projects/${names[n % 5]}" \
+                --channel "${channel[n % 5]}" --prompt "Work on item $n" >"$config/scene-spawned.json" 2>&1 && break
+            grep -q '"queue_full"' "$config/scene-spawned.json" && [ "$tries" -lt 60 ] || {
+                cat "$config/scene-spawned.json" >&2
+                return 1
+            }
+            sleep 0.5
+        done
     done
     wait_taken $((before + count))
     sleep 3
