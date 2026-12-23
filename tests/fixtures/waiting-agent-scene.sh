@@ -8,7 +8,7 @@
 # inside a ready session:
 #
 #   scripts/native-evidence start before --width 1200
-#   tests/fixtures/waiting-agent-scene.sh states   # or stop, narrow or board
+#   tests/fixtures/waiting-agent-scene.sh states   # or stop, narrow, board or command
 #   scripts/native-evidence stop
 #
 # Each scene starts a synthetic Claude agent (tests/fixtures/chat-composer-claude.sh)
@@ -36,6 +36,9 @@
 #           and finished-board: the conversation, with its sidebar row and
 #           tab, and the Work board, while the agent waits on its background
 #           work and once it has reported back
+#   command running-card and running-board, then ended-card and ended-board:
+#           the lead itself starts a build in the background and ends its
+#           turn, then hears that the build ended
 #
 # A step that does not show its reply within 25 seconds is logged and the
 # scene goes on, so a missing state is visible in the log and the shot.
@@ -46,11 +49,11 @@ set -u
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 
-scene=${1:?usage: waiting-agent-scene.sh states|stop|narrow|board}
+scene=${1:?usage: waiting-agent-scene.sh states|stop|narrow|board|command}
 case $scene in
-    states|stop|narrow|board) ;;
+    states|stop|narrow|board|command) ;;
     *)
-        printf '%s\n' 'usage: waiting-agent-scene.sh states|stop|narrow|board' >&2
+        printf '%s\n' 'usage: waiting-agent-scene.sh states|stop|narrow|board|command' >&2
         exit 2
         ;;
 esac
@@ -119,7 +122,10 @@ board() {
     local opened=false
     for _ in 1 2 3; do
         "$ne" drive key ctrl+shift+p >/dev/null 2>&1
-        if "$ne" drive wait 'Search commands' --timeout 5 >/dev/null 2>&1; then
+        # The palette's field no longer names commands, and its placeholder
+        # is no accessible name; its commands are listed beneath it.
+        if "$ne" drive wait 'Open settings' --timeout 5 >/dev/null 2>&1 ||
+            "$ne" drive wait 'Search commands' --timeout 1 >/dev/null 2>&1; then
             opened=true
             break
         fi
@@ -159,7 +165,9 @@ step() {
 }
 
 mkdir -p "$config"
-cp "$frames/launch.jsonl" "$config/fixture-frames.jsonl"
+launch=launch
+[ "$scene" = command ] && launch=command-launch
+cp "$frames/$launch.jsonl" "$config/fixture-frames.jsonl"
 : >"$config/fixture-reply.md"
 # The agent starts in the fixture's project, which a fresh fixture has not
 # opened yet; opening it again changes nothing.
@@ -195,6 +203,16 @@ if [ -z "$composer" ]; then
     fi
     "$ne" shot "$scene-open-failed" || log "could not save the open-failed shot"
     exit 1
+fi
+
+if [ "$scene" = command ]; then
+    shot running-card
+    board running-board
+    step command-ended 'Is the build done?' 'The build passed.'
+    shot ended-card
+    board ended-board
+    log done
+    exit 0
 fi
 
 prefix=

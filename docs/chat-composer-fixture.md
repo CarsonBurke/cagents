@@ -426,7 +426,9 @@ for an agent that already sent its notice and is waiting on its own
 background work: a `task_updated` frame patching the task `killed`, with no
 further notice. `tests/fixtures/waiting-agent-scene.sh` builds a scene on
 this: an agent that reports it is waiting, then is resumed, finishes, fails,
-is resumed elsewhere, or is stopped from its row in the inspector.
+is resumed elsewhere, or is stopped from its row in the inspector. Its
+`command` scene has the lead leave a build running in the background instead,
+and shoots the conversation and the Work board while it runs and once it ended.
 `tests/fixtures/message-card-scene.sh` builds another: an agent started in
 the background, then messages to it with Claude Code's `SendMessage`, one
 short, one long enough to fold, one Claude refuses and one to an agent the
