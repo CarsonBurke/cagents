@@ -2131,7 +2131,7 @@ fn a_greeting_names_a_chat_only_until_a_task_does() {
         .enumerate()
     {
         snapshot.items.push(item(
-            &format!("prompt-{turn}"),
+            format!("prompt-{turn}"),
             chat::Role::User,
             text(prompt),
         ));

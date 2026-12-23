@@ -799,6 +799,9 @@ pub(super) fn record_event_from(
         let wake_exit = state.ordinary_exit_cleanup_pending() && worker.is_some() && completed;
         if root_ended || matches!(wire_event, WireTerminalEvent::AgentActivityChanged { .. }) {
             state.tally_updates.notify_one();
+            if let Some(work) = state.services.work() {
+                work.activity_changed(terminal_id);
+            }
         }
         // The exact worker's provider can now receive inbox attention, or
         // its departure can leave a single live member of a lineage.

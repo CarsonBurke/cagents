@@ -393,9 +393,7 @@ fn a_close_waits_for_a_conversation_that_is_about_to_change_accounts() {
 /// had seen the new one.
 #[test]
 fn a_conversation_that_would_not_close_where_it_went_is_not_closed() {
-    use crate::terminal::ipc::{
-        ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage, ServerResponse,
-    };
+    use crate::terminal::ipc::{ClientRequest, ProtocolError, ProtocolErrorCode, ServerMessage};
     let source = captured_source();
     let next = source.account_successor();
     let answer = |response| ServerMessage::Response { response };

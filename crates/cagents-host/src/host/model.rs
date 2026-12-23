@@ -72,7 +72,6 @@ pub(super) use limit_waits::{KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
-pub(in crate::host) mod automation_steward;
 mod native_actor;
 mod native_actor_collection;
 mod native_actor_retirement;
@@ -92,6 +91,7 @@ mod navigation;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
 mod terminal_owners;
@@ -137,6 +137,8 @@ const CHANNEL_CREATOR_SCHEMA: u32 = 64;
 /// Automations can steward queued candidates, keeping compact receipts after
 /// history pruning and per-firing verified checkout overrides.
 const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
+/// Nothing stewards queued candidates any more.
+const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -2246,12 +2248,16 @@ fn migrate_through(
         schema::migration_checkpoint(CHANNEL_CREATOR_SCHEMA)?;
     }
     if version < AUTOMATION_STEWARD_SCHEMA && target >= AUTOMATION_STEWARD_SCHEMA {
-        automation_steward::migrate(tx)?;
+        retired_automation_steward::migrate(tx)?;
         schema::migration_checkpoint(AUTOMATION_STEWARD_SCHEMA)?;
     }
     if version < 66 && target >= 66 {
         execution::limits::migrate(tx)?;
         schema::migration_checkpoint(66)?;
+    }
+    if version < STEWARD_QUEUE_RETIRED_SCHEMA && target >= STEWARD_QUEUE_RETIRED_SCHEMA {
+        retired_automation_steward::remove(tx)?;
+        schema::migration_checkpoint(STEWARD_QUEUE_RETIRED_SCHEMA)?;
     }
     if version < 68 && target >= 68 {
         limit_waits::migrate(tx)?;
