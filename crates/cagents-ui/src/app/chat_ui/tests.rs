@@ -39222,6 +39222,26 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
     );
 }
 
+/// What a stop left to the reader does not send itself after an update
+/// either: it is saved as the draft, not as a prompt to go on its own.
+#[test]
+fn an_update_saves_what_a_stop_left_as_the_draft() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("stopped"));
+    let runtime = chat_runtime_mut(&mut app, card);
+    for (id, text) in [(1, "first"), (2, "second")] {
+        runtime
+            .followups
+            .push(Followup::new(id, text.into(), Vec::new(), None));
+    }
+    assert_eq!(runtime.update_held_prompts(true).len(), 2);
+    runtime.followups_stopped = true;
+    assert!(runtime.update_held_prompts(true).is_empty());
+    let (draft, _) = runtime.persistent_draft_without_update_held(true);
+    let first = draft.find("first").expect("kept in the draft");
+    assert!(draft.find("second").is_some_and(|second| second > first));
+}
+
 /// Prompts an update held when it closed the window go, on their own, once
 /// the conversation reopens with nothing holding them any longer.
 #[test]

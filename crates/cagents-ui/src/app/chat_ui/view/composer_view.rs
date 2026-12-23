@@ -105,14 +105,23 @@ impl Runtime {
             "subagents"
         };
         let armed = self.interrupt_armed.is_some() && at_stake > 0;
-        // Send now reaches the turn without cancelling it, so while it is on
-        // offer Stop points there.
-        let instead = match (self.can_send_now(), at_stake > 0) {
-            (true, true) => Some(
-                "Send now delivers queued messages without stopping the turn or its subagents.",
-            ),
-            (true, false) => Some("Send now delivers queued messages without cancelling the turn."),
-            (false, _) => None,
+        // Stop brings the queue back rather than leave it to start by
+        // itself. Send now reaches the turn without stopping it, so while
+        // it is on offer Stop points there. Some can't come back, such as
+        // one too long to edit, and Stop promises nothing of those.
+        let returns = self.turn_running() && self.can_take_back_all();
+        let spared = if at_stake > 0 {
+            "without stopping the turn or its subagents."
+        } else {
+            "without stopping the turn."
+        };
+        let queued = match (returns, self.can_send_now()) {
+            (true, true) => Some(format!(
+                "Queued messages return to the composer. Send now delivers them {spared}"
+            )),
+            (true, false) => Some("Queued messages return to the composer.".to_owned()),
+            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (false, false) => None,
         };
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.
@@ -134,8 +143,8 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let tooltip = match instead {
-            Some(instead) if !stopping => tooltip.note(instead),
+        let tooltip = match queued {
+            Some(queued) if !stopping => tooltip.note(queued),
             _ => tooltip,
         };
         // Stop stands where Send does once there is a draft, so it wears the

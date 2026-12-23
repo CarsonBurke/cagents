@@ -18480,10 +18480,16 @@ fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
         .unwrap();
     assert_eq!(adapter.outcome_deadline(), None);
 
-    for _ in 0..2 {
+    // The first Stop also takes the waiting message back, once, and Claude
+    // Code starts it before it hears so.
+    for requests in [&["cancel_async_message", "interrupt"][..], &["interrupt"]] {
         let stop = adapter.interrupt_by_reader().unwrap();
-        assert_eq!(stop.writes.len(), 1);
-        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+        let subtypes: Vec<_> = stop
+            .writes
+            .iter()
+            .map(|write| write["request"]["subtype"].as_str().unwrap())
+            .collect();
+        assert_eq!(subtypes, requests);
     }
     adapter.receive(lifecycle(replacement, "started")).unwrap();
     assert!(adapter.interrupt_by_reader().unwrap().writes.is_empty());

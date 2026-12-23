@@ -651,6 +651,25 @@ pub(super) enum StopProgress {
     Accepted { reader: bool },
 }
 
+/// Who asked for a Stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopBy {
+    /// The person, in the conversation: the turn's outcome says so.
+    Reader,
+    /// Someone from outside it, as `cagents agent interrupt` does.
+    Owner,
+    /// The daemon, for its own ends, such as an update or a follow-up that
+    /// takes the turn's place.
+    Daemon,
+}
+
+impl StopBy {
+    /// Whether what was queued before the Stop waits for the reader.
+    pub(super) fn holds_queue(self) -> bool {
+        self != Self::Daemon
+    }
+}
+
 pub(super) struct StopRequest {
     pub(super) request_id: String,
     pub(super) generation: u64,

@@ -869,11 +869,13 @@ impl RemoteActor {
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
+        by_owner: bool,
     ) -> Result<(), Rejection> {
         let receiver = self
             .enqueue_payload(InputPayload::Interrupt {
                 run,
                 including_subagents,
+                by_owner,
             })
             .map_err(Rejection::Refused)?;
         receiver

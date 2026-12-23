@@ -237,6 +237,12 @@ impl Claude {
         self.streams
             .retain_parents(|parent| !parent.is_empty() && surviving_set.contains(parent));
 
+        let waiting: Vec<String> = self
+            .queued
+            .iter()
+            .map(|message| message.id.clone())
+            .collect();
+
         macro_rules! reset {
             ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
                 let Self { $($kept: _,)* $($forgotten,)* } = $this;
@@ -357,6 +363,8 @@ impl Claude {
                 submissions,
                 awaiting_courier,
                 tracked_compaction,
+                // The reader's still, and listed again below.
+                held,
             ],
             // The rest is the discarded conversation's.
             forget: [
@@ -452,11 +460,21 @@ impl Claude {
             self.evicted_launches.insert(key, tool);
         }
 
-        for (_, submission) in std::mem::take(&mut self.submissions) {
+        let mut stopped = Vec::new();
+        for (id, submission) in std::mem::take(&mut self.submissions) {
             if submission.courier {
                 self.drop_courier_steer(submission.admitted, submission.released, "cleared", step);
+            } else if submission.hold.is_some() {
+                let place = waiting.iter().position(|waiting| *waiting == id);
+                stopped.push((place.unwrap_or(usize::MAX), submission));
             }
         }
+        stopped.sort_by_key(|(place, _)| *place);
+        self.held
+            .extend(stopped.into_iter().map(|(_, submission)| Held {
+                input: submission.input,
+                bytes: submission.deferred_bytes,
+            }));
         // Nothing the courier sent is held any longer, whatever was.
         self.settle_awaiting_courier(step);
         // Whoever asked for a compaction hears that it went unconfirmed: no
@@ -469,6 +487,9 @@ impl Claude {
         step.events.push(Event::Reset {
             reason: "Claude reset the conversation".into(),
         });
+        if !self.held.is_empty() {
+            self.publish_held(step);
+        }
         step.events.push(Event::OpeningHistoryComplete);
         // Re-emit surviving live background agents so the cleared conversation
         // shows ongoing background work consistently (matching Claude Code's
@@ -708,6 +729,28 @@ impl Claude {
                     .send_now_request
                     .as_ref()
                     .is_some_and(|request| request.id == id);
+                if string(&request, "subtype") == "cancel_async_message"
+                    && (string(response, "subtype") == "error"
+                        || response["response"]["cancelled"] == false)
+                    && let Some(id) = request["message_uuid"].as_str()
+                {
+                    if request["_cagents_hold"] == true {
+                        // A Stop asked, not the reader: the message was no
+                        // longer waiting.
+                        if let Some(submission) = self.submissions.get_mut(id) {
+                            submission.hold = None;
+                        }
+                        return Ok(step);
+                    }
+                    // Claude kept the message. That answers the reader's
+                    // take-back or removal, which says so where it was
+                    // asked; the conversation itself did nothing wrong.
+                    step.events.push(Event::QueueRemoval(chat::QueueRemoval {
+                        id: id.into(),
+                        removed: false,
+                    }));
+                    return Ok(step);
+                }
                 if request.get(login::CHECKS).is_some() {
                     self.login_checked(&request, response, &mut step);
                     return Ok(step);
@@ -736,18 +779,6 @@ impl Claude {
                     if send_now {
                         self.send_now_request = None;
                         self.set_send_now(None, &mut step);
-                    }
-                    if string(&request, "subtype") == "cancel_async_message"
-                        && let Some(id) = request["message_uuid"].as_str()
-                    {
-                        // Claude kept the message. That answers the reader's
-                        // take-back or removal, which says so where it was
-                        // asked; the conversation itself did nothing wrong.
-                        step.events.push(Event::QueueRemoval(chat::QueueRemoval {
-                            id: id.into(),
-                            removed: false,
-                        }));
-                        return Ok(step);
                     }
                     if string(&request, "subtype") == "initialize"
                         && request.get("promptSuggestions").is_some()
@@ -1573,7 +1604,19 @@ impl Claude {
                         if let Some(submission) = self.submissions.remove(id)
                             && let Some(items) = submission.deferred
                         {
-                            if matches!(state, "started" | "completed") {
+                            if dropped && let Some(hold) = submission.hold {
+                                self.remember_retracted(id);
+                                self.held.push(Held {
+                                    input: submission.input,
+                                    bytes: submission.deferred_bytes,
+                                });
+                                match hold {
+                                    Hold::ForReader => {
+                                        step.events.push(Event::Capabilities(self.capabilities()))
+                                    }
+                                    Hold::Released => self.release_held(&mut step),
+                                }
+                            } else if matches!(state, "started" | "completed") {
                                 // Claude Code may take a message queued for
                                 // after the turn into the same run.
                                 if submission.mode == PromptMode::Queue {
@@ -1602,7 +1645,7 @@ impl Claude {
                             }
                         }
                     }
-                    step.events.push(Event::QueueChanged(self.queued.clone()));
+                    step.events.push(self.queue_listing());
                     self.settle_send_now(&mut step);
                 }
                 step.events

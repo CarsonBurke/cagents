@@ -935,7 +935,7 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
             ),
             Err(Rejection::Refused(_))
         ));
-        assert!(close.0.interrupt(None, true).is_err());
+        assert!(close.0.interrupt(None, true, true).is_err());
         assert!(close.0.preserve().is_err());
         assert!(close.0.commit_installation().is_err());
         assert!(

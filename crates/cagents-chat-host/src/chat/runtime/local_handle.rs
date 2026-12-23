@@ -1371,10 +1371,12 @@ impl LocalHandle {
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
+        by_owner: bool,
     ) -> Result<(), Rejection> {
         self.ownership_command(ActorCommand::Interrupt {
             run,
             including_subagents,
+            by_owner,
         })
     }
 
