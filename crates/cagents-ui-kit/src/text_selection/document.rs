@@ -10,6 +10,7 @@ use super::*;
 use cosmic::iced::keyboard::key::Named;
 use cosmic::iced::window;
 use iced::advanced::widget::operation::{self, Focusable, Scrollable};
+use std::rc::Rc;
 
 /// Which of a row's texts. A document in two columns has two, and a selection
 /// stays in the one it began in.
@@ -76,6 +77,20 @@ pub trait Document {
     /// Whether the document has the keyboard, and so shows its caret.
     fn has_keyboard(&self) -> bool;
     fn set_keyboard(&self, held: bool);
+    /// Whether the caret was moved from outside to a place the reader asked
+    /// to see, answered once.
+    fn take_reveal(&self) -> bool {
+        false
+    }
+    /// How much of the end of `row`'s line lies under controls drawn over it.
+    fn covered(&self, _side: Side, _row: usize) -> f32 {
+        0.0
+    }
+    /// Whether the text has a caret that the keys move, and a menu. Without
+    /// one it is no Tab stop: the pointer selects, and the keys only copy.
+    fn has_caret(&self) -> bool {
+        true
+    }
 
     /// The name of a drawn row's node to a screen reader.
     fn row_id(&self, side: Side, row: usize) -> Id;
@@ -85,8 +100,8 @@ pub trait Document {
             return RowMark::default();
         };
         let (start, end) = selection.ends();
-        let caret =
-            (selection.head.row == row && self.has_keyboard()).then_some(selection.head.byte);
+        let caret = (selection.head.row == row && self.has_caret() && self.has_keyboard())
+            .then_some(selection.head.byte);
         if row < start.row || row > end.row {
             return RowMark {
                 caret,
@@ -108,7 +123,19 @@ pub trait Document {
     fn covers(&self, rows: &Range<usize>) -> bool {
         self.selection().is_some_and(|selection| {
             let (start, end) = selection.ends();
-            start.row < rows.start && end.row >= rows.end
+            let last = At {
+                row: rows.end.saturating_sub(1),
+                byte: self
+                    .line(selection.side, rows.end.saturating_sub(1))
+                    .map_or(0, str::len),
+            };
+            start
+                <= At {
+                    row: rows.start,
+                    byte: 0,
+                }
+                && end >= last
+                && start != end
         })
     }
 
@@ -133,6 +160,56 @@ pub trait Document {
             );
         }
         (!text.is_empty()).then_some(text)
+    }
+}
+
+impl<D: Document + ?Sized> Document for &D {
+    fn rows(&self) -> usize {
+        (**self).rows()
+    }
+
+    fn line(&self, side: Side, row: usize) -> Option<&str> {
+        (**self).line(side, row)
+    }
+
+    fn neighbour(&self, row: usize, forward: bool) -> Option<usize> {
+        (**self).neighbour(row, forward)
+    }
+
+    fn extent(&self, row: usize) -> (f32, f32) {
+        (**self).extent(row)
+    }
+
+    fn selection(&self) -> Option<Selection> {
+        (**self).selection()
+    }
+
+    fn select(&self, selection: Option<Selection>) {
+        (**self).select(selection);
+    }
+
+    fn has_keyboard(&self) -> bool {
+        (**self).has_keyboard()
+    }
+
+    fn set_keyboard(&self, held: bool) {
+        (**self).set_keyboard(held);
+    }
+
+    fn take_reveal(&self) -> bool {
+        (**self).take_reveal()
+    }
+
+    fn covered(&self, side: Side, row: usize) -> f32 {
+        (**self).covered(side, row)
+    }
+
+    fn has_caret(&self) -> bool {
+        (**self).has_caret()
+    }
+
+    fn row_id(&self, side: Side, row: usize) -> Id {
+        (**self).row_id(side, row)
     }
 }
 
@@ -357,7 +434,7 @@ pub struct Column {
 /// `label` names it to a screen reader.
 pub fn document<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    document: &'a dyn Document,
+    document: Rc<dyn Document + 'a>,
     id: Id,
     label: String,
     columns: Vec<Column>,
@@ -373,7 +450,7 @@ pub fn document<'a, Message: 'a>(
 
 struct Body<'a, Message> {
     content: Element<'a, Message>,
-    document: &'a dyn Document,
+    document: Rc<dyn Document + 'a>,
     id: Id,
     label: String,
     columns: Vec<Column>,
@@ -383,6 +460,18 @@ struct Body<'a, Message> {
 /// takes a frame to scroll to before its width is known.
 const REVEAL_FRAMES: u8 = 4;
 const SCROLL_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// The room kept beside a place scrolled to sideways.
+const REVEAL_MARGIN: f32 = 24.0;
+
+/// How far a column `width` wide scrolls sideways to show `from` to `to` of a
+/// line: no further than they need, so that a line keeps its beginning
+/// whenever they fit beside it.
+fn offset_showing(from: f32, to: f32, width: f32) -> f32 {
+    (to + REVEAL_MARGIN - width)
+        .min(from - REVEAL_MARGIN)
+        .max(0.0)
+}
 
 struct BodyState {
     identity: u64,
@@ -398,9 +487,14 @@ struct BodyState {
     /// The column a run of moves up and down keeps to.
     column: Option<usize>,
     reveal: u8,
+    /// All of the selection is to be shown, and as much of the line before it
+    /// as fits, rather than the caret alone.
+    reveal_whole: bool,
     /// A key is opening the menu, so the right press that comes next is not
     /// the pointer's.
     menu_by_key: bool,
+    /// Whether Tab stops here, as it does where there is a caret.
+    tab_stop: bool,
 }
 
 impl Default for BodyState {
@@ -417,7 +511,9 @@ impl Default for BodyState {
             next_scroll: None,
             column: None,
             reveal: 0,
+            reveal_whole: false,
             menu_by_key: false,
+            tab_stop: true,
         }
     }
 }
@@ -425,6 +521,10 @@ impl Default for BodyState {
 impl Focusable for BodyState {
     fn is_focused(&self) -> bool {
         self.focused
+    }
+
+    fn is_focus_stop(&self) -> bool {
+        self.tab_stop
     }
 
     fn focus(&mut self) {
@@ -644,6 +744,27 @@ impl<'a, Message: 'a> Body<'a, Message> {
         Some(place)
     }
 
+    /// Where `at` of `side` is drawn, when its row is mounted.
+    fn drawn(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        side: Side,
+        at: At,
+    ) -> Option<Point> {
+        let mut find = FindCaret {
+            frame: Frame::default(),
+            side,
+            at,
+            found: None,
+        };
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        find.found
+    }
+
     /// Where the caret is drawn, or the nearest place on screen to it.
     fn caret_on_screen(
         &mut self,
@@ -652,17 +773,9 @@ impl<'a, Message: 'a> Body<'a, Message> {
         renderer: &Renderer,
     ) -> Option<Point> {
         let selection = self.document.selection()?;
-        let mut find = FindCaret {
-            frame: Frame::default(),
-            side: selection.side,
-            at: selection.head,
-            found: None,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        let head = self.drawn(tree, layout, renderer, selection.side, selection.head);
         let shown = layout.bounds().shrink(1.0);
-        find.found.map(|at| {
+        head.map(|at| {
             Point::new(
                 at.x.clamp(shown.x, shown.x + shown.width),
                 at.y.clamp(shown.y, shown.y + shown.height),
@@ -718,28 +831,36 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 },
             )
         });
-        let mut find = FindCaret {
-            frame: Frame::default(),
-            side: selection.side,
-            at: selection.head,
-            found: None,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut find);
+        let head = self.drawn(tree, layout, renderer, selection.side, selection.head);
         let column = self
             .columns
             .iter()
-            .find(|column| column.side == selection.side);
-        let (Some(Point { x, .. }), Some(column)) = (find.found, column) else {
+            .find(|column| column.side == selection.side)
+            .copied();
+        let (Some(Point { x, .. }), Some(column)) = (head, column) else {
             return false;
         };
-        const MARGIN: f32 = 24.0;
         let x = x - layout.bounds().x;
-        let across = if x > column.right - MARGIN {
-            x - column.right + MARGIN
+        if tree.state.downcast_ref::<BodyState>().reveal_whole {
+            let (start, _) = selection.ends();
+            let from = self
+                .drawn(tree, layout, renderer, selection.side, start)
+                .map_or(x, |at| at.x - layout.bounds().x);
+            let covered = self.document.covered(selection.side, selection.head.row);
+            self.scroll(tree, layout, renderer, |shown| {
+                let offset = offset_showing(
+                    from.min(x) - column.left + shown.x,
+                    from.max(x) - column.left + shown.x,
+                    column.right - column.left - covered,
+                );
+                Vector::new(offset - shown.x, 0.0)
+            });
+            return !moved;
+        }
+        let across = if x > column.right - REVEAL_MARGIN {
+            x - column.right + REVEAL_MARGIN
         } else if x < column.left + 1.0 {
-            x - column.left - MARGIN
+            x - column.left - REVEAL_MARGIN
         } else {
             0.0
         };
@@ -837,11 +958,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.focusable(
-            Some(&self.id),
-            layout.bounds(),
-            tree.state.downcast_mut::<BodyState>(),
-        );
+        let state = tree.state.downcast_mut::<BodyState>();
+        state.tab_stop = self.document.has_caret();
+        operation.focusable(Some(&self.id), layout.bounds(), state);
         if tree.state.downcast_ref::<BodyState>().focused {
             let mut menu = crate::interaction::MenuPlace::default();
             operation.custom(Some(&self.id), layout.bounds(), &mut menu);
@@ -911,6 +1030,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
                 shell.request_redraw();
             }
             let state = tree.state.downcast_mut::<BodyState>();
+            if self.document.take_reveal() {
+                state.reveal = REVEAL_FRAMES;
+                state.reveal_whole = true;
+            }
             if state.reveal > 0 {
                 state.reveal -= 1;
                 let left = state.reveal;
@@ -941,7 +1064,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
         let arrived = held != self.document.has_keyboard();
         if arrived {
             self.document.set_keyboard(held);
-            if held && self.document.selection().is_none() {
+            if held && self.document.has_caret() && self.document.selection().is_none() {
                 let caret = self.first_shown(tree, layout, renderer);
                 self.document.select(caret);
             }
@@ -1138,7 +1261,9 @@ impl<'a, Message: 'a> Body<'a, Message> {
             }
             // The menu this opens is for the selection, or for the line it was
             // opened on when that isn't in it.
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+                if self.document.has_caret() =>
+            {
                 let by_key = std::mem::take(&mut state.menu_by_key);
                 let selection = self.document.selection().filter(|_| by_key);
                 let place = if let Some(selection) = selection {
@@ -1228,7 +1353,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
             match crate::interaction::latin_key(key, physical_key) {
                 Some('a') => {
                     self.document
-                        .select(everything(self.document, selection.side));
+                        .select(everything(&*self.document, selection.side));
                     state.column = None;
                     return true;
                 }
@@ -1249,7 +1374,8 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 .select(Some(Selection::caret(selection.side, selection.head)));
             return true;
         }
-        let Some(motion) = Motion::from_key(key, modifiers) else {
+        let Some(motion) = Motion::from_key(key, modifiers).filter(|_| self.document.has_caret())
+        else {
             return false;
         };
         let extending = modifiers.shift();
@@ -1273,7 +1399,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
             let (_, height) = self.document.extent(selection.head.row);
             let page = (layout.bounds().height / height.max(1.0)) as usize;
             motion.apply(
-                self.document,
+                &*self.document,
                 selection.side,
                 selection.head,
                 column,
@@ -1281,12 +1407,64 @@ impl<'a, Message: 'a> Body<'a, Message> {
             )
         };
         state.reveal = REVEAL_FRAMES;
+        state.reveal_whole = false;
         self.document.select(Some(Selection {
             side: selection.side,
             anchor: if extending { selection.anchor } else { head },
             head,
         }));
         true
+    }
+}
+
+/// A wash over what stands for `rows` of `document`, such as a fold, while
+/// they are all inside the selection and so in what a copy takes.
+pub fn wash<'a, Message: 'a>(
+    document: Rc<dyn Document + 'a>,
+    rows: Range<usize>,
+) -> Element<'a, Message> {
+    Element::new(Wash { document, rows })
+}
+
+struct Wash<'a> {
+    document: Rc<dyn Document + 'a>,
+    rows: Range<usize>,
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Wash<'_> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        if self.document.covers(&self.rows) {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    ..Default::default()
+                },
+                crate::design::selection_wash(theme),
+            );
+        }
     }
 }
 

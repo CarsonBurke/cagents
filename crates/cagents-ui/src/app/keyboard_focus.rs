@@ -1025,6 +1025,7 @@ impl Cagents {
             Some(CardRuntime::Repository(runtime)) => match runtime
                 .editor_focus_target(card)
                 .or_else(|| runtime.preview_focus_target(card))
+                .or_else(|| runtime.diff_focus_target(card))
             {
                 Some(_) if runtime.find_is_open() => repository_widget::find_focus_id(card),
                 Some(target) => target,
