@@ -78,6 +78,11 @@ pub enum Unread {
 }
 
 impl CommittedPicture {
+    /// The picture's file name.
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
     /// The picture's bytes, at most `limit` of them, from the repository
     /// `checkout` is in. Never asks a remote for what the repository lacks.
     pub fn read(&self, checkout: &Path, limit: usize) -> Result<Vec<u8>, Unread> {
@@ -186,6 +191,7 @@ mod tests {
             committed(&format!("https://github.com/o/r/blob/{commit}/{path}")).unwrap()
         };
         let picture = named(&commit, "shots/a.png");
+        assert_eq!(picture.name(), "a.png");
         assert_eq!(picture.read(root, 100), Ok(b"first".to_vec()));
         assert_eq!(
             picture.read(&root.join("shots"), 100),

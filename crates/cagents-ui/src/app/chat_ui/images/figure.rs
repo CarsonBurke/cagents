@@ -57,6 +57,8 @@ pub enum Reason {
     Missing,
     Unreadable,
     NotImage,
+    /// The repository holds it, but it is too large to show here.
+    TooLarge,
     Unavailable,
     /// The conversation is on another computer, whose files this window
     /// doesn't read yet.
@@ -69,6 +71,7 @@ impl Reason {
             Self::Missing => "File not found",
             Self::Unreadable => "Can't read the file",
             Self::NotImage => "Not a supported image",
+            Self::TooLarge => "Too large to preview",
             Self::Unavailable => "Can't preview",
             Self::Elsewhere => "Not shown in this window",
         }
@@ -151,6 +154,9 @@ struct Entry {
     /// Read from a device that keeps stamps, when it couldn't give this
     /// file's: it is asked about again, as a stamped preview would be.
     unstamped: bool,
+    /// Only links and paths name it, so nothing says when it can't be shown,
+    /// and it is looked for again only when it comes back into view.
+    mentioned: bool,
 }
 
 #[derive(Default)]
@@ -191,6 +197,7 @@ impl Store {
                 sight: 0,
                 stale: false,
                 unstamped: false,
+                mentioned: false,
             },
         );
         id
@@ -222,13 +229,16 @@ impl Store {
     }
 }
 
+fn size(handle: &iced::widget::image::Handle) -> Option<(u32, u32)> {
+    match handle {
+        iced::widget::image::Handle::Rgba { width, height, .. } => Some((*width, *height)),
+        _ => None,
+    }
+}
+
 fn release(entry: &mut Entry) {
     if let State::Ready { handle, .. } = &entry.state {
-        let size = match handle {
-            iced::widget::image::Handle::Rgba { width, height, .. } => Some((*width, *height)),
-            _ => None,
-        };
-        entry.state = State::Unseen { size };
+        entry.state = State::Unseen { size: size(handle) };
         entry.checking = false;
         entry.attempt = entry.attempt.wrapping_add(1);
     }
@@ -460,9 +470,21 @@ impl Figures {
         entry.used = tick;
         match entry.kind {
             Kind::Local => {}
-            // A device's repository isn't read from here.
             Kind::Committed if !remote => {}
-            Kind::Committed | Kind::Web | Kind::Other => return None,
+            Kind::Committed => {
+                // A device's repository isn't read from here.
+                if matches!(entry.state, State::Unseen { .. }) {
+                    entry.state = State::Failed {
+                        reason: Reason::Unavailable,
+                        detail: String::new(),
+                        stamp: None,
+                        at: Instant::now(),
+                    };
+                    store.changed();
+                }
+                return None;
+            }
+            Kind::Web | Kind::Other => return None,
         }
         let known = match &entry.state {
             State::Unseen { size } | State::Waiting { size } => {
@@ -548,13 +570,19 @@ impl Figures {
                     &entry.state,
                     State::Failed { reason: was, detail: had, .. } if *was == reason && *had == detail
                 );
+                // Nothing was drawn for it, and nothing is now.
+                let unseen = entry.mentioned
+                    && matches!(
+                        entry.state,
+                        State::Loading { size: None } | State::Waiting { size: None }
+                    );
                 entry.state = State::Failed {
                     reason,
                     detail,
                     stamp,
                     at: Instant::now(),
                 };
-                !same
+                !same && !unseen
             }
             // A preview already shown stays while the newer file waits for
             // memory; it is checked again the next time it is seen.
@@ -572,6 +600,7 @@ impl Figures {
         // A file may be about to be written. A commit the repository lacks is
         // looked for again only when the image comes back into view.
         let failed = entry.kind == Kind::Local
+            && !entry.mentioned
             && matches!(
                 entry.state,
                 State::Failed { reason, .. } if reason != Reason::Elsewhere
@@ -793,7 +822,13 @@ fn read_committed(
     };
     let bytes = match picture.read(&origin.root, chat::MAX_INLINE_IMAGE_BYTES) {
         Ok(bytes) => bytes,
-        Err(_) => return failed(Reason::Unavailable, clipped(url, TIP).into_owned()),
+        Err(unread) => {
+            let reason = match unread {
+                crate::chat_pictures::Unread::Absent => Reason::Unavailable,
+                crate::chat_pictures::Unread::TooLarge => Reason::TooLarge,
+            };
+            return failed(reason, clipped(url, TIP).into_owned());
+        }
     };
     match bounded_handle(bytes, budget) {
         Loaded::Ready(handle) => Outcome::Ready {
@@ -803,7 +838,7 @@ fn read_committed(
         },
         Loaded::Deferred(pressure) => Outcome::Deferred(pressure),
         Loaded::Unavailable => failed(Reason::NotImage, clipped(url, TIP).into_owned()),
-        Loaded::Failed(detail) => failed(Reason::Unavailable, detail),
+        Loaded::Failed(detail) => failed(Reason::Unreadable, detail),
     }
 }
 
@@ -1149,9 +1184,11 @@ impl Shared {
         self.figures.version()
     }
 
-    /// Whether image `url` is drawn as a preview, or as the line that says one
-    /// is on its way, rather than as a link to an image that isn't shown.
-    pub(in crate::app::chat_ui) fn previews(&self, url: &markdown::Uri) -> bool {
+    /// What there is of image `url` to draw now.
+    pub(in crate::app::chat_ui) fn look(&self, url: &markdown::Uri) -> Look {
+        if !matches!(Kind::of(url), Kind::Local | Kind::Committed) {
+            return Look::Absent;
+        }
         let store = self.figures.store();
         let entry = store
             .ids
@@ -1160,58 +1197,70 @@ impl Shared {
                 child: self.child,
             })
             .and_then(|id| store.entries.get(id));
-        match Kind::of(url) {
-            Kind::Local => !entry.is_some_and(|entry| matches!(entry.state, State::Failed { .. })),
-            Kind::Committed => entry.is_some_and(|entry| match entry.state {
-                State::Ready { .. } => true,
-                State::Unseen { size } | State::Loading { size } | State::Waiting { size } => {
-                    size.is_some()
-                }
-                State::Failed { .. } => false,
-            }),
-            Kind::Web | Kind::Other => false,
+        match entry.map(|entry| &entry.state) {
+            Some(State::Ready { handle, .. }) => Look::Picture(size(handle)),
+            Some(State::Unseen { size } | State::Loading { size } | State::Waiting { size }) => {
+                size.map_or(Look::Coming, |size| Look::Picture(Some(size)))
+            }
+            Some(State::Failed { .. }) => Look::Absent,
+            None => Look::Coming,
         }
     }
 
-    /// Whether linked image `url` shows nothing beneath the text that links
-    /// it: what it names can't be looked for here, or isn't found in the
-    /// repository. A file that is gone or can't be read says so.
-    pub(in crate::app::chat_ui) fn withheld(&self, url: &markdown::Uri) -> bool {
-        if Kind::of(url) != Kind::Local {
-            return !self.previews(url);
+    /// Notes that an answer shows `url` as an image, which says why it can't
+    /// be shown, and has it looked for afresh if until now it was only
+    /// mentioned.
+    pub(in crate::app::chat_ui) fn written(&self, url: &markdown::Uri) {
+        let mut store = self.figures.store();
+        let id = store.id(Key {
+            url: url.clone(),
+            child: self.child,
+        });
+        let Some(entry) = store.entries.get_mut(&id) else {
+            return;
+        };
+        if std::mem::take(&mut entry.mentioned) && matches!(entry.state, State::Failed { .. }) {
+            entry.state = State::Unseen { size: None };
+            unanswered(entry);
         }
-        let store = self.figures.store();
-        store
-            .ids
-            .get(&Key {
-                url: url.clone(),
-                child: self.child,
-            })
-            .and_then(|id| store.entries.get(id))
-            .is_some_and(|entry| {
-                matches!(
-                    entry.state,
-                    State::Failed {
-                        reason: Reason::Unavailable | Reason::Elsewhere,
-                        ..
-                    }
-                )
-            })
     }
 
-    /// The place of [`Self::withheld`] image `url`, which draws nothing and
-    /// asks for the image once it is near the viewport.
+    /// The place of image `url`, which a link or a path names and which has
+    /// no picture to draw. It draws nothing, and asks for the image once it
+    /// is near the viewport.
     pub(in crate::app::chat_ui) fn place(
         &self,
         target: Target,
         url: &markdown::Uri,
     ) -> Element<'static, Message> {
         let mut store = self.figures.store();
-        let id = store.id(Key {
+        let key = Key {
             url: url.clone(),
             child: self.child,
+        };
+        let new = !store.ids.contains_key(&key);
+        let id = store.id(key);
+        let entry = store.entries.get_mut(&id).expect("the image's entry");
+        entry.mentioned |= new;
+        sighted(target, id, entry.sight)
+    }
+
+    /// Shows image `url` as one of `size` pixels.
+    #[cfg(test)]
+    pub(in crate::app::chat_ui) fn show_for_test(&self, url: &str, (width, height): (u32, u32)) {
+        let mut store = self.figures.store();
+        let id = store.id(Key {
+            url: url.into(),
+            child: self.child,
         });
-        sighted(target, id, store.entries[&id].sight)
+        let pixels = vec![0_u8; width as usize * height as usize * 4];
+        store.entries.get_mut(&id).unwrap().state = State::Ready {
+            handle: iced::widget::image::Handle::from_rgba(width, height, pixels),
+            path: None,
+            stamp: None,
+            checked: Instant::now(),
+        };
+        store.changed();
     }
 
     /// Image `url` as an answer shows it: a preview, or a compact link to its
@@ -1244,8 +1293,8 @@ impl Shared {
         };
         let name = if alt.trim().is_empty() {
             match kind {
-                Kind::Local => url.rsplit('/').find(|part| !part.is_empty()).unwrap_or(url),
-                _ => url,
+                Kind::Local | Kind::Committed => super::preview::file_name(url),
+                Kind::Web | Kind::Other => url,
             }
         } else {
             alt
@@ -1289,11 +1338,13 @@ impl Shared {
                 widget::column::with_children(vec![super::preview::room(width, height), mark()])
                     .into()
             }
-            (Kind::Local, Shown::Pending(None)) => widget::column::with_children(vec![
-                line(Icon::Image, None, Some("Loading image…")),
-                mark(),
-            ])
-            .into(),
+            (Kind::Local | Kind::Committed, Shown::Pending(None)) => {
+                widget::column::with_children(vec![
+                    line(Icon::Image, None, Some("Loading image…")),
+                    mark(),
+                ])
+                .into()
+            }
             (Kind::Local | Kind::Committed, Shown::Waiting(Some((width, height)))) => {
                 // The memory waiter starts the next read. Keep the preview's
                 // room, including its sensor's pixel, without asking early.
@@ -1303,28 +1354,28 @@ impl Shared {
                 ])
                 .into()
             }
-            (Kind::Local, Shown::Waiting(None)) => {
+            (Kind::Local | Kind::Committed, Shown::Waiting(None)) => {
                 line(Icon::Image, None, Some("Waiting for image memory…"))
             }
-            (Kind::Local, Shown::Failed(reason, detail)) => widget::column::with_children(vec![
-                line(Icon::Warning, Some(detail), Some(reason.label())),
-                // A file linked before it is written shows once it exists.
-                mark(),
-            ])
-            .into(),
-            // Until the repository is found to hold it, it is a web image.
-            (Kind::Committed, shown) => {
-                let line = line(
-                    Icon::Image,
-                    Some(clipped(url, TIP).into_owned()),
-                    Some("Web image, not downloaded"),
-                );
-                // The memory waiter asks for a waiting one.
-                if matches!(shown, Shown::Waiting(_)) {
-                    line
-                } else {
-                    widget::column::with_children(vec![line, mark()]).into()
-                }
+            // One the repository doesn't hold is a web image.
+            (Kind::Committed, Shown::Failed(Reason::Unavailable | Reason::Elsewhere, _)) => {
+                widget::column::with_children(vec![
+                    line(
+                        Icon::Image,
+                        Some(clipped(url, TIP).into_owned()),
+                        Some("Web image, not downloaded"),
+                    ),
+                    mark(),
+                ])
+                .into()
+            }
+            (Kind::Local | Kind::Committed, Shown::Failed(reason, detail)) => {
+                widget::column::with_children(vec![
+                    line(Icon::Warning, Some(detail), Some(reason.label())),
+                    // A file linked before it is written shows once it exists.
+                    mark(),
+                ])
+                .into()
             }
             (Kind::Web | Kind::Other, _) => line(
                 Icon::Image,
@@ -1351,6 +1402,17 @@ fn clipped(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
         (Some(cut), Some(_)) => format!("{}…", &text[..cut]).into(),
         _ => text.into(),
     }
+}
+
+/// What there is of an image to draw now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app::chat_ui) enum Look {
+    /// Its pixels, or the room they take while they are read again.
+    Picture(Option<(u32, u32)>),
+    /// It is still to be read.
+    Coming,
+    /// It isn't shown here.
+    Absent,
 }
 
 enum Shown {

@@ -172,7 +172,7 @@ impl<'a> Page<'a> {
                             .iter()
                             .map(|item| markdown::item(self, self.settings, item, 0))
                             .collect(),
-                        true,
+                        Some(picture_grid::least_width(None)),
                         space::M,
                     ),
                 };
@@ -238,7 +238,11 @@ impl<'a> Page<'a> {
                 }
             }
             if !pictures.is_empty() {
-                parts = parts.push(picture_grid::grid(pictures, true, space::M));
+                parts = parts.push(picture_grid::grid(
+                    pictures,
+                    Some(picture_grid::least_width(None)),
+                    space::M,
+                ));
             }
         }
         parts.into()
