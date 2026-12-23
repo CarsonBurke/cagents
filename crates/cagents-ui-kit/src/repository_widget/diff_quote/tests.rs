@@ -142,7 +142,7 @@ fn files_that_come_and_go_say_so() {
 #[test]
 fn a_file_that_comes_or_goes_keeps_its_mode() {
     let path = Path::new("run.sh");
-    let patch = |before: &str, after: &str, absent, executable| {
+    let patch = |before: &str, after: &str, absent: [bool; 2], executable: [bool; 2]| {
         let mut model = build_diff(before, after);
         model.absent = absent;
         model.executable = executable;

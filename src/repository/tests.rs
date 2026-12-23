@@ -3688,7 +3688,7 @@ fn a_text_side_says_whether_its_file_can_be_run() {
                 &CancellationToken::new(),
             )
             .unwrap();
-        let side = |mode| DiffSide::Text {
+        let side = |mode: u32| DiffSide::Text {
             text: "echo\n".into(),
             bytes: 5,
             executable: mode == 0o755,
