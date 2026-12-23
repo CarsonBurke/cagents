@@ -17294,16 +17294,20 @@ fn settle_repository_read(
     (answered, remaining)
 }
 
+/// The first message `task` gives the application. The start page follows
+/// every update with messages of its own, which are not the answer to one.
 pub(super) fn task_app_message(task: Task<Message>) -> Message {
     let mut stream = iced::runtime::task::into_stream(task).expect("task has an output");
-    let action = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
-        .unwrap()
-        .block_on(stream.next())
-        .expect("task produced an action");
-    match action {
-        iced::runtime::Action::Output(cosmic::Action::App(message)) => message,
-        _ => panic!("task did not produce an application message"),
+        .unwrap();
+    loop {
+        match runtime.block_on(stream.next()) {
+            Some(iced::runtime::Action::Output(cosmic::Action::App(Message::Start(_)))) => {}
+            Some(iced::runtime::Action::Output(cosmic::Action::App(message))) => return message,
+            Some(_) => panic!("task did not produce an application message"),
+            None => panic!("task produced no message but the start page's"),
+        }
     }
 }
 
