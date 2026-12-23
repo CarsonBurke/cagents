@@ -242,21 +242,24 @@ impl Runtime {
             .iter()
             .filter(|request| request.kind == chat::RequestKind::Approval)
             .collect();
-        let answer_context = self.answer_context();
         for request in approvals {
-            content.push(view::request_view(
-                target,
-                &answer_context,
-                request,
-                &self.answers,
-                false,
-                None,
-                enabled,
-                view::RequestSurface::Permissions,
-                prompt_answering
-                    .as_ref()
-                    .and_then(|review| review.note(&request.id)),
-            ));
+            content.push(
+                view::RequestCard {
+                    card: self.request_cards.get(&request.id),
+                    available: enabled,
+                    settling: self.request_cards.settling(),
+                    surface: view::RequestSurface::Permissions,
+                    prompt_answering: prompt_answering
+                        .as_ref()
+                        .and_then(|review| review.note(&request.id)),
+                    directory: self.working_directory(),
+                    width,
+                    ceiling: view::REQUEST_CEILING,
+                    theme: self.syntax_theme,
+                    ..view::RequestCard::new(target, self.answer_context(), request, &self.answers)
+                }
+                .view(),
+            );
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {
             snapshot

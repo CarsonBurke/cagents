@@ -196,6 +196,7 @@ mod pending_admission;
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
 pub(in crate::app) use pending_admission::same_conversation;
 mod permissions;
+mod plan_changes;
 mod preparation;
 mod prompt;
 mod prose;
@@ -204,6 +205,7 @@ mod prose_document_cost;
 mod pull_request_card;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod reattach;
+mod request_card;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 mod pane_resume;
@@ -3925,17 +3927,6 @@ fn command_wakes_parked_chat(command: &Command) -> bool {
     )
 }
 
-/// A plan waiting for the reader's answer: its Markdown, parsed once when it
-/// arrives rather than on every frame, with the text it was parsed from, and
-/// what the reader is writing should change.
-pub(super) struct PendingPlan {
-    text: String,
-    pub(super) items: Arc<[cosmic::widget::markdown::Item]>,
-    /// The plan's fences, highlighted when it was parsed.
-    pub(super) fences: crate::code_fence::Fences,
-    pub(super) feedback: text_editor::Content,
-}
-
 /// The open model picker. Each opening starts afresh: the query typed last
 /// time and the provider browsed then are not what the reader looks for now.
 #[derive(Debug, Default)]
@@ -3949,6 +3940,10 @@ pub(super) struct ModelPicker {
 }
 
 pub(super) struct Runtime {
+    /// The card of the plan that what is in the composer was written about,
+    /// which it asks to change. A message is written about none; see
+    /// [`plan_changes`].
+    draft_plan: Option<u64>,
     /// The permission mode this draft's launch recipe previews.
     draft_permission: DraftPermissionPreview,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
@@ -4258,8 +4253,8 @@ pub(super) struct Runtime {
     answers: view::Answers,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
-    /// Each pending plan, by its request.
-    plans: HashMap<String, PendingPlan>,
+    /// The card of each pending request.
+    request_cards: request_card::Cards,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

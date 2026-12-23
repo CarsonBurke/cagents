@@ -523,31 +523,9 @@ impl Runtime {
                     });
             }
         }
-        self.plans.retain(|id, _| {
-            snapshot
-                .requests
-                .iter()
-                .any(|request| &request.id == id && request.kind == chat::RequestKind::Plan)
-        });
-        for request in &snapshot.requests {
-            if request.kind != chat::RequestKind::Plan {
-                continue;
-            }
-            let plan = self
-                .plans
-                .entry(request.id.clone())
-                .or_insert_with(|| PendingPlan {
-                    text: String::new(),
-                    items: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                    feedback: text_editor::Content::new(),
-                });
-            if plan.text != request.description {
-                plan.text = request.description.clone();
-                plan.items = crate::code_fence::parse(&request.description);
-                plan.fences.sync(self.syntax_theme, [&plan.items]);
-            }
-        }
+        self.request_cards
+            .follow(&snapshot.requests, self.syntax_theme);
+        self.aim_empty_draft();
         if snapshot.composer != self.snapshot.composer
             && self.composer.text().trim().is_empty()
             && let Some(text) = &snapshot.composer

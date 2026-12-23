@@ -1486,6 +1486,11 @@ impl Cagents {
                 if runtime.visible.load(Ordering::Relaxed) {
                     subscriptions.extend(logical_prose::subscriptions(runtime));
                     subscriptions.extend(runtime.preparation.subscriptions(runtime.target));
+                    subscriptions.extend(
+                        runtime
+                            .request_cards
+                            .subscriptions(runtime.target, runtime.syntax_theme),
+                    );
                 }
             }
         }

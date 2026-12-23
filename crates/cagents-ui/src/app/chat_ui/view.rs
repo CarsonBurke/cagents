@@ -5,14 +5,18 @@ use iced_accessibility::accesskit::Live;
 mod composer_view;
 mod model_picker;
 mod request_plan;
+mod request_view;
 mod runtime_view;
 mod schedule;
 mod transcript_memo;
 mod turn_view;
+use composer_view::send_changes_control;
 pub(super) use model_picker::MODEL_LIST;
 use model_picker::*;
 use request_plan::*;
-pub(super) use request_plan::{PlanView, RequestSurface, pinned_plan, request_view};
+pub(super) use request_plan::pinned_plan;
+use request_view::*;
+pub(super) use request_view::{RequestCard, RequestSurface};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
@@ -1162,7 +1166,7 @@ const COMPLETION_LIST: &str = "chat-completion";
 /// rather than the caption-sized slot it used to share with the composer:
 /// past this it scrolls, so three questions at once still leave the
 /// transcript and the composer on screen.
-const REQUEST_CEILING: f32 = 420.0;
+pub(super) const REQUEST_CEILING: f32 = 420.0;
 
 /// How tall the material a question refers to is allowed to grow.
 ///
@@ -1171,31 +1175,25 @@ const REQUEST_CEILING: f32 = 420.0;
 /// answers under it.
 const REQUEST_CONTEXT_CEILING: f32 = 160.0;
 
-/// The share of the pane the pending questions may take while one is a
-/// plan: the plan is what the reader is there to read, so it gets most of
-/// the pane, and the conversation and the composer keep the rest.
-const PLAN_REQUEST_SHARE: f32 = 0.7;
+/// The share of the pane an approval or a plan may take: what it asks about
+/// is what the reader is there to read, so it gets most of the pane, and the
+/// conversation and the composer keep the rest.
+const DECISION_SHARE: f32 = 0.7;
 
-/// The least room a plan's questions take, however short the pane.
-const PLAN_REQUEST_FLOOR: f32 = 320.0;
+/// The least room an approval or a plan takes, however short the pane: its
+/// answers and something of what they are about.
+const DECISION_FLOOR: f32 = 320.0;
 
-/// About how tall a plan's request is around the plan: its heading, what
-/// should change, and its answers, which stay in reach below the plan.
-const PLAN_CONTROLS: f32 = 280.0;
-
-/// The least of a plan shown before it scrolls within its request.
-const PROPOSED_PLAN_FLOOR: f32 = 120.0;
-
-/// How tall the pending questions may grow while one is a plan, and the plan
-/// within them, in a pane `pane_height` tall.
-pub(super) fn plan_ceilings(pane_height: f32) -> (f32, f32) {
-    let request = if pane_height.is_finite() {
-        (pane_height * PLAN_REQUEST_SHARE).max(PLAN_REQUEST_FLOOR)
+/// How tall the card of an approval or a plan may grow, in a pane
+/// `pane_height` tall. What it asks about scrolls within that, and its
+/// answers stay in view.
+pub(super) fn request_ceiling(pane_height: f32) -> f32 {
+    if pane_height.is_finite() {
+        (pane_height * DECISION_SHARE).max(DECISION_FLOOR)
     } else {
         // Measured without a pane, as a test lays a request out.
         600.0
-    };
-    (request, (request - PLAN_CONTROLS).max(PROPOSED_PLAN_FLOOR))
+    }
 }
 
 /// How close to an end of the transcript counts as having reached it.
@@ -2934,10 +2932,10 @@ fn paragraphed(text: &str) -> Option<(&str, &str)> {
 /// still sends exactly the decision it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Stake {
-    /// Refusing, which is the answer that cannot cost the reader anything.
-    Refuse,
     /// Agreeing to this one thing.
     Once,
+    /// Refusing, which is the answer that cannot cost the reader anything.
+    Refuse,
     /// Agreeing to everything like it for the rest of the session.
     Session,
 }
@@ -3000,25 +2998,6 @@ fn primary_answer(request: &chat::Request) -> Option<&chat::Choice> {
     }
 }
 
-/// Whether the reader has said what a plan should change, which only
-/// keeping it planning sends: approving it then would drop what they wrote.
-pub(super) fn plan_revised(request: &chat::Request, answers: &Answers) -> bool {
-    request.kind == chat::RequestKind::Plan
-        && request.fields.iter().any(|field| {
-            answers
-                .get(&(request.id.clone(), field.id.clone()))
-                .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
-        })
-}
-
-/// The answer that keeps a plan in planning.
-fn keep_planning(request: &chat::Request) -> Option<&chat::Choice> {
-    request
-        .actions
-        .iter()
-        .find(|choice| stake(choice) == Stake::Refuse)
-}
-
 /// The answer that sends the note a refusal can carry.
 fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
     request
@@ -3039,18 +3018,14 @@ pub(super) fn denial_note_id(target: Target, request: &str) -> widget::Id {
     card_control_id(target.card, &format!("chat-denial-note-{request}"))
 }
 
-/// Enter submits a question form, never a permission, consent, or fieldless
-/// yes/no confirmation. The latter has no edited answer to submit deliberately.
-///
-/// Enter in a plan's feedback keeps it planning with what was typed there.
+/// Enter submits a question form, never a permission, consent, plan, or
+/// fieldless yes/no confirmation. The latter has no edited answer to submit
+/// deliberately.
 fn submit_answer(request: &chat::Request) -> Option<&chat::Choice> {
-    if request.fields.is_empty() {
+    if request.fields.is_empty() || request.kind == chat::RequestKind::Plan {
         return None;
     }
-    match request.kind {
-        chat::RequestKind::Plan => keep_planning(request),
-        _ => primary_answer(request),
-    }
+    primary_answer(request)
 }
 
 /// The models `query` names, in the order the provider offered them.
@@ -3993,164 +3968,6 @@ fn earlier_history_view(target: Target, loading: bool, blocked: bool) -> Element
 /// What a reader has typed or picked so far, keyed by request and field.
 pub(super) type Answers = HashMap<(String, String), Vec<String>>;
 
-/// What should change about a plan: a box several lines tall, since what a
-/// reader asks of a plan is often a list. Enter sends it with Keep planning
-/// as it sends a message from the composer, under the same preference, and
-/// Shift+Enter starts a new line.
-fn feedback_view<'a>(
-    target: Target,
-    context: &AnswerContext,
-    request: &'a chat::Request,
-    field: &'a chat::Field,
-    plan: &PlanView<'a>,
-    answers: &'a Answers,
-    available: bool,
-) -> Element<'a, Message> {
-    let mut rows: Vec<Element<'a, Message>> = Vec::new();
-    if !field.label.is_empty() {
-        rows.push(
-            design::caption(field.label.as_str())
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
-        );
-    }
-    if !field.description.is_empty() {
-        rows.push(
-            widget::container(body(field.description.as_str()))
-                .max_width(design::READABLE_MEASURE)
-                .into(),
-        );
-    }
-    let keep = keep_planning(request)
-        .filter(|_| available && plan_revised(request, answers))
-        .map(|choice| {
-            action(Action::Answer(Box::new(AnswerSubmission {
-                target,
-                host: context.host.clone(),
-                session: context.session,
-                request: request.clone(),
-                action: choice.id.clone(),
-            })))
-        });
-    let enter_sends = plan.enter_sends;
-    let lines = plan.feedback.line_count().clamp(2, 6) as f32;
-    let mut editor = crate::ui_controls::field::editor(
-        if field.label.is_empty() {
-            "What should change"
-        } else {
-            field.label.as_str()
-        },
-        plan.feedback,
-    )
-    .placeholder("Write what Claude should revise")
-    .id(widget::Id::new(format!(
-        "chat.{}.{}.{}",
-        target.card, request.id, field.id
-    )))
-    .height(Length::Fixed(lines * design::TEXT_BODY * 1.3 + 16.0))
-    .size(design::TEXT_BODY)
-    .key_binding(move |press| {
-        if !matches!(press.status, text_editor::Status::Focused { .. }) {
-            return None;
-        }
-        if feedback_sends(&press, enter_sends) {
-            // Enter with nothing written does nothing rather than a line
-            // break: approving is a choice of its own.
-            return keep.clone().map(text_editor::Binding::Custom);
-        }
-        word_delete(&press).or_else(|| text_editor::Binding::from_key_press(press))
-    });
-    if available {
-        let (request_id, field_id) = (request.id.clone(), field.id.clone());
-        editor = editor.on_action(move |edit| {
-            action(Action::PlanFeedback(
-                target,
-                request_id.clone(),
-                field_id.clone(),
-                edit,
-            ))
-        });
-    }
-    rows.push(editor.into());
-    widget::column::with_children(rows)
-        .spacing(step::GAP_S)
-        .width(Length::Fill)
-        .into()
-}
-
-/// The note a refusal carries: why, or what to do instead. Enter refuses with
-/// it and never allows, and does nothing while there is nothing to send.
-fn denial_note_view<'a>(
-    target: Target,
-    context: &AnswerContext,
-    request: &'a chat::Request,
-    field: &'a chat::Field,
-    answers: &'a Answers,
-    available: bool,
-) -> Element<'a, Message> {
-    let typed = answers
-        .get(&(request.id.clone(), field.id.clone()))
-        .and_then(|values| values.first())
-        .map(String::as_str)
-        .unwrap_or("");
-    let (request_id, field_id) = (request.id.clone(), field.id.clone());
-    let refuse = noted_refusal(request)
-        .filter(|_| available && denial_noted(request, answers))
-        .map(|choice| {
-            let refuse = action(Action::Answer(Box::new(AnswerSubmission {
-                target,
-                host: context.host.clone(),
-                session: context.session,
-                request: request.clone(),
-                action: choice.id.clone(),
-            })));
-            move |_: String| refuse.clone()
-        });
-    widget::column::with_children(vec![
-        design::caption(field.label.as_str())
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into(),
-        widget::row::with_children(vec![
-            crate::ui_controls::field::text(field.description.as_str(), typed)
-                .id(denial_note_id(target, &request.id))
-                .name(field.label.as_str())
-                .width(Length::Fill)
-                .on_input_maybe(available.then_some(move |value| {
-                    action(Action::Field(
-                        target,
-                        request_id.clone(),
-                        field_id.clone(),
-                        value,
-                    ))
-                }))
-                .on_submit_maybe(refuse)
-                .into(),
-            crate::ui_controls::button::quiet("Remove note")
-                .on_press_maybe(
-                    available
-                        .then(|| action(Action::DenialNote(target, request.id.clone(), false))),
-                )
-                .into(),
-        ])
-        .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
-        .into(),
-    ])
-    .spacing(step::GAP_XS)
-    .width(Length::Fill)
-    .into()
-}
-
-/// Whether `press` sends what should change about a plan: as Enter sends
-/// from the composer, Ctrl+Enter always and Enter alone when `enter_sends`;
-/// Shift+Enter is always a new line.
-fn feedback_sends(press: &text_editor::KeyPress, enter_sends: bool) -> bool {
-    matches!(press.key, keyboard::Key::Named(keyboard::key::Named::Enter))
-        && !press.modifiers.alt()
-        && !press.modifiers.shift()
-        && (press.modifiers.command() || enter_sends)
-}
-
 /// One thing a question asks for: its own prompt, the answers the
 /// provider offered for it, and a box for an answer of the reader's own
 /// where the provider takes one.
@@ -4275,9 +4092,6 @@ fn field_view<'a>(
             crate::ui_controls::field::text(
                 if !field.choices.is_empty() {
                     "Or type an answer"
-                } else if request.kind == chat::RequestKind::Plan {
-                    // The plan's field is already named above it.
-                    "Write what Claude should revise"
                 } else if field.label.is_empty() {
                     "Your answer"
                 } else {
@@ -4300,21 +4114,17 @@ fn field_view<'a>(
                     value,
                 ))
             }))
-            // Enter submits an available question form, and keeps a plan
-            // planning with what was typed; permissions and consent require
-            // an explicit choice.
+            // Enter submits an available question form; permissions and
+            // consent require an explicit choice.
             .on_submit_maybe(
                 submit_answer(request)
-                    .filter(|_| {
-                        available
-                            && (request.kind != chat::RequestKind::Plan || !typed.trim().is_empty())
-                    })
+                    .filter(|_| available)
                     .map(|choice| {
                         let answer = action(Action::Answer(Box::new(AnswerSubmission {
                             target,
                             host: context.host.clone(),
                             session: context.session,
-                            request: request.clone(),
+                            request: Arc::new(request.clone()),
                             action: choice.id.clone(),
                         })));
                         move |_: String| answer.clone()
@@ -4516,144 +4326,12 @@ fn composer_status_bar_menu(
     widget::menu::items(&std::collections::HashMap::new(), entries)
 }
 
-/// The decisions the provider offered, in the order a reader should meet
-/// them.
-///
-/// Questions put submitting answers first, even when skipping is offered.
-/// Approval and consent requests put refusal first and require an explicit
-/// choice; a broader session approval follows the one-time approval.
-fn answers_view<'a>(
-    target: Target,
-    context: &AnswerContext,
-    request: &'a chat::Request,
-    answers: &Answers,
-    noting: bool,
-    available: bool,
-    surface: RequestSurface,
-) -> Element<'a, Message> {
-    if request.actions.is_empty() {
-        // A provider can ask something this surface has no answer for -
-        // a consent dialog it wants to draw itself. Saying so is the
-        // difference between a panel with no controls and a panel whose
-        // controls failed to appear.
-        return design::caption(
-            "This request cannot be answered here. Interrupt the turn to cancel it.",
-        )
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .into();
-    }
-    // Once the reader says what a plan should change, keeping it planning
-    // is what sends that, and approving it would drop it. A note written for
-    // a refusal makes that the answer Enter gives; allowing sends no note.
-    let revised = plan_revised(request, answers);
-    let primary = if revised {
-        keep_planning(request)
-    } else if noting && denial_noted(request, answers) {
-        noted_refusal(request)
-    } else {
-        primary_answer(request)
-    }
-    .map(|choice| &choice.id);
-    // Beside the refusal it extends. The permissions popover has keys of its
-    // own for moving between answers, so a note is written here, in the
-    // conversation, which stays in view beneath it.
-    let note = noted_refusal(request)
-        .filter(|_| !noting && surface != RequestSurface::Permissions)
-        .map(|choice| &choice.id);
-    let ordered = ordered_answers(request);
-    let terms: Vec<_> = ordered
-        .iter()
-        .filter(|choice| lists_terms(request, choice))
-        .map(|choice| {
-            design::caption(format!("{}: {}", choice.label, choice.description))
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .into()
-        })
-        .collect();
-    let answers = widget::row::with_children(
-        ordered
-            .into_iter()
-            .flat_map(|choice| {
-                let dropped = revised && chat::plan_approval_mode(&choice.id).is_some();
-                let message = (available && !dropped).then_some(action(Action::Answer(Box::new(
-                    AnswerSubmission {
-                        target,
-                        host: context.host.clone(),
-                        session: context.session,
-                        request: request.clone(),
-                        action: choice.id.clone(),
-                    },
-                ))));
-                let control = if primary == Some(&choice.id) {
-                    crate::ui_controls::button::primary(choice.label.as_str())
-                } else {
-                    crate::ui_controls::button::secondary(choice.label.as_str())
-                }
-                .on_press_maybe(message);
-                // Custom IDs retain state globally in iced. The transcript
-                // and popup render the same answers simultaneously, so only
-                // the popup copy receives its keyboard-navigation ID.
-                let control: Element<'a, Message> = match surface {
-                    RequestSurface::Permissions => control
-                        .id(answer_control_id(target, request, choice))
-                        .into(),
-                    RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => {
-                        control.into()
-                    }
-                };
-                let control = if choice.description.is_empty() || lists_terms(request, choice) {
-                    control
-                } else {
-                    crate::interaction::tooltip(control, choice.description.as_str())
-                };
-                let note =
-                    (note == Some(&choice.id)).then(|| {
-                        crate::ui_controls::button::quiet("Deny with a note")
-                            .on_press_maybe(available.then(|| {
-                                action(Action::DenialNote(target, request.id.clone(), true))
-                            }))
-                            .into()
-                    });
-                std::iter::once(control).chain(note)
-            })
-            .collect::<Vec<_>>(),
-    )
-    .spacing(step::GAP_S)
-    .align_y(Alignment::Center)
-    // Answers wrap rather than run off the edge of a narrow pane: an
-    // answer a reader cannot see is an answer they do not have.
-    .wrap();
-    if terms.is_empty() {
-        return answers.into();
-    }
-    // Beneath the answers, so that long terms never push them out of view.
-    widget::column::with_children(vec![
-        answers.into(),
-        widget::column::with_children(terms)
-            .spacing(step::GAP_XS)
-            .into(),
-    ])
-    .spacing(step::GAP_S)
-    .into()
-}
-
-/// Whether an answer's description is written out beneath the answers rather
-/// than held in a tooltip: what an approval would allow beyond this request
-/// has to be readable before it is given, with a keyboard as with a pointer.
-fn lists_terms(request: &chat::Request, choice: &chat::Choice) -> bool {
-    matches!(
-        request.kind,
-        chat::RequestKind::Approval | chat::RequestKind::Consent
-    ) && !choice.description.is_empty()
-        && ![
-            chat::ACP_ALLOW_ONCE_DESCRIPTION,
-            chat::ACP_REJECT_ONCE_DESCRIPTION,
-        ]
-        .contains(&choice.description.as_str())
-}
-
+/// The answers in the order the reader meets them: the narrowest yes, the no
+/// beside it, then what covers more.
 pub(super) fn ordered_answers(request: &chat::Request) -> Vec<&chat::Choice> {
+    if let Some(ordered) = request.answers_in_order() {
+        return ordered;
+    }
     let mut answers: Vec<_> = request.actions.iter().collect();
     // A stable sort keeps equal-stake answers in the provider's order. A
     // plan, like a question, keeps that order: approving it comes first.

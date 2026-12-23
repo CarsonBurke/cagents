@@ -2021,6 +2021,15 @@ impl Command {
         }
     }
 
+    /// Whether files go to the provider with this command.
+    pub fn carries_attachments(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { attachments, .. } | Self::RevisePlan { attachments, .. }
+                if !attachments.is_empty()
+        )
+    }
+
     /// A direct Oh My Pi submission waits for the provider's exact reply.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
         provider == crate::agent::Provider::Omp

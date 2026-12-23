@@ -612,6 +612,9 @@ impl Cagents {
             }
             return Task::none();
         }
+        if let Some(sent) = self.send_plan_changes(target) {
+            return sent;
+        }
         // Routing an account writes the composer's conversation over
         // the card's, so catch up if the card has moved on first.
         let workspace_admitted = self.shared_views.reopening.is_none()

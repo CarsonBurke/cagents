@@ -2819,73 +2819,12 @@ impl Runtime {
         // one, so taking the composer away from a reader who could still be
         // typing would cost more than the question being missable.
         if !snapshot.requests.is_empty() {
-            let (plan_request_ceiling, plan_ceiling) = plan_ceilings(pane_height);
-            content.push(
-                widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(
-                            snapshot
-                                .requests
-                                .iter()
-                                .map(|request| {
-                                    // Requests belong to the parent even while
-                                    // its child transcript is being inspected.
-                                    let document = Some(
-                                        self.session.launch.recipe.working_directory.join(".chat"),
-                                    );
-                                    let surface = if self.selected_child().is_some() {
-                                        RequestSurface::TranscriptOverSubagent
-                                    } else {
-                                        RequestSurface::Transcript
-                                    };
-                                    let answer_context = self.answer_context();
-                                    request_view(
-                                        self.target,
-                                        &answer_context,
-                                        request,
-                                        &self.answers,
-                                        self.denial_notes.contains(&request.id),
-                                        self.plans.get(&request.id).map(|plan| PlanView {
-                                            items: &plan.items,
-                                            fences: &plan.fences,
-                                            feedback: &plan.feedback,
-                                            ceiling: plan_ceiling,
-                                            enter_sends,
-                                        }),
-                                        available,
-                                        surface,
-                                        prompt_answering
-                                            .as_ref()
-                                            .and_then(|review| review.note(&request.id)),
-                                    )
-                                    .map(move |message| {
-                                        capture_document_link(message, target, &document)
-                                    })
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .spacing(step::GAP_M)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
-                    design::base,
-                ))
-                .max_height(
-                    if snapshot
-                        .requests
-                        .iter()
-                        .any(|request| request.kind == chat::RequestKind::Plan)
-                    {
-                        plan_request_ceiling
-                    } else {
-                        REQUEST_CEILING
-                    },
-                )
-                .into(),
-            );
+            content.push(self.requests_view(
+                available,
+                content_width,
+                pane_height,
+                prompt_answering.as_ref(),
+            ));
         }
         // The agent's requests of the application wait in the same place as
         // its provider's: between the conversation and the composer, and
@@ -3115,13 +3054,20 @@ impl Runtime {
                 self.start_blocked
                     .map(|reopen| reopen.unsendable(fresh_available))
             });
-        let placeholder = composer_hint(
-            transitioning,
-            unsendable,
-            selected.is_some(),
-            modes.first().copied(),
-            self.turn_running(),
-        );
+        // While a plan waits, what is written here asks for changes to it.
+        let changes_plan =
+            !transitioning && unsendable.is_none() && self.plan_to_change().is_some();
+        let placeholder = if changes_plan {
+            plan_changes::ASK_FOR_CHANGES
+        } else {
+            composer_hint(
+                transitioning,
+                unsendable,
+                selected.is_some(),
+                modes.first().copied(),
+                self.turn_running(),
+            )
+        };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;
         // tying the binding to a view-time draft snapshot can leave Enter
@@ -3129,7 +3075,10 @@ impl Runtime {
         // A composer that can't send now keeps the binding too: Enter then
         // says why at the composer, rather than break the line of a draft
         // that is waiting, or do nothing.
-        let key_submit = (modes.first().copied(), modes.get(1).copied());
+        let key_submit = (
+            modes.first().copied(),
+            modes.get(1).copied().filter(|_| !changes_plan),
+        );
         // The composer grows with the draft rather than holding a fixed pane:
         // a one-line message should not reserve six lines of the transcript,
         // and a long one should not be read three lines at a time through a
@@ -3463,6 +3412,13 @@ impl Runtime {
                     // composer, as Enter does; it is not then drawn as the
                     // way on, which the pane's recovery is.
                     let sends = send_refusal.is_none();
+                    if changes_plan && sends && !read_only {
+                        return Some(send_changes_control(
+                            target,
+                            enter_sends,
+                            self.submit_action(mode, true),
+                        ));
+                    }
                     let (name, tooltip) =
                         submit_control(shown, alternate, enter_sends, send_refusal.clone());
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -3542,6 +3498,7 @@ impl Runtime {
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())
+                            .chain(self.message_beside_plan_view(read_only))
                             .chain(attachment_tray),
                     )
                     .spacing(step::GAP_XS)

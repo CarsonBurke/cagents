@@ -255,6 +255,7 @@ impl Runtime {
             }
         }
         self.settle_restored_notice();
+        self.aim_empty_draft();
         // Scrolling leaves the caret where it was.
         if !scrolled {
             self.follow_caret_reference();
@@ -463,6 +464,7 @@ impl Runtime {
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();
         self.settle_restored_notice();
+        self.aim_empty_draft();
         self.follow_caret_reference();
         true
     }
@@ -567,6 +569,7 @@ impl Runtime {
         self.sync_thumbnails();
         self.revision = self.revision.wrapping_add(1);
         self.settle_restored_notice();
+        self.aim_empty_draft();
         self.follow_caret_reference();
         true
     }
@@ -684,6 +687,7 @@ impl Runtime {
             self.restore_unsent_after_recall();
         }
         let text = text.trim_end();
+        let returns = !text.is_empty() || !attachments.is_empty();
         let draft = self.unsent_text();
         let draft_empty = if keep_selection {
             draft.is_empty()
@@ -719,6 +723,9 @@ impl Runtime {
         let shown = self.replace_attachments(attachments);
         let later = self.history.take_draft_attachments().unwrap_or(shown);
         self.merge_attachments(later);
+        if returns {
+            self.draft_plan = None;
+        }
     }
 
     /// The provider queue as it should be saved: what the provider last said
@@ -1337,6 +1344,7 @@ impl Runtime {
         // again from both, so deleting one's reference lets the image go.
         self.refresh_reference_counts();
         self.resend = batch.resend.map(|(_, mode)| mode);
+        self.draft_plan = None;
         self.recall_batch = Some(batch);
     }
 
@@ -1632,6 +1640,9 @@ impl Runtime {
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
         self.resend = None;
+        // Nobody wrote it here about the plan that waits, if one does.
+        self.draft_plan = None;
+        self.aim_empty_draft();
         self.dictation_draft_replaced();
     }
 
@@ -1651,6 +1662,7 @@ impl Runtime {
         let mut runtime = Self {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
+            draft_plan: None,
             draft_model_chosen: false,
             unlisted_preference: None,
             target,
@@ -1790,7 +1802,7 @@ impl Runtime {
             unfolded: Revised::default(),
             answers: HashMap::new(),
             denial_notes: HashSet::new(),
-            plans: HashMap::new(),
+            request_cards: request_card::Cards::default(),
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
@@ -2155,6 +2167,12 @@ impl Runtime {
             .filter(|proof| proof.is_complete())
     }
 
+    /// Whether the pending requests' cards moved a moment ago, so that a
+    /// press on one may have been meant for what stood there before.
+    pub(in crate::app) fn requests_settling(&self) -> bool {
+        self.request_cards.settling()
+    }
+
     /// Provenance captured when drawing request answer controls so submission
     /// can revalidate host, conversation, runtime, exact request, and action.
     pub(in crate::app) fn answer_context(&self) -> AnswerContext {
@@ -2186,15 +2204,6 @@ impl Runtime {
 
     pub(in crate::app) fn is_read_only_or_stopped(&self) -> bool {
         self.provider_stopped() || self.snapshot.read_only_reason.is_some()
-    }
-
-    pub(in crate::app) fn plan_approval_blocked_by_revision(
-        &self,
-        request: &crate::chat::Request,
-        action: &str,
-    ) -> bool {
-        crate::chat::plan_approval_mode(action).is_some()
-            && view::plan_revised(request, &self.answers)
     }
 
     /// What the reader has written or chosen for each of `request`'s fields,
@@ -2957,9 +2966,7 @@ impl Runtime {
         self.syntax_theme = theme;
         self.kept_children.clear();
         self.preparation.clear();
-        for plan in self.plans.values_mut() {
-            plan.fences.sync(theme, [&plan.items]);
-        }
+        self.request_cards.set_theme(theme);
         if let Some(thread) = &mut self.side_question {
             thread.sync_syntax_theme(theme);
         }

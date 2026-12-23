@@ -41,7 +41,7 @@ pub struct AnswerSubmission {
     pub target: Target,
     pub host: Option<crate::model::HostSessionProof>,
     pub session: TerminalId,
-    pub request: crate::chat::Request,
+    pub request: Arc<crate::chat::Request>,
     pub action: String,
 }
 
@@ -588,9 +588,21 @@ pub enum Action {
     PermissionEnvironmentText(Target, String),
     PermissionSetting(Target, chat::PermissionSettingsUpdate),
     Field(Target, String, String, String),
-    /// An edit to what should change about a pending plan, in its request's
-    /// field.
-    PlanFeedback(Target, String, String, text_editor::Action),
+    /// What a pending request would change, read to be drawn on its card.
+    RequestRead(
+        Target,
+        u64,
+        Arc<[super::request_card::Drawn]>,
+        crate::settings::SyntaxTheme,
+    ),
+    /// The pending requests' cards have stood still long enough to answer.
+    RequestsSettled(Target),
+    /// Shows more of one file's change on a request's card.
+    RequestFile(Target, u64, usize, super::request_card::FileEvent),
+    /// Opens the file that holds what a request's card is too small for.
+    OpenRequestWhole(Target, u64),
+    /// Has the message in the composer ask for changes to the plan that waits.
+    AskForChangesWithDraft(Target),
     /// Opens the box for the note a refusal of this request can carry, or
     /// puts it away with what was written.
     DenialNote(Target, String, bool),
@@ -1025,7 +1037,11 @@ impl Action {
             Self::PermissionEnvironmentText(..) => "PermissionEnvironmentText",
             Self::PermissionSetting(..) => "PermissionSetting",
             Self::Field(..) => "Field",
-            Self::PlanFeedback(..) => "PlanFeedback",
+            Self::RequestRead(..) => "RequestRead",
+            Self::RequestsSettled(..) => "RequestsSettled",
+            Self::RequestFile(..) => "RequestFile",
+            Self::OpenRequestWhole(..) => "OpenRequestWhole",
+            Self::AskForChangesWithDraft(..) => "AskForChangesWithDraft",
             Self::DenialNote(..) => "DenialNote",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
@@ -1110,6 +1126,8 @@ impl Action {
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
                 | Self::ChangesRecoloured(..)
+                | Self::RequestRead(..)
+                | Self::RequestsSettled(..)
                 | Self::ChangedFileResolved(..)
                 | Self::MessageCopied(..)
                 | Self::LogicalProseRead(..)
@@ -1249,8 +1267,8 @@ impl Action {
             | Self::PermissionEnvironmentText(target, _)
             | Self::PermissionSetting(target, _)
             | Self::Field(target, _, _, _)
-            | Self::PlanFeedback(target, _, _, _)
             | Self::DenialNote(target, _, _)
+            | Self::AskForChangesWithDraft(target)
             | Self::Choice(target, _, _, _)
             | Self::PromptAnswering(target, _)
             | Self::Complete(target, _, _)

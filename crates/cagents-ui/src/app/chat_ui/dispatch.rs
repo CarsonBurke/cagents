@@ -2890,14 +2890,19 @@ impl Cagents {
                         // sent without it, they would arrive out of order.
                         // Held follow-ups were written after it too, or are
                         // what it carried.
-                        let unsent = pending.take_unsent();
-                        if let Some(outgoing) = unsent {
-                            let mut messages = vec![outgoing];
-                            messages.extend(runtime.commands.withdraw_messages());
-                            runtime.take_back_lined_up(messages);
-                            runtime.prepare_local_prompt();
-                        } else if !pending.followups.is_empty() {
-                            runtime.restore_followups();
+                        match pending.take_unsent() {
+                            Some(changes) if pending.request.is_some() => {
+                                runtime.return_plan_changes(changes);
+                                runtime.prepare_local_prompt();
+                            }
+                            Some(outgoing) => {
+                                let mut messages = vec![outgoing];
+                                messages.extend(runtime.commands.withdraw_messages());
+                                runtime.take_back_lined_up(messages);
+                                runtime.prepare_local_prompt();
+                            }
+                            None if !pending.followups.is_empty() => runtime.restore_followups(),
+                            None => {}
                         }
                         runtime.note(error.clone());
                         runtime.fork_requested = false;
@@ -4068,21 +4073,41 @@ impl Cagents {
                     }
                 }
             }
-            Action::PlanFeedback(target, request, field, edit) => {
+            Action::RequestRead(target, serial, drawn, theme) => {
+                // One coloured in a theme since left again is read anew.
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(plan) = runtime.plans.get_mut(&request)
+                    && theme == runtime.syntax_theme
                 {
-                    let edits = edit.is_edit();
-                    plan.feedback.perform(edit);
-                    if edits {
-                        let text = plan.feedback.text();
-                        let values = runtime.answers.entry((request, field)).or_default();
-                        values.clear();
-                        if !text.trim().is_empty() {
-                            values.push(text.trim_end().to_owned());
-                        }
-                    }
+                    runtime.request_cards.take(serial, drawn, theme);
                 }
+            }
+            Action::RequestsSettled(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.request_cards.settled();
+                }
+            }
+            Action::RequestFile(target, serial, file, event) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.request_cards.change_file(serial, file, event);
+                }
+            }
+            Action::OpenRequestWhole(target, serial) => {
+                if let Some(whole) = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.request_cards.whole(serial))
+                {
+                    return self.chat_open_changed_file(target, whole);
+                }
+            }
+            Action::AskForChangesWithDraft(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.aim_draft_at_plan();
+                }
+                return iced::widget::operation::focus(card_control_id(
+                    target.card,
+                    "chat-composer",
+                ))
+                .map(cosmic::Action::App);
             }
             Action::DenialNote(target, request, open) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

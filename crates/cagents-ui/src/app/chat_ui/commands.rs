@@ -112,10 +112,7 @@ impl PendingCommand {
             followups: Vec::new(),
             recall: None,
             id,
-            request: match command {
-                Command::Answer { request_id, .. } => Some(request_id.clone()),
-                _ => None,
-            },
+            request: command.answered_request().map(str::to_owned),
             first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
@@ -196,14 +193,21 @@ impl PendingCommand {
     }
 
     pub(super) fn has_fresh_unsent_prompt(&self) -> bool {
-        self.outgoing
-            .as_ref()
-            .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_none())
+        self.request.is_none()
+            && self
+                .outgoing
+                .as_ref()
+                .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_none())
     }
 
     /// The key the message this command carries is sent under, which stays
     /// the same each time it is sent.
     fn delivery(&self) -> Option<chat::DeliveryKey> {
+        // An answer is no message of its own: its request takes one answer,
+        // so it can't arrive twice.
+        if self.request.is_some() {
+            return None;
+        }
         self.outgoing
             .as_ref()
             .or(self.carried.as_ref())
@@ -629,17 +633,21 @@ impl Commands {
     /// of its kind asks the same. A model chosen, another, then the first
     /// again is a change of mind, and the last of them goes.
     pub(super) fn repeats(&self, command: &Command) -> bool {
-        if let Command::Answer { request_id, .. } = command {
+        if let Some(request) = command.answered_request() {
             // A request takes one answer; a second click, whichever choice it
             // was on, comes too late.
-            return self
-                .iter()
-                .any(|pending| pending.request.as_ref() == Some(request_id));
+            return self.answering(request);
         }
         self.iter()
             .filter(|pending| pending.same_kind(command))
             .last()
             .is_some_and(|pending| pending.repeat.as_ref() == Some(command))
+    }
+
+    /// Whether an answer to `request` is on its way.
+    pub(super) fn answering(&self, request: &str) -> bool {
+        self.iter()
+            .any(|pending| pending.request.as_deref() == Some(request))
     }
 
     /// Whether a command is carrying held follow-ups to the provider.
@@ -816,10 +824,7 @@ impl Commands {
                     continue;
                 }
             }
-            return matches!(
-                command,
-                Command::Prompt { attachments, .. } if !attachments.is_empty()
-            );
+            return command.carries_attachments();
         }
         false
     }
@@ -845,10 +850,7 @@ impl Commands {
                 followups = true;
                 return false;
             }
-            !matches!(
-                command,
-                Command::Prompt { attachments, .. } if !attachments.is_empty()
-            )
+            !command.carries_attachments()
         });
         let unconfirmed = !again.is_empty();
         for (message, command) in again {
@@ -956,7 +958,11 @@ impl Commands {
             accepted: Instant::now(),
         };
         let message = match pending.outgoing.take() {
-            Some(outgoing) => Some(outgoing).filter(|outgoing| !outgoing.arrived),
+            // Changes to a plan went with its answer, and the plan leaving is
+            // all the conversation shows of them.
+            Some(outgoing) => {
+                Some(outgoing).filter(|outgoing| !outgoing.arrived && pending.request.is_none())
+            }
             None => pending.carried.take(),
         };
         if let Some(outgoing) = message {

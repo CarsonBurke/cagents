@@ -23,12 +23,12 @@ use std::sync::Arc;
 
 /// The rows a patch shows before the reader asks for more. A folded run is
 /// one row.
-pub(crate) const SHOWN_ROWS: usize = 14;
+pub const SHOWN_ROWS: usize = 14;
 /// The lines a patch shows for each time the reader asks for more. Every
 /// drawn line is a widget the window lays out and routes each event
 /// through, so a patch of thousands of lines grows by this much at a time
 /// rather than all at once.
-pub(crate) const MORE_LINES: usize = 200;
+pub const MORE_LINES: usize = 200;
 /// Below this width a patch keeps one line-number gutter and wraps its lines
 /// under their own text instead of scrolling sideways.
 pub(crate) const NARROW_WIDTH: f32 = 480.0;
@@ -476,6 +476,11 @@ impl PatchModel {
     /// Whether the text is shown as it is, not as rows.
     pub fn is_raw(&self) -> bool {
         self.rows.is_none()
+    }
+
+    /// How many lines the patch carries, changed and unchanged.
+    pub fn lines(&self) -> usize {
+        self.rows.as_ref().map_or(0, |rows| rows.lines)
     }
 
     /// The lines the patch adds and removes, if it has all of them.

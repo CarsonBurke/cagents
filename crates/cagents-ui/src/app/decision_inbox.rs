@@ -389,6 +389,8 @@ pub(super) enum AnswerRejection {
     ReadOnly,
     RequestChanged,
     ActionUnavailable,
+    /// The cards moved under the pointer a moment ago.
+    Settling,
 }
 
 /// Activity states that uniquely identify a structured provider decision even
@@ -1019,8 +1021,8 @@ impl Cagents {
         )
     }
 
-    /// Revalidates host, conversation, runtime, exact request, plan-revision
-    /// guard, and available action immediately before sending
+    /// Revalidates host, conversation, runtime, exact request,
+    /// available action, and that its card stood still, immediately before sending
     /// `Command::Answer`. If the live snapshot already retired or replaced the
     /// request (for example answered on another window or phone before
     /// `Wake::Changed` ran), refreshes the runtime immediately and refuses
@@ -1109,8 +1111,8 @@ impl Cagents {
         {
             return Err(AnswerRejection::ActionUnavailable);
         }
-        if runtime.plan_approval_blocked_by_revision(&submission.request, &submission.action) {
-            return Err(AnswerRejection::ActionUnavailable);
+        if runtime.requests_settling() {
+            return Err(AnswerRejection::Settling);
         }
         Ok(())
     }
