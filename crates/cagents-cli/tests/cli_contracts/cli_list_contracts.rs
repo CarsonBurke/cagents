@@ -330,6 +330,7 @@ impl Listing {
                         next: None,
                         active_firing: None,
                         last_state: None,
+                        waiting: None,
                         blocked: None,
                         visibility: automations::Visibility::Headless,
                         event: None,

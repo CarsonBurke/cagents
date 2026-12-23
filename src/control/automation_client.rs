@@ -428,6 +428,7 @@ mod tests {
                 next: None,
                 active_firing: None,
                 last_state: None,
+                waiting: None,
                 blocked: Some("example".into()),
                 visibility: Visibility::Headless,
                 event: None,

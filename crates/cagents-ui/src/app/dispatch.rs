@@ -3000,7 +3000,7 @@ impl Cagents {
                 result,
                 receipt_source,
                 open_from,
-            } => self.apply_automation_ui(
+            } => self.automation_received(
                 crate::automation_ui::Action::Received { sequence, result },
                 receipt_source,
                 open_from,

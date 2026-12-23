@@ -307,6 +307,22 @@ impl Cagents {
         Task::batch([task, answering])
     }
 
+    /// Applies a daemon's reply. One that shows a run on an account added
+    /// elsewhere has the accounts read again, so that it can be named.
+    pub(super) fn automation_received(
+        &mut self,
+        action: Action,
+        receipt_source: Option<(CardId, HostSessionProof)>,
+        open_from: Option<(CardId, u64)>,
+    ) -> Task<Message> {
+        let task = self.apply_automation_ui(action, receipt_source, open_from);
+        if self.automation_ui.take_unlisted_account() {
+            Task::batch([task, self.reload_registry()])
+        } else {
+            task
+        }
+    }
+
     pub(super) fn apply_automation_ui(
         &mut self,
         action: Action,

@@ -1258,9 +1258,10 @@ and, if that differs, in yours. Left empty, the name is made from how the
 instructions begin.
 
 Under **Where**, choose the project or worktree, the agent, its account, model
-and effort. The account starts as **Auto**: each run starts on the account a new
-chat there would use, or on another with room while that one is out or signed
-out. Choose an account to keep every run on it. **Show more
+and effort. The account starts as **Auto**: cagents picks each run's account by
+the usage each has left. Your default account, if you set one, comes first until
+it is out of usage or signed out, and an account set for the project is always
+used. Choose an account to keep every run on it. **Show more
 settings** has the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
 exact saved launch settings before confirmation; changing those settings or the
 schedule pauses future runs until you confirm again. Renaming preserves the
@@ -1342,6 +1343,10 @@ same chat with a short prompt saying what happened; its own prompt is never sent
 twice. A stopped run holds no agent slot while it waits, so it may wait for one
 before it continues. All of this holds when the background service restarts in
 between.
+
+Pausing or resuming an automation ends a run of it that is waiting. A run you
+start with **Run now…** while the automation is paused still goes on after its
+wait, and the list and the run's page say so.
 
 ### Keep one conversation across runs
 

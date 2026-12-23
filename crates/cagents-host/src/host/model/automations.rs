@@ -1783,7 +1783,23 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        records.into_iter().map(|record| decode(&record)).collect()
+        records
+            .into_iter()
+            .map(|record| self.listed(&record))
+            .collect()
+    }
+
+    /// The summary saved as `record`, with what its active run waits for.
+    fn listed(&self, record: &str) -> Result<Summary, String> {
+        let mut summary: Summary = decode(record)?;
+        if summary.last_state == Some(FiringState::Accepted)
+            && let Some(active) = summary.active_firing
+        {
+            summary.waiting = read_firing(&self.db, active)?
+                .waits_for()
+                .map(str::to_owned);
+        }
+        Ok(summary)
     }
 
     pub(crate) fn project_automations(
@@ -1809,7 +1825,7 @@ impl Registry {
                 |row| row.get::<_, String>(0),
             )
             .map_err(|error| error.to_string())?;
-        rows.map(|row| decode(&row.map_err(|error| error.to_string())?))
+        rows.map(|row| self.listed(&row.map_err(|error| error.to_string())?))
             .collect()
     }
 

@@ -42,6 +42,8 @@ struct BaselineSummary {
     next: Option<Occurrence>,
     active_firing: Option<Uuid>,
     last_state: Option<FiringState>,
+    #[serde(skip)]
+    waiting: Option<String>,
     blocked: Option<String>,
     #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,

@@ -43,8 +43,7 @@ shot() {
     echo "== $1" >&2
     "$ne" drive observe >"$notes/$1.txt" 2>&1 || :
 }
-automation() { # name, account ID or null, prompt: saves it and starts it once
-    local saved
+create() { # name, account ID or null, prompt: saves it, and prints it
     jq -n --arg name "$1" --argjson account "$2" --arg prompt "$3" --arg project "$project" '{
         name: $name,
         prompt: $prompt,
@@ -57,13 +56,18 @@ automation() { # name, account ID or null, prompt: saves it and starts it once
             permission_mode: null,
             reasoning_effort: null
         },
-        schedule: {pattern: {daily: {hour: 9, minute: 0}}, timezone: "America/Vancouver"},
+        schedule: {pattern: {daily: {hour: 9, minute: 0}}, timezone: "UTC"},
         session_mode: "fresh",
         precheck: null
     }' >"$notes/definition.json"
-    saved=$("$ne" cli --json automation create --definition "$notes/definition.json")
-    "$ne" cli automation run-now "$(jq -r .data.automation.id <<<"$saved")" \
-        --execution-revision "$(jq -r .data.automation.execution_revision <<<"$saved")" \
+    "$ne" cli --json automation create --definition "$notes/definition.json" | jq -c .data.automation
+}
+remove() { # automation
+    "$ne" cli automation remove "$(jq -r .id <<<"$1")" --revision "$(jq -r .revision <<<"$1")" >/dev/null
+}
+run() { # automation: starts it once
+    "$ne" cli automation run-now "$(jq -r .id <<<"$1")" \
+        --execution-revision "$(jq -r .execution_revision <<<"$1")" \
         --request-id "$(cat /proc/sys/kernel/random/uuid)" --confirm >"$notes/run-now.txt" 2>&1 ||
         cat "$notes/run-now.txt" >&2
 }
@@ -89,8 +93,21 @@ for account in $(accounts); do
 done
 
 "$ne" cli project open "$project" >/dev/null
-automation 'Release notes' '"codex/system"' 'Draft the release notes from the merged changes.'
-automation 'Daily risk review' null "Review the day's changes and summarize risks."
+# Only these two are listed, and in this order: the list is ordered by ID,
+# which is random.
+"$ne" cli --json automation list | jq -c '.data.automations[]' >"$notes/builtin.txt"
+while read -r builtin <&3; do
+    remove "$builtin"
+done 3<"$notes/builtin.txt"
+release=$(create 'Release notes' '"codex/system"' 'Draft the release notes from the merged changes.')
+while risk=$(create 'Daily risk review' null "Review the day's changes and summarize risks.") &&
+    [[ $(jq -r .id <<<"$risk") < $(jq -r .id <<<"$release") ]]; do
+    remove "$release"
+    release=$(create 'Release notes' '"codex/system"' 'Draft the release notes from the merged changes.')
+    remove "$risk"
+done
+run "$release"
+run "$risk"
 # A run that goes through takes a few seconds.
 sleep 20
 "$ne" cli automation history >"$notes/history.txt" 2>&1 || :
@@ -103,7 +120,8 @@ show() { # automation: selects it, and opens its run
     "$ne" drive click "Select automation $1" >/dev/null
     sleep 3
     "$ne" drive click ' · Manual · ' >/dev/null
-    sleep 3
+    # The window reads the linked account's name once a run is on it.
+    sleep 8
 }
 show 'Release notes'
 shot named

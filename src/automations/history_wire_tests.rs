@@ -60,12 +60,15 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
     use crate::{account::routing::UsageGap, commands::RoutingReason};
     let without = counted_wire_firing();
     for (reason, says) in [
-        (AccountReason::Chosen, "Spare — chosen for this automation"),
+        (
+            AccountReason::Chosen,
+            "Ran on Spare, the account chosen for this automation.",
+        ),
         (
             AccountReason::Routed(RoutingReason::MissingUsage {
                 gap: UsageGap::Missing,
             }),
-            "Spare — no usage reported yet to compare",
+            "Ran on Spare: no usage reported yet to compare.",
         ),
     ] {
         let used = RunAccount {
@@ -73,15 +76,72 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
             reason,
             instead_of: None,
         };
-        assert_eq!(used.describe(|_| "Spare".into()), says);
         let firing = Firing {
             account: Some(used),
             ..without.clone()
         };
+        let described = firing.describe_account(|_| "Spare".into());
+        assert_eq!(described.as_deref(), Some(says));
         let saved = serde_json::to_string(&firing).unwrap();
         assert_eq!(serde_json::from_str::<Firing>(&saved).unwrap(), firing);
         let sent = postcard::to_allocvec(&firing).unwrap();
         assert_eq!(sent, postcard::to_allocvec(&without).unwrap());
         assert_eq!(postcard::from_bytes::<Firing>(&sent).unwrap(), without);
     }
+}
+
+#[test]
+fn a_run_says_in_one_sentence_which_account_it_went_to_and_why() {
+    use crate::{account::routing::ScoredWindow, commands::RoutingReason};
+    let says = |state, safe, because: Option<Option<LeftBecause>>| {
+        let firing = Firing {
+            state,
+            account: Some(RunAccount {
+                account: "codex/system".parse().unwrap(),
+                reason: AccountReason::Routed(RoutingReason::Capacity {
+                    remaining_basis_points: 6_000,
+                    committed_basis_points: 0,
+                    risk_basis_points: 0,
+                    risk_window: ScoredWindow::Weekly,
+                    safe,
+                    reset_ms: None,
+                }),
+                instead_of: because.map(|because| LeftAccount {
+                    account: "claude/system".parse().unwrap(),
+                    because,
+                }),
+            }),
+            ..counted_wire_firing()
+        };
+        firing
+            .describe_account(|id| {
+                if id.as_str() == "codex/system" {
+                    "Work".into()
+                } else {
+                    "Personal".into()
+                }
+            })
+            .unwrap()
+    };
+    let ended = FiringState::Succeeded;
+    assert_eq!(
+        says(ended, true, Some(Some(LeftBecause::Usage))),
+        "Ran on Work with 60% left, because Personal was out of usage."
+    );
+    assert_eq!(
+        says(FiringState::Running, true, Some(Some(LeftBecause::SignIn))),
+        "Running on Work with 60% left, because Personal was signed out."
+    );
+    assert_eq!(
+        says(ended, false, Some(None)),
+        "Ran on Work with 60% left, because Personal could take no more work."
+    );
+    assert_eq!(
+        says(FiringState::Accepted, true, None),
+        "On Work with 60% left, which would most likely have gone unused."
+    );
+    assert_eq!(
+        says(ended, false, None),
+        "Ran on Work with 60% left. Every account may run out, and this one holds up the least work."
+    );
 }

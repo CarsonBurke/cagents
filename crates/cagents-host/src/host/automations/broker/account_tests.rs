@@ -7,7 +7,8 @@ use crate::{
     agent_execution::{Destination, HostedSession, Run, State},
     automations::{
         AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE,
-        AccountReason, Automation, Definition, RunAccount, Schedule, SchedulePattern, When,
+        AccountReason, Automation, Definition, LeftAccount, LeftBecause, RunAccount, Schedule,
+        SchedulePattern, When,
     },
     chat,
     host::{
@@ -35,6 +36,13 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.courier = None;
         let _ = crate::host::finish_chat_shutdown(&self.host);
+    }
+}
+
+fn out_of_usage(account: &Account) -> LeftAccount {
+    LeftAccount {
+        account: account.id(),
+        because: Some(LeftBecause::Usage),
     }
 }
 
@@ -368,7 +376,7 @@ fn a_new_run_starts_on_an_account_with_room() {
     let on = fixture.saved(&firing).account.unwrap();
     assert_eq!(
         (on.account, on.instead_of),
-        (other.id(), Some(default.id()))
+        (other.id(), Some(out_of_usage(default)))
     );
     assert!(
         matches!(on.reason, AccountReason::Routed(_)),
@@ -416,6 +424,17 @@ fn an_automation_that_names_an_account_waits_for_it() {
     assert!(said.contains("Personal is out"), "{said}");
     assert!(said.contains("choose Auto as its account"), "{said}");
     assert!(fixture.saved(&firing).awaits_start());
+
+    // Started by hand on a paused automation, it goes on all the same, and the
+    // list says what it waits for.
+    let id = fixture.automation.id;
+    let listed = {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        registry.automations(None, 100).unwrap()
+    };
+    let row = listed.iter().find(|row| row.id == id).unwrap();
+    assert!(!row.enabled);
+    assert_eq!(row.waiting.as_deref(), Some(AWAITING_USAGE));
 
     fixture.has_room(default);
     by_hand(&fixture.host, &fixture.root)
@@ -734,7 +753,7 @@ fn a_run_goes_on_under_another_account_as_the_same_run() {
     let on = fixture.saved(&firing).account.unwrap();
     assert_eq!(
         (on.account, on.instead_of),
-        (other.id(), Some(default.id()))
+        (other.id(), Some(out_of_usage(default)))
     );
 }
 

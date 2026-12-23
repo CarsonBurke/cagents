@@ -382,12 +382,7 @@ fn detail_human(
     now_ms: u64,
 ) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
-    lines.extend(
-        firing
-            .account
-            .as_ref()
-            .map(|on| format!("Account: {}", on.describe(ToString::to_string))),
-    );
+    lines.extend(firing.describe_account(ToString::to_string));
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
         if !result.text.is_empty() {
@@ -632,6 +627,7 @@ mod tests {
             next: None,
             active_firing: None,
             last_state: None,
+            waiting: None,
             blocked: Some("Missing account\nrepair required".into()),
             visibility: Visibility::Headless,
             event: None,
@@ -776,7 +772,7 @@ mod tests {
         };
         assert_eq!(
             detail_human(&routed, Some(&result), 120_000),
-            "00000000-0000-0000-0000-000000000001\tSucceeded\nAccount: claude/system — the default account for this project\nAll checks passed"
+            "00000000-0000-0000-0000-000000000001\tSucceeded\nRan on claude/system, the default account for its project.\nAll checks passed"
         );
     }
 

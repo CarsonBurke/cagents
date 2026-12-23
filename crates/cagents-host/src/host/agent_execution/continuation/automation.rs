@@ -24,7 +24,7 @@ use crate::{
     agent_execution::{Accepted, HostedSession, Spec},
     automations::{
         AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE, AccountReason,
-        RunAccount,
+        LeftAccount, LeftBecause, RunAccount,
     },
     chat,
     commands::RoutingReason,
@@ -34,6 +34,16 @@ use crate::{
     update::in_flight::ResumePoint,
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+impl From<Cause> for LeftBecause {
+    fn from(cause: Cause) -> Self {
+        match cause {
+            Cause::Usage => Self::Usage,
+            Cause::SignIn => Self::SignIn,
+            Cause::Capacity => Self::Capacity,
+        }
+    }
+}
 
 /// How soon the accounts a firing waits for may be read again.
 const READ_AGAIN: Duration = Duration::from_secs(60);
@@ -193,7 +203,7 @@ pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<Routed, S
     let (model, effort) = (spec.model.as_deref(), spec.reasoning_effort.as_deref());
     let first = accounts.select_scored(spec)?;
     let account = first.account.clone();
-    let on = |selected: Selected, instead_of: Option<AccountId>| {
+    let on = |selected: Selected, instead_of: Option<LeftAccount>| {
         let route = AccountRoute::On(RunAccount {
             account: selected.account.id(),
             reason: match selected.score {
@@ -214,14 +224,19 @@ pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<Routed, S
             reservation: Some(reservation),
         }
     };
-    let Some(cause) = accounts
-        .stops(&account, model, effort)
-        .or_else(|| accounts.stopped_when_read(&account, model, effort))
-    else {
+    let stopped = |account: &Account| {
+        accounts
+            .stops(account, model, effort)
+            .or_else(|| accounts.stopped_when_read(account, model, effort))
+    };
+    let Some(cause) = stopped(&account) else {
         let left = accounts
             .preferred(spec)
-            .map(|preferred| preferred.id())
-            .filter(|preferred| *preferred != account.id());
+            .filter(|preferred| preferred.id() != account.id())
+            .map(|preferred| LeftAccount {
+                because: stopped(&preferred).map(Into::into),
+                account: preferred.id(),
+            });
         return Ok(on(first, left));
     };
     let reach = accounts.reach(spec, &account);
@@ -230,7 +245,13 @@ pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<Routed, S
         |left: &BTreeSet<AccountId>| accounts.select_elsewhere(spec.provider, left, model, effort);
     let left = barred.iter().chain([&account]).map(Account::id).collect();
     let routed = match elsewhere(&left) {
-        Some(selected) => Some(on(selected, Some(account.id()))),
+        Some(selected) => Some(on(
+            selected,
+            Some(LeftAccount {
+                account: account.id(),
+                because: Some(cause.into()),
+            }),
+        )),
         None => {
             // Frees the routing lock.
             drop(on);
@@ -493,7 +514,7 @@ impl Attempt<'_> {
     /// Has the firing of an automation's run say that the run went on under
     /// `account` once it `left` another.
     pub(super) fn went_on(&self, account: &Account, left: AccountId, score: Option<CapacityScore>) {
-        let Some(run) = self.wait.run.filter(|_| self.wait.automation.is_some()) else {
+        let (Some(run), Some(automation)) = (self.wait.run, self.wait.automation) else {
             return;
         };
         let on = RunAccount {
@@ -501,7 +522,10 @@ impl Attempt<'_> {
             reason: score.map_or(AccountReason::Default, |score| {
                 AccountReason::Routed(RoutingReason::capacity(&score))
             }),
-            instead_of: Some(left),
+            instead_of: Some(LeftAccount {
+                account: left,
+                because: Some(automation.cause.into()),
+            }),
         };
         if let Err(error) = with_registry(self.host, |registry| {
             registry.automation_run_went_on(run, on)

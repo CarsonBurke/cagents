@@ -99,7 +99,7 @@ impl Draft {
             .into(),
             crate::design::caption(match self.account {
                 DraftAccount::Auto => {
-                    "Each run starts on the account a new chat here would, and can move to another when that one runs out."
+                    "cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first while it has usage. An account set for the project is always used."
                 }
                 DraftAccount::Listed(_) => {
                     "Every run stays on this account, and waits while it is out or signed out."

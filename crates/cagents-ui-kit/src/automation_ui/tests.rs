@@ -459,21 +459,10 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
         Some(format!("Run requested. {diagnostic}").as_str())
     );
     // The list row beside it says the same, not "Queued".
-    state.rows[0].active_firing = Some(waiting.id);
     assert_eq!(
-        state.last_label(&state.rows[0]),
+        rows::last_label(&state.rows[0]),
         "Waiting for an agent slot"
     );
-    // Once the list says the run moved on, a later accepted run reads as
-    // queued until it is read again.
-    let mut finished = state.rows[0].clone();
-    finished.last_state = Some(FiringState::Succeeded);
-    finished.active_firing = None;
-    state.forget_wait(&finished);
-    state.rows[0] = finished;
-    state.rows[0].last_state = Some(FiringState::Accepted);
-    state.rows[0].active_firing = Some(Uuid::new_v4());
-    assert_eq!(state.last_label(&state.rows[0]), "Queued");
 }
 
 /// A run its account stopped says so beside its automation too, though it
@@ -495,12 +484,17 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
         ..Default::default()
     };
     state.refresh_last_outcome(&waiting, true);
-    state.rows[0].active_firing = Some(waiting.id);
-    assert_eq!(state.last_label(&state.rows[0]), "Waiting for usage");
+    assert_eq!(rows::last_label(&state.rows[0]), "Waiting for usage");
+
+    // Only a run started by hand can wait while the automation is paused.
+    state.rows[0].enabled = false;
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text("Last: Waiting for usage");
+    outline.text("Next: its waiting run, started by hand");
 
     waiting.diagnostic = None;
     state.refresh_last_outcome(&waiting, true);
-    assert_eq!(state.last_label(&state.rows[0]), "Queued");
+    assert_eq!(rows::last_label(&state.rows[0]), "Queued");
 }
 
 #[test]
@@ -1911,11 +1905,7 @@ fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
         ..Default::default()
     };
     let outline = Outline::of(&state, 900.0, 700.0);
-    for text in [
-        diagnostic,
-        "The agent starts once the wait is over.",
-        "Cancel run",
-    ] {
+    for text in [diagnostic, "Cancel run"] {
         outline.text(text);
     }
     let says = |start: &str| {
@@ -1925,6 +1915,67 @@ fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
             .any(|(text, _)| text.starts_with(start))
     };
     assert!(says("Waiting since: ") && !says("Started: "));
+    assert!(!says("The agent") && !says("The automation is paused"));
+}
+
+/// A run started by hand on a paused automation goes on after its wait.
+#[test]
+fn a_waiting_run_started_by_hand_says_that_it_goes_on_while_paused() {
+    use crate::automations::{FiringState, Occurrence, Trigger};
+    let mut automation = automation();
+    automation.enabled = false;
+    let mut detail = run_of(&automation);
+    detail.firing.state = FiringState::Accepted;
+    detail.firing.finished_ms = None;
+    detail.firing.diagnostic = Some("Waiting for usage: Work is out until Friday.".into());
+    detail.firing.trigger = Trigger::Manual {
+        request: Uuid::new_v4(),
+    };
+    let mut state = State {
+        run: Some(detail),
+        selected: Some(automation),
+        ..Default::default()
+    };
+    let says = |state: &State| {
+        Outline::of(state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with("The automation is paused, but"))
+    };
+    assert!(says(&state));
+    state.selected.as_mut().unwrap().enabled = true;
+    assert!(!says(&state));
+    state.selected.as_mut().unwrap().enabled = false;
+    state.run.as_mut().unwrap().firing.trigger = Trigger::Scheduled {
+        occurrence: Occurrence {
+            due_ms: 1,
+            local: "2026-03-02T09:00".into(),
+        },
+    };
+    assert!(!says(&state));
+}
+
+/// An account added elsewhere is read again once, and named after.
+#[test]
+fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
+    use crate::automations::{AccountReason, RunAccount};
+    let work = account("Work", Provider::Codex);
+    let mut detail = run_of(&automation());
+    detail.firing.account = Some(RunAccount {
+        account: work.id.clone(),
+        reason: AccountReason::Default,
+        instead_of: None,
+    });
+    let mut state = State {
+        run: Some(detail),
+        ..Default::default()
+    };
+    assert!(state.take_unlisted_account());
+    assert!(!state.take_unlisted_account());
+    state.set_labels(vec![work], true);
+    Outline::of(&state, 900.0, 700.0).text("Ran on Work, the default account for its project.");
+    state.unlisted_accounts.clear();
+    assert!(!state.take_unlisted_account());
 }
 
 #[test]

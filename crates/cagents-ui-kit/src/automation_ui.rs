@@ -258,7 +258,9 @@ pub fn openable_run_agent(detail: &RunDetail) -> Option<&Agent> {
     run_agent_for_open(detail).ok()
 }
 
-fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
+/// The run's agent, or why it can't be opened, where nothing else on its page
+/// says so.
+fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, Option<&'static str>> {
     use crate::agent_execution::HostedSession;
 
     let active = detail.firing.state.is_active();
@@ -271,25 +273,25 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
         .agent
         .as_ref()
         .ok_or(if detail.firing.awaits_start() {
-            "The agent starts once the wait is over."
+            None
         } else if active {
-            "The agent is still starting."
+            Some("The agent is still starting.")
         } else {
-            "This run has no chat."
+            Some("This run has no chat.")
         })?;
     if agent.closed {
-        return Err("The agent was closed.");
+        return Err(Some("The agent was closed."));
     }
     if agent.origin
         != (Origin::Automation {
             id: detail.firing.automation,
         })
     {
-        return Err("The agent is unavailable.");
+        return Err(Some("The agent is unavailable."));
     }
     if agent.spec.surface == Surface::Terminal {
         if detail.definition.session_mode == SessionMode::Fresh && finished {
-            return Err("This run's terminal has ended.");
+            return Err(Some("This run's terminal has ended."));
         }
         if agent
             .console
@@ -298,9 +300,9 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             .is_none_or(|proof| !proof.is_complete())
         {
             return Err(if active {
-                "The terminal is still starting."
+                Some("The terminal is still starting.")
             } else {
-                "The terminal is unavailable."
+                Some("The terminal is unavailable.")
             });
         }
     } else {
@@ -310,9 +312,9 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             .filter(|source| source.has_complete_proof())
         else {
             return Err(if active {
-                "The chat is still starting."
+                Some("The chat is still starting.")
             } else {
-                "This run has no saved chat."
+                Some("This run has no saved chat.")
             });
         };
         if let HostedSession::Chat(session) = source
@@ -320,7 +322,7 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             && session.launch.session_id.is_none()
             && finished
         {
-            return Err("This run has no saved chat.");
+            return Err(Some("This run has no saved chat."));
         }
     }
     Ok(agent)
@@ -1216,10 +1218,6 @@ pub struct State {
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
     last_firings: BTreeMap<Uuid, (u64, Uuid)>,
-    // What each automation's newest firing read, still accepted, waits for:
-    // an agent slot, or its account. The list's summaries carry only the
-    // state, so a row reads the wait from here until its state moves on.
-    waits: Tracked<BTreeMap<Uuid, &'static str>>,
     more: bool,
     after: Option<Uuid>,
     loaded_list_refresh: Option<LoadedListRefresh>,
@@ -1282,6 +1280,9 @@ pub struct State {
     accounts: Vec<AccountChoice>,
     models: Models,
     archived_accounts: Vec<AccountChoice>,
+    /// The accounts runs named that were not among them, which were asked
+    /// for once; see [`State::take_unlisted_account`].
+    unlisted_accounts: BTreeSet<AccountId>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
     /// Pending proposals waiting for approval, counted on the pane's tabs.
@@ -1780,43 +1781,47 @@ impl State {
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
             row.last_state = Some(firing.state);
             self.last_firings.insert(firing.automation, key);
-            match firing.waits_for() {
-                Some(label) => {
-                    self.waits.insert(firing.automation, label);
-                }
-                None => self.end_wait(firing.automation),
-            }
+            row.waiting = firing.waits_for().map(str::to_owned);
         }
     }
 
-    fn end_wait(&mut self, automation: Uuid) {
-        if self.waits.contains_key(&automation) {
-            self.waits.remove(&automation);
-        }
+    /// Whether the automation is known to be paused.
+    fn is_paused(&self, automation: Uuid) -> bool {
+        self.selected
+            .as_ref()
+            .filter(|selected| selected.id == automation)
+            .map(|selected| selected.enabled)
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|row| row.id == automation)
+                    .map(|row| row.enabled)
+            })
+            == Some(false)
     }
 
-    /// Forgets a wait read earlier once the list says the automation's
-    /// newest run is no longer accepted and active: the wait ended, and a later
-    /// run must be read again before it reads as one.
-    fn forget_wait(&mut self, row: &Summary) {
-        if row.last_state != Some(crate::automations::FiringState::Accepted)
-            || row.active_firing.is_none()
-        {
-            self.end_wait(row.id);
-        }
-    }
-
-    /// How a list row's newest run reads: a wait this pane has read says what
-    /// for; otherwise the summary's state.
-    fn last_label(&self, row: &Summary) -> &'static str {
-        let waits = row
-            .active_firing
-            .filter(|_| row.last_state == Some(crate::automations::FiringState::Accepted))
-            .and_then(|_| self.waits.get(&row.id));
-        match row.last_state {
-            Some(state) => waits.copied().unwrap_or_else(|| state.label()),
-            None => "No runs",
-        }
+    /// Whether the run shown names an account this window doesn't list, such
+    /// as one added from the command line, so that the accounts are worth
+    /// reading again. Asked once for each account.
+    pub fn take_unlisted_account(&mut self) -> bool {
+        let Some(on) = self
+            .run
+            .as_ref()
+            .and_then(|run| run.firing.account.as_ref())
+        else {
+            return false;
+        };
+        let unlisted = std::iter::once(&on.account)
+            .chain(on.instead_of.as_ref().map(|left| &left.account))
+            .find(|id| {
+                !self
+                    .accounts
+                    .iter()
+                    .chain(&self.archived_accounts)
+                    .any(|account| account.id == **id)
+            })
+            .cloned();
+        unlisted.is_some_and(|id| self.unlisted_accounts.insert(id))
     }
 
     fn refresh_loaded_list(&mut self, refresh: LoadedListRefresh, rows: Vec<Summary>) {
@@ -1848,7 +1853,6 @@ impl State {
         self.rows
             .retain(|row| !in_range(row.id) || listed.contains(&row.id));
         for row in rows {
-            self.forget_wait(&row);
             if let Some(current) = self.rows.iter_mut().find(|loaded| loaded.id == row.id) {
                 self.last_firings.remove(&row.id);
                 *current = row;
@@ -2787,7 +2791,6 @@ impl State {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
                         self.last_firings.remove(&row.id);
-                        self.forget_wait(&row);
                         if let Some(current) =
                             self.rows.iter_mut().find(|current| current.id == row.id)
                         {
@@ -2826,7 +2829,10 @@ impl State {
                         self.forget_lifecycle();
                     }
                     if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
-                        *row = automation.summary(row.last_state);
+                        *row = Summary {
+                            waiting: row.waiting.take(),
+                            ..automation.summary(row.last_state)
+                        };
                     } else {
                         self.rows.push(automation.summary(None));
                         self.rows.sort_by_key(|row| row.id);
@@ -4524,15 +4530,23 @@ impl State {
                         "Session release pending. New runs cannot start until cleanup finishes.",
                     ));
                 }
-                if let Some(on) = &run.firing.account {
-                    let accounts = || self.accounts.iter().chain(&self.archived_accounts);
-                    content = content.push(crate::design::body(format!(
-                        "Account: {}",
-                        on.describe(|id| crate::command_ui::account_label(accounts(), id))
-                    )));
+                let accounts = || self.accounts.iter().chain(&self.archived_accounts);
+                if let Some(on) = run
+                    .firing
+                    .describe_account(|id| crate::command_ui::account_label(accounts(), id))
+                {
+                    content = content.push(crate::design::body(on));
                 }
                 if let Some(diagnostic) = &run.firing.diagnostic {
                     content = content.push(crate::design::body(diagnostic));
+                }
+                if run.firing.waits_for().is_some()
+                    && !run.firing.trigger.follows_enabled()
+                    && self.is_paused(run.firing.automation)
+                {
+                    content = content.push(crate::design::body(
+                        "The automation is paused, but this run was started by hand, so it still goes on.",
+                    ));
                 }
                 if let Some(result) = run.run.as_ref().map(|run| &run.result) {
                     // A run that never started has no result text; an empty
@@ -4578,7 +4592,7 @@ impl State {
                         "This chat is now managed from the workspace.",
                     ));
                 }
-                if let Err(reason) = open_agent {
+                if let Err(Some(reason)) = open_agent {
                     content = content.push(crate::design::caption(reason));
                 }
             }

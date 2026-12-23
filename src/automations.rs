@@ -1025,7 +1025,24 @@ pub struct RunAccount {
     /// The account it would have used, or was using, which could take no more
     /// work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instead_of: Option<AccountId>,
+    pub instead_of: Option<LeftAccount>,
+}
+
+/// An account a run left, or did not start on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftAccount {
+    pub account: AccountId,
+    /// What kept the work from it, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub because: Option<LeftBecause>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftBecause {
+    Usage,
+    SignIn,
+    Capacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,22 +1059,45 @@ pub enum AccountReason {
 }
 
 impl RunAccount {
-    /// The account as `name` has it, with why the run went there.
-    pub fn describe(&self, name: impl Fn(&AccountId) -> String) -> String {
-        let reason = match &self.reason {
-            AccountReason::Chosen => "chosen for this automation".into(),
-            AccountReason::Default => crate::commands::RoutingReason::SelectedAccount.describe(),
-            AccountReason::SameAgent => "the account this automation's agent is on".into(),
-            AccountReason::Routed(reason) => reason.describe(),
+    /// The account as `name` has it, with why the run went there: what follows
+    /// "Ran on".
+    fn describe(&self, name: impl Fn(&AccountId) -> String) -> String {
+        use crate::commands::RoutingReason;
+        let mut says = name(&self.account);
+        let capacity = match &self.reason {
+            AccountReason::Routed(RoutingReason::Capacity {
+                remaining_basis_points,
+                safe,
+                ..
+            }) => {
+                says.push_str(&format!(
+                    " with {}% left",
+                    (remaining_basis_points + 50) / 100
+                ));
+                Some(*safe)
+            }
+            _ => None,
         };
-        let account = name(&self.account);
-        match &self.instead_of {
-            Some(left) => format!(
-                "{account} — {reason}; {} could take no more work",
-                name(left)
-            ),
-            None => format!("{account} — {reason}"),
+        if let Some(left) = &self.instead_of {
+            let why = match left.because {
+                Some(LeftBecause::Usage) => "was out of usage",
+                Some(LeftBecause::SignIn) => "was signed out",
+                Some(LeftBecause::Capacity) => "had no capacity for the model",
+                None => "could take no more work",
+            };
+            return format!("{says}, because {} {why}.", name(&left.account));
         }
+        let why = match (&self.reason, capacity) {
+            (_, Some(true)) => ", which would most likely have gone unused".into(),
+            (_, Some(false)) => {
+                ". Every account may run out, and this one holds up the least work".into()
+            }
+            (AccountReason::Chosen, _) => ", the account chosen for this automation".into(),
+            (AccountReason::Default, _) => ", the default account for its project".into(),
+            (AccountReason::SameAgent, _) => ", the account its agent was already on".into(),
+            (AccountReason::Routed(reason), _) => format!(": {}", reason.describe()),
+        };
+        format!("{says}{why}.")
     }
 }
 
@@ -1101,6 +1141,16 @@ impl Firing {
         [AWAITING_USAGE, AWAITING_SIGN_IN, AWAITING_CAPACITY]
             .into_iter()
             .find(|label| self.state == FiringState::Accepted && self.says(label))
+    }
+
+    /// Which account its run went to, named as `name` has it, and why.
+    pub fn describe_account(&self, name: impl Fn(&AccountId) -> String) -> Option<String> {
+        let verb = match self.state {
+            FiringState::Running => "Running on",
+            state if state.is_active() => "On",
+            _ => "Ran on",
+        };
+        Some(format!("{verb} {}", self.account.as_ref()?.describe(name)))
     }
 
     /// Why its run could not start, where it is tried again.
@@ -1398,6 +1448,10 @@ pub struct Summary {
     pub next: Option<Occurrence>,
     pub active_firing: Option<Uuid>,
     pub last_state: Option<FiringState>,
+    /// What its active run waits for, as [`Firing::waits_for`] has it. Read
+    /// from that run for each list rather than saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
     pub blocked: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
@@ -1421,6 +1475,7 @@ impl Automation {
             next: self.next.clone(),
             active_firing: self.active_firing,
             last_state,
+            waiting: None,
             blocked: self.blocked.clone(),
             visibility: self.definition.visibility.unwrap_or_default(),
             event: self
