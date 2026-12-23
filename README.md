@@ -157,6 +157,7 @@ the guides in [`docs/`](docs/):
 - [Android app](mobile/README.md): follow and steer agents from your phone
 - [Mobile API](docs/mobile-api.md): the protocol the phone app speaks
 - [Development](docs/development.md): building, running, and testing
+- [Words the app uses](docs/words.md): one name for each thing, and how to write the rest
 - [Performance](docs/performance.md): workloads and reference results
 - [Releasing](docs/releasing.md): building and publishing releases
 
