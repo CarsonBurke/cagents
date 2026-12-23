@@ -518,7 +518,13 @@ impl Calls {
                     diffs.iter().any(|change| change.path == place)
                 }),
             );
-            subject.detail("Other settings", beside_patches(rest, diffs));
+            let (settings, too_long) = beside_patches(rest, diffs);
+            subject.detail("Other settings", settings);
+            if too_long {
+                unsaid.push(format!(
+                    "Some of what {agent} sent with it is too long to show here."
+                ));
+            }
             subject.unshown = unsaid.join(" ");
             return subject;
         }
@@ -978,11 +984,51 @@ fn other_places(locations: &[String], named: impl Fn(&str) -> bool) -> String {
 /// The most text an argument beside a patch is repeated in.
 const MAX_BESIDE_PATCH: usize = 1024;
 
+/// The arguments agents repeat a patched file's path and text in. Any other
+/// that reads like the patch can still be something to act on, as a command
+/// to run after the edit is.
+fn repeats_patch(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    [
+        "path",
+        "file",
+        "filename",
+        "filepath",
+        "absolutepath",
+        "targetfile",
+        "old",
+        "new",
+        "oldtext",
+        "newtext",
+        "oldstring",
+        "newstring",
+        "oldstr",
+        "newstr",
+        "oldcontent",
+        "newcontent",
+        "content",
+        "contents",
+        "codecontent",
+        "targetcontent",
+        "replacementcontent",
+        "replacementchunks",
+        "text",
+        "edits",
+        "diff",
+        "patch",
+    ]
+    .contains(&key.as_str())
+}
+
 /// What a call that comes with patches is asked with beyond them, as lines
-/// to read. Agents repeat the file and its old and new text as arguments,
-/// which the patches already show; anything else is stated, and an argument
-/// too long to repeat is at least counted.
-fn beside_patches(input: Value, changes: &[FileChange]) -> String {
+/// to read, and whether some of it is too long to be among them. Agents
+/// repeat the file and its old and new text as arguments, which the patches
+/// already show; anything else is stated.
+fn beside_patches(input: Value, changes: &[FileChange]) -> (String, bool) {
     let lines: HashSet<&str> = changes
         .iter()
         .flat_map(|change| change.diff.lines())
@@ -997,24 +1043,26 @@ fn beside_patches(input: Value, changes: &[FileChange]) -> String {
     let in_patch = |text: &str| {
         text.trim().contains(char::is_whitespace) && text.lines().all(|line| lines.contains(line))
     };
-    fn shown(value: &Value, text: &dyn Fn(&str) -> bool) -> bool {
+    fn shown(key: &str, value: &Value, text: &dyn Fn(&str) -> bool) -> bool {
         match value {
             Value::Null => true,
-            Value::String(value) => value.is_empty() || text(value),
-            Value::Array(values) => values.iter().all(|value| shown(value, text)),
-            Value::Object(values) => values.values().all(|value| shown(value, text)),
+            Value::String(value) => value.is_empty() || repeats_patch(key) && text(value),
+            Value::Array(values) => values.iter().all(|value| shown(key, value, text)),
+            Value::Object(values) => values.iter().all(|(key, value)| shown(key, value, text)),
             Value::Bool(_) | Value::Number(_) => false,
         }
     }
     let Value::Object(arguments) = input else {
-        return readable(&input);
+        return (readable(&input), false);
     };
+    let mut too_long = false;
     let others = arguments
         .into_iter()
-        .filter(|(_, value)| !shown(value, &|text: &str| is_path(text) || in_patch(text)))
+        .filter(|(key, value)| !shown(key, value, &|text: &str| is_path(text) || in_patch(text)))
         .map(|(key, value)| {
             let text = readable(&value);
             let value = if text.len() > MAX_BESIDE_PATCH {
+                too_long = true;
                 Value::String(format!(
                     "{} lines, too long to repeat here",
                     text.lines().count()
@@ -1025,7 +1073,7 @@ fn beside_patches(input: Value, changes: &[FileChange]) -> String {
             (key, value)
         })
         .collect();
-    readable(&Value::Object(others))
+    (readable(&Value::Object(others)), too_long)
 }
 
 fn raw_output(raw: &Value) -> String {

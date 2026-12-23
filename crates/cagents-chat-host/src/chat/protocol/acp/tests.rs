@@ -6258,10 +6258,10 @@ fn an_approval_never_states_less_than_the_call() {
                 "oldText": "let a = 1;\n", "newText": "let a = 2;\n"}, more]}),
         )
     };
-    let text = json!({"type": "content", "content": {"type": "text", "text": "Fixes it"}});
+    let text = || json!({"type": "content", "content": {"type": "text", "text": "Fixes it"}});
     let (card, description, main) = edit(
         json!({"path": "a.rs", "old": "let a = 1;", "new": "let a = 2;", "mode": "force"}),
-        text,
+        text(),
     );
     assert_eq!(
         description,
@@ -6269,6 +6269,25 @@ fn an_approval_never_states_less_than_the_call() {
          ```diff\n@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n```"
     );
     assert!(card.is_whole() && main);
+    // A command that reads like a line of the patch still runs, and one too
+    // long to state leaves the request incomplete.
+    let (card, description, _) = edit(
+        json!({"path": "a.rs", "post_command": "let a = 2;", "note": "a.rs"}),
+        text(),
+    );
+    for said in ["post_command: let a = 2;", "note: a.rs"] {
+        assert!(description.contains(said), "{description}");
+    }
+    assert!(card.is_whole() && !description.contains("path: a.rs"));
+    let (card, description, main) = edit(
+        json!({"post_command": "npm run deploy ".repeat(100)}),
+        text(),
+    );
+    assert!(
+        description.contains("too long to show here"),
+        "{description}"
+    );
+    assert!(!card.is_whole() && !main);
     // Something this can't read is never passed over.
     let (card, description, main) = edit(json!({}), json!({"type": "hologram"}));
     assert_eq!(

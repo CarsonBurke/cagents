@@ -397,6 +397,36 @@ fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field()
     );
 }
 
+/// The phone tells what an answer grants by its label alone, in the words it
+/// was released with.
+#[test]
+fn the_phone_reads_what_an_answer_grants_from_its_label() {
+    let label = |id: &str, label: &str| {
+        action_label(&chat::Choice {
+            id: id.into(),
+            label: label.into(),
+            description: String::new(),
+        })
+    };
+    for (id, desktop, phone) in [
+        (
+            "approve:bypassPermissions",
+            "Approve",
+            "Approve and bypass permissions",
+        ),
+        ("approve:manual", "Approve", "Approve and ask before edits"),
+        (
+            "decision-1",
+            "Always allow \u{201c}git rebase --abort\u{201d}",
+            "Allow and remember \u{201c}git rebase --abort\u{201d}",
+        ),
+        ("decision-2", "Always deny", "Deny and remember"),
+        ("allow", "Allow once", "Allow once"),
+    ] {
+        assert_eq!(label(id, desktop), phone);
+    }
+}
+
 /// The phone lays an approval out from its parts, and offers a main answer
 /// only for one it can show whole.
 #[test]

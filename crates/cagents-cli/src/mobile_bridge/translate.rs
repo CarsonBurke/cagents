@@ -490,7 +490,7 @@ fn request(request: &chat::Request) -> api::PendingRequest {
             .iter()
             .map(|action| api::Choice {
                 note: action.id == chat::DENY && request.takes_denial_note(),
-                label: spelled_out(&action.label).into_owned(),
+                label: spelled_out(&action_label(action)).into_owned(),
                 description: spelled_out(&action.description).into_owned(),
                 ..choice(action)
             })
@@ -532,6 +532,32 @@ fn choice(choice: &chat::Choice) -> api::Choice {
         description: choice.description.clone(),
         note: false,
     }
+}
+
+/// An answer's label as the phone app reads it. It tells a lasting answer by
+/// how its label starts, in the words it was released with, and shows no terms
+/// under a plan's main answer, so what approving allows goes in the label.
+fn action_label(action: &chat::Choice) -> String {
+    if action.label == "Approve"
+        && let Some(mode) = chat::plan_approval_mode(&action.id)
+    {
+        return match mode {
+            "bypassPermissions" => "Approve and bypass permissions",
+            "auto" => "Approve and use auto mode",
+            "acceptEdits" => "Approve and accept edits automatically",
+            _ => "Approve and ask before edits",
+        }
+        .into();
+    }
+    for (label, phone) in [
+        (chat::ALLOW_AND_REMEMBER, "Allow and remember"),
+        (chat::DENY_AND_REMEMBER, "Deny and remember"),
+    ] {
+        if let Some(rule) = action.label.strip_prefix(label) {
+            return format!("{phone}{rule}");
+        }
+    }
+    action.label.clone()
 }
 
 fn tool_status(status: chat::ToolStatus) -> api::ToolStatus {
