@@ -200,14 +200,14 @@ pub enum AgentCommand {
     #[command(
         after_help = "A run holds a slot while it is accepted, running or waiting, and an \
         interrupted run holds one until its owner acknowledges it or closes the agent. A caller \
-        is a session and its successors, your shells together, or one automation. The daemon \
-        applies a change at its next submission."
+        is a session and its successors, or one automation; what you start yourself counts \
+        only toward the total. The daemon applies a change at its next submission."
     )]
     Limits {
         /// Runs one caller may hold at once.
         #[arg(long, value_name = "N")]
         per_caller: Option<usize>,
-        /// Runs every caller may hold together.
+        /// Runs you and every caller may hold together.
         #[arg(long, value_name = "N")]
         total: Option<usize>,
     },

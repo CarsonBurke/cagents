@@ -160,12 +160,13 @@ def frame(**fields):
     print(json.dumps(fields))
 
 
-def tool(step, command, output):
-    """One command an agent ran, as Claude streams it."""
+def tool(step, command, output, *, writes=None):
+    """One call an agent made, as Claude streams it: a command, or the file it writes."""
     name = f"work-@TURN@-{step}"
+    call = {"name": "Bash", "input": {"command": command}} if not writes else {
+        "name": "Write", "input": {"file_path": str(writes), "content": command}}
     frame(type="assistant", uuid=f"{name}-call", message={
-        "id": name, "role": "assistant", "content": [{
-            "type": "tool_use", "id": name, "name": "Bash", "input": {"command": command}}]})
+        "id": name, "role": "assistant", "content": [{"type": "tool_use", "id": name, **call}]})
     frame(type="user", uuid=f"{name}-result", message={"role": "user", "content": [{
         "type": "tool_result", "tool_use_id": name, "content": output or "(no output)"}]})
 
@@ -251,7 +252,8 @@ def work(history, turn, step):
         git(checkout, "add", file)
         git(checkout, "commit", "-qm", title)
         note(root, event="commit", thing=thing, session=session)
-        tool(step, f"git commit -m '{title}'", title)
+        tool(step, line + "\n", f"File created successfully at: {checkout / file}",
+             writes=checkout / file)
         return
 
     # Told what is wrong with it, an agent mends it once.
@@ -276,7 +278,10 @@ def work(history, turn, step):
         note(root, event="push", thing=thing, session=session)
         change_pull_request(root, thing, headRefOid=head, statusCheckRollup=check("SUCCESS"),
                             mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="")
-        tool(step, f"git push origin {thing}", "")
+        tool(step, f"cd .worktrees/{thing} && git commit -qam '{title}' && "
+             f"git push -u origin {thing}",
+             f"To https://github.com/{SLUG}.git\n * [new branch]      {thing} -> {thing}\n"
+             f"branch '{thing}' set up to track 'origin/{thing}'.")
         return
 
     if not pull_request:
@@ -289,7 +294,8 @@ def work(history, turn, step):
         note(root, event="pull_request", thing=thing, session=session)
         change_pull_request(root, thing, statusCheckRollup=check("SUCCESS"),
                             mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="")
-        tool(step, f"gh pr create --title '{title}'", opened.stdout.strip())
+        tool(step, f"cd .worktrees/{thing} && gh pr create --base main --head {thing} "
+             f"--title '{title}' --body '{title}.'", opened.stdout.strip())
         return
 
     note(root, event="done", thing=thing, session=session)
