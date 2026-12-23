@@ -278,8 +278,7 @@ impl Fixture {
     /// The person stops what `agent` does. Returns its session.
     fn stops(&self, agent: AgentId) -> TerminalId {
         let session = self.agent_record(agent).session.unwrap().id();
-        let chats = self.daemon.host.services().unfinished().unwrap();
-        assert!(chats.halt(session, 1));
+        agent_execution::continuation::interrupted(&self.daemon.host, session);
         session
     }
 

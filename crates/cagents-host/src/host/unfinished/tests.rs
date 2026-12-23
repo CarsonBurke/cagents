@@ -546,8 +546,7 @@ fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
     let halted = |handle: &Handle, id| handle.is_halted(&[id].into());
     {
         let (handle, writer) = Handle::at(&path).unwrap();
-        assert!(handle.halt(chat.id, 3));
-        assert!(!handle.halt(chat.id, 3));
+        handle.halt(chat.id, Some(3));
         // The start of the turn that was stopped can be told late.
         let _ = handle.turn_started(chat.id, 3, &none);
         // The person's exit of cagents, and the chat's leaving it, are no
@@ -563,7 +562,7 @@ fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
         // Another provider counts its turns from one again.
         let _ = handle.turn_started(chat.id, 1, &none);
         assert!(!halted(&handle, chat.id));
-        assert!(handle.halt(chat.id, 1));
+        handle.halt(chat.id, Some(1));
     }
     {
         let (handle, _writer) = Handle::at(&path).unwrap();

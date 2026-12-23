@@ -181,7 +181,7 @@ impl Store {
         Ok(entries)
     }
 
-    /// The chats someone stopped that have not gone on since.
+    /// The chats the person interrupted that have not gone on since.
     pub(super) fn load_halted(&mut self) -> Result<BTreeSet<TerminalId>, String> {
         let mut statement = self
             .0

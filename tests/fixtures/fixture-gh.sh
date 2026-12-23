@@ -18,11 +18,12 @@
 #       review context, file, discussion and checkout reads, and marking its
 #       files viewed or not, which rewrites their viewerViewedState here.
 #       fixtureReviewThreads supplies the review threads, when present.
-#       fixtureReviews, each {id, state, author: {login}, commit: {oid},
-#       body}, are the reviews that can hold it back, oldest first: COMMENTED
-#       ones, and each author's last of the others. They are by someone who
-#       can push unless authorCanPushToRepository is false. fixtureCommits
-#       lists its commits' IDs, oldest first, or else it has only its head.
+#       fixtureReviews, each {id, url, state, author: {login}, commit: {oid},
+#       body}, are its reviews, oldest first. Those that can hold it back
+#       are COMMENTED ones, and each author's last of the others. They are by
+#       someone who can push unless authorCanPushToRepository is false.
+#       fixtureCommits lists its commits' IDs, oldest first, or else it has
+#       only its head.
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
@@ -548,7 +549,7 @@ review_read() {
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
         (if $section == "context" then
             with_entries(select(.key | startswith("fixture") | not)) + {viewerDidAuthor: (.author.login == $login),
-                reviews: connection([]; null), files: files,
+                reviews: connection(.fixtureReviews // []; null), files: files,
                 latestOpinionatedReviews: connection(reviews(.state != "COMMENTED"); null),
                 recorded: {nodes: reviews(.state == "COMMENTED"), pageInfo: {hasPreviousPage: false, startCursor: null}},
                 history: {nodes: (.fixtureCommits // [.headRefOid] | map({commit: {oid: .}}))}}
@@ -556,6 +557,8 @@ review_read() {
             {files: files}
          elif $section == "reviewThreads" then
             {reviewThreads: connection(.fixtureReviewThreads // []; null)}
+         elif $section == "reviews" then
+            {reviews: connection(.fixtureReviews // []; null)}
          elif $section == "checkout" then
             checkout_head
          else

@@ -94,16 +94,14 @@ impl Draft {
         ])
         .spacing(space::S)
         .width(Length::Fill);
-        let triggers: Vec<&str> = if self.stewards_candidates() {
-            let mut options = TRIGGERS.to_vec();
-            options.push("When candidates are queued");
-            options
-        } else {
-            TRIGGERS.to_vec()
-        };
         let mut schedule = widget::column::with_children(vec![
             crate::design::caption("Starts").into(),
-            crate::ui_controls::field::select(triggers, Some(self.trigger), Action::Trigger).into(),
+            crate::ui_controls::field::select(
+                TRIGGERS.to_vec(),
+                Some(self.trigger),
+                Action::Trigger,
+            )
+            .into(),
         ])
         .spacing(space::S)
         .width(Length::Fill);
@@ -117,17 +115,6 @@ impl Draft {
                 ))
                 .push(crate::design::caption(
                     "Runs once for each pull request that merges while it's on. Only a worktree other than the main checkout counts, and only while its branch hasn't moved since the merge. Each run is told the pull request and worktree after its instructions. With no window open, a run can start up to about ten minutes after the merge.",
-                ));
-        } else if self.stewards_candidates() {
-            schedule = schedule
-                .push(crate::design::caption("Stewards candidates from"))
-                .push(crate::ui_controls::field::select(
-                    SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
-                    SCOPES.iter().position(|scope| *scope == self.scope),
-                    Action::Scope,
-                ))
-                .push(crate::design::caption(
-                    "Runs one queued candidate at a time in each candidate's verified checkout with a fresh session, even with every window closed.",
                 ));
         } else if self.answers_prompts() {
             schedule = schedule
@@ -167,38 +154,30 @@ impl Draft {
             }
             schedule = schedule.push(self.timezone_picker()).push(self.next_run());
         }
-        if !self.stewards_candidates() {
+        schedule = schedule
+            .push(crate::design::horizontal_rule())
+            .push(
+                crate::ui_controls::field::checkbox(self.reuse)
+                    .label("Continue in the same agent")
+                    .on_toggle(Action::Reuse),
+            )
+            .push(crate::design::caption(match self.surface {
+                Surface::Chat => {
+                    "Otherwise, each run starts a fresh chat. If you take over a chat, the next run starts a new one."
+                }
+                Surface::Terminal => {
+                    "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse."
+                }
+            }));
+        if self.reuse {
+            let times = self.reuse_times();
+            let chosen = times.iter().position(|time| *time == self.reuse_minutes);
             schedule = schedule
-                .push(crate::design::horizontal_rule())
-                .push(
-                    crate::ui_controls::field::checkbox(self.reuse)
-                        .label("Continue in the same agent")
-                        .on_toggle(Action::Reuse),
-                )
-                .push(crate::design::caption(match self.surface {
-                    Surface::Chat => {
-                        "Otherwise, each run starts a fresh chat. If you take over a chat, the next run starts a new one."
-                    }
-                    Surface::Terminal => {
-                        "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse."
-                    }
-                }));
-            if self.reuse {
-                let times = self.reuse_times();
-                let chosen = times.iter().position(|time| *time == self.reuse_minutes);
-                schedule = schedule
-                    .push(crate::design::caption("Start over when idle for"))
-                    .push(crate::ui_controls::field::select(
-                        times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
-                        chosen,
-                        Action::ReuseTime,
-                    ));
-            }
-        } else {
-            schedule = schedule
-                .push(crate::design::horizontal_rule())
-                .push(crate::design::caption(
-                    "Each queued candidate runs in a fresh session inside its own verified checkout.",
+                .push(crate::design::caption("Start over when idle for"))
+                .push(crate::ui_controls::field::select(
+                    times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
+                    chosen,
+                    Action::ReuseTime,
                 ));
         }
         schedule = schedule
@@ -280,20 +259,6 @@ impl Draft {
                 )
                 .into(),
             ));
-        } else if self.advanced && self.stewards_candidates() {
-            let advanced = widget::column::with_children(vec![
-                input("Permission mode", &self.permission, Field::Permission),
-                crate::design::caption(
-                    "Leave blank to use the provider default. Candidate steward automations run without a shell precheck; Git verification runs directly.",
-                )
-                .into(),
-            ])
-            .spacing(space::S);
-            fields = fields.push(form_section(
-                "Execution",
-                "Optional permissions (precheck disabled for stewarding)",
-                advanced.into(),
-            ));
         } else if self.advanced {
             let mut advanced = widget::column::with_children(vec![
                 input("Permission mode", &self.permission, Field::Permission),
@@ -331,8 +296,6 @@ impl Draft {
             "New automations start paused. Changes to what starts it or how it runs pause existing automations. Runs never overlap; prompts that arrive during a run wait for the next."
         } else if self.runs_on_merges() {
             "New automations start paused. Changes to what starts it or how it runs pause existing automations. Runs never overlap; a merge during a run waits for it to finish."
-        } else if self.stewards_candidates() {
-            "New automations start paused. Changes to what starts it or how it runs pause existing automations. Runs never overlap; queued candidates wait their turn in order."
         } else {
             "New automations start paused. Changes to schedule or execution settings pause existing automations. Runs never overlap; missed runs older than 15 minutes are skipped."
         }));

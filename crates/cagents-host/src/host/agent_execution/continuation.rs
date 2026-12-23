@@ -1432,6 +1432,7 @@ fn refused_before_it_began(failure: Option<&str>) -> bool {
 
 /// The person interrupts `chat`, so what it was doing stays stopped.
 pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
+    super::super::unfinished::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier
             .continuations()
