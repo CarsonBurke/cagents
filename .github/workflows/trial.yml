@@ -1,63 +1,25 @@
-name: Rust
-
-# scripts/land-pr reads the base from a run that replaced a cancelled one.
-run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_request.title, github.base_ref) }}
-
-# Builds, lints and tests the Rust lanes scripts/rust-ci covers: some for every
-# pull request that needs them, the longer ones when asked for. The other lanes,
-# and every measurement, still run on the build host.
+name: Trial side by side
 on:
-  pull_request:
-  # `scripts/rust-ci request` asks for lanes at a branch's exact head: a pull
-  # request's, or the union a merge train pushed to a merge-train/ branch. Only
-  # someone who can write to the repository can.
-  workflow_dispatch:
-    inputs:
-      lanes:
-        description: The lanes to run, separated by commas
-        required: true
-        type: string
-      sha:
-        description: The commit to test, which must be the branch's own
-        required: true
-        type: string
-
+  push:
+    branches: [ci/trial-side-by-side]
 permissions:
   contents: read
-
 concurrency:
-  # A newer push supersedes a pull request's run. A dispatched run waits for,
-  # and replaces, no other.
-  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  group: trial-side-by-side
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONDONTWRITEBYTECODE: "1"
 
-# Every job checks out the event's own commit: for a pull request, its merge
-# result. Nothing here has a secret, or writes a cache. Each lane is one job
-# that decides for itself whether it has to run, since a job to plan them and
-# another to sum them up would each wait for a runner of their own.
 jobs:
   lane:
-    name: Rust ${{ matrix.lane }}
+    name: Sides ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        lane: [cli, editor]
-        # A dispatch has a job for each lane it names and for no other.
-        exclude:
-          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'cli') && 'cli' || 'none' }}
-          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'editor') && 'editor' || 'none' }}
-        include: >-
-          ${{ fromJSON(
-          contains(inputs.lanes, 'ui') && contains(inputs.lanes, 'host') && '[{"lane":"ui"},{"lane":"host"}]' ||
-          contains(inputs.lanes, 'ui') && '[{"lane":"ui"}]' ||
-          contains(inputs.lanes, 'host') && '[{"lane":"host"}]' || '[]') }}
+        lane: [ui, host]
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -69,14 +31,7 @@ jobs:
       # job passes. A plan that fails, or answers anything else, fails the job.
       - name: Decide whether the lane has to run
         id: plan
-        env:
-          LANES: ${{ inputs.lanes }}
-          SHA: ${{ inputs.sha }}
-        run: |
-          needed=$(python3 -I -B scripts/rust-ci plan ${{ matrix.lane }} --event "$GITHUB_EVENT_NAME" --lanes "$LANES" --sha "$SHA")
-          printf 'commit=%s needed=%s\n' "$(git rev-parse HEAD)" "$needed"
-          case $needed in true|false) ;; *) exit 1 ;; esac
-          printf 'needed=%s\n' "$needed" >> "$GITHUB_OUTPUT"
+        run: printf 'needed=true\n' >> "$GITHUB_OUTPUT"
 
       - name: Choose where the logs go
         if: steps.plan.outputs.needed == 'true'
@@ -179,17 +134,38 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
-      - name: Build and lint
-        if: steps.plan.outputs.needed == 'true'
-        run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
+      - name: Sample the processors
+        run: |
+          mkdir -p "$RUST_CI_OUT"
+          cat > "$RUNNER_TEMP/sample" <<'EOF'
+          #!/bin/bash
+          read -r _ a b c d e f g h _ < /proc/stat; pb=$((a+b+c+f+g+h)); pi=$d; pw=$e
+          while sleep 5; do
+            read -r _ a b c d e f g h _ < /proc/stat; nb=$((a+b+c+f+g+h)); t=$((nb-pb+d-pi+e-pw))
+            echo "$(date +%s) busy $((100*(nb-pb)/t)) iowait $((100*(e-pw)/t)) mem $(free -m | awk '/Mem/{print $3}')"; pb=$nb; pi=$d; pw=$e
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/sample"; nohup "$RUNNER_TEMP/sample" > "$RUST_CI_OUT/cpu.log" 2>&1 &
+          git ls-files -z vendor | xargs -0 touch -h -d 2020-01-01
+          nproc; lscpu | grep Model
 
-      - name: Test
-        if: steps.plan.outputs.needed == 'true'
-        run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
+      - name: Build cold
+        id: build
+        run: echo "cold $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci build ${{ matrix.lane }} && cp "$RUST_CI_OUT/build.log" "$RUST_CI_OUT/build-cold.log"
 
-      - name: Record the verdict
-        if: always() && steps.plan.outputs.needed == 'true'
-        run: python3 -I -B scripts/rust-ci verdict ${{ matrix.lane }}
+      - name: Side by side
+        if: steps.build.outcome == 'success'
+        run: echo "side4 $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci test ${{ matrix.lane }} || true; echo "end $(date +%s)" >> "$RUST_CI_OUT/marks"; cp "$RUST_CI_OUT/test.log" "$RUST_CI_OUT/test-side4.log"
+
+      - name: Side by side with eight threads
+        if: steps.build.outcome == 'success'
+        env:
+          RUST_TEST_THREADS: "8"
+        run: echo "side8 $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci test ${{ matrix.lane }} || true; echo "end $(date +%s)" >> "$RUST_CI_OUT/marks"; cp "$RUST_CI_OUT/test.log" "$RUST_CI_OUT/test-side8.log"
+
+      - name: Side by side again
+        if: steps.build.outcome == 'success'
+        run: echo "side4b $(date +%s)" >> "$RUST_CI_OUT/marks"; python3 -I -B scripts/rust-ci test ${{ matrix.lane }} || true; echo "end $(date +%s)" >> "$RUST_CI_OUT/marks"; cp "$RUST_CI_OUT/test.log" "$RUST_CI_OUT/test-side4b.log"
 
       # Losing the logs is not a reason to fail a lane that passed.
       - name: Keep the verdict and logs
@@ -197,13 +173,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-${{ matrix.lane }}-${{ github.run_attempt }}
+          name: sides-${{ matrix.lane }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rust-ci/
           retention-days: 3
 
-      - name: Verify the source remains unchanged
-        if: steps.plan.outputs.needed == 'true'
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git diff --exit-code
-          git diff --cached --exit-code
