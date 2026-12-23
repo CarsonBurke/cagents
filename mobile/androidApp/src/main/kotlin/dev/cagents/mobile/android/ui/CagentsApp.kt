@@ -394,7 +394,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         if (navigator.showsHostKeyDialogs) HostKeyDialogs(computers, onPairAgain = pair)
         if (setUp && top !is PairingRoute) UnsentMessageDialog(computers, onOpen = ::openSession)
         shared?.takeIf { setUp && top !is PairingRoute }?.let { given ->
-            key(given) { ShareSheet(app, given, onNewChat = { computer -> newChat = app.startWithShared(given, computer) }) }
+            key(given) { ShareSheet(app, given, onNewChat = { newChat = it }) }
         }
         newChat?.let { target ->
             NewChatSheet(

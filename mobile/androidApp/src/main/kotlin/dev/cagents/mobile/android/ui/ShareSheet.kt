@@ -34,6 +34,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -43,6 +44,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +67,7 @@ import dev.cagents.mobile.client.fileSize
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /** A chat that can take what was shared, and where it is, in words. */
 internal data class ShareTarget(val session: Session, val title: String, val place: String?)
@@ -96,7 +99,7 @@ private const val SEARCH_FROM = 9
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ShareSheet(app: AppViewModel, shared: Shared, onNewChat: (computer: String) -> Unit) {
+internal fun ShareSheet(app: AppViewModel, shared: Shared, onNewChat: (NewWorkTarget) -> Unit) {
     val computers by app.computers.collectAsStateWithLifecycle()
     val standings by app.standings.collectAsStateWithLifecycle()
     val current by app.current.collectAsStateWithLifecycle()
@@ -104,8 +107,16 @@ internal fun ShareSheet(app: AppViewModel, shared: Shared, onNewChat: (computer:
     var choosing by rememberSaveable { mutableStateOf(false) }
     val vm = computers.firstOrNull { it.id == chosen } ?: current ?: return
     ModalBottomSheet(
-        onDismissRequest = { if (choosing) choosing = false else app.dropShared(shared) },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        onDismissRequest = { app.dropShared(shared) },
+        sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { value ->
+                // A tap or swipe away from the computers goes to the chats, not out of the sheet.
+                val back = value == SheetValue.Hidden && choosing
+                if (back) choosing = false
+                !back
+            },
+        ),
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
         val content = Modifier
@@ -153,7 +164,7 @@ internal fun ShareSheet(app: AppViewModel, shared: Shared, onNewChat: (computer:
 }
 
 @Composable
-private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewChat: (String) -> Unit, modifier: Modifier) {
+private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewChat: (NewWorkTarget) -> Unit, modifier: Modifier) {
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
     val name by vm.name.collectAsStateWithLifecycle()
@@ -172,6 +183,9 @@ private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewC
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).escapeLeavesField(focus),
         )
     }
+    val scope = rememberCoroutineScope()
+    var starting by remember { mutableStateOf(false) }
+    var refused by remember { mutableStateOf(false) }
     val clear = ListItemDefaults.colors(containerColor = Color.Transparent)
     LazyColumn(modifier) {
         if (link.canStartChat && query.isBlank()) {
@@ -180,10 +194,21 @@ private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewC
                 val tint = if (takes) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                 ListItem(
                     headlineContent = { Text("New chat", color = tint) },
-                    supportingContent = if (takes) null else ({ Text("Files go to a chat that has started") }),
+                    supportingContent = when {
+                        !takes -> ({ Text("Files go to a chat that has started") })
+                        refused -> ({ Text("The last new chat is still starting. Try again once it has.") })
+                        else -> null
+                    },
                     leadingContent = { Icon(Icons.Outlined.Add, null, tint = tint) },
                     colors = clear,
-                    modifier = Modifier.clickable(enabled = takes, role = Role.Button) { onNewChat(vm.id) },
+                    modifier = Modifier.clickable(enabled = takes, role = Role.Button) {
+                        if (!starting) scope.launch {
+                            starting = true
+                            val target = app.startWithShared(shared, vm.id)
+                            starting = false
+                            if (target == null) refused = true else onNewChat(target)
+                        }
+                    },
                 )
             }
         }

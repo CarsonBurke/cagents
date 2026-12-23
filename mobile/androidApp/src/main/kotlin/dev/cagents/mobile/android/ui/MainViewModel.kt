@@ -76,6 +76,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
@@ -427,6 +428,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** What another app shared for the message to [session], once. */
     internal fun takeShared(session: String): List<Shared> = graph.sharedIn.take(id, session)
+
+    /** [shared] didn't get into the message to [session], and waits for it to show again. */
+    internal fun keepShared(session: String, shared: Shared) = graph.sharedIn.give(shared, id, session)
+
+    /** The New chat sheet, or null for a chat, that shows what another app shared, as it opens. */
+    internal val sharedOpened: SharedFlow<String?> = graph.sharedIn.opened
 
     /** How many screens show each conversation: the same one can be open from Projects and from Attention. */
     private val openScreens = mutableMapOf<String, Int>()

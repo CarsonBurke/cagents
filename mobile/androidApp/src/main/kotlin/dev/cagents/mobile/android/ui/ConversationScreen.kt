@@ -215,7 +215,7 @@ fun ConversationScreen(
         val given by vm.sharedGiven.collectAsStateWithLifecycle()
         val context = LocalContext.current
         val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit
-        LaunchedEffect(watch, given) { vm.takeShared(session).forEach { watch.add(context, it, room) } }
+        LaunchedEffect(watch, given) { watch.addShared(context, room) }
         val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
         val chooseFiles = rememberFilePicker(watch, photoLimit, vm::tell)
         // The channel's bar asks for this tab's settings.

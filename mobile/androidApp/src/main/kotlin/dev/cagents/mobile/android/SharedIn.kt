@@ -9,8 +9,11 @@ import android.os.Bundle
 import android.os.Process
 import android.widget.Toast
 import androidx.core.content.IntentCompat
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -76,6 +79,18 @@ class SharedIn {
         settled(shared)
     }
 
+    private val _opened = MutableSharedFlow<String?>(extraBufferCapacity = 1)
+
+    /**
+     * What was shared shows somewhere now: the New chat sheet named, or a
+     * chat where null. Any other New chat sheet gives way to it.
+     */
+    val opened: SharedFlow<String?> = _opened.asSharedFlow()
+
+    fun opens(sheet: String?) {
+        _opened.tryEmit(sheet)
+    }
+
     /** What waits for [session] on [computer], once. */
     fun take(computer: String, session: String): List<Shared> {
         val place = Place(computer, session)
@@ -109,11 +124,14 @@ class ShareActivity : Activity() {
         }
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
             ?: intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)?.filterNotNull()?.joinToString("\n")
-        return Shared.of(
-            intent.getStringExtra(Intent.EXTRA_SUBJECT),
-            text?.toString(),
-            streams.filter { Shared.readable(it.scheme, it.authority, packageName) }.map(Uri::toString),
-        )
+        // Read as it will be when it is opened: one made another way may say
+        // something else of itself than its words do.
+        val files = streams.map { Uri.parse(it.toString()) }.filter { Shared.readable(it.scheme, it.authority, packageName) }
+        return Shared.of(intent.getStringExtra(Intent.EXTRA_SUBJECT), text?.toString(), files.map(Uri::toString)).also {
+            if (it != null && files.size < streams.size) {
+                Toast.makeText(this, "cagents can’t read some of what was shared.", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun open(shared: Shared) {
