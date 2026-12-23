@@ -1648,8 +1648,9 @@ fn save_status<'a>(
 /// Card width below which the category rail folds above the settings. The
 /// rail needs its own width plus a readable column beside it.
 const RAIL_BREAKPOINT: f32 = 560.0;
-/// The width of the category rail beside the settings.
-const RAIL_WIDTH: f32 = 42.0 * design::GRID_UNIT;
+/// The width of the category rail beside the settings: room for its longest name,
+/// "Closing & restarting", in full.
+const RAIL_WIDTH: f32 = 46.0 * design::GRID_UNIT;
 /// How narrow a shortcut's action name may become beside its keys before the
 /// keys move beneath it: room for a short name, such as "Close pane", or about
 /// half of a long one on each of two lines.
