@@ -55,9 +55,10 @@ impl Enrolment {
     }
 }
 
-/// Every phone registered for wakes.
+/// Every phone registered for wakes. A newer cagents may have saved more, as
+/// before going back to this one, which leaves these phones to be woken still.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Enrolments {
     pub phones: Vec<Enrolment>,
 }

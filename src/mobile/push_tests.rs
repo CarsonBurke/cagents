@@ -188,6 +188,24 @@ fn a_paired_phone_registers_privately_and_registering_again_replaces_it() {
 }
 
 #[test]
+fn registrations_a_newer_cagents_saved_are_read() {
+    let home = Home::new();
+    home.register(ENDPOINT).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
+    saved["later"] = true.into();
+    saved["phones"][0]["later"] = true.into();
+    write_private(&home.path(), &serde_json::to_vec(&saved).unwrap()).unwrap();
+    let phones = Enrolments::load(&home.path()).unwrap().phones;
+    assert_eq!(phones.len(), 1);
+    assert_eq!(phones[0].endpoint.as_str(), ENDPOINT);
+
+    // What isn't a list of registrations still isn't taken for one.
+    write_private(&home.path(), br#"{"phones":"none"}"#).unwrap();
+    assert!(Enrolments::load(&home.path()).is_err());
+}
+
+#[test]
 fn a_p256_phone_registers_with_its_keystore_signature() {
     let (phone, sign) = p256_phone([3; 32]);
     let home = Home::with(phone, Box::new(sign));
