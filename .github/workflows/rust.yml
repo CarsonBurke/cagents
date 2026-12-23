@@ -298,20 +298,20 @@ jobs:
           RUST_CI_COPY: ${{ steps.dependencies.outcome == 'success' && steps.dependencies.outputs.cache-matched-key || '' }}
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
 
+      - name: Test
+        if: steps.plan.outputs.needed == 'true' && github.event_name != 'push'
+        run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
+
       - name: Keep only what came from outside the workspace
-        if: steps.plan.outputs.needed == 'true' && github.event_name == 'push'
+        if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host') && steps.dependencies.outputs.cache-matched-key == ''
         run: cargo clean --offline --profile test --workspace
 
       - name: Save the compiled dependencies
-        if: steps.plan.outputs.needed == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host') && steps.dependencies.outputs.cache-matched-key == ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
           key: rust-dependencies-v1-${{ matrix.lane }}-${{ steps.libraries.outputs.versions }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Test
-        if: steps.plan.outputs.needed == 'true' && github.event_name != 'push'
-        run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
 
       - name: Record the verdict
         if: always() && steps.plan.outputs.needed == 'true' && github.event_name != 'push'

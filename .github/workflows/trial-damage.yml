@@ -1,0 +1,41 @@
+name: Trial damage
+on:
+  push:
+    branches: [ci/trial-dependencies]
+permissions:
+  contents: read
+jobs:
+  save:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Save an archive that is cut short, and one with a byte changed
+        run: |
+          mkdir -p target shim; head -c 60000000 /dev/urandom > target/a; date > target/b
+          real=$(command -v zstdmt)
+          printf '#!/bin/sh\n%s "$@" | head -c 30000000\n' "$real" > shim/cut
+          printf '#!/bin/sh\n%s "$@" | python3 -c "import sys; b=bytearray(sys.stdin.buffer.read()); b[30000000]^=1; sys.stdout.buffer.write(b)"\n' "$real" > shim/flip
+          chmod +x shim/*; sudo cp "$(readlink -f "$real")" /usr/local/bin/realzstd
+          sed -i "s#^$real#/usr/local/bin/realzstd -T0#" shim/*; cat shim/*
+          sudo cp shim/cut "$real.new"; sudo mv "$real.new" "$real"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: target, key: "trial-damage-cut-${{ github.run_id }}" }
+      - run: sudo cp shim/flip "$(command -v zstdmt)"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: target, key: "trial-damage-flip-${{ github.run_id }}" }
+  restore:
+    needs: save
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy: { fail-fast: false, matrix: { how: [cut, flip, missing] } }
+    steps:
+      - id: dependencies
+        continue-on-error: true
+        timeout-minutes: 4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: target, key: "trial-damage-${{ matrix.how }}-${{ github.run_id }}" }
+      - env:
+          OUTCOME: ${{ steps.dependencies.outcome }}
+          MATCHED: ${{ steps.dependencies.outputs.cache-matched-key }}
+        run: |
+          echo "RESULT outcome=$OUTCOME matched=$MATCHED"; ls -l target || true
