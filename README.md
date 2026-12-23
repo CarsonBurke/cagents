@@ -34,8 +34,7 @@ restart the UI while your agents keep working.
 
 - **Several accounts per provider.** Add each Claude Code and Codex login, see
   how much of every allowance is left and when one will run out, and choose an
-  account per conversation or let Automatic move to another plan when one runs
-  out.
+  account per conversation or let work move to another plan when one runs out.
 - **Terminal or native chat.** Switch a supported agent session between a real
   terminal and a native chat view of the same conversation. Speak messages with
   local, on-device [dictation](docs/user-guide.md#dictation) (`Ctrl+Shift+Space`

@@ -2987,14 +2987,6 @@ impl Runtime {
             self.prepare_transcript_cache(&snapshot);
         }
     }
-    pub(in crate::app) fn automatic_account_enabled(&self) -> bool {
-        self.session
-            .launch
-            .recipe
-            .environment
-            .get(account::routing::AUTOMATIC_MARKER)
-            .is_some_and(|enabled| enabled == "1")
-    }
 
     pub(in crate::app) fn reported_account_limit(&self) -> bool {
         let now = self.source_now_ms().unwrap_or_default();
