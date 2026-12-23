@@ -154,3 +154,19 @@ to the theme's background rather than libcosmic's transparent one
 (`cagents_ui_kit::window_system::style`); a transparent clear would show black
 wherever nothing is drawn over it. Remove this when the pinned compositor
 chooses alpha per window.
+
+# Only the display's Vulkan driver is loaded
+
+Upstream lets the Vulkan loader open every installed driver except NVIDIA's,
+though it then uses only the adapter the compositor displays with. On a machine
+with Mesa's usual set that takes a few hundred milliseconds before the first
+frame and keeps the other drivers mapped. `Compositor::request` now selects the
+drivers of an AMD or Intel display device (`vulkan_drivers`) while it creates
+the instance. Other devices, a GPU or drivers the user picks, and the fallback
+for a display device no driver lists still load them all.
+
+# Icons read no fonts
+
+Upstream scanned the installed fonts before parsing the first SVG.
+`vector::Cache` now does so before the first SVG that could have text.
+`only_an_svg_with_text_reads_the_installed_fonts` covers it.

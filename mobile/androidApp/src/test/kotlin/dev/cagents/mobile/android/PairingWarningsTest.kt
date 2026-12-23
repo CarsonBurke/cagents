@@ -18,8 +18,8 @@ class PairingWarningsTest {
     )
     private val phone = Computers().saving(workstation)
 
-    private fun code(hostKey: String = home, name: String = "workstation", hosts: List<String> = workstation.hosts, user: String = "person") =
-        PairingCode(name, user, 22, hostKey, hosts, ByteArray(32), 1_800_000_300)
+    private fun code(hostKey: String = home, name: String = "workstation", hosts: List<String> = workstation.hosts, user: String = "person", port: Int = 22) =
+        PairingCode(name, user, port, hostKey, hosts, ByteArray(32), 1_800_000_300)
 
     private val nothing = PairingWarnings(known = null, alike = null)
 
@@ -39,6 +39,7 @@ class PairingWarningsTest {
     @Test
     fun aPlainlyDifferentComputerNeedsNoWarning() {
         assertEquals(nothing, PairingWarnings.of(code(hostKey = other, name = "laptop", hosts = listOf("10.0.0.7")), phone))
+        assertEquals(nothing, PairingWarnings.of(code(hostKey = other, name = "laptop", port = 2222), phone))
         assertEquals(nothing, PairingWarnings.of(code(), Computers()))
     }
 

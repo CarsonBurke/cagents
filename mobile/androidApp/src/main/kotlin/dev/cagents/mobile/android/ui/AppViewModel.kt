@@ -9,6 +9,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.cagents.mobile.android.ComputerLink
 import dev.cagents.mobile.android.ConversationLinks
+import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.cleaned
 import dev.cagents.mobile.android.graph
@@ -117,7 +118,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun rename(computer: String, name: String) = graph.computers.update { all -> all.byId(computer)?.let { all.naming(it.key, name) } ?: all }
 
     /** How many messages to [computer] this phone keeps that weren't sent. */
-    suspend fun unsent(computer: String): Int = byId(computer)?.let { graph.drafts.count(it.settings.value.computer) } ?: 0
+    suspend fun unsent(computer: String): Int = byId(computer)?.unsent() ?: 0
 
     /** Takes [computer] off this phone, with everything kept for it. */
     fun remove(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.removing(it.key) } ?: all }
@@ -127,16 +128,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * way, or, when null, another one, which then shows.
      */
     fun save(new: ConnectionSettings, computer: String?) = graph.computers.update { all ->
-        val old = computer?.let(all::byId) ?: all.all.firstOrNull { it.reach == new.cleaned().reach }
-        // The fields say nothing of what it is called, nor, set up over again, of how its key was learned.
-        val kept = new.copy(name = old?.name.orEmpty(), paired = new.paired || (computer == null && old?.paired == true))
-        all.saving(kept, known = old, show = computer == null).also { saved ->
+        val old = known(all, new, computer)
+        saved(all, new, computer).also { saved ->
             val now = saved.all.firstOrNull { it !in all.all }
             if (old == null || now == null) return@also
             graph.hostKeys.carry(now.hosts.associate { old.copy(port = now.port).hostKeyId(it) to now.hostKeyId(it) })
             // A key trusted for another computer once at an address new to this one doesn't vouch for it.
             graph.hostKeys.forget(now.strangers(besides = old.hostKeyIds, graph.hostKeys::typedKey))
         }
+    }
+
+    /**
+     * Whether [save] would make [computer] another one, as another account on
+     * it is, so what the phone keeps for the old one goes.
+     */
+    fun replaces(new: ConnectionSettings, computer: String): Boolean = graph.settings.computers.value.let { all ->
+        all.byId(computer)?.let { old -> saved(all, new, computer).byKey(old.key) == null } ?: false
+    }
+
+    private fun known(all: Computers, new: ConnectionSettings, computer: String?) =
+        computer?.let(all::byId) ?: all.all.firstOrNull { it.reach == new.cleaned().reach }
+
+    private fun saved(all: Computers, new: ConnectionSettings, computer: String?): Computers {
+        val old = known(all, new, computer)
+        // The fields say nothing of what it is called, nor, set up over again, of how its key was learned.
+        val kept = new.copy(name = old?.name.orEmpty(), paired = new.paired || (computer == null && old?.paired == true))
+        return all.saving(kept, known = old, show = computer == null)
     }
 
     /**

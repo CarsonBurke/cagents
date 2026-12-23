@@ -106,21 +106,22 @@ impl LocalHandle {
             None,
             None,
             Default::default(),
-            notify,
+            move |update, _| notify(update),
         )
     }
 
     /// The helper captures its immutable physical account before spawning.
     /// `notify` also receives the conversation the provider had confirmed
     /// when it published each update. A frame's confirmation is installed
-    /// before the outcomes it settles are published.
+    /// before the outcomes it settles are published. With what happened to a
+    /// run it receives the turn that was in, by [`Snapshot::turn_generation`].
     pub(super) fn start_retained(
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
         mut store: Store,
         source: super::super::Session,
-        notify: impl Fn(Update, Option<String>) + Send + Sync + 'static,
+        notify: impl Fn(Update, Option<String>, Option<u64>) + Send + Sync + 'static,
         observer: RetainedObserver,
     ) -> Result<Self, String> {
         let scope = resolve_retained_launch_scope(source.launch.provider, &spec)?;
@@ -143,9 +144,9 @@ impl LocalHandle {
             scope,
             Some(observer),
             confirmed_session,
-            move |update| {
+            move |update, turn| {
                 let confirmed = followed.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                notify(update, confirmed)
+                notify(update, confirmed, turn)
             },
         )
     }
@@ -160,7 +161,7 @@ impl LocalHandle {
         launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
         retained_observer: Option<RetainedObserver>,
         confirmed_session: Arc<Mutex<Option<String>>>,
-        notify: impl Fn(Update) + Send + Sync + 'static,
+        notify: impl Fn(Update, Option<u64>) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         spec.withhold_environment();
         // Compare the reconstructible launch context, before the daemon adds
@@ -338,7 +339,17 @@ impl LocalHandle {
         let completed_descendants = Arc::new(Mutex::new(None));
         let detached_native = Arc::new(Mutex::new(None));
         let retained_native = Arc::new(Mutex::new(None));
-        let notify: Arc<dyn Fn(Update) + Send + Sync> = Arc::new(notify);
+        let turns = state.clone();
+        let notify: Arc<dyn Fn(Update) + Send + Sync> = Arc::new(move |update| {
+            // Nothing is published while the state is locked.
+            let turn = matches!(update, Update::Execution { .. }).then(|| {
+                turns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .turn_generation
+            });
+            notify(update, turn);
+        });
         let inner = Arc::new(Inner {
             commands,
             wake: Mutex::new(wake),

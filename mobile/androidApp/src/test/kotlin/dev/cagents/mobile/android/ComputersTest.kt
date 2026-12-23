@@ -3,6 +3,7 @@ package dev.cagents.mobile.android
 import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.ssh.names
+import dev.cagents.mobile.android.ssh.pairedWith
 import dev.cagents.mobile.pairing.PairingCode
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -121,6 +122,19 @@ class ComputersTest {
         // With no key known, by where it is.
         assertTrue(code("SHA256:any").names(one.copy(hostKeys = emptyMap())))
         assertFalse(code("SHA256:any", hosts = listOf("10.9.9.9")).names(one.copy(hostKeys = emptyMap())))
+    }
+
+    @Test
+    fun pairingAgainKeepsWhatThePersonSetAndAllThatIsKept() {
+        val code = PairingCode("workstation", "sam", 2222, "SHA256:workstation", listOf("10.9.9.9"), ByteArray(32), 1_800_000_300)
+        val one = Computers.before(workstation.copy(name = "Desk", command = "/opt/cagents mobile bridge"), trusted)
+        val again = one.saving(studio).pairedWith(code)
+        assertEquals(listOf("Desk", "studio"), again.all.map { it.name })
+        assertEquals(one.current?.computerId, again.current?.computerId)
+        assertEquals("/opt/cagents mobile bridge", again.current?.command)
+        assertEquals(listOf("10.9.9.9") to 2222, again.current?.run { hosts to port })
+        // Any other is added, by its code's name.
+        assertEquals("workstation", Computers().pairedWith(code).current?.name)
     }
 
     @Test

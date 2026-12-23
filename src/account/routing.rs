@@ -604,6 +604,18 @@ fn model_scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     }
 }
 
+/// Whether `window` is an allowance of `model`'s own, apart from what all of
+/// the account's work draws on.
+#[cfg(feature = "host")]
+pub(super) fn draws_on(provider: Provider, model: &str, window: &UsageWindow) -> bool {
+    let variant = CommandVariant {
+        provider,
+        model: Some(model),
+        effort: None,
+    };
+    model_scope(provider, window).is_some() && command_window_kind(&variant, None, window).is_some()
+}
+
 /// Whether every conversation on the account draws on `window`, so that
 /// rates learned from all of its work apply to it.
 fn whole_account(provider: Provider, pool_group: Option<&str>, window: &UsageWindow) -> bool {
@@ -902,8 +914,8 @@ pub enum Hold {
     /// it is the one the reader usually starts on. The conversation goes on
     /// under another account.
     Preferred,
-    /// Someone chose the account for this conversation or its project. The
-    /// conversation stays on it until they move it.
+    /// Someone chose the account for this conversation, which stays on it
+    /// until they move it.
     Pinned,
 }
 
@@ -921,7 +933,7 @@ impl Hold {
     }
 
     /// What the launch says, where it says anything;
-    /// [`Registry::hold`](super::registry::Registry::hold) answers for the
+    /// [`Registry::reach`](super::registry::Registry::reach) answers for the
     /// rest and for the project's own choice.
     pub fn recorded(recipe: &crate::model::LaunchRecipe) -> Option<Self> {
         recipe
@@ -931,6 +943,29 @@ impl Hold {
                 "1" => Self::Preferred,
                 _ => Self::Pinned,
             })
+    }
+}
+
+/// Where a conversation can go on once its account can take no more work, as
+/// the choices people made leave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// It stays on its account until someone moves it.
+    Stays,
+    /// To this account alone, which was chosen for its project.
+    Only(super::Account),
+    /// To any account with room.
+    Anywhere,
+}
+
+impl Reach {
+    /// Whether these choices let the conversation move to `account`.
+    pub fn allows(&self, account: &super::Account) -> bool {
+        match self {
+            Self::Stays => false,
+            Self::Only(only) => only.id() == account.id(),
+            Self::Anywhere => true,
+        }
     }
 }
 
@@ -1072,19 +1107,15 @@ pub fn refuses(
     ) {
         return true;
     }
-    let variant = CommandVariant {
-        provider: account.provider,
-        model,
-        effort: reasoning_effort,
-    };
     let snapshot = &reading.entry.snapshot;
     // The check above reads the pool an Antigravity model draws on.
     account.provider != Provider::Antigravity
-        && snapshot.windows.iter().any(|window| {
-            window.used >= 1.0
-                && model_scope(account.provider, window).is_some()
-                && command_window_kind(&variant, None, window).is_some()
-                && window_is_current(snapshot, window, now)
+        && model.is_some_and(|model| {
+            snapshot.windows.iter().any(|window| {
+                window.used >= 1.0
+                    && draws_on(account.provider, model, window)
+                    && window_is_current(snapshot, window, now)
+            })
         })
 }
 
@@ -1133,6 +1164,10 @@ pub const NO_ALTERNATE: &str =
     "No other account has confirmed usage available. Your message is kept.";
 /// [`NO_ALTERNATE`] where others have usage, but not for the chosen model.
 pub const NO_ALTERNATE_LISTS_MODEL: &str = "Your other accounts with usage available don't list this model. Your message is kept. Choose another model to use one of them.";
+
+/// [`NO_ALTERNATE`] where the project's own account is the only other one the
+/// conversation can go to.
+pub const NO_PROJECT_ALTERNATE: &str = "The account chosen for this project has no confirmed usage available, and this chat can't go to another. Your message is kept.";
 
 /// Whether an account other than `current` could take work, had its own list
 /// not left out `model`.
@@ -1488,13 +1523,13 @@ pub struct Selected {
 }
 
 #[derive(Clone, Copy)]
-enum AntigravityPool {
+pub(super) enum AntigravityPool {
     Gemini,
     ClaudeAndGpt,
 }
 
 impl AntigravityPool {
-    fn for_model(model: &str) -> Option<Self> {
+    pub(super) fn for_model(model: &str) -> Option<Self> {
         if model.starts_with("gemini-") {
             Some(Self::Gemini)
         } else if model.starts_with("claude-") || model.starts_with("gpt-oss-") {
@@ -1504,7 +1539,7 @@ impl AntigravityPool {
         }
     }
 
-    fn group(self, snapshot: &UsageSnapshot) -> Option<&str> {
+    pub(super) fn group(self, snapshot: &UsageSnapshot) -> Option<&str> {
         // The provider's bucket IDs identify the group. All windows in
         // that group apply, including periods added by the provider.
         let mut groups =
@@ -1570,7 +1605,7 @@ impl AntigravityPool {
         )
     }
 
-    fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
+    pub(super) fn bucket(window: &super::UsageWindow) -> Option<(&str, &str)> {
         if window.kind != WindowKind::Scoped {
             return None;
         }

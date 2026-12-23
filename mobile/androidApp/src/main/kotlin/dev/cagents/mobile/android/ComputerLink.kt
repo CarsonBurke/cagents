@@ -17,6 +17,7 @@ import dev.cagents.mobile.client.RemoteController
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.Welcome
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -119,6 +120,10 @@ class ComputerLink(
     suspend fun end() {
         try {
             withTimeoutOrNull(LEAVING) { push.leave() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            Log.w("cagents-push", "Couldn't let the push registration go", e)
         } finally {
             controller.stop()
             scope.cancel()

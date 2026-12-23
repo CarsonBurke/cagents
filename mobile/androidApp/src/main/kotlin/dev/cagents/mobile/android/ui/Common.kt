@@ -37,6 +37,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -338,13 +339,21 @@ private fun HostKeyDialog(vm: MainViewModel, onPairAgain: () -> Unit) {
 
     when (failure) {
         is ConnectFailure.UnknownHostKey -> if (dismissedFor != failure.fingerprint) {
+            // Known by another key, it is another computer once this one is trusted.
+            val replaces = settings.hostKeys.isNotEmpty() && settings.hostKeys[failure.keyType] != failure.fingerprint
+            val unsent by produceState<Int?>(null, vm, replaces) { value = if (replaces) vm.unsent() else 0 }
             AlertDialog(
                 onDismissRequest = { vm.dismissHostKey(failure.fingerprint) },
                 icon = { Icon(Icons.Outlined.Key, contentDescription = null) },
                 title = { Text("Trust ${named(among, failure.host.ifEmpty { settings.host })}?") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("This is the first connection to this computer. Check that its fingerprint matches before trusting it.")
+                        if (replaces) {
+                            Text("It had another host key before. Check that this fingerprint matches before trusting it. This phone then takes it for another computer and forgets what it kept for the old one.")
+                            UnsentGoes(unsent)
+                        } else {
+                            Text("This is the first connection to this computer. Check that its fingerprint matches before trusting it.")
+                        }
                         Fingerprint(failure.fingerprint)
                         Text(
                             hostKeyFile(failure.keyType)?.let { "On the computer: ssh-keygen -lf $it" }
@@ -354,7 +363,7 @@ private fun HostKeyDialog(vm: MainViewModel, onPairAgain: () -> Unit) {
                         )
                     }
                 },
-                confirmButton = { TextButton(onClick = { vm.trustHostKey(failure) }) { Text("Trust") } },
+                confirmButton = { TextButton(onClick = { vm.trustHostKey(failure) }, enabled = unsent != null) { Text("Trust") } },
                 dismissButton = { TextButton(onClick = { vm.dismissHostKey(failure.fingerprint) }) { Text("Not now") } },
             )
         }

@@ -130,6 +130,8 @@ class AppGraph(private val app: Application) {
         hostKeys.forget(gone.hostKeyIds)
         scope.launch {
             link.end()
+            // Paired again meanwhile, it has its own of these.
+            if (computers.byId(gone.computerId) != null) return@launch
             // By now nothing that ran for it can write any of it again.
             starts.forgetAll(gone.computerId)
             for (file in listOf("attention", "agents", "settled", "started-in")) {

@@ -52,6 +52,8 @@ pub mod provider_install;
 pub mod reference;
 pub mod registry;
 pub mod remote;
+#[cfg(feature = "host")]
+pub mod reported_limits;
 pub mod routing;
 pub mod schedule;
 #[cfg(feature = "host")]

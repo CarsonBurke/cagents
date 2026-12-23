@@ -59,6 +59,7 @@ import dev.cagents.mobile.protocol.Work
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.sync.Semaphore
@@ -160,6 +161,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
+
+    /** The id [session] goes by now, changed or not. */
+    private fun now(session: String): String = wentTo(session) ?: session
 
     /** Follows sessions to their new ids, each with the draft written to it. */
     private suspend fun followMoves() {
@@ -371,6 +375,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /** Short messages for a snackbar, such as why an action failed. */
     val messages = _messages.receiveAsFlow()
 
+    /** How many messages to its agents this phone keeps that weren't sent. */
+    suspend fun unsent(): Int = graph.drafts.count(settings.value.computer)
+
     fun trustHostKey(failure: ConnectFailure.UnknownHostKey) {
         val before = settings.value
         val twin = graph.settings.computers.value.twin(before, failure.keyType, failure.fingerprint)
@@ -511,57 +518,73 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     fun rewatch(session: String) = controller.rewatch(session)
 
     /**
-     * Sends [draft]; [done] says whether the computer took it. Its files go to
-     * the computer first, which [progress] follows; see [RemoteController.sendFiles].
+     * Sends [draft], written to [session] on [computer]; [done] says how that
+     * ended. Its files go to the computer first, which [progress] follows; see
+     * [RemoteController.sendFiles]. One that may have been sent before goes
+     * again only once the person chose that, under [again], its key then.
      */
-    fun send(session: String, draft: Draft, mode: SendMode, progress: (Float?) -> Unit, done: (Boolean) -> Unit) = act(
-        onSuccess = { done(true) },
-        onFailure = { done(false) },
-        explain = { e ->
-            if (draft.files.isNotEmpty() && e is RequestFailed && !mayHaveBeenDone(e) && wentTo(session) != null) {
-                "The chat moved while your files were on their way, so your message wasn’t sent. Send it again."
-            } else {
-                explainUnsent(e)
-            }
-        },
-    ) {
-        val text = draft.text.trim()
-        val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Conversation"
-        val key = unconfirmed.begin(settings.value.computer, session, chat, draft)
-        val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(key, service) }
+    internal fun send(
+        computer: String,
+        session: String,
+        draft: Draft,
+        mode: SendMode,
+        again: String?,
+        progress: (Float?) -> Unit,
+        done: (Sending) -> Unit,
+    ) = viewModelScope.launch {
+        var key: String? = null
         try {
+            when (val before = unconfirmed.before(computer, now(session), draft, again, controller::messageOutcome)) {
+                Before.Clear -> {}
+                Before.Arrived -> return@launch done(Sending.Delivered)
+                is Before.Doubt -> return@launch done(Sending.Doubted(before.key))
+            }
+            val text = draft.text.trim()
+            val chat = remote.value.sessions?.firstOrNull { it.id == session }?.let(::sessionTitle) ?: "Conversation"
+            val sent = unconfirmed.begin(computer, now(session), chat, draft)
+            key = sent
+            val goes: suspend (String?) -> Unit = { service -> unconfirmed.goes(sent, service) }
             if (draft.files.isEmpty()) {
-                controller.send(session, text, mode, draft.images, key, goes)
+                controller.send(session, text, mode, draft.images, sent, goes)
             } else {
-                controller.sendFiles(session, text, mode, draft.images, draft.files.map(drafts::outgoing), progress, key, goes)
+                controller.sendFiles(session, text, mode, draft.images, draft.files.map(drafts::outgoing), progress, sent, goes)
             }
         } catch (e: CancellationException) {
             // The app is closing, unless the person stopped it: next time it says so.
+            done(Sending.Failed)
             throw e
         } catch (e: Exception) {
-            unconfirmed.ended(key, unknown = mayHaveBeenDone(e))
-            throw e
+            val maybe = key?.let { unconfirmed.mayHaveArrived(it, e) } ?: false
+            // Put away, the person is told once they are back; see [UnsentMessageDialog].
+            val looking = graph.inForeground
+            key?.let { if (maybe) unconfirmed.lost(it, told = looking) else unconfirmed.ended(it) }
+            done(Sending.Failed)
+            when {
+                maybe && !looking -> {}
+                maybe -> _messages.send("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again.")
+                draft.files.isNotEmpty() && e is RequestFailed && wentTo(session) != null ->
+                    _messages.send("The chat moved while your files were on their way, so your message wasn’t sent. Send it again.")
+                else -> _messages.send(explain(e))
+            }
+            return@launch
         }
-        unconfirmed.ended(key, unknown = false)
+        done(Sending.Delivered)
+        // Only once the draft is gone from the phone: one that came back without this would go twice.
+        withContext(NonCancellable) {
+            drafts.written()
+            unconfirmed.ended(key)
+        }
     }
 
     /** Stops the message to [session] while its files are still on their way; the draft stays. */
     fun stopSending(session: String) {
-        if (outgoing.cancel(session)) unconfirmed.stopped(wentTo(session) ?: session)
+        if (outgoing.cancel(session)) unconfirmed.stopped(now(session))
     }
 
     /** Forgets a message that wasn't sent, or may not have been, with its draft. */
     fun discardUnsent(key: String) {
         viewModelScope.launch { unconfirmed.discard(key) }
     }
-
-    /** Why a message is still a draft: one the connection was lost under may have arrived. */
-    private fun explainUnsent(e: Exception): String =
-        if (mayHaveBeenDone(e)) {
-            "Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."
-        } else {
-            explain(e)
-        }
 
     /** Where drafts are kept: for each conversation of each computer, in order, outliving screens. */
     val drafts get() = graph.drafts
@@ -899,6 +922,17 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         e is ConnectionLost -> "Not connected to the computer. Try again once it reconnects."
         else -> e.message ?: "That didn't work."
     }
+}
+
+/** How sending a message ended. */
+internal sealed interface Sending {
+    /** The computer has it. */
+    data object Delivered : Sending
+
+    data object Failed : Sending
+
+    /** It didn't go: the same message, under [key], may have been sent before. */
+    data class Doubted(val key: String) : Sending
 }
 
 /** Going on with the saved [conversation]: under way, why it failed, or the [session] that has it now. */
