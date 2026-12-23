@@ -1,0 +1,355 @@
+//! What is selected in the comparison on screen.
+//!
+//! The selection names rows of the model, so scrolling, folding and unfolding
+//! leave it alone, and it is held with the texts it was made in: one made in
+//! another comparison never shows in this one.
+use super::*;
+use crate::diff_view::{DiffLineText, InlineDiffRow, SplitDiffRow};
+use crate::text_selection::document::{At, Column, Document, Selection, Side};
+use std::sync::Weak;
+
+/// The only text of a unified row, and the two of a split one.
+pub(super) const UNIFIED: Side = 0;
+pub(super) const OLD: Side = 1;
+pub(super) const NEW: Side = 2;
+
+#[derive(Default)]
+pub(super) struct DiffTextState {
+    held: Option<Held>,
+    keyboard: bool,
+}
+
+struct Held {
+    texts: [Weak<str>; 2],
+    mode: DiffMode,
+    selection: Selection,
+}
+
+impl Held {
+    fn new(model: &DiffModel, mode: DiffMode, selection: Selection) -> Self {
+        Self {
+            texts: [Arc::downgrade(&model.before), Arc::downgrade(&model.after)],
+            mode,
+            selection,
+        }
+    }
+
+    fn is_of(&self, model: &DiffModel, mode: DiffMode) -> bool {
+        let [before, after] = &self.texts;
+        self.mode == mode
+            && std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(&model.before))
+            && std::ptr::addr_eq(after.as_ptr(), Arc::as_ptr(&model.after))
+    }
+}
+
+/// A row's text as the file has it, without the mark that a line ending which
+/// changed is drawn with.
+fn source<'a>(model: &'a DiffModel, text: &'a DiffLineText) -> &'a str {
+    let drawn = model.line_text(text);
+    match text {
+        DiffLineText::Owned(_) => crate::diff_view::LINE_ENDING_MARKS
+            .iter()
+            .find_map(|mark| drawn.strip_suffix(mark)?.strip_suffix(' '))
+            .unwrap_or(drawn),
+        DiffLineText::Before(..) | DiffLineText::After(..) => drawn,
+    }
+}
+
+fn line(model: &DiffModel, side: Side, row: usize) -> Option<&str> {
+    let text = match side {
+        UNIFIED => &model.inline_rows.get(row)?.text,
+        OLD => model.split_rows.get(row)?.old_text.as_ref()?,
+        _ => model.split_rows.get(row)?.new_text.as_ref()?,
+    };
+    Some(source(model, text))
+}
+
+/// Where the lines of `selection`, made in `from`, are in `to`, a later
+/// comparison of the same file. A line keeps its place when it is among those
+/// that begin or end both texts alike; when either end's own line is not, the
+/// selection has nothing to stand on and is dropped.
+fn carried(
+    from: &DiffModel,
+    to: &DiffModel,
+    mode: DiffMode,
+    selection: Selection,
+) -> Option<Selection> {
+    let (before, after) = (from.row_count(mode), to.row_count(mode));
+    let same = |old: usize, new: usize| match mode {
+        DiffMode::Inline => {
+            let (old, new) = (&from.inline_rows[old], &to.inline_rows[new]);
+            old.kind == new.kind && source(from, &old.text) == source(to, &new.text)
+        }
+        DiffMode::Split => line(from, selection.side, old) == line(to, selection.side, new),
+    };
+    let shared = before.min(after);
+    let head = (0..shared).take_while(|row| same(*row, *row)).count();
+    let tail = (0..shared - head)
+        .take_while(|back| same(before - 1 - back, after - 1 - back))
+        .count();
+    let moved = |at: At| {
+        if at.row < head {
+            Some(at)
+        } else if at.row >= before - tail && at.row < before {
+            Some(At {
+                row: at.row + after - before,
+                ..at
+            })
+        } else {
+            None
+        }
+    };
+    Some(Selection {
+        anchor: moved(selection.anchor)?,
+        head: moved(selection.head)?,
+        ..selection
+    })
+}
+
+/// `selection` in the other layout of the same comparison, or `None` for one
+/// with lines of both sides, which no column of the split layout holds.
+fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Selection> {
+    let (start, end) = selection.ends();
+    match from {
+        DiffMode::Inline => {
+            let rows = model.inline_rows.get(start.row..=end.row)?;
+            let has = |kind| rows.iter().any(|row: &InlineDiffRow| row.kind == kind);
+            let side = match (has(DiffRowKind::Deletion), has(DiffRowKind::Addition)) {
+                (true, true) => return None,
+                (true, false) => OLD,
+                (false, _) => NEW,
+            };
+            let place = |at: At| {
+                let row = &model.inline_rows[at.row];
+                let number = |old: Option<u32>, new: Option<u32>| {
+                    if side == OLD { old } else { new }
+                };
+                let wanted = number(row.old_line, row.new_line)?;
+                model
+                    .split_rows
+                    .iter()
+                    .position(|row: &SplitDiffRow| {
+                        number(row.old_line, row.new_line) == Some(wanted)
+                    })
+                    .map(|row| At { row, ..at })
+            };
+            Some(Selection {
+                side,
+                anchor: place(selection.anchor)?,
+                head: place(selection.head)?,
+            })
+        }
+        DiffMode::Split => {
+            let old = selection.side == OLD;
+            let place = |at: At| {
+                let row = model.split_rows.get(at.row)?;
+                let wanted = if old { row.old_line } else { row.new_line }?;
+                model
+                    .inline_rows
+                    .iter()
+                    .position(|row| (if old { row.old_line } else { row.new_line }) == Some(wanted))
+                    .map(|row| At { row, ..at })
+            };
+            let moved = Selection {
+                side: UNIFIED,
+                anchor: place(selection.anchor)?,
+                head: place(selection.head)?,
+            };
+            let (start, end) = moved.ends();
+            let other = if old {
+                DiffRowKind::Addition
+            } else {
+                DiffRowKind::Deletion
+            };
+            (!model.inline_rows[start.row..=end.row]
+                .iter()
+                .any(|row| row.kind == other))
+            .then_some(moved)
+        }
+    }
+}
+
+impl RepositoryRuntime {
+    /// Moves the selection to the rows of `model`, which replaces the
+    /// comparison on screen.
+    pub(super) fn carry_diff_selection(&self, previous: &DiffModel, model: &DiffModel) {
+        let mut state = self.diff_text.borrow_mut();
+        let Some(held) = &state.held else {
+            return;
+        };
+        let mode = held.mode;
+        if !held.is_of(previous, mode) || held.is_of(model, mode) {
+            return;
+        }
+        state.held = carried(previous, model, mode, held.selection)
+            .map(|selection| Held::new(model, mode, selection));
+    }
+
+    /// Moves the selection to layout `mode` of the comparison on screen.
+    pub(super) fn relay_diff_selection(&self, mode: DiffMode) {
+        let Some(model) = self.diff_model() else {
+            return;
+        };
+        let selection = self
+            .selection()
+            .and_then(|selection| relaid(model, self.diff_mode, selection));
+        self.diff_text.borrow_mut().held =
+            selection.map(|selection| Held::new(model, mode, selection));
+    }
+
+    /// Puts the caret on the change the reader stepped to, for the keys that
+    /// follow, when the diff's text has the keyboard.
+    pub(super) fn bring_diff_caret(&self, row: usize) {
+        if !self.has_keyboard() {
+            return;
+        }
+        let side = match self.diff_mode {
+            DiffMode::Inline => UNIFIED,
+            DiffMode::Split if self.line(NEW, row).is_some() => NEW,
+            DiffMode::Split => OLD,
+        };
+        self.select(Some(Selection::caret(side, At { row, byte: 0 })));
+    }
+
+    /// The keyboard target of the comparison's text while it is on screen.
+    #[must_use]
+    pub fn diff_focus_target(&self, card: CardId) -> Option<widget::Id> {
+        (self.source_surface == SourceSurface::Diff
+            && self.basis_resolution.is_none()
+            && self.working_diff_failure().is_none()
+            && self.diff_model().is_some_and(|model| !model.is_empty()))
+        .then(|| diff_focus_id(card))
+    }
+}
+
+/// The columns of code in a diff `width` wide.
+pub(super) fn columns(mode: DiffMode, width: f32, gutter: f32, code_viewport: f32) -> Vec<Column> {
+    match mode {
+        DiffMode::Inline => vec![Column {
+            side: UNIFIED,
+            left: width - code_viewport,
+            right: width,
+        }],
+        DiffMode::Split => vec![
+            Column {
+                side: OLD,
+                left: gutter,
+                right: gutter + code_viewport,
+            },
+            Column {
+                side: NEW,
+                left: width - code_viewport,
+                right: width,
+            },
+        ],
+    }
+}
+
+impl Document for RepositoryRuntime {
+    fn rows(&self) -> usize {
+        self.diff_model()
+            .map_or(0, |model| model.row_count(self.diff_mode))
+    }
+
+    fn line(&self, side: Side, row: usize) -> Option<&str> {
+        line(self.diff_model()?, side, row)
+    }
+
+    fn row_id(&self, side: Side, row: usize) -> widget::Id {
+        widget::Id::new(format!("{:?}.{side}.{row}", self.diff_scroll_id))
+    }
+
+    fn neighbour(&self, row: usize, forward: bool) -> Option<usize> {
+        let folded = self.diff_layout()?.folded(self.diff_mode);
+        let mut display = folded.display(row);
+        loop {
+            display = if forward {
+                display + 1
+            } else {
+                display.checked_sub(1)?
+            };
+            if display >= folded.len() {
+                return None;
+            }
+            if let DisplayRow::Code(row) = folded.row(display) {
+                return Some(row);
+            }
+        }
+    }
+
+    fn extent(&self, row: usize) -> (f32, f32) {
+        let height = self.diff_typography().line_height;
+        self.diff_layout().map_or((0.0, height), |layout| {
+            let display = layout.folded(self.diff_mode).display(row);
+            (layout.rows(self.diff_mode).offset(display), height)
+        })
+    }
+
+    fn selection(&self) -> Option<Selection> {
+        let model = self.diff_model()?;
+        self.diff_text
+            .borrow()
+            .held
+            .as_ref()
+            .filter(|held| held.is_of(model, self.diff_mode))
+            .map(|held| held.selection)
+    }
+
+    fn select(&self, selection: Option<Selection>) {
+        let model = self.diff_model();
+        self.diff_text.borrow_mut().held = model
+            .zip(selection)
+            .map(|(model, selection)| Held::new(model, self.diff_mode, selection));
+    }
+
+    fn has_keyboard(&self) -> bool {
+        self.diff_text.borrow().keyboard
+    }
+
+    fn set_keyboard(&self, held: bool) {
+        self.diff_text.borrow_mut().keyboard = held;
+    }
+}
+
+/// A wash over a fold that stands for selected lines, which a copy includes.
+pub(super) struct FoldWash<'a> {
+    pub(super) document: &'a RepositoryRuntime,
+    pub(super) rows: Range<usize>,
+}
+
+impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for FoldWash<'_> {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &cosmic::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        if self.document.covers(&self.rows) {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    ..Default::default()
+                },
+                crate::design::selection_wash(theme),
+            );
+        }
+    }
+}

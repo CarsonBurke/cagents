@@ -3231,6 +3231,9 @@ fn append_context(
     Ok(())
 }
 
+/// What a line whose ending changed is drawn with, after a space.
+pub(crate) const LINE_ENDING_MARKS: [&str; 3] = ["[LF]", "[CRLF]", "[no newline]"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineEnding {
     Lf,
@@ -3262,10 +3265,11 @@ impl DisplayLine<'_> {
     }
 
     fn changed_text(&self) -> String {
+        let [lf, crlf, none] = LINE_ENDING_MARKS;
         let ending = match self.ending {
-            LineEnding::Lf => "[LF]",
-            LineEnding::CrLf => "[CRLF]",
-            LineEnding::None => "[no newline]",
+            LineEnding::Lf => lf,
+            LineEnding::CrLf => crlf,
+            LineEnding::None => none,
         };
         format!("{} {ending}", self.text)
     }

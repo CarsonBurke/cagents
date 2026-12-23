@@ -14,6 +14,7 @@ pub mod text_editor;
 
 mod device_host;
 mod diff_layout;
+mod diff_selection;
 mod diff_viewport;
 mod document;
 mod document_watch;
@@ -39,8 +40,8 @@ use view::{
     review_begin_anchor,
 };
 pub use view::{
-    editor_focus_id, find_focus_id, focus_restore_id, no_text_summary, preview_focus_id,
-    replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
+    diff_focus_id, editor_focus_id, find_focus_id, focus_restore_id, no_text_summary,
+    preview_focus_id, replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
     selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
     view_with_review,
 };
@@ -2968,6 +2969,9 @@ pub struct RepositoryRuntime {
     /// Latest finite viewport height observed by `Responsive` or `DiffScrollObserver`,
     /// preserved across scroll resets so clamping always uses the real height.
     diff_viewport_height: Cell<f32>,
+    /// The selection and caret in the comparison's text, which the text itself
+    /// changes and draws without a message or a rebuilt view.
+    diff_text: std::cell::RefCell<diff_selection::DiffTextState>,
     preview_scroll_id: widget::Id,
     /// Where the rendered preview was last seen scrolled, written directly by
     /// the scroll tracker without emitting a message on every scroll step.

@@ -1751,6 +1751,7 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 self.capture_diff_viewport();
+                self.relay_diff_selection(mode);
                 let mut previous = self.current_diff_viewport();
                 // On the first visit to the other layout, keep the same line
                 // on screen: the layouts number their rows differently.
