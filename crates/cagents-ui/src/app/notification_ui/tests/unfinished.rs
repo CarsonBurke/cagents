@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     chat::{
         Session,
-        unfinished::{CUT_OFF, Chat, FAILED, Fact},
+        unfinished::{CUT_OFF, Chat, FAILED, Fact, Reply},
     },
     model::WorktreeId,
     sidebar::{AttentionState, ChatRow, Failure, SelectionRow, SidebarFilter, SidebarWorktree},
@@ -76,7 +76,10 @@ impl Window {
     }
 
     fn told(&mut self, chats: Vec<Chat>) {
-        drop(self.app.update_notifications(Action::Unfinished(chats)));
+        drop(self.app.update_notifications(Action::Unfinished(Reply {
+            chats,
+            ..Reply::default()
+        })));
     }
 
     fn channel(&self) -> Option<&str> {
@@ -293,6 +296,8 @@ fn a_failed_chat_stays_marked_until_it_is_dealt_with() {
                     .update(Message::Sidebar(SidebarAction::MarkDone(channel))),
             );
             assert_eq!(window.settled(), BTreeSet::from([session.id]));
+            // The Agents view hears it at once, whatever the listing says.
+            assert!(window.app.agents_window().settled.contains(&session.id));
         }
         assert_eq!(marks(&window), None);
         assert!(

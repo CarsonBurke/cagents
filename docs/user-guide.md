@@ -1085,7 +1085,9 @@ Agents** open it.
   says why.
 - **Working**: the line is what the agent last said, or what it waits for when
   only a command it left in the background is still going.
-- **Done**: how its answer opens, and the pull request the work is in. Answers
+- **Done**: how its answer opens, what it left running or when it runs again,
+  and the pull request the work is in. A chat that went wrong is here once you
+  **Mark as done** in the sidebar. Answers
   you haven't read are bold and always listed; past ten, the rest wait behind
   one line at the end.
 
@@ -1099,8 +1101,9 @@ helpers, and `Enter` opens the agent. Typing searches names, projects and what
 the lines say; `Esc` clears it.
 
 The daemon keeps the last line each agent was asked and said, beside its other
-chat records on this computer, so the view reads the same after a restart. An
-agent in a terminal shows its state and name only.
+chat records on this computer, so the view reads the same after a restart. They
+go when you end the chat, or after 180 days for one that ended with its
+project, channel or worktree. An agent in a terminal shows its state and name only.
 
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
@@ -2544,7 +2547,8 @@ preserving the original line wrapping and column coordinates.
 - The window's title starts with how many agents wait for you, as in **(2) Fix
   login**, so a task switcher or window list shows it too.
 - **Show projects needing attention** also lists agents at work, folded under
-  **Working** at the end of the list until you open it.
+  **Working** at the end of the list until you open it. One that finished isn't
+  listed there, whatever it left running.
 - Attention is tracked per pane: activating a pane reads only that pane, not
   every session in the worktree.
 - An agent that ended its turn with something still running says so wherever

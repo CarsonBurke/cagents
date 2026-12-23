@@ -29,10 +29,13 @@ const PARENT_CHARS: usize = 28;
 const PARENT_CHARS_FROM: f32 = 1000.0;
 /// And in a pane narrower than that, where its question needs the room.
 const PARENT_CHARS_NARROW: usize = 14;
+/// The most of what goes on for a finished agent its row shows, in characters.
+const GOES_ON_CHARS: usize = 32;
 /// The pane widths from which a row has room for its line of text, then for
-/// its pull request, for whose helper it is, and for its project too. In a
+/// its pull request, for whose helper it is or what goes on for it, and for
+/// its project too. In a
 /// narrower one the title keeps the row, and its tooltip has the rest. A row
-/// with no text to show has room for its project all the same. The narrowest
+/// with no text to show has room for its project and what goes on all the same. The narrowest
 /// window leaves about 630 beside the sidebar.
 const TEXT_FROM: f32 = 520.0;
 const FACTS_FROM: f32 = 600.0;
@@ -94,6 +97,10 @@ impl Room {
 
     fn shows_project(&self, row: &Row) -> bool {
         self.project || self.text && row.text.is_none()
+    }
+
+    fn shows_goes_on(&self, row: &Row) -> bool {
+        self.parent.is_some() || self.text && row.text.is_none()
     }
 
     pub(super) fn hidden<'a>(&self, row: &'a Row) -> Hidden<'a> {
@@ -184,6 +191,13 @@ impl<'a> Rows<'a> {
                     .limit("helper of ".len() + chars)
                     .into(),
             );
+        }
+        if let Some(goes_on) = row
+            .goes_on_brief
+            .as_deref()
+            .filter(|_| self.room.shows_goes_on(row))
+        {
+            children.push(FadeText::caption(goes_on).limit(GOES_ON_CHARS).into());
         }
         children.extend(helpers);
         if let Some(pull_request) = row.pull_request.as_deref().filter(|_| self.room.facts) {

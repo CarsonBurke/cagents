@@ -623,6 +623,9 @@ fn what_an_agent_left_running_is_said_beside_a_state_every_phone_knows() {
         ..Default::default()
     };
     assert_eq!(says(&snapshot), (api::Activity::Idle, None));
+    // One that finished and runs again by itself says that.
+    let scheduled = background(ActivityState::Scheduled, Some(&Background::default()));
+    assert_eq!(scheduled.as_deref(), Some("Runs again by itself"));
 }
 
 #[test]

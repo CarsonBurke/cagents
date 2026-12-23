@@ -532,11 +532,12 @@ state. On a listed terminal agent, `terminal_watchable: true` advertises
 `conversation.watch`.
 
 An agent that does nothing itself while a command or other task it left
-running goes on has `background`, which says so for a person: `Waiting for a
-background command: cargo build`. Its `activity` is `working` while its own
+running goes on, or that is set to run again by itself, has `background`,
+which says so for a person: `Waiting for a background command: cargo build`, or
+`Runs again by itself`. Its `activity` is `working` while its own
 work waits for that, and `idle` once it finished otherwise. A conversation's
 `state` has the same field. Computers from before it leave it out, and so does
-an agent with nothing running.
+an agent with nothing running or scheduled; some leave it out of a scheduled one.
 
 On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
 `channel`, the channel it is shown in; and `worktree`, the linked worktree
