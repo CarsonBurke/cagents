@@ -653,24 +653,49 @@ fn a_stop_outlives_the_daemon_until_whoever_did_it_writes() {
         // Neither a turn something else starts there nor what its owner says
         // or stops changes that.
         let _ = handle.turn_started(chat.id, 1);
-        handle.not_halted(&[chat.id].into(), Who::Owner);
+        handle.not_halted(&[chat.id].into(), Who::Owner, handle.stops());
         handle.halt(chat.id, Who::Owner);
     }
     {
         let (handle, _writer) = Handle::at(&path).unwrap();
         assert!(halted(&handle, chat.id));
         // Its conversation is in the session that succeeded it.
-        handle.not_halted(&[chat.id, successor.id].into(), Who::Person);
+        handle.not_halted(&[chat.id, successor.id].into(), Who::Person, handle.stops());
         assert!(!halted(&handle, chat.id));
         handle.halt(chat.id, Who::Owner);
     }
     {
         let (handle, _writer) = Handle::at(&path).unwrap();
         assert!(halted(&handle, chat.id));
-        handle.not_halted(&[chat.id].into(), Who::Owner);
+        handle.not_halted(&[chat.id].into(), Who::Owner, handle.stops());
     }
     let (handle, _writer) = Handle::at(&path).unwrap();
     assert!(!halted(&handle, chat.id));
+}
+
+/// A provider takes a moment to accept what someone writes. A Stop pressed
+/// meanwhile is for that too, and stands.
+#[test]
+fn what_was_written_before_a_stop_does_not_lift_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    let chat = session(None).id;
+    let halted = || handle.is_halted(&[chat].into());
+    let wrote = |before| handle.not_halted(&[chat].into(), Who::Person, before);
+
+    let before = handle.stops();
+    handle.halt(chat, Who::Person);
+    wrote(before);
+    assert!(halted());
+
+    // Stopped once more while what would have lifted the first is on its way.
+    let between = handle.stops();
+    handle.halt(chat, Who::Person);
+    wrote(between);
+    assert!(halted());
+
+    wrote(handle.stops());
+    assert!(!halted());
 }
 
 /// An agent whose console is disconnected is told of once, by that, until it

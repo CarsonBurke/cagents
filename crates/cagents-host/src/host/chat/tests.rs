@@ -221,6 +221,12 @@ fn only_what_the_person_writes_lifts_their_stop() {
     };
     attached_command(&host, 1, chat, prompt).unwrap();
     assert_eq!(halted(), Some(false));
+
+    // Send now lets go what a Stop held back, so it is their word too.
+    let _ = attached_command(&host, 1, chat, Command::Interrupt);
+    assert_eq!(halted(), Some(true));
+    attached_command(&host, 1, chat, Command::SendQueuedNow).unwrap();
+    assert_eq!(halted(), Some(false));
     handle.close().unwrap();
 }
 

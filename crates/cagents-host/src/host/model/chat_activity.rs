@@ -1,7 +1,7 @@
 //! What a conversation started and what will bring it back: the agents its
 //! lineage spawned and the automations related to it. Both are keyed by
 //! lineage, so a relaunched conversation keeps what its predecessors began.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use rusqlite::{OptionalExtension as _, params};
 
@@ -179,12 +179,11 @@ impl Registry {
         Ok(parents)
     }
 
-    /// Whether `agent` has sent the session that started it a message since
-    /// `since_ms`.
+    /// Whether `agent` sent the session that started it a message in `when_ms`.
     pub(in crate::host) fn wrote_to_owner(
         &self,
         agent: &Agent,
-        since_ms: u64,
+        when_ms: RangeInclusive<u64>,
     ) -> Result<bool, String> {
         let (Origin::Child { parent }, Some(session)) = (&agent.origin, &agent.session) else {
             return Ok(false);
@@ -193,13 +192,14 @@ impl Registry {
         self.db
             .prepare_cached(
                 "SELECT 1 FROM messages WHERE recipient_lineage = ?1 AND sender_lineage = ?2
-                     AND created_ms >= ?3 LIMIT 1",
+                     AND created_ms BETWEEN ?3 AND ?4 LIMIT 1",
             )
             .and_then(|mut statement| {
                 statement.exists(params![
                     parent.to_string(),
                     sender.to_string(),
-                    i64::try_from(since_ms).unwrap_or(i64::MAX),
+                    i64::try_from(*when_ms.start()).unwrap_or(i64::MAX),
+                    i64::try_from(*when_ms.end()).unwrap_or(i64::MAX),
                 ])
             })
             .map_err(|error| error.to_string())

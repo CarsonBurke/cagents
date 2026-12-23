@@ -40,6 +40,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as _,
+    ops::RangeInclusive,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -63,17 +64,18 @@ const RETRY: Duration = Duration::from_secs(60);
 const AGAIN: Duration = Duration::from_secs(5 * 60);
 /// How soon an agent that could not be reopened is tried again.
 const REOPEN: Duration = Duration::from_secs(30 * 60);
-/// How long an ended run is news, in milliseconds. After that whoever opens
-/// the conversation again has something else in mind.
-const FRESH: u64 = 24 * 60 * 60 * 1_000;
+/// How long an ended run is news, in milliseconds: whoever stops a conversation
+/// on Friday and writes to it on Monday is still told. After that they have
+/// something else in mind.
+const FRESH: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// How long an agent that has finished is not said to have while it, or an
 /// agent it started, is at work again, in milliseconds.
 const SETTLES: u64 = 60 * 60 * 1_000;
 /// How long it is remembered what was told, in milliseconds.
 const KEPT: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// How long before its end an agent may have told its owner of it itself, in
-/// milliseconds.
-const TOLD_ITSELF: u64 = 2 * 60 * 1_000;
+/// milliseconds. What it wrote earlier may say how far it is, and no more.
+const TOLD_ITSELF: u64 = 30 * 1_000;
 /// How many agents a message names.
 const NAMED: usize = 20;
 /// How many agents may have started one another. More is a damaged record.
@@ -216,8 +218,8 @@ struct News {
     key: String,
     subject: Subject,
     outcome: Outcome,
-    /// When the run or what was left running ended, for one that did.
-    ended_unix_ms: Option<u64>,
+    /// When the run began and ended, for an agent's that did.
+    ran_unix_ms: Option<RangeInclusive<u64>>,
 }
 
 /// What a piece of news is about.
@@ -547,11 +549,13 @@ fn gather(
     let mut news = ByParent::new();
     for child in ended {
         if let Some(outcome) = Outcome::of(&child.run) {
+            let run = &child.run;
+            let began = run.started_ms.unwrap_or(run.accepted_ms);
             news.entry(child.parent).or_default().push(News {
-                key: end_key(child.run.id),
+                key: end_key(run.id),
                 subject: Subject::Agent(Box::new(child.agent)),
                 outcome,
-                ended_unix_ms: child.run.finished_ms,
+                ran_unix_ms: run.finished_ms.map(|ended| began..=ended),
             });
         }
     }
@@ -570,7 +574,7 @@ fn gather(
                 key: request_key(child.run.id, &request),
                 subject: Subject::Agent(Box::new(child.agent.clone())),
                 outcome: Outcome::Asks,
-                ended_unix_ms: None,
+                ran_unix_ms: None,
             });
         }
     }
@@ -591,7 +595,7 @@ fn gather(
             .extend(ended.into_iter().map(|ended| News {
                 key: own_key(lineage, &ended),
                 outcome: ended.outcome,
-                ended_unix_ms: Some(ended.ended_unix_ms),
+                ran_unix_ms: None,
                 subject: Subject::Own(ended),
             }));
     }
@@ -610,10 +614,14 @@ fn leave_out_told(
     {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         for news in news.values().flatten() {
-            if let (Outcome::Finished, Some(ended)) = (news.outcome, news.ended_unix_ms)
-                && let Some(agent) = news.agent()
-                && registry.wrote_to_owner(agent, ended.saturating_sub(TOLD_ITSELF))?
-            {
+            let (Outcome::Finished, Some(ran), Some(agent)) =
+                (news.outcome, &news.ran_unix_ms, news.agent())
+            else {
+                continue;
+            };
+            let (began, ended) = (*ran.start(), *ran.end());
+            let last = ended.saturating_sub(TOLD_ITSELF).max(began);
+            if registry.wrote_to_owner(agent, last..=ended)? {
                 told.push(news.key.clone());
             }
         }
@@ -680,8 +688,9 @@ fn keep_settled(
                     .agent()
                     .is_some_and(|agent| at_work.contains(&agent.id))
                 || news
-                    .ended_unix_ms
-                    .is_none_or(|ended| ended.saturating_add(SETTLES) <= now_unix_ms);
+                    .ran_unix_ms
+                    .as_ref()
+                    .is_none_or(|ran| ran.end().saturating_add(SETTLES) <= now_unix_ms);
             if !settled {
                 left_out = true;
                 *unfinished.entry(*parent).or_default() += 1;

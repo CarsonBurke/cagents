@@ -753,6 +753,7 @@ fn accept_with_acknowledgment(
     // writes their own words, as on their own connection.
     let session = session.filter(|session| !presenter::person_in(authority, *session));
     let by_person = session.is_none();
+    let stops = super::unfinished::stops(host);
     request.idempotency_key =
         follow_up_key(session, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
@@ -843,7 +844,7 @@ fn accept_with_acknowledgment(
             Origin::User | Origin::Child { .. } if by_person => Who::Person,
             _ => Who::Owner,
         };
-        super::unfinished::wrote(host, session.id(), who);
+        super::unfinished::wrote(host, session.id(), who, stops);
     }
     announce(host, &registry);
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
@@ -3317,7 +3318,7 @@ fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSessi
     // A closed agent's conversation takes its schedule and lines with it.
     if let Some(HostedSession::Chat(session)) = session {
         super::schedules::closed(host, session.id);
-        super::unfinished::closed(host, session.id);
+        continuation::closed_for_good(host, session.id);
     }
 }
 
@@ -4573,6 +4574,7 @@ fn console(
             // A console is a client too: a key in the courier's namespace
             // would claim a message's run before the courier delivers it.
             request.validate_client()?;
+            let stops = super::unfinished::stops(host);
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
             let accepted = registry
@@ -4583,7 +4585,7 @@ fn console(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, Some(accepted.run.id))?;
-            super::unfinished::wrote(host, terminal.id, Who::Person);
+            super::unfinished::wrote(host, terminal.id, Who::Person, stops);
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }

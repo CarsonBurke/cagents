@@ -174,6 +174,13 @@ impl Fixture {
         });
     }
 
+    /// The person writes to the chat.
+    fn person_writes(&self) {
+        let host = &self.daemon.host;
+        let stops = unfinished::stops(host);
+        unfinished::wrote(host, self.parent, unfinished::Who::Person, stops);
+    }
+
     /// The messages that wait for `session`, which it now reads.
     fn reads(&self, session: TerminalId) -> Vec<Message> {
         self.registry(|registry| {
@@ -345,16 +352,26 @@ fn work_its_owner_gives_it_in_a_message_is_told_of() {
     );
 }
 
+/// What it wrote earlier in the run says how far it was, and what it wrote
+/// before the run nothing about it.
 #[test]
 fn an_agent_that_wrote_how_it_ended_is_told_of_only_if_it_failed() {
-    for (state, told) in [(State::Succeeded, 0), (State::Failed, 1)] {
+    let begins = at(START);
+    let cases = [
+        (at(61), at(61) + 30_000, State::Succeeded, 0),
+        (at(61), at(61) + 30_000, State::Failed, 1),
+        (at(61), at(61) + 90_000, State::Succeeded, 1),
+        (begins - 5_000, begins + 20_000, State::Succeeded, 1),
+    ];
+    for (writes, ends, state, told) in cases {
         let mut fixture = Fixture::new();
         let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
-        fixture.writes(child.session, fixture.parent, at(61));
+        fixture.writes(child.session, fixture.parent, writes);
         assert_eq!(fixture.reads(fixture.parent).len(), 1);
-        fixture.ends(&mut child, state, at(61) + 30_000);
-        fixture.look(62);
-        assert_eq!(fixture.reads(fixture.parent).len(), told);
+        fixture.ends(&mut child, state, ends);
+        fixture.look(63);
+        let read = fixture.reads(fixture.parent).len();
+        assert_eq!(read, told, "wrote {writes}, {state:?} {ends}");
     }
 }
 
@@ -407,7 +424,7 @@ fn news_a_stop_caught_waits_until_the_person_writes() {
     fixture.look(63);
     assert!(fixture.reads(fixture.parent).is_empty());
 
-    unfinished::wrote(&host, fixture.parent, unfinished::Who::Person);
+    fixture.person_writes();
     fixture.look(64);
     assert_eq!(
         fixture.news(fixture.parent),
@@ -415,6 +432,52 @@ fn news_a_stop_caught_waits_until_the_person_writes() {
     );
     fixture.look(65);
     assert!(fixture.reads(fixture.parent).is_empty());
+}
+
+/// Opening a chat again to read it is not writing to it. What the close caught
+/// on its way, as at a usage limit, is told with the rest once they write.
+#[test]
+fn a_conversation_opened_again_hears_nothing_until_the_person_writes() {
+    let mut fixture = Fixture::new();
+    let mut login = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    let mut tests = fixture.child("Check the tests", Chat::fixture_ended_remote());
+    fixture.ends(&mut login, State::Succeeded, at(61));
+    fixture.look(62);
+    agent_execution::continuation::closed_for_good(&fixture.daemon.host, fixture.parent);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    fixture.ends(&mut tests, State::Failed, at(63));
+    fixture.look(64);
+    fixture.restart();
+    fixture.look(65);
+    assert!(fixture.reads(fixture.parent).is_empty());
+
+    fixture.person_writes();
+    fixture.look(66);
+    assert_eq!(
+        fixture.news(fixture.parent),
+        [
+            line(&login, "Fix the login", "finished", "status"),
+            line(&tests, "Check the tests", "failed", "status"),
+        ]
+    );
+}
+
+/// Stopped on a Friday and written to on the Monday, a chat is still told.
+#[test]
+fn an_end_is_news_for_a_week() {
+    for (days, told) in [(3, 1), (8, 0)] {
+        let mut fixture = Fixture::new();
+        let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+        fixture.ends(&mut child, State::Succeeded, at(61));
+        agent_execution::continuation::interrupted(&fixture.daemon.host, fixture.parent);
+        fixture.look(62);
+        assert!(fixture.reads(fixture.parent).is_empty());
+
+        fixture.person_writes();
+        fixture.look(62 + days * 24 * 60);
+        assert_eq!(fixture.reads(fixture.parent).len(), told, "{days} days");
+    }
 }
 
 #[test]
@@ -544,6 +607,36 @@ fn what_it_left_running_itself_is_told_of_once() {
     assert!(fixture.reads(fixture.parent).is_empty());
 }
 
+/// A wait that outlives the turn it began in reads the agent's end with nobody
+/// there to hear it. The wait's own end is what brings the chat back.
+#[test]
+fn a_wait_left_running_wakes_the_chat_though_it_read_the_end() {
+    let wait = crate::agent::background::End {
+        id: "wait".into(),
+        subagent: false,
+        label: "cagents agent wait 1a2b3c4d".into(),
+        failed: false,
+        at: at(61),
+    };
+    let mut fixture = Fixture::with(Chat::fixture_ends_remote(vec![wait]));
+    let mut child = fixture.child("Fix the login", Chat::fixture_ended_remote());
+    fixture.ends(&mut child, State::Succeeded, at(61));
+    fixture.daemon.work.owner_read_end(child.run.id);
+    fixture.look(62);
+    let messages = fixture.reads(fixture.parent);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(
+        messages[0].body.lines().collect::<Vec<_>>(),
+        [
+            OWN_HEADING,
+            "- Command \"cagents agent wait 1a2b3c4d\" finished",
+            "Read a command's output from its session.",
+        ]
+    );
+    fixture.look(63);
+    assert!(fixture.reads(fixture.parent).is_empty());
+}
+
 #[test]
 fn a_question_is_told_of_but_not_an_approval_it_may_not_give() {
     let mut fixture = Fixture::new();
@@ -582,7 +675,7 @@ fn a_message_cut_short_by_a_restart_is_sent_once() {
             key: end_key(child.run.id),
             subject: Subject::Agent(Box::new(agent)),
             outcome: Outcome::Finished,
-            ended_unix_ms: child.run.finished_ms,
+            ran_unix_ms: child.run.finished_ms.map(|ended| at(START)..=ended),
         }];
         let telling = Telling {
             message: MessageId::new(),
