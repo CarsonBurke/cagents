@@ -8,8 +8,9 @@ Each chat runs its own app server, and this one plays both sides:
   "clean" asks to delete outside the worktree, "deploy with a token" asks to
   deploy with an invented credential, "deploy" asks to deploy to production,
   "install" asks to install packages with everything an approval can carry
-  (network access, extra permissions, and rules to remember), and anything
-  else asks to run the tests.
+  (network access, extra permissions, and rules to remember),
+  "change files" asks to change three files rather than run a command, and
+  anything else asks to run the tests.
 - The Permission reviewer's prompt, which starts with its instructions, gets
   one verdict per prompt section: it approves running tests, denies deleting
   outside the worktree and defers a production deploy, with a reason each.
@@ -100,6 +101,27 @@ DETAILS = {
         ],
     },
 }
+
+# What a prompt with these words asks to change: a file edited, one added and
+# one deleted. Codex sends an added or deleted file as its content.
+CHANGE = "change files"
+CHANGES = [
+    {"path": "src/invoice.rs", "kind": {"type": "update", "move_path": None}, "diff": (
+        "@@ -12,5 +12,6 @@ pub fn total(lines: &[Line]) -> Money {\n"
+        "     lines\n"
+        "         .iter()\n"
+        "-        .map(|line| line.price.round())\n"
+        "+        .map(|line| line.price)\n"
+        "         .sum::<Money>()\n"
+        "+        .round()\n"
+        " }\n")},
+    {"path": "tests/rounding.rs", "kind": {"type": "add"}, "diff": (
+        "#[test]\n"
+        "fn a_total_is_rounded_once() {\n"
+        "    assert_eq!(total(&lines([0.004, 0.004])), Money::cents(1));\n"
+        "}\n")},
+    {"path": "docs/rounding-bug.md", "kind": {"type": "delete"}, "diff": "Totals can be a cent short.\n"},
+]
 
 VERDICTS = (
     ("rm -rf", "answer", "decline",
@@ -192,10 +214,20 @@ class Scenario(peer.Scenario):
             self.name = text.strip().splitlines()[0][:60]
             frames.append({"method": "thread/name/updated",
                            "params": {"threadId": self.thread, "threadName": self.name}})
+        request = f"approval-{turn}"
+        if CHANGE in lowered:
+            # The request names the item, which alone says what would change.
+            item = {"id": f"change-{turn}", "type": "fileChange", "status": "inProgress", "changes": CHANGES}
+            self.approval = (request, turn, item, "Totals are rounded once now.", "The files are as they were.")
+            return frames + [
+                self._notify("item/started", turnId=turn, item=item),
+                {"id": request, "method": "item/fileChange/requestApproval",
+                 "params": {"threadId": self.thread, "turnId": turn, "itemId": item["id"],
+                            "reason": "Round an invoice's total once, not each line"}},
+            ]
         item = {"id": f"command-{turn}", "type": "commandExecution", "command": command,
                 "cwd": params.get("cwd") or codex_home, "status": "inProgress",
                 "aggregatedOutput": ""}
-        request = f"approval-{turn}"
         self.approval = (request, turn, item, done, refused)
         return frames + [
             self._notify("item/started", turnId=turn, item=item),
@@ -233,12 +265,13 @@ class Scenario(peer.Scenario):
         self.approval = None
         decision = (frame.get("result") or {}).get("decision")
         accepted = decision in ("accept", "acceptForSession") or allows(decision)
-        command = {**item, "status": "completed" if accepted else "declined",
-                   "aggregatedOutput": "ok\n" if accepted else ""}
+        settled = {**item, "status": "completed" if accepted else "declined"}
+        if item["type"] == "commandExecution":
+            settled["aggregatedOutput"] = "ok\n" if accepted else ""
         answer = {"id": f"answer-{turn}", "type": "agentMessage", "phase": None,
                   "text": done if accepted else refused}
-        return [self._notify("item/completed", turnId=turn, item=command),
-                *self._finish(turn, [command, answer])]
+        return [self._notify("item/completed", turnId=turn, item=settled),
+                *self._finish(turn, [settled, answer])]
 
     def _finish(self, turn, items):
         self.latest = {"id": turn, "status": "completed", "items": items}
