@@ -227,8 +227,13 @@ impl Registry {
         &mut self,
         mut wait: LimitWait,
     ) -> Result<LimitWait, String> {
-        wait.revision = self
+        // Reading the returned row ends the statement before SQLite commits
+        // what it wrote on its own, so the write is committed here.
+        let tx = self
             .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        wait.revision = tx
             .query_row(
                 "INSERT INTO chat_limit_waits(lineage, revision, record) VALUES (?1, 1, ?2)
                  ON CONFLICT(lineage) DO UPDATE
@@ -238,6 +243,7 @@ impl Registry {
                 |row| row.get(0),
             )
             .map_err(sql)?;
+        tx.commit().map_err(sql)?;
         Ok(wait)
     }
 
