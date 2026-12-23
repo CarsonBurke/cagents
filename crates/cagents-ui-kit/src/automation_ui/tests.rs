@@ -5932,7 +5932,7 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
                     id,
                     firing: requested,
                 },
-        }) = state.update(cancel_action(&firing))
+        }) = state.update(cancel_action(firing))
         else {
             panic!("explicit cancel")
         };
