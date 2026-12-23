@@ -322,7 +322,7 @@ fn every_agent_has_a_name_and_a_shell_is_not_one() {
     let state = listing(vec![shell, terminal, resumed]);
     assert_eq!(
         lines(&state),
-        ["Done 2", "Claude Code in a terminal", "Claude chat"]
+        ["Done 2", "Claude Code in a terminal", "New chat"]
     );
 }
 
