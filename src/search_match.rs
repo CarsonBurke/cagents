@@ -181,7 +181,8 @@ fn contiguous_kmp(
     contiguous
 }
 
-fn starts_at_boundary(candidate: &str, position: usize) -> bool {
+/// Whether `position` begins a word of `candidate`.
+pub fn starts_at_boundary(candidate: &str, position: usize) -> bool {
     candidate[..position]
         .chars()
         .next_back()

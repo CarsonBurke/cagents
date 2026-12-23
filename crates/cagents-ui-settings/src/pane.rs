@@ -1387,7 +1387,8 @@ fn settings_category_controls<'a>(
     }
 }
 
-fn category_icon(category: SettingsCategory) -> Icon {
+/// The glyph a page of Settings goes by.
+pub fn category_icon(category: SettingsCategory) -> Icon {
     match category {
         SettingsCategory::Notifications => Icon::Attention,
         SettingsCategory::General => Icon::Settings,
@@ -1985,7 +1986,8 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::OpenProject
         | Action::OpenSettings
         | Action::OpenWorktrees
-        | Action::OpenCandidates => "Navigation",
+        | Action::OpenCandidates
+        | Action::NextDecision => "Navigation",
         Action::ToggleTabFocus => "Editor",
         _ => "Panes",
     }
