@@ -753,7 +753,23 @@ impl Session {
     }
 }
 
+/// Marks, in its recipe's environment, a draft whose project is still to be
+/// chosen, since the one it was written for isn't on this device. It stays
+/// with the draft as it is saved and shown in other windows. A window takes it
+/// out once a project is chosen, and the daemon starts no draft that has it.
+pub const PROJECT_UNCHOSEN: &str = "CAGENTS_DRAFT_PROJECT_UNCHOSEN";
+
 impl Session {
+    /// Whether this is a draft whose project is still to be chosen.
+    pub fn awaits_project(&self) -> bool {
+        self.is_unstarted()
+            && self
+                .launch
+                .recipe
+                .environment
+                .contains_key(PROJECT_UNCHOSEN)
+    }
+
     /// Compare a read-only projection with its saved source. The daemon still
     /// verifies that the saved source ended before admitting history access.
     pub fn is_saved_history_projection_of(&self, source: &Self) -> bool {

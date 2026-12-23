@@ -14,6 +14,7 @@ use super::*;
 use crate::account::routing::Hold;
 use crate::app::device_ui::{self, OpenFailure};
 use crate::app::sidebar::SidebarProject;
+pub(super) use crate::chat::PROJECT_UNCHOSEN;
 use crate::instance::new_chat::{self, Answer, NewChat};
 use std::io;
 
@@ -39,12 +40,6 @@ const PROJECTS_WAIT: Duration = Duration::from_secs(15);
 /// How long a window has to save a chat it was handed, within the time its
 /// source waits for one that is claimed.
 const SAVE_WAIT: Duration = Duration::from_secs(8);
-
-/// Marks a draft whose project is still to be chosen, since the one it was
-/// written for isn't on this device. The recipe carries it across saved
-/// drafts and shared windows, as it does
-/// [`REMEMBERED_DRAFT_PERMISSION`], and no launch exports it.
-pub(super) const PROJECT_UNCHOSEN: &str = "CAGENTS_DRAFT_PROJECT_UNCHOSEN";
 
 /// Leaves `to`, which replaces the draft `from` in the same folder, waiting
 /// for a project if `from` does.
