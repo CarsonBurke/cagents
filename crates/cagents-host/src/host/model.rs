@@ -104,6 +104,7 @@ mod views;
 #[cfg(test)]
 mod workspace_snapshot_tests;
 mod worktree_repair;
+pub(in crate::host) use worktree_repair::strip_checkout;
 
 const SCHEMA_VERSION: u32 = 69;
 #[cfg(test)]

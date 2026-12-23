@@ -528,8 +528,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   discussion counts; the viewed progress stays visible above the list.
 - One pane serves each repository, and a restored pane reopens its pull request,
   at the file you left it on, once GitHub has been read.
-- Settings → Browser & links → **Open pull requests in** switches rows back to plain
-  links.
+- **Open pull request** in a worktree's menu opens that worktree's pull request
+  here.
+- Settings → Browser & links → **Open pull requests in** switches rows and that
+  menu back to plain links.
 
 The header names the pull request and holds its whole-PR controls; the title,
 author, and branches read in full beneath it, with the viewed progress beside

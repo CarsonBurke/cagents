@@ -870,6 +870,16 @@ pub struct State {
     /// Whether a complete model or a worktree listing arrived since this
     /// window last moved its strip-only panes into channels.
     pub(in crate::app) strip_adoption_pending: bool,
+    /// The strip this window still shows although the pane it was on moved
+    /// into a channel, because that channel doesn't list it yet, or a dialog
+    /// or a save kept the window from going there. Tried again as the
+    /// workspace changes.
+    pub(in crate::app) strip_left: Option<super::pane_follow::ShownStrip>,
+    /// The channels asked of the daemon for panes in no channel, by checkout.
+    pub(super) strip_channels: HashMap<(ProjectId, Option<PathBuf>), StripChannel>,
+    /// Panes a strip's view still listed once its registry had answered. The
+    /// daemon had moved what it could, so they are not asked about again.
+    pub(super) strip_panes_settled: HashSet<(uuid::Uuid, CardId)>,
     pub(in crate::app) pending_worktree_owners: Option<worktree_ui::PassiveOwnerRead>,
     pub(super) superseded_worktree_owners: Option<u64>,
     pub(super) queued_worktree_owners: Option<worktree_ui::PassiveOwnerSelection>,
@@ -1001,6 +1011,44 @@ struct ChannelCloseAttempt {
     inactive: Vec<CardId>,
     panes: Vec<(CardId, CardKind, bool)>,
 }
+
+/// One question to the daemon: which channel takes a checkout's panes.
+#[derive(Debug)]
+pub(super) struct StripChannel {
+    /// The registry asked. An answer from another one says nothing.
+    registry: uuid::Uuid,
+    request: ChannelId,
+    /// `Some(None)` when the daemon named none.
+    answer: Option<Option<ChannelId>>,
+}
+
+/// Why a channel leaves this window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum Removal {
+    /// The person deleted it here.
+    Here,
+    /// The person deleted it, or its project, in another window.
+    Elsewhere,
+    /// cagents removed it because it was empty.
+    Unused,
+    /// The registry no longer lists it, and doesn't say why.
+    Missing,
+}
+
+impl Removal {
+    /// The reason recorded with the panes that close with the channel.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Here | Self::Elsewhere => "channel deleted by user",
+            Self::Unused => "empty channel removed by cagents",
+            Self::Missing => "channel no longer in the workspace",
+        }
+    }
+}
+
+/// Panes that stay open when their channel goes, each with the channel here
+/// that takes it, if one does.
+pub(in crate::app) type OutlivingPanes = Vec<(CardId, Option<ChannelId>)>;
 
 /// Where the workspace goes once a retired channel's cards are gone.
 enum ChannelLanding {
@@ -2117,7 +2165,7 @@ impl Cagents {
         };
         self.channel_ui.revived.remove(&retired);
         self.remember_emptied(snapshot);
-        let retired = self.retire_channel(revived, false);
+        let retired = self.retire_channel(revived, Removal::Here);
         // Back where reopening started, not wherever retiring would land.
         let returned = match previous {
             (Some(channel), _) if self.durable.channels.iter().any(|row| row.id == channel) => {
@@ -3077,7 +3125,7 @@ impl Cagents {
         }
         // The channels with nothing to close retire first, so each close
         // below captures its channel as their save left it.
-        tasks.push(self.retire_channels(&retired, false));
+        tasks.push(self.retire_channels(&retired, Removal::Here, None));
         for id in closing {
             tasks.push(self.close_deleted_channel_sessions(id));
         }
@@ -3340,11 +3388,138 @@ impl Cagents {
     }
 
     pub(super) fn finish_delete_channel(&mut self, id: ChannelId) -> Task<Message> {
-        self.retire_channel(id, false)
+        self.retire_channel(id, Removal::Here)
     }
 
-    pub(super) fn retire_peer_channel(&mut self, id: ChannelId) -> Task<Message> {
-        self.retire_channel(id, true)
+    /// Retires a channel the registry removed, leaving `outliving` open.
+    pub(super) fn retire_peer_channel(
+        &mut self,
+        id: ChannelId,
+        outliving: OutlivingPanes,
+        removal: Removal,
+    ) -> Task<Message> {
+        let taken_by = self.release_outliving_panes(id, &outliving);
+        self.retire_channels(&[id], removal, taken_by)
+    }
+
+    /// The panes of channel `id` that stay open though the registry removed
+    /// it. A pane `model` lists elsewhere only had a second home here, as two
+    /// windows that each made a channel for the same panes gave it. And when
+    /// cagents removes a channel for being empty, a pane this window has open
+    /// in it had not reached the registry yet, so nobody meant to close it.
+    /// Nor did anybody mean to close a terminal still running that the channel
+    /// never listed, such as one started from a shell, which each window shows
+    /// in a pane of its own.
+    pub(super) fn panes_outliving_channel(
+        &self,
+        id: ChannelId,
+        model: &crate::workspace_model::WorkspaceModel,
+        removal: Removal,
+    ) -> OutlivingPanes {
+        use crate::workspace_model::views::Scope;
+        let Some(channel) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+        else {
+            return Vec::new();
+        };
+        let here = |other: ChannelId| {
+            (other != id
+                && !self.channel_ui.is_deleting(other)
+                && self
+                    .durable
+                    .channels
+                    .iter()
+                    .any(|channel| channel.id == other))
+            .then_some(other)
+        };
+        let homes: HashMap<CardId, &Scope> = model
+            .views
+            .iter()
+            .filter(|view| view.scope != Scope::Channel(id))
+            .flat_map(|view| view.panes.iter().map(move |pane| (pane.id, &view.scope)))
+            .collect();
+        // This window's own retirement already looked for open work, and
+        // reopening a pane meanwhile brings its channel back.
+        let own_retirement = self.channel_retiring(id);
+        let unmeant = removal == Removal::Unused && !own_retirement;
+        let releases_running =
+            matches!(removal, Removal::Unused | Removal::Missing) && !own_retirement;
+        let successor = releases_running
+            .then(|| match channel.checkout.as_deref() {
+                Some(checkout) => {
+                    self.channel_for_checkout_besides(id, channel.project_id, checkout)
+                }
+                None => self.unnamed_main_checkout_channel_besides(Some(id), channel.project_id),
+            })
+            .flatten();
+        let roots = &self.worktree_paths;
+        channel
+            .cards
+            .iter()
+            .filter(|&&card| {
+                self.is_channel_content(card) && !self.shared_views.closed.contains(&card)
+            })
+            .filter_map(|&card| {
+                let state = self
+                    .card_state(card)
+                    .filter(|state| state.existence.is_open())?;
+                match homes.get(&card) {
+                    Some(Scope::Channel(other)) => Some((card, here(*other))),
+                    Some(Scope::Worktree { .. }) => Some((card, None)),
+                    None => {
+                        let unpublished = unmeant
+                            && !self.chat_is_unused_default(card)
+                            && !self.shared_views.defaults.contains_key(&card)
+                            && !self.durable.local_only_cards.contains(&card);
+                        let runs_unlisted = releases_running
+                            && matches!(&state.kind, CardKind::Terminal(session)
+                                if session.continuity.live_proof().is_some())
+                            && !self.view_listed_pane(&Scope::Channel(id), card);
+                        let has_home = successor.is_some()
+                            || self
+                                .unchanneled_card_worktree_indexed(state, &roots)
+                                .is_some();
+                        ((unpublished || runs_unlisted) && has_home).then_some((card, successor))
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Moves `outliving` out of channel `id`, each to the channel that takes
+    /// it or back outside any channel, from where [`Self::adopt_strip_cards`]
+    /// places it. Says which channel took the first.
+    fn release_outliving_panes(
+        &mut self,
+        id: ChannelId,
+        outliving: &[(CardId, Option<ChannelId>)],
+    ) -> Option<ChannelId> {
+        if outliving.is_empty() {
+            return None;
+        }
+        let released: HashSet<CardId> = outliving.iter().map(|(card, _)| *card).collect();
+        self.forget_pending_view_edits(
+            &crate::workspace_model::views::Scope::Channel(id),
+            &released,
+        );
+        let durable = Arc::make_mut(&mut self.durable);
+        for channel in &mut durable.channels {
+            if channel.id == id {
+                channel.cards.retain(|card| !released.contains(card));
+                continue;
+            }
+            for (card, taken_by) in outliving {
+                if *taken_by == Some(channel.id) && !channel.cards.contains(card) {
+                    channel.cards.push(*card);
+                }
+            }
+        }
+        self.channel_ui.strip_adoption_pending = true;
+        tracing::info!(%id, panes = released.len(), "kept a removed channel's panes open");
+        outliving.iter().find_map(|(_, taken_by)| *taken_by)
     }
 
     /// The registry already removed these identities. Keep any failed
@@ -3399,28 +3574,39 @@ impl Cagents {
     /// removing a project removes its channels there while the window is
     /// still closing their sessions, and retiring one as a peer's deletion
     /// would keep its unsaved work and say another client deleted it.
-    pub(super) fn retire_registry_removed_channel(&mut self, id: ChannelId) -> Task<Message> {
+    pub(super) fn retire_registry_removed_channel(
+        &mut self,
+        id: ChannelId,
+        removal: Removal,
+    ) -> Task<Message> {
         if self.keeps_registry_removed_channel(id) {
             return Task::none();
         }
         let withdrawn = self.withdrawn_channel_automation_panes(id, &self.workspace_model);
         self.detach_withdrawn_channel_automation_panes(id, &withdrawn);
-        self.retire_peer_channel(id)
+        let outliving = self.panes_outliving_channel(id, &self.workspace_model, removal);
+        self.retire_peer_channel(id, outliving, removal)
     }
 
-    fn retire_channel(&mut self, id: ChannelId, passive: bool) -> Task<Message> {
-        self.retire_channels(&[id], passive)
+    fn retire_channel(&mut self, id: ChannelId, removal: Removal) -> Task<Message> {
+        self.retire_channels(&[id], removal, None)
     }
 
     /// Retires each of `ids` that is still here, then settles the window once
     /// for all of them: however many channels go together, the sidebar is
-    /// projected, the workspace saved and its panes swept once.
-    fn retire_channels(&mut self, ids: &[ChannelId], passive: bool) -> Task<Message> {
+    /// projected, the workspace saved and its panes swept once. If one was on
+    /// screen, the workspace moves to `follow`, or else to its neighbour.
+    fn retire_channels(
+        &mut self,
+        ids: &[ChannelId],
+        removal: Removal,
+        follow: Option<ChannelId>,
+    ) -> Task<Message> {
         let mut retired = false;
         let mut selections = Vec::new();
         let mut freed_utility = false;
         for &id in ids {
-            let Some(landing) = self.retire_channel_cards(id, passive) else {
+            let Some(landing) = self.retire_channel_cards(id, removal, follow) else {
                 continue;
             };
             retired = true;
@@ -3457,7 +3643,13 @@ impl Cagents {
     /// Removes channel `id` and retires the cards that lived only in it,
     /// leaving the window's projection and save to [`Self::retire_channels`].
     /// `None` when the channel is already gone.
-    fn retire_channel_cards(&mut self, id: ChannelId, passive: bool) -> Option<ChannelLanding> {
+    fn retire_channel_cards(
+        &mut self,
+        id: ChannelId,
+        removal: Removal,
+        follow: Option<ChannelId>,
+    ) -> Option<ChannelLanding> {
+        let passive = removal != Removal::Here;
         let index = self
             .durable
             .channels
@@ -3471,7 +3663,7 @@ impl Cagents {
         // worktree, so a project's channels retiring together don't each
         // search all the others.
         let successor = was_active
-            .then(|| self.channel_successor(index).1)
+            .then(|| follow.or_else(|| self.channel_successor(index).1))
             .flatten();
         let fallback = passive
             .then(|| self.project_primary_worktree(project_id))
@@ -3557,7 +3749,7 @@ impl Cagents {
             }
             self.teardown_removed_card(card);
             if let Some(state) = self.card_state_mut(card) {
-                state.existence = super::project_ui::removed_existence("channel deleted by user");
+                state.existence = super::project_ui::removed_existence(removal.reason());
             }
         }
         if kept {

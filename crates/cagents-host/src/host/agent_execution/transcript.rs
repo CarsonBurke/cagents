@@ -133,10 +133,10 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
 /// says what a turn cost.
 pub(super) fn turn(
     host: &SharedHost,
-    chat: TerminalId,
+    chat: &chat::Session,
     key: &str,
 ) -> Result<Option<ResultSummary>, String> {
-    source(host, chat, false, None)?.turn(key)
+    source(host, chat.id, false, Some(&chat.launch))?.turn(key)
 }
 
 /// `items`, oldest first, as the reply they make: what the agent said without
