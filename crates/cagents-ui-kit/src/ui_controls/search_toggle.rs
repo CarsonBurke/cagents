@@ -39,6 +39,8 @@ pub enum Event {
     Clear,
     /// Escape in the field.
     Close,
+    /// Enter in the field, for a view that opens what it found.
+    Submit,
 }
 
 /// The widget ids of a filter's button and field, which the keyboard moves
@@ -105,6 +107,7 @@ impl SearchToggle {
                 self.open = false;
                 shown.then(|| widget::Id::new(ids.button))
             }
+            Event::Submit => None,
         }
     }
 
@@ -123,10 +126,12 @@ impl SearchToggle {
         let label = label.into();
         let content: Element<'a, Message> = if self.shown() {
             let close = on(Event::Close);
+            let submit = on(Event::Submit);
             let mut input = field::search(label, &self.query)
                 .id(widget::Id::new(ids.field))
                 .on_focus(on(Event::Open))
                 .on_unfocus(on(Event::Left))
+                .on_submit(move |_| submit.clone())
                 .width(Length::Fill);
             if !self.query.is_empty() {
                 input = input.trailing_icon(field::clear(on(Event::Clear)));

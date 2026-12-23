@@ -8,7 +8,262 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 
 const BASE: &str = "https://api.anthropic.com";
-const FILE_LIMIT: u64 = 256 * 1024;
+/// Bounds a runaway file only. Both files hold state that Claude Code grows
+/// without limit, beside the one entry read here, and parsing keeps only that
+/// entry in memory.
+const FILE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// The part of `.credentials.json` this adapter reads. The rest includes the
+/// logins of every MCP server.
+#[derive(serde::Deserialize)]
+struct StoredLogin {
+    #[serde(rename = "claudeAiOauth", default)]
+    oauth: Value,
+}
+
+/// The part of `.claude.json` this adapter reads. The rest is mostly the
+/// history of every project Claude Code has run in.
+#[derive(serde::Deserialize)]
+struct StoredAccount {
+    #[serde(rename = "oauthAccount", default)]
+    account: Value,
+}
+
+/// Why a request to Claude has no usable answer. It is shown and logged, so
+/// it holds nothing of the request or the response but the status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestError {
+    Status(u16),
+    TimedOut,
+    Unreachable,
+    TooLarge,
+    Unreadable,
+    /// curl itself could not be run or spoken to.
+    Transport,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status @ (401 | 403)) => {
+                write!(formatter, "Claude refused this login (HTTP {status})")
+            }
+            Self::Status(429) => formatter.write_str("Claude is limiting checks (HTTP 429)"),
+            Self::Status(status) => write!(formatter, "Claude answered with HTTP {status}"),
+            Self::TimedOut => formatter.write_str("Claude did not answer in time"),
+            Self::Unreachable => formatter.write_str("Claude could not be reached"),
+            Self::TooLarge => formatter.write_str("Claude's answer was too large"),
+            Self::Unreadable => formatter.write_str("Claude's answer could not be read"),
+            Self::Transport => formatter.write_str("The request could not be sent"),
+        }
+    }
+}
+
+impl From<RequestError> for String {
+    fn from(error: RequestError) -> Self {
+        error.to_string()
+    }
+}
+
+/// The answer in curl's `output`: the body, then a line with the status and
+/// curl's own exit code. A body cut short still carries a 200, so the exit
+/// code decides first.
+fn parse_response(output: &[u8]) -> Result<Value, RequestError> {
+    let split = output
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .ok_or(RequestError::Transport)?;
+    let (body, suffix) = output.split_at(split);
+    let suffix = std::str::from_utf8(&suffix[1..]).map_err(|_| RequestError::Transport)?;
+    let (status, exit) = suffix.split_once(' ').ok_or(RequestError::Transport)?;
+    match exit {
+        "0" => {}
+        "28" => return Err(RequestError::TimedOut),
+        "63" => return Err(RequestError::TooLarge),
+        // Name resolution, connection, TLS, and connections dropped midway.
+        "5" | "6" | "7" | "16" | "18" | "35" | "52" | "55" | "56" | "60" | "92" => {
+            return Err(RequestError::Unreachable);
+        }
+        // An older curl prints the variable's name; its status still tells.
+        _ if status == "000" || exit.bytes().all(|b| b.is_ascii_digit()) => {
+            return Err(RequestError::Transport);
+        }
+        _ => {}
+    }
+    match status.parse::<u16>() {
+        Ok(200..=299) => serde_json::from_slice(body).map_err(|_| RequestError::Unreadable),
+        Ok(status) => Err(RequestError::Status(status)),
+        Err(_) => Err(RequestError::Transport),
+    }
+}
+
+/// What one check read of a login's resets.
+#[derive(Debug)]
+pub(super) struct Inventory {
+    pub(super) resets: Vec<super::super::UsageReset>,
+    pub(super) unread: Option<Unread>,
+}
+
+/// What a check could not read, and why.
+#[derive(Debug)]
+pub(super) struct Unread {
+    pub(super) reason: String,
+    pub(super) kinds: UnreadKinds,
+}
+
+/// The kinds of reset an earlier check is still the best evidence of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnreadKinds {
+    pub(super) granted: bool,
+    pub(super) session: bool,
+}
+
+impl UnreadKinds {
+    pub(super) const ALL: Self = Self {
+        granted: true,
+        session: true,
+    };
+
+    pub(super) fn contains(self, kind: super::super::ResetKind) -> bool {
+        match kind {
+            super::super::ResetKind::Granted => self.granted,
+            super::super::ResetKind::WeeklySession => self.session,
+        }
+    }
+}
+
+fn reports_resets(body: &Value) -> bool {
+    body.get("cedar_ember").is_some() || body.get("juniper_tide").is_some()
+}
+
+/// The inventory in the answers to the two reads.
+fn settle_inventory(
+    grants: Result<Value, RequestError>,
+    sessions: Result<Value, RequestError>,
+    now: u64,
+) -> Result<Inventory, String> {
+    // Neither is a reset inventory unless it is an object.
+    let object = |answer: Result<Value, RequestError>| {
+        answer.and_then(|body| {
+            body.is_object()
+                .then_some(body)
+                .ok_or(RequestError::Unreadable)
+        })
+    };
+    const GRANTS: &str = "reading the reset list";
+    const SESSIONS: &str = "reading the resets offered at a limit";
+    match (object(grants), object(sessions)) {
+        (Ok(grants), Ok(sessions)) => {
+            if !reports_resets(&grants) && !reports_resets(&sessions) {
+                return Err("Claude's answer did not mention resets".into());
+            }
+            Ok(Inventory {
+                resets: complete_inventory(&grants, &sessions, now),
+                unread: None,
+            })
+        }
+        (Err(grants), Err(sessions)) if grants == sessions => Err(grants.into()),
+        (Err(grants), Err(sessions)) => Err(format!(
+            "{grants} when {GRANTS}, and {sessions} when {SESSIONS}"
+        )),
+        (Ok(body), Err(error)) => {
+            partial_inventory(&body, false, format!("{error} when {SESSIONS}"), now)
+        }
+        (Err(error), Ok(body)) => {
+            partial_inventory(&body, true, format!("{error} when {GRANTS}"), now)
+        }
+    }
+}
+
+/// What one of the two answers tells by itself. A grant's effect must be
+/// understood in both before it can be spent, and the unread answer could
+/// also offer a grant this one does not, so grants are counted but none is
+/// usable. Only the read at a limit speaks for the session reset, so
+/// `at_limit` keeps that one as reported.
+fn partial_inventory(
+    body: &Value,
+    at_limit: bool,
+    reason: String,
+    now: u64,
+) -> Result<Inventory, String> {
+    use super::super::{ResetKind, claude::parse_resets, resets::ResetRestriction};
+
+    if !reports_resets(body) {
+        return Err(reason);
+    }
+    let mut resets = parse_resets(body, now);
+    for reset in &mut resets {
+        if at_limit && reset.kind == ResetKind::WeeklySession {
+            continue;
+        }
+        reset.usable = false;
+        reset.unused_limit_hold = None;
+        reset.claude_usage = None;
+        // These hold wherever the grant is offered.
+        reset.restriction = reset.restriction.filter(|restriction| {
+            matches!(
+                restriction,
+                ResetRestriction::Paused | ResetRestriction::StartsAt(_)
+            )
+        });
+    }
+    Ok(Inventory {
+        resets,
+        unread: Some(Unread {
+            reason,
+            kinds: UnreadKinds {
+                // A program that is not offered can leave its grants out.
+                granted: body["cedar_ember"]["eligible"].as_bool() != Some(true),
+                session: !at_limit,
+            },
+        }),
+    })
+}
+
+fn complete_inventory(body: &Value, sessions: &Value, now: u64) -> Vec<super::super::UsageReset> {
+    use super::super::claude::parse_resets;
+
+    let mut anytime = parse_resets(&json!({"cedar_ember":body["cedar_ember"]}), now);
+    let mut wall = parse_resets(&json!({"cedar_ember":sessions["cedar_ember"]}), now);
+    // A grant's eligibility depends on the offer context. Its effect
+    // must be understood in both responses before we can spend it.
+    let incomplete: std::collections::BTreeSet<_> = anytime
+        .iter()
+        .chain(&wall)
+        .filter(|reset| reset.scopes.is_empty())
+        .map(|reset| reset.id.clone())
+        .collect();
+    for reset in anytime.iter_mut().chain(&mut wall) {
+        if incomplete.contains(&reset.id) {
+            reset.scopes.clear();
+            reset.usable = false;
+            reset.unused_limit_hold = None;
+            reset.claude_usage = None;
+        }
+    }
+    // Claude Code asks at_wall for rejected-limit offers and uses the
+    // cedar_ember query for its anytime command. These are separate offer
+    // contexts, so an ineligible anytime block cannot veto a usable wall
+    // offer. Select the complete block, keeping its grant order/counts.
+    let wall_offer = sessions["cedar_ember"]["eligible"].as_bool() == Some(true)
+        && sessions["cedar_ember"]["at_limit"].as_bool() == Some(true)
+        && wall.iter().any(|reset| reset.is_available(now as i64));
+    let (mut selected, other) = if wall_offer || !body["cedar_ember"].is_object() {
+        (wall, anytime)
+    } else {
+        (anytime, wall)
+    };
+    for reset in other {
+        if reset.scopes.is_empty() && !selected.iter().any(|chosen| chosen.id == reset.id) {
+            selected.push(reset);
+        }
+    }
+    let session = sessions
+        .get("juniper_tide")
+        .unwrap_or(&body["juniper_tide"]);
+    selected.extend(parse_resets(&json!({"juniper_tide":session}), now));
+    selected
+}
 
 pub(super) struct Client {
     base: String,
@@ -49,8 +304,9 @@ impl Client {
         {
             return Err("Reset credits require the account's stored subscription login".into());
         }
-        let stored = read_json(&home.join(".credentials.json")).await?;
-        let oauth = &stored["claudeAiOauth"];
+        let StoredLogin { oauth } = read_json(home.join(".credentials.json"))
+            .await
+            .map_err(|error| error.of("Claude's stored login"))?;
         if !oauth["scopes"]
             .as_array()
             .is_some_and(|scopes| scopes.iter().any(|scope| scope == "user:profile"))
@@ -80,8 +336,10 @@ impl Client {
             None => PathBuf::from(std::env::var_os("HOME").ok_or("The user home is unavailable")?)
                 .join(".claude.json"),
         };
-        let config = read_json(&config).await?;
-        let organization = config["oauthAccount"]["organizationUuid"]
+        let StoredAccount { account: stored } = read_json(config)
+            .await
+            .map_err(|error| error.of("Claude's settings file"))?;
+        let organization = stored["organizationUuid"]
             .as_str()
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
             .ok_or("Claude's account organization is unavailable")?
@@ -124,66 +382,16 @@ impl Client {
         })
     }
 
-    pub(super) async fn inventory(&self) -> Result<Vec<super::super::UsageReset>, String> {
-        use super::super::claude::parse_resets;
-
+    /// Every reset the login holds. One failed read of the two still tells
+    /// what the other one says; see [`settle_inventory`].
+    pub(super) async fn inventory(&self) -> Result<Inventory, String> {
         let grants = self
             .request("GET", "/api/oauth/usage?cedar_ember=1&skip_spend=1", None)
             .await;
         let sessions = self
             .request("GET", "/api/oauth/usage?at_wall=1&skip_spend=1", None)
             .await;
-        let body = grants?;
-        let sessions = sessions?;
-        if !body.is_object()
-            || !sessions.is_object()
-            || ![&body, &sessions]
-                .iter()
-                .any(|body| body.get("cedar_ember").is_some() || body.get("juniper_tide").is_some())
-        {
-            return Err("Claude reset availability could not be read".into());
-        }
-        let now = now_ms() / 1000;
-        let mut anytime = parse_resets(&json!({"cedar_ember":body["cedar_ember"]}), now);
-        let mut wall = parse_resets(&json!({"cedar_ember":sessions["cedar_ember"]}), now);
-        // A grant's eligibility depends on the offer context. Its effect
-        // must be understood in both responses before we can spend it.
-        let incomplete: std::collections::BTreeSet<_> = anytime
-            .iter()
-            .chain(&wall)
-            .filter(|reset| reset.scopes.is_empty())
-            .map(|reset| reset.id.clone())
-            .collect();
-        for reset in anytime.iter_mut().chain(&mut wall) {
-            if incomplete.contains(&reset.id) {
-                reset.scopes.clear();
-                reset.usable = false;
-                reset.unused_limit_hold = None;
-                reset.claude_usage = None;
-            }
-        }
-        // Claude Code asks at_wall for rejected-limit offers and uses the
-        // cedar_ember query for its anytime command. These are separate offer
-        // contexts, so an ineligible anytime block cannot veto a usable wall
-        // offer. Select the complete block, keeping its grant order/counts.
-        let wall_offer = sessions["cedar_ember"]["eligible"].as_bool() == Some(true)
-            && sessions["cedar_ember"]["at_limit"].as_bool() == Some(true)
-            && wall.iter().any(|reset| reset.is_available(now as i64));
-        let (mut selected, other) = if wall_offer || !body["cedar_ember"].is_object() {
-            (wall, anytime)
-        } else {
-            (anytime, wall)
-        };
-        for reset in other {
-            if reset.scopes.is_empty() && !selected.iter().any(|chosen| chosen.id == reset.id) {
-                selected.push(reset);
-            }
-        }
-        let session = sessions
-            .get("juniper_tide")
-            .unwrap_or(&body["juniper_tide"]);
-        selected.extend(parse_resets(&json!({"juniper_tide":session}), now));
-        Ok(selected)
+        settle_inventory(grants, sessions, now_ms() / 1000)
     }
 
     /// Verify the frozen bearer rather than trusting separate CLI metadata.
@@ -377,6 +585,7 @@ impl Client {
             Some(body),
         )
         .await
+        .map_err(String::from)
     }
 
     async fn request(
@@ -384,7 +593,7 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RequestError> {
         let mut command = Command::new("/usr/bin/curl");
         command
             .args(["-q", "--config", "-"])
@@ -408,7 +617,7 @@ header = "Authorization: Bearer {}"
 header = "Content-Type: application/json"
 header = "anthropic-beta: oauth-2025-04-20"
 header = "User-Agent: {}"
-write-out = "\n%{{http_code}}"
+write-out = "\n%{{http_code}} %{{exitcode}}"
 "#,
             OUTPUT_LIMIT,
             if self.fixture { "http" } else { "https" },
@@ -425,39 +634,29 @@ write-out = "\n%{{http_code}}"
             let body = body.to_string().replace('\\', "\\\\").replace('"', "\\\"");
             config.push_str(&format!("data = \"{body}\"\n"));
         }
-        let mut group = Group::spawn(command).await?;
-        let mut stdin = group
-            .child
-            .stdin
-            .take()
-            .ok_or("Reset transport input is unavailable")?;
-        let mut bytes = Vec::new();
+        let mut group = Group::spawn(command)
+            .await
+            .map_err(|_| RequestError::Transport)?;
+        let stdin = group.child.stdin.take();
         let result = async {
+            let mut stdin = stdin.ok_or(RequestError::Transport)?;
             stdin
                 .write_all(config.as_bytes())
                 .await
-                .map_err(|_| "Reset request could not be sent")?;
+                .map_err(|_| RequestError::Transport)?;
             stdin
                 .shutdown()
                 .await
-                .map_err(|_| "Reset request could not be sent")?;
+                .map_err(|_| RequestError::Transport)?;
             drop(stdin);
+            let mut bytes = Vec::new();
             group
-                .stdout()?
+                .stdout()
+                .map_err(|_| RequestError::Transport)?
                 .read_to_end(&mut bytes)
                 .await
-                .map_err(|_| "Reset response could not be read")?;
-            let split = bytes
-                .iter()
-                .rposition(|b| *b == b'\n')
-                .ok_or("Reset response was incomplete")?;
-            let (body, suffix) = bytes.split_at(split);
-            let code = &suffix[1..];
-            if code.len() != 3 || code[0] != b'2' {
-                return Err("Claude could not complete the reset request".into());
-            }
-            serde_json::from_slice(body)
-                .map_err(|_| "Claude returned an unreadable reset response".into())
+                .map_err(|_| RequestError::Transport)?;
+            parse_response(&bytes)
         }
         .await;
         group.finish().await;
@@ -494,37 +693,12 @@ pub(super) async fn login_was_removed(account: &Account) -> bool {
     {
         return false;
     }
-    let file = match tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(home.join(".credentials.json"))
-        .await
-    {
-        Ok(file) => file,
-        Err(error) => return error.kind() == io::ErrorKind::NotFound,
-    };
-    match file.metadata().await {
-        Ok(metadata) if metadata.is_file() => {}
-        _ => return false,
+    match read_json::<StoredLogin>(home.join(".credentials.json")).await {
+        Ok(StoredLogin { oauth }) => oauth["accessToken"]
+            .as_str()
+            .is_none_or(|token| token.trim().is_empty()),
+        Err(error) => matches!(error, FileError::Missing | FileError::Malformed),
     }
-    let mut bytes = Vec::new();
-    if file
-        .take(FILE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    if bytes.len() as u64 > FILE_LIMIT {
-        return true;
-    }
-    let Ok(stored) = serde_json::from_slice::<Value>(&bytes) else {
-        return true;
-    };
-    stored["claudeAiOauth"]["accessToken"]
-        .as_str()
-        .is_none_or(|token| token.trim().is_empty())
 }
 
 async fn publish_plan(
@@ -541,19 +715,67 @@ async fn publish_plan(
         .map_err(|_| "The profile cache could not be written".into())
 }
 
-async fn read_json(path: &Path) -> Result<Value, String> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|_| "Claude's account metadata is unavailable")?;
-    let mut bytes = Vec::new();
-    file.take(FILE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| "Claude's account metadata could not be read")?;
-    if bytes.len() as u64 > FILE_LIMIT {
-        return Err("Claude's account metadata is too large".into());
+/// Why one of Claude's files could not be read. No variant carries the
+/// parser's error, which can quote what it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileError {
+    Missing,
+    Unreadable,
+    TooLarge,
+    Malformed,
+}
+
+impl FileError {
+    fn of(self, file: &str) -> String {
+        let problem = match self {
+            Self::Missing => "is missing",
+            Self::Unreadable => "could not be read",
+            Self::TooLarge => "is too large",
+            Self::Malformed => "is not valid JSON",
+        };
+        format!("{file} {problem}")
     }
-    serde_json::from_slice(&bytes).map_err(|_| "Claude's account metadata could not be read".into())
+}
+
+async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
+    path: PathBuf,
+) -> Result<T, FileError> {
+    tokio::task::spawn_blocking(move || read_json_within(&path, FILE_LIMIT))
+        .await
+        .map_err(|_| FileError::Unreadable)?
+}
+
+/// Parses the file at `path` as it is read, so what `T` leaves out costs no
+/// memory however much there is of it.
+fn read_json_within<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    limit: u64,
+) -> Result<T, FileError> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+    // Not blocking keeps a pipe left at the path from holding the probe.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => FileError::Missing,
+            _ => FileError::Unreadable,
+        })?;
+    let metadata = file.metadata().map_err(|_| FileError::Unreadable)?;
+    if !metadata.is_file() {
+        return Err(FileError::Unreadable);
+    }
+    if metadata.len() > limit {
+        return Err(FileError::TooLarge);
+    }
+    serde_json::from_reader(io::BufReader::new(file.take(limit))).map_err(|error| {
+        if error.is_io() {
+            FileError::Unreadable
+        } else {
+            FileError::Malformed
+        }
+    })
 }
 
 async fn fixture_root(home: &Path) -> bool {
@@ -568,7 +790,9 @@ async fn fixture_client(home: &Path, marker: &Path) -> Result<Client, String> {
     if !cfg!(debug_assertions) || !fixture_root(home).await {
         return Err("Reset fixtures require an isolated development fixture".into());
     }
-    let value = read_json(marker).await?;
+    let value: Value = read_json(marker.to_owned())
+        .await
+        .map_err(|error| error.of("The reset fixture marker"))?;
     let home = tokio::fs::canonicalize(home)
         .await
         .map_err(|_| "Fixture home is unavailable")?;
@@ -846,7 +1070,7 @@ mod offer_context_tests {
             offer("anytime", false, false, "seven_day"),
             offer("wall", true, true, "seven_day_overage_included"),
         ]);
-        let resets = client.inventory().await.unwrap();
+        let resets = client.inventory().await.unwrap().resets;
         server.join().unwrap();
         assert_eq!(resets.len(), 1);
         assert_eq!(resets[0].id, "cedar_ember/wall");
@@ -860,7 +1084,7 @@ mod offer_context_tests {
             offer("anytime", true, false, "seven_day"),
             offer("wall", false, true, "seven_day_overage_included"),
         ]);
-        let resets = client.inventory().await.unwrap();
+        let resets = client.inventory().await.unwrap().resets;
         server.join().unwrap();
         assert_eq!(resets.len(), 1);
         assert_eq!(resets[0].id, "cedar_ember/anytime");
@@ -887,7 +1111,7 @@ mod offer_context_tests {
             (anytime, &["cedar_ember/other"][..]),
         ] {
             let (client, worker) = server(vec![anytime, wall.clone()]);
-            let resets = client.inventory().await.unwrap();
+            let resets = client.inventory().await.unwrap().resets;
             worker.join().unwrap();
             let grant = resets
                 .iter()
@@ -1156,5 +1380,163 @@ mod offer_context_tests {
             );
             server.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    use super::super::super::{
+        ResetKind,
+        resets::{ResetRestriction, inventory_lines},
+    };
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn body(eligible: bool, session: bool) -> Value {
+        json!({
+            "cedar_ember": {"eligible": eligible, "at_limit": true, "grants": [
+                {"id":"weekly","resets_left":1,"clears":["seven_day"],"usable_now":true,
+                 "use_requires_limit":false},
+                {"id":"paused","resets_left":1,"clears":["seven_day_opus"],"usable_now":false,
+                 "paused":true,"use_requires_limit":false},
+            ]},
+            "juniper_tide": {"eligible": session, "arm": "reset", "available": true},
+        })
+    }
+
+    #[test]
+    fn curls_answer_says_which_way_a_request_failed() {
+        for (output, expected) in [
+            ("{\"a\":1}\n200 0", Ok(json!({"a": 1}))),
+            ("{\"a\":1}\n200 %{exitcode}", Ok(json!({"a": 1}))),
+            ("{}\n429 0", Err(RequestError::Status(429))),
+            ("<html>\n</html>\n503 0", Err(RequestError::Status(503))),
+            ("<html>\n200 0", Err(RequestError::Unreadable)),
+            // The status arrived but the body never finished.
+            ("{\"a\":\n200 28", Err(RequestError::TimedOut)),
+            ("\n000 28", Err(RequestError::TimedOut)),
+            ("\n000 6", Err(RequestError::Unreachable)),
+            ("\n200 63", Err(RequestError::TooLarge)),
+            ("\n000 2", Err(RequestError::Transport)),
+            ("", Err(RequestError::Transport)),
+        ] {
+            assert_eq!(parse_response(output.as_bytes()), expected, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_names_its_step_and_cause() {
+        let error =
+            |grants, sessions| settle_inventory(Err(grants), Err(sessions), NOW).unwrap_err();
+        assert_eq!(
+            error(RequestError::Status(429), RequestError::Status(429)),
+            "Claude is limiting checks (HTTP 429)"
+        );
+        assert_eq!(
+            error(RequestError::Status(500), RequestError::TimedOut),
+            "Claude answered with HTTP 500 when reading the reset list, and Claude did not \
+             answer in time when reading the resets offered at a limit"
+        );
+        assert_eq!(
+            settle_inventory(Ok(json!({})), Ok(json!({})), NOW).unwrap_err(),
+            "Claude's answer did not mention resets"
+        );
+        // The answer that came says nothing of resets, so nothing is known.
+        assert!(settle_inventory(Ok(json!({})), Err(RequestError::TimedOut), NOW).is_err());
+        assert!(settle_inventory(Ok(json!([])), Ok(json!([])), NOW).is_err());
+    }
+
+    #[test]
+    fn one_answer_counts_grants_without_making_any_usable() {
+        for at_limit in [false, true] {
+            let failed = Err(RequestError::Status(500));
+            let answer = Ok(body(true, true));
+            let inventory = if at_limit {
+                settle_inventory(failed, answer, NOW)
+            } else {
+                settle_inventory(answer, failed, NOW)
+            }
+            .unwrap();
+            let unread = inventory.unread.unwrap();
+            assert_eq!(
+                unread.kinds,
+                UnreadKinds {
+                    granted: false,
+                    session: !at_limit
+                }
+            );
+            assert!(
+                unread
+                    .reason
+                    .starts_with("Claude answered with HTTP 500 when reading")
+            );
+            let usable: Vec<_> = inventory
+                .resets
+                .iter()
+                .filter(|reset| reset.is_available(NOW as i64))
+                .map(|reset| reset.kind)
+                .collect();
+            // Only the read at a limit speaks for the session reset.
+            assert_eq!(
+                usable,
+                if at_limit {
+                    vec![ResetKind::WeeklySession]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                inventory.resets[1].restriction,
+                Some(ResetRestriction::Paused)
+            );
+            assert_eq!(
+                inventory_lines(&inventory.resets, true, NOW as i64),
+                [
+                    "1 Opus reset · paused by Claude",
+                    if at_limit {
+                        "1 Session reset"
+                    } else {
+                        "1 Session reset · couldn't be checked"
+                    },
+                    "1 Weekly reset · couldn't be checked",
+                ]
+            );
+        }
+        // A program that is not offered can leave grants out of its answer.
+        let inventory =
+            settle_inventory(Ok(body(false, false)), Err(RequestError::TimedOut), NOW).unwrap();
+        assert!(inventory.unread.unwrap().kinds.granted);
+    }
+
+    #[test]
+    fn account_files_are_read_whatever_else_they_hold() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".claude.json");
+        assert_eq!(
+            read_json_within::<StoredAccount>(&path, FILE_LIMIT).err(),
+            Some(FileError::Missing)
+        );
+        // Larger than the 256 KiB that used to fail every account.
+        let history = "x".repeat(1024 * 1024);
+        let stored = json!({"history": history, "oauthAccount": {"organizationUuid": "org"},
+            "projects": {"fixture": {"history": history}}})
+        .to_string();
+        std::fs::write(&path, &stored).unwrap();
+        let read: StoredAccount = read_json_within(&path, FILE_LIMIT).unwrap();
+        assert_eq!(read.account["organizationUuid"], "org");
+        assert_eq!(
+            read_json_within::<StoredAccount>(&path, 1024).err(),
+            Some(FileError::TooLarge)
+        );
+        std::fs::write(&path, &stored[..stored.len() - 1]).unwrap();
+        assert_eq!(
+            read_json_within::<StoredAccount>(&path, FILE_LIMIT).err(),
+            Some(FileError::Malformed)
+        );
+        assert_eq!(
+            read_json_within::<StoredAccount>(directory.path(), FILE_LIMIT).err(),
+            Some(FileError::Unreadable)
+        );
     }
 }

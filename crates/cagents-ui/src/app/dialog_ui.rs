@@ -55,9 +55,10 @@ impl Cagents {
             return None;
         }
         match self.cards.get(&card)? {
-            // Its questions are asked in the side panel, which a narrow card
-            // hides: Escape can't answer what isn't there.
-            CardRuntime::PullRequests(pane) if self.pull_request_side_shown(card, pane) => {
+            // Its questions are asked in the review's summary, which a narrow
+            // card hides while a file is open: Escape can't answer what isn't
+            // there.
+            CardRuntime::PullRequests(pane) if self.review_summary_shown(card, pane) => {
                 let (question, action) = pane.review.pane_question()?;
                 Some((question, Message::PullRequestReview { card, action }))
             }
@@ -136,8 +137,8 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
-        // The popover hangs from the side panel's header and hides with it.
-        if !self.pull_request_side_shown(card, pane) {
+        // The popover hangs from the review's summary and hides with it.
+        if !self.review_summary_shown(card, pane) {
             return None;
         }
         pane.review

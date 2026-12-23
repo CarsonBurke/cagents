@@ -272,6 +272,29 @@ fn a_side_question_is_refused_before_it_reaches_a_provider() {
     assert!(!command.queries_file_changes());
 }
 
+/// A message whose outcome only the provider's reply tells is not taken for
+/// refused where that reply never comes.
+#[test]
+fn a_message_answered_by_its_own_reply_is_unknown_without_one() {
+    use super::PromptMode;
+    use crate::agent::Provider;
+    let awaits = |provider, mode| {
+        Command::Prompt {
+            text: "And the docs".into(),
+            attachments: Vec::new(),
+            mode,
+        }
+        .awaits_prompt_receipt(provider)
+    };
+    for mode in [PromptMode::Send, PromptMode::Steer, PromptMode::Queue] {
+        let send = mode == PromptMode::Send;
+        assert_eq!(awaits(Provider::Omp, mode), send, "{mode:?}");
+        assert_eq!(awaits(Provider::Codex, mode), !send, "{mode:?}");
+        assert!(!awaits(Provider::Claude, mode), "{mode:?}");
+    }
+    assert!(!Command::Interrupt.awaits_prompt_receipt(Provider::Codex));
+}
+
 #[test]
 fn transcript_part_ids_round_trip_and_reject_partial_claims() {
     let part = super::TranscriptPart {
@@ -411,9 +434,9 @@ fn an_agent_waiting_on_its_background_work_keeps_its_conversation_working_withou
     assert!(snapshot.holds_work());
     // `Waiting` means the person is needed, and nothing here needs them.
     // Nor has the conversation finished: the agent reports back when its
-    // work ends, so its row, tab and card read as work under way.
-    assert!(snapshot.is_working());
-    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
+    // work ends, so its row, tab and card say what it waits for.
+    assert!(snapshot.is_working() && !snapshot.has_finished());
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Background);
     // An interrupt kills it, as recorded from Claude Code, so a person is
     // warned as for running work.
     let capabilities = Capabilities {

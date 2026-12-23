@@ -75,11 +75,11 @@ pub(super) fn manage(
                 .and_then(|agent| agent.name)
                 .or_else(|| {
                     let session = session?;
-                    host.chat_presentation().title(session).or_else(|| {
-                        host.presentation()
-                            .hosted_terminal(session)
-                            .and_then(|(_, title, ..)| title)
-                    })
+                    agent_execution::live_session(host, session)?.shown_name(
+                        &registry
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    )
                 })
                 .and_then(|name| crate::names::normalize_card_name(&name))
                 .unwrap_or_else(|| "Agent conversation".into())

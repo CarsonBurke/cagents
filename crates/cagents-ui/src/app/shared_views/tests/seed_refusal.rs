@@ -139,8 +139,10 @@ fn retrying_a_held_scope_does_not_claim_that_a_seed_is_in_flight() {
 fn a_seed_failure_keeps_the_warning_anchor_even_beside_a_success() {
     let (mut app, scope, _, _) = seeding_window();
     refuse(&mut app, &scope, "The registry refused these panes");
-    app.notices
-        .record(TransientNotice::success("Session saved"));
+    app.notices.record(TransientNotice::success(
+        Raised::Background,
+        "Session saved",
+    ));
     assert_eq!(app.notice_control_severity(), Some(NoticeSeverity::Warning));
 }
 

@@ -97,11 +97,12 @@ CASES = (
 )
 
 SCENES = (
-    "account-continue-scene.sh", "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
+    "account-continue-scene.sh", "agents-view-scene.sh",
+    "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
     "artifact-card-scene.sh",
-    "chat-loop-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
+    "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
     "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",

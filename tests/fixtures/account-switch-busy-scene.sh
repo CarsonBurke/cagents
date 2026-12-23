@@ -113,26 +113,24 @@ release() {
 }
 trap release EXIT
 refresh() { # Ask the app to check the system Codex account again now.
-    local at x y
+    local at
     "$ne" cli account info --account codex/system --refresh | rg 'Limited'
-    at=$(locate '\+1')
-    [ -n "$at" ] || { echo 'Could not locate the Codex account status.' >&2; return 1; }
-    IFS=, read -r x y <<< "$at"
-    # Aim inside the chip so a shorter countdown or count cannot move it.
-    "$ne" drive click "$((x - 55)),$y" >/dev/null
+    # The status bar names the account at its left end. Its menu lists every
+    # account, and the row of the system one opens that one's details.
+    at=$(locate 'left ·|Out of usage')
+    [ -n "$at" ] || { echo 'Could not locate the account in the status bar.' >&2; return 1; }
+    "$ne" drive click "$at" >/dev/null
     "$ne" drive wait "Codex's own login" --timeout 10 >/dev/null
+    "$ne" drive click "Codex's own login" >/dev/null
+    "$ne" drive wait 'All accounts' --timeout 10 >/dev/null
     step refresh-open
-    # The check button sits just right of the account's plan chip. Without
-    # a chip to find, the popover opens with the keyboard on that button.
+    # The check button sits just right of the account's plan chip.
     at=$("$ne" drive observe 2>/dev/null |
         sed -nE '/ Free$/s/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/p' |
         head -1 | awk '{printf "%d,%d", $1 + $3 + 21, $2 + $4 / 2}')
-    if [ -n "$at" ]; then
-        "$ne" drive click "$at" >/dev/null
-    else
-        "$ne" drive key Return >/dev/null
-    fi
-    if ! "$ne" drive wait 'Limited' --timeout 12 >/dev/null 2>&1 &&
+    [ -n "$at" ] || { echo 'Could not locate the account check button.' >&2; return 1; }
+    "$ne" drive click "$at" >/dev/null
+    if ! "$ne" drive wait 'Out of usage' --timeout 12 >/dev/null 2>&1 &&
         ! "$ne" drive wait '0% left' --timeout 5 >/dev/null; then
         step refresh-failed
         return 1

@@ -72,7 +72,6 @@ impl Protection {
     /// Independent open descriptions retain shared protection in exec children.
     /// OwnedLock explicitly unlocks on drop, so duplicating its descriptor would
     /// let the parent's retirement unlock the child's shared open description.
-    #[cfg(any(feature = "host", feature = "ui", test, feature = "test-support"))]
     pub fn retained_child_files(&self) -> io::Result<Vec<std::sync::Arc<std::fs::File>>> {
         use std::os::fd::AsRawFd;
         let mut files = Vec::new();

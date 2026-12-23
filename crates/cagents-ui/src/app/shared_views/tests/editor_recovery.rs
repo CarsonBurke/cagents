@@ -284,7 +284,7 @@ async fn peer_change_guidance_tracks_save_recovery_without_reopening_a_dismissed
                 durability
                     .notice
                     .message
-                    .contains("Resolve the save warning")
+                    .contains("Choose Retry save or Reload")
             );
         }
 
@@ -313,7 +313,7 @@ async fn peer_change_guidance_tracks_save_recovery_without_reopening_a_dismissed
                 .unwrap()
                 .notice
                 .message
-                .contains("Resolve the save warning")
+                .contains("Choose Retry save or Reload")
         );
     }
 }

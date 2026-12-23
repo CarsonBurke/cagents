@@ -61,6 +61,7 @@ pub(super) fn item() -> Item {
             provider: Some(cagents::agent::Provider::Claude),
             title: None,
             state: cagents::agent::ActivityState::Working,
+            background: None,
         }],
         last_activity: Some(Activity {
             at_unix_ms: NOW - 60_000,
@@ -212,12 +213,15 @@ fn rows_name_every_fact_a_card_carries() {
 
 #[test]
 fn a_cards_sessions_are_counted_busiest_first() {
-    use cagents::agent::ActivityState::{Idle, Unknown, Waiting, Working};
+    use cagents::agent::ActivityState::{
+        Background, Idle, LeftRunning, Scheduled, Unknown, Waiting, Working,
+    };
     let session = |state| Session {
         id: cagents::model::TerminalId::new(),
         provider: Some(cagents::agent::Provider::Claude),
         title: None,
         state,
+        background: None,
     };
     assert_eq!(sessions(&[]), "-");
     assert_eq!(
@@ -227,9 +231,12 @@ fn a_cards_sessions_are_counted_busiest_first() {
             session(Idle),
             session(Unknown),
             session(Waiting),
+            session(Background),
             session(Working),
+            session(Scheduled),
+            session(LeftRunning),
         ]),
-        "2 working, 1 waiting, 2 idle, 1 running"
+        "2 working, 1 waiting, 2 background, 1 scheduled, 2 idle, 1 running"
     );
 }
 
@@ -243,6 +250,7 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
         provider,
         title: None,
         state,
+        background: None,
     };
     let shell = || session(None, Unknown);
     let claude = Some(cagents::agent::Provider::Claude);
@@ -711,6 +719,39 @@ fn remote_card_paths_are_expanded_without_opening_local_checkouts() {
         checkout.canonicalize().unwrap().to_str().unwrap()
     );
     assert_eq!(item_in("fix/login".into(), None, false), "fix/login");
+}
+
+#[test]
+fn a_removal_says_where_its_snapshot_can_be_restored() {
+    const SNAPSHOT: &str = "refs/cagents/snapshots/1";
+    let removed = |project: &str| Removed {
+        project: project.into(),
+        path: "/repo/.worktrees/login".into(),
+        snapshot: Some(cagents::worktree_content::Snapshot {
+            refname: SNAPSHOT.into(),
+            oid: "0123456789abcdef0123456789abcdef01234567".into(),
+        }),
+        deleted_branch: None,
+        branch_error: None,
+    };
+    let restore = format!(
+        "Removed /repo/.worktrees/login\n\
+         Unsaved work is in {SNAPSHOT}; restore it with `git stash apply --index {SNAPSHOT}` \
+         in any worktree of"
+    );
+    assert_eq!(
+        removed_human(&removed("/repo/.git"), None),
+        format!("{restore} /repo")
+    );
+    assert_eq!(
+        removed_human(&removed("/repo/.git"), Some("fw16")),
+        format!("{restore} /repo on fw16")
+    );
+    // A bare repository has no checkout of its own to name.
+    assert_eq!(
+        removed_human(&removed("/srv/repo.git"), None),
+        format!("{restore} /srv/repo.git")
+    );
 }
 
 #[test]

@@ -199,7 +199,10 @@ fn serve_until(
             // The adapter reads Codex's effective configuration for where it compacts.
             "config/read" => json!({"config":{}}),
             "model/list" | "skills/list" => json!({"data":[]}),
-            "thread/queue/list" | "thread/list" | "thread/turns/list" => {
+            "thread/queue/list"
+            | "thread/backgroundTerminals/list"
+            | "thread/list"
+            | "thread/turns/list" => {
                 json!({"data":[],"nextCursor":null})
             }
             "thread/read" => json!({"thread":{"id":thread_id(),"turns":[]}}),

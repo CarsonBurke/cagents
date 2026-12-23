@@ -709,7 +709,8 @@ impl Cagents {
         let element = if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
             && self.saved_terminal_view(id).is_none()
         {
-            if self.pane_inspector_layout(id).is_none() {
+            // A drag that closed the inspector still holds its handle.
+            if self.pane_inspector_layout(id).is_none() && !self.pane_inspectors.is_dragged(id) {
                 let props = self.terminal_pane_props(id, focused, env, handle);
                 CardElement::retained_pure(props, build_terminal_pane)
             } else {
@@ -860,7 +861,10 @@ mod tests {
         // Unrelated window updates (e.g. sidebar notice or repeated view frames)
         // must cause ZERO terminal pane rebuilds.
         for _ in 0..4 {
-            app.status = Some(TransientNotice::success("unrelated window activity"));
+            app.status = Some(TransientNotice::success(
+                Raised::Background,
+                "unrelated window activity",
+            ));
             step(&app, &mut tree);
         }
         assert_eq!(

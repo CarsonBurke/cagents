@@ -744,7 +744,9 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
     chat.assert_untouched();
 }
 
-/// What the move asked first can change while it is outside the gate.
+/// What the move asked first can change while it is outside the gate. Only
+/// Linux reopens a workspace beside a running daemon.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_move_asks_again_after_copying_the_history() {
     let chat = AccountMove::new(false);

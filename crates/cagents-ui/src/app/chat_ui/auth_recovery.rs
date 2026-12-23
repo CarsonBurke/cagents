@@ -1,11 +1,36 @@
 //! Recovery belongs to the account this conversation actually launched with.
 use super::*;
+use crate::app::account_ui::LoginConfirmed;
+use crate::chat::claude_login::ClaudeLogin;
+
+/// What this window has done about a conversation's failed sign-in.
+pub(super) struct Check {
+    /// The turn it failed.
+    turn: u64,
+    /// The account as it was when the failure was first seen, then as it was
+    /// when the provider was last asked.
+    seen: LoginConfirmed,
+    state: Asked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    NotYet,
+    /// By this command, where the question took one.
+    By(Option<u64>),
+    /// And the question itself was refused.
+    Refused,
+}
 
 pub(super) struct Recovery {
     pub(super) account: Account,
     label: String,
     signing_in: bool,
+    /// Whether a sign-in just worked and the answer about it is on its way.
+    checking: bool,
     login_change: Option<String>,
+    /// Whether the account has been read as signed in since it failed here.
+    confirmed: bool,
     /// Whether the conversation never started: there is nothing to resume,
     /// and the composer's Send starts it once the account is signed in.
     pub(super) draft: bool,
@@ -53,6 +78,34 @@ impl Runtime {
     /// same stopped view again (#4482).
     fn resumes_after_sign_in(&self) -> bool {
         !self.snapshot.exited || !self.connected() || self.resumes_in_place()
+    }
+    /// Whether this window asks the provider about a new sign-in, without the
+    /// reader: only a running conversation, or one put away while idle, of a
+    /// provider that reads its sign-in again.
+    fn checks_sign_in_itself(&self) -> bool {
+        matches!(
+            self.session.launch.provider,
+            Provider::Claude | Provider::Codex
+        ) && self.connected()
+            && (!self.provider_stopped()
+                || self.snapshot.provider_parked && self.resumes_in_place())
+    }
+    /// Whether the provider is being asked if a new sign-in works, without
+    /// the reader having asked.
+    fn checking_sign_in(&self) -> bool {
+        matches!(
+            (&self.sign_in_check, self.commands.in_flight()),
+            (Some(Check { state: Asked::By(Some(command)), .. }), Some(pending))
+                if pending.id == *command
+        )
+    }
+    /// Whether `command`, which was refused, is a check nobody asked for.
+    pub(super) fn automatic_check_refused(&mut self, command: u64) -> bool {
+        self.sign_in_check
+            .as_mut()
+            .filter(|check| check.state == Asked::By(Some(command)))
+            .map(|check| check.state = Asked::Refused)
+            .is_some()
     }
     fn recovery_available(&self) -> bool {
         self.auth_error().is_some()
@@ -138,8 +191,15 @@ impl Cagents {
             label: self
                 .account_label(&account.id())
                 .unwrap_or_else(|| self.resume_account_label(&runtime.session)),
+            confirmed: runtime.sign_in_check.as_ref().is_some_and(|check| {
+                check.turn == runtime.snapshot.turn_generation
+                    && (check.state == Asked::Refused
+                        || check.seen.readings
+                            != self.account_login_confirmed(&account.id()).readings)
+            }),
             draft: runtime.is_draft(),
             signing_in: self.account_sign_in_running(&account),
+            checking: self.account_reading_sign_in(&account) || runtime.checking_sign_in(),
             login_change: self.account_login_change(&account),
             account,
         })
@@ -188,6 +248,58 @@ impl Cagents {
             false,
         )
     }
+    /// Asks each visible conversation whose sign-in failed whether it works
+    /// again, once this window has read its account as signed in since: once
+    /// for a failure, and once more for each sign-in after that. Nothing is
+    /// sent again.
+    pub(in crate::app) fn check_signed_in_chats(&mut self) -> Task<Message> {
+        let failed: Vec<_> = self
+            .workspace
+            .mounted_visibility()
+            .filter(|(_, visibility)| *visibility == VisibilityClass::Visible)
+            .filter_map(|(card, _)| match self.cards.get(&card) {
+                Some(CardRuntime::Chat(runtime))
+                    if runtime.auth_error().is_some() && runtime.checks_sign_in_itself() =>
+                {
+                    let account = self.auth_account(runtime)?;
+                    Some((runtime.target, self.account_login_confirmed(&account.id())))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut tasks = Vec::new();
+        for (target, now) in failed {
+            let enabled = self.chat_auth_resume_enabled(target);
+            let Some(runtime) = self.chat_runtime_mut(target) else {
+                continue;
+            };
+            let turn = runtime.snapshot.turn_generation;
+            let check = match &mut runtime.sign_in_check {
+                Some(check) if check.turn == turn => check,
+                check => check.insert(Check {
+                    turn,
+                    seen: now,
+                    state: Asked::NotYet,
+                }),
+            };
+            if check.seen.readings == now.readings
+                || (check.state != Asked::NotYet && check.seen.sign_ins == now.sign_ins)
+                || !enabled
+            {
+                continue;
+            }
+            check.seen = now;
+            let before = runtime.next_command;
+            tasks.push(self.resume_after_sign_in(target));
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                let sent = runtime.next_command;
+                if let Some(check) = &mut runtime.sign_in_check {
+                    check.state = Asked::By((sent != before).then_some(sent));
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
     pub(super) fn sign_in_chat(&mut self, target: Target, account: Account) -> Task<Message> {
         if !self.chat_auth_recovery_enabled(target) {
             return Task::none();
@@ -200,110 +312,148 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.update_account_ui(account_ui::Action::SignIn(account.id()))
+        self.sign_in_from(target.card, account.id())
     }
 }
-pub(super) fn view<'a>(
+pub(super) fn view(
     runtime: &Runtime,
     recovery: Option<Recovery>,
     enabled: bool,
     waiting_for_workspace: bool,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let target = runtime.target;
+    let provider = runtime.session.launch.provider;
+    let claude = (provider == Provider::Claude)
+        .then(|| runtime.auth_error().and_then(ClaudeLogin::parse))
+        .flatten();
+    let verification = runtime.auth_verification_detail();
+    let open_accounts = || {
+        crate::ui_controls::button::secondary("Open accounts")
+            .on_press(Message::AccountUi(account_ui::Action::OpenPane))
+            .into()
+    };
+    // The sign-in worked, so nothing here says it expired; what sends the
+    // message again takes this card's place once the provider agrees.
+    if let Some(recovery) = recovery
+        .as_ref()
+        .filter(|recovery| recovery.checking && recovery.login_change.is_none())
+    {
+        return runtime.failure_card(
+            crate::ui_controls::tinted_icon(
+                Icon::Check,
+                design::LEADING_ICON_SIZE,
+                design::success_color,
+            ),
+            format!("Signed in · {}", recovery.label),
+            vec![failure::card_text(
+                "Making sure this chat can carry on.".to_owned(),
+            )],
+            vec![
+                crate::ui_controls::button::primary("Sign in again")
+                    .instead("Checking…", true)
+                    .into(),
+            ],
+            None,
+        );
+    }
     let mut controls = Vec::new();
-    let known = recovery.is_some();
-    let mut login_change = None;
-    let mut draft = false;
-    let unsent = runtime.has_unsent_draft();
-    // Signing in again can't reach an agent that keeps its sign-in in the
-    // locked keyring; only updating it can.
-    let needs_update = known && runtime.auth_needs_update();
-    let resumes = runtime.resumes_after_sign_in();
-    let label = if let Some(recovery) = recovery {
+    let mut captions = Vec::new();
+    let title = if let Some(recovery) = recovery {
         let enabled = enabled && runtime.recovery_available() && !recovery.signing_in;
-        draft = recovery.draft;
-        let resume_enabled = enabled && recovery.login_change.is_none();
-        login_change = recovery.login_change;
+        let draft = recovery.draft;
+        // Signing in again can't reach an agent that keeps its sign-in in the
+        // locked keyring; only updating it can.
+        let needs_update = runtime.auth_needs_update();
+        let resumes = runtime.resumes_after_sign_in();
+        let again = claude.is_some_and(|login| login != ClaudeLogin::SignedOut);
         controls.push(
-            crate::ui_controls::button::primary("Sign in")
+            crate::ui_controls::button::primary(if again { "Sign in again" } else { "Sign in" })
                 .instead("Signing in…", recovery.signing_in)
                 .on_press_maybe(enabled.then_some(action(Action::SignIn(target, recovery.account))))
                 .into(),
         );
         // A draft's message is back in the composer, whose Send starts the
         // conversation again; a second control here would do the same. An
-        // agent too old to read a new sign-in can't resume either.
-        if !draft && !needs_update && resumes {
+        // agent too old to read a new sign-in can't resume either. A running
+        // one finds the sign-in by itself (see `check_signed_in_chats`), so
+        // the reader is asked to only where that isn't enough.
+        let asks = verification.is_some() || recovery.confirmed || !runtime.checks_sign_in_itself();
+        if !draft && !needs_update && resumes && asks {
             if waiting_for_workspace {
                 controls.push(design::caption(WAITING_FOR_WORKSPACE).into());
             } else {
                 controls.push(
                     crate::ui_controls::button::secondary("Resume chat")
                         .on_press_maybe(
-                            resume_enabled.then_some(action(Action::ResumeAfterSignIn(target))),
+                            (enabled && recovery.login_change.is_none())
+                                .then_some(action(Action::ResumeAfterSignIn(target))),
                         )
                         .into(),
                 );
             }
         }
-        controls.push(
-            crate::ui_controls::button::secondary("Open accounts")
-                .on_press(Message::AccountUi(account_ui::Action::OpenPane))
-                .into(),
-        );
-        // A start that failed may never have had a sign-in to lose.
-        format!(
-            "{} {} · {}",
-            runtime.session.launch.provider.label(),
-            if needs_update {
-                "needs an update to sign in"
+        if let Some(detail) = recovery.login_change {
+            captions.push(format!("{detail} Open accounts to explicitly accept that login, or sign in to the expected account before resuming."));
+            controls.push(open_accounts());
+        }
+        captions.extend(verification.map(|detail| format!("{}.", detail.trim_end_matches('.'))));
+        // Claude's own detail says what to do next.
+        if claude.is_none() || verification.is_none() {
+            captions.push(
+            if needs_update && draft {
+                "Run agy update in a terminal, then sign in and send your message. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
+            } else if needs_update {
+                "Run agy update in a terminal, then sign in and start a new chat. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
+            } else if draft && runtime.has_unsent_draft() {
+                "Sign in, then send your message again. It is still in the composer."
             } else if draft {
-                "sign-in required"
+                "Sign in, then send a message to start this chat."
+            } else if !resumes {
+                "Sign in, then start a new chat. This one stopped and can't start again here."
+            } else if asks {
+                "Sign in, then resume this chat."
             } else {
-                "sign-in is no longer valid"
-            },
-            recovery.label
-        )
-    } else {
-        controls.push(
-            crate::ui_controls::button::secondary("Open accounts")
-                .on_press(Message::AccountUi(account_ui::Action::OpenPane))
-                .into(),
+                "This chat can carry on once you sign in."
+            }
+            .to_owned(),
         );
+        }
+        let state = match claude {
+            Some(login) => login.summary().to_owned(),
+            None if needs_update => format!("{} needs an update to sign in", provider.label()),
+            // A start that failed may never have had a sign-in to lose.
+            None if draft => format!("{} sign-in required", provider.label()),
+            None => format!("{} sign-in is no longer valid", provider.label()),
+        };
+        format!("{state} · {}", recovery.label)
+    } else {
+        captions.extend(verification.map(str::to_owned));
+        captions.push("Open accounts to add or link this session’s account, then return here to sign in and resume. Your draft is retained.".to_owned());
+        controls.push(open_accounts());
         "Sign-in required · Unregistered session account".into()
     };
-    let mut rows = vec![
-        design::body(label).into(),
-        design::caption(if needs_update && draft { "Run agy update in a terminal, then sign in and send your message. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked." } else if needs_update { "Run agy update in a terminal, then sign in and start a new chat. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked." } else if draft && unsent { "Sign in, then send your message again. It is still in the composer." } else if draft { "Sign in, then send a message to start this chat." } else if known && !resumes { "Sign in, then start a new chat. This one stopped and can't start again here." } else if known { "Sign in, then resume this conversation. Your draft is retained." } else { "Open accounts to add or link this session’s account, then return here to sign in and resume. Your draft is retained." }).into(),
-        widget::flex_row(controls)
-            .spacing(step::GAP_S as u16)
-            .into(),
-    ];
-    for incident in runtime
+    let incident = runtime
         .failure_ui
         .incidents
         .iter()
-        .filter(|incident| incident.active_recovery)
-    {
-        rows.push(
-            widget::container(runtime.failure_diagnostics(incident, design::base))
-                .id(runtime.find_anchor(&format!("failure:{}", incident.key)))
-                .into(),
-        );
+        .find(|incident| incident.active_recovery);
+    let card = runtime.failure_card(
+        crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
+        title,
+        captions.into_iter().map(failure::card_text).collect(),
+        controls,
+        incident,
+    );
+    match incident {
+        Some(incident) => widget::container(card)
+            .id(runtime.find_anchor(&format!("failure:{}", incident.key)))
+            .into(),
+        None => card,
     }
-    if let Some(detail) = runtime.auth_verification_detail() {
-        rows.insert(
-            1,
-            design::caption(format!("Sign-in verification: {detail}")).into(),
-        );
-    }
-    if let Some(detail) = login_change {
-        rows.insert(1, design::caption(format!("{detail} Open accounts to explicitly accept that login, or sign in to the expected account before resuming.")).into());
-    }
-    widget::column::with_children(rows)
-        .spacing(step::GAP_XS)
-        .into()
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod home_tests {

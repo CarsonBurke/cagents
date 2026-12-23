@@ -3,14 +3,14 @@ use cagents::{
     model::{CardId, EditorNavigation, ProjectId, RepositoryView, WorktreeId},
     process::ProcessExecutor,
     repository::{
-        CancellationToken, CommitOutcome, CommitRequest, DiffBasis, MutationFailure,
+        CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded, MutationFailure,
         MutationOutcome, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
-        RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, StageRequest,
-        UnstageRequest,
+        RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, SavedDiscard,
+        StageRequest, UnstageRequest,
     },
     settings::{self, AppSettings, AppTheme},
 };
-use cagents_source_control::{HistoryMutations, Index};
+use cagents_source_control::{HistoryMutations, Index, upstream};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     design,
@@ -621,7 +621,9 @@ pub enum Message {
     /// A stage refused because conflicted paths in it still hold conflict
     /// markers, which the user is then asked about.
     StageNeedsConfirmation(CardId, Vec<PathSelection>, Vec<RepoPath>),
-    Discarded(CardId, Vec<RepoPath>, Result<MutationOutcome, String>),
+    Discarded(CardId, Vec<RepoPath>, Result<Discarded, String>),
+    /// Undoing the discard this names finished.
+    DiscardUndone(CardId, SavedDiscard, Result<Discarded, String>),
     Committed(CardId, String, Result<CommitOutcome, String>),
     Pushed(CardId, Result<PushOutcome, String>),
     FileNameChanged(String),
