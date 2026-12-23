@@ -1086,7 +1086,7 @@ impl Cagents {
             let provider = runtime.session.launch.provider;
             let hydrated = runtime.is_hydrated_live();
             let updated_requests = runtime.snapshot_requests().to_vec();
-            let (state, background) = live.status();
+            let (state, background) = (live.activity(), live.background());
             self.observe_agent_status_for_card(
                 target.card,
                 Some(crate::agent::Activity::new(provider, state)),

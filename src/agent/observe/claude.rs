@@ -311,7 +311,7 @@ fn census_rows(rows: &[Value], sessions: Option<&fs_safety::Root>) -> ProbeResul
             Some("waiting") => ActivityState::Waiting,
             Some("idle") => ActivityState::Idle,
             // Its turn ended with a shell command still running.
-            Some("shell") => ActivityState::Background,
+            Some("shell") => ActivityState::LeftRunning,
             // A status from a later Claude Code says nothing of this row, and
             // leaves the others' as they are.
             Some(_) => ActivityState::Unknown,
@@ -446,7 +446,7 @@ mod tests {
             parse(br#"[{"cwd":"/a","kind":"interactive","pid":42,"status":"shell"}]"#).unwrap();
         assert_eq!(
             activity(&census, 42, Path::new("/a")),
-            Some(ActivityState::Background)
+            Some(ActivityState::LeftRunning)
         );
     }
 

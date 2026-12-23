@@ -121,7 +121,7 @@ pub fn session(
             .zip(entry.worktree.as_deref())
             .and_then(|(repository, checkout)| worktree(repository, checkout, name)),
         directory: entry.directory.as_ref().map(|path| path_text(path)),
-        activity: activity(entry.state, member.background.as_ref()),
+        activity: activity(entry.state),
         waiting_for: waiting_for(entry.state),
         background: background(entry.state, member.background.as_ref()),
         request: member
@@ -179,14 +179,13 @@ pub(super) fn path_text(path: &std::path::Path) -> String {
 /// waits for what it left running still works; one that finished, and only
 /// left something running or a turn scheduled, is idle. [`background`] says
 /// what goes on.
-pub fn activity(state: ActivityState, left: Option<&Background>) -> api::Activity {
+pub fn activity(state: ActivityState) -> api::Activity {
     match state {
         ActivityState::Unknown => api::Activity::Unknown,
-        ActivityState::Background if state.is_unfinished(left) => api::Activity::Working,
-        ActivityState::Idle | ActivityState::Background | ActivityState::Scheduled => {
+        ActivityState::Idle | ActivityState::LeftRunning | ActivityState::Scheduled => {
             api::Activity::Idle
         }
-        ActivityState::Working => api::Activity::Working,
+        ActivityState::Working | ActivityState::Background => api::Activity::Working,
         // The mobile API names no kind of wait; the request itself says.
         ActivityState::Waiting
         | ActivityState::Approval
@@ -198,9 +197,8 @@ pub fn activity(state: ActivityState, left: Option<&Background>) -> api::Activit
 /// What an agent that does nothing itself left running, as the desktop says
 /// it.
 fn background(state: ActivityState, left: Option<&Background>) -> Option<String> {
-    (state == ActivityState::Background)
-        .then(|| left.map(|left| left.sentence(chat::now_ms().unwrap_or_default())))
-        .flatten()
+    left.filter(|_| state.runs_in_background())
+        .map(|left| left.sentence(state, chat::now_ms().unwrap_or_default()))
 }
 
 fn waiting_for(state: ActivityState) -> Option<api::WaitingFor> {
@@ -212,6 +210,7 @@ fn waiting_for(state: ActivityState) -> Option<api::WaitingFor> {
         | ActivityState::Idle
         | ActivityState::Working
         | ActivityState::Background
+        | ActivityState::LeftRunning
         | ActivityState::Scheduled
         | ActivityState::Waiting => None,
     }
@@ -233,7 +232,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     let (state, left) = (snapshot.activity(), snapshot.background());
     api::ConversationState {
         title: snapshot.title.clone(),
-        activity: activity(state, left.as_ref()),
+        activity: activity(state),
         background: background(state, left.as_ref()),
         busy: snapshot.busy,
         ready: snapshot.ready,

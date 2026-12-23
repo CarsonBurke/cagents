@@ -134,7 +134,7 @@ impl Claude {
                 .map(|(_, tool)| tool.clone()),
             ..task.clone()
         });
-        let tasks = Tasks::new(tasks, true);
+        let tasks = Tasks::new(tasks);
         if tasks != self.published_tasks {
             self.published_tasks = tasks.clone();
             step.events.push(Event::LeftRunning(tasks));

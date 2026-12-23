@@ -182,7 +182,7 @@ impl State {
             ActivityState::Question => Some(Self::Question),
             ActivityState::Plan => Some(Self::Plan),
             ActivityState::Approval => Some(Self::Approval),
-            ActivityState::Background => Some(Self::Background),
+            ActivityState::Background | ActivityState::LeftRunning => Some(Self::Background),
             ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => None,
         }
     }
@@ -235,7 +235,7 @@ impl Summary {
             plan: usize::from(activity == Some(ActivityState::Plan)),
             question: usize::from(activity == Some(ActivityState::Question)),
             limited: 0,
-            background: usize::from(activity == Some(ActivityState::Background)),
+            background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
         }
     }
 
@@ -847,6 +847,10 @@ mod tests {
         assert_eq!(background.activity(), Some(ActivityState::Background));
         assert!(!background.needs_attention() && background.only_in_progress());
         assert_eq!(background.without_work(), Summary::default());
+        assert_eq!(
+            Summary::card(Some(ActivityState::LeftRunning), false, None),
+            background
+        );
         let unread = Summary::card(Some(ActivityState::Background), true, None);
         assert_eq!(unread.state(), Some(State::Unread));
         let mut channel = background;

@@ -30,7 +30,7 @@ use std::{
 };
 
 use crate::{
-    agent::{ActivityState, Provider, background::Background},
+    agent::{ActivityState, Provider},
     agent_execution::Origin,
     chat::{
         Session,
@@ -615,11 +615,10 @@ pub(super) fn activity(
     host: &HostLock,
     session: &Session,
     state: ActivityState,
-    background: Option<&Background>,
 ) {
     if state != ActivityState::Unknown
         && let Some(unfinished) = host.services().unfinished()
-        && unfinished.observe(session, Some(state.is_unfinished(background)), None)
+        && unfinished.observe(session, Some(state.is_unfinished()), None)
     {
         host.watchers().notifications_changed();
     }
@@ -676,9 +675,9 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
         return;
     }
     // A provider that is still being reached has reported what it runs.
-    let working = match handle.status() {
-        (ActivityState::Unknown, _) => None,
-        (activity, background) => Some(activity.is_unfinished(background.as_ref())),
+    let working = match handle.activity() {
+        ActivityState::Unknown => None,
+        activity => Some(activity.is_unfinished()),
     };
     let commands = handle.background_commands();
     if working.is_none() && commands.is_empty() {

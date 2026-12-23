@@ -2327,8 +2327,8 @@ fn status_glyph_is_pull_request(item: &Item) -> bool {
 }
 
 /// What the card's leading glyph says at a glance: an agent waiting, else a
-/// working one, else one whose background work it will carry on from, else
-/// the pull request's state, else anything an agent left running, else a
+/// working one, else one that waits for its background work, else the pull
+/// request's state, else anything a finished agent left running, else a
 /// branch.
 enum Leading<'a> {
     Working,
@@ -2354,11 +2354,9 @@ impl<'a> Leading<'a> {
         } else if most_urgent == Some(crate::sidebar::AttentionState::Working) {
             Self::Working
         } else if item.sessions.iter().any(|session| {
+            // One that finished, and only left something running, doesn't
+            // stand in the way of what its work came to.
             session.state == ActivityState::Background
-                && session
-                    .background
-                    .as_ref()
-                    .is_some_and(Background::is_awaited)
         }) {
             Self::Background
         } else if let Some(pull_request) = &item.pull_request {
@@ -2469,14 +2467,7 @@ fn session_label(session: &crate::work::Session) -> &str {
 /// running, or when it runs again.
 fn session_state(session: &crate::work::Session, now: u64) -> Cow<'static, str> {
     match &session.background {
-        Some(background)
-            if matches!(
-                session.state,
-                ActivityState::Background | ActivityState::Scheduled
-            ) =>
-        {
-            background.sentence(now).into()
-        }
+        Some(background) => background.sentence(session.state, now).into(),
         _ => session.state.words().unwrap_or("Idle").into(),
     }
 }

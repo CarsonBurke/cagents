@@ -476,13 +476,17 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
         flags.push(format!("{} limited", topology.rate_limited_sessions));
     }
     let mut lines = vec![format!(
-        "Sessions: {} total ({} working, {} waiting, {}{} idle, {} exited; {})",
+        "Sessions: {} total ({} working, {} waiting, {}{}{} idle, {} exited; {})",
         topology.total_sessions,
         topology.active_sessions,
         topology.waiting_sessions,
         match topology.background_sessions {
             0 => String::new(),
             count => format!("{count} background, "),
+        },
+        match topology.scheduled_sessions {
+            0 => String::new(),
+            count => format!("{count} scheduled, "),
         },
         topology.idle_sessions,
         topology.exited_sessions,
@@ -519,6 +523,9 @@ fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup
     }
     if rollup.background_sessions > 0 {
         states.push(format!("{} background", rollup.background_sessions));
+    }
+    if rollup.scheduled_sessions > 0 {
+        states.push(format!("{} scheduled", rollup.scheduled_sessions));
     }
     if rollup.idle_sessions > 0 {
         states.push(format!("{} idle", rollup.idle_sessions));
@@ -743,12 +750,7 @@ fn urgency(member: &Member, beside: &impl Fn(&Entry) -> bool) -> u8 {
         Relation::Parent | Relation::Child => 1,
         Relation::Peer if held => 2,
         Relation::Peer
-            if live
-                && matches!(
-                    entry.state,
-                    cagents::agent::ActivityState::Working
-                        | cagents::agent::ActivityState::Background
-                ) =>
+            if live && (entry.state.goes_on() || entry.state.runs_in_background()) =>
         {
             3
         }
@@ -1350,15 +1352,8 @@ fn left_going(member: &Member, now: u64) -> Option<String> {
     member
         .background
         .as_ref()
-        .filter(|_| {
-            !member.exited
-                && matches!(
-                    member.session.state,
-                    cagents::agent::ActivityState::Background
-                        | cagents::agent::ActivityState::Scheduled
-                )
-        })
-        .map(|left| super::format::plain(&left.sentence(now)))
+        .filter(|_| !member.exited)
+        .map(|left| super::format::plain(&left.sentence(member.session.state, now)))
 }
 
 pub(super) fn now_ms() -> u64 {

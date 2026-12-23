@@ -41,12 +41,7 @@ impl Live {
     /// Whether closing the session now would end or abandon something it was
     /// asked for: a turn, a question to the user, or a subagent's work.
     pub(in crate::host) fn holds_work(&self) -> bool {
-        self.state == ActivityState::Working
-            || self.state.waits_on_user()
-            || self
-                .background
-                .as_ref()
-                .is_some_and(|background| background.unfinished)
+        self.state.is_unfinished()
     }
 }
 

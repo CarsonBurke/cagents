@@ -455,7 +455,7 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
                     .and_then(|terminal| terminal.agent_activity.as_ref())
                     .map(|activity| activity.state);
                 let state = match activity {
-                    Some(crate::agent::ActivityState::Working) => "working",
+                    Some(state) if state.goes_on() => "working",
                     Some(state) if state.waits_on_user() => "waiting",
                     Some(state) if state.at_rest() => "idle",
                     _ if daemon.sessions.iter().any(|item| {

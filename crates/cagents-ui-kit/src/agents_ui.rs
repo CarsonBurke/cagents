@@ -791,6 +791,15 @@ impl State {
             );
         }
 
+        if topology.scheduled_sessions > 0 {
+            chips.push(
+                design::caption(format!("{} scheduled", topology.scheduled_sessions))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
         if topology.idle_sessions > 0 {
             chips.push(
                 design::caption(format!("{} idle", topology.idle_sessions))
@@ -1058,10 +1067,12 @@ impl State {
                 ActivityState::Waiting => {
                     crate::sidebar::attention_mark(AttentionState::Waiting, design::ROW_ICON_SIZE)
                 }
-                ActivityState::Background => crate::sidebar::attention_mark(
-                    AttentionState::Background,
-                    design::ROW_ICON_SIZE,
-                ),
+                ActivityState::Background | ActivityState::LeftRunning => {
+                    crate::sidebar::attention_mark(
+                        AttentionState::Background,
+                        design::ROW_ICON_SIZE,
+                    )
+                }
                 ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => {
                     match member.session.provider {
                         Some(provider) => widget::icon(crate::ui_controls::provider_icon(provider))
@@ -1493,8 +1504,11 @@ fn state_label(member: &Member) -> &'static str {
         ActivityState::Question => "waiting for answer",
         ActivityState::Plan => "waiting for plan review",
         ActivityState::Waiting => "waiting",
-        ActivityState::Background => "running something in the background",
-        ActivityState::Idle | ActivityState::Scheduled | ActivityState::Unknown => "idle",
+        ActivityState::Background | ActivityState::LeftRunning => {
+            "running something in the background"
+        }
+        ActivityState::Scheduled => "runs again by itself",
+        ActivityState::Idle | ActivityState::Unknown => "idle",
     }
 }
 
@@ -1555,6 +1569,9 @@ fn format_scope_summary(rollup: &ScopeRollup, cost: Option<&CostRollup>) -> Stri
     }
     if rollup.background_sessions > 0 {
         parts.push(format!("{} in the background", rollup.background_sessions));
+    }
+    if rollup.scheduled_sessions > 0 {
+        parts.push(format!("{} scheduled", rollup.scheduled_sessions));
     }
     if rollup.idle_sessions > 0 {
         parts.push(format!("{} idle", rollup.idle_sessions));

@@ -109,10 +109,13 @@ pub struct Topology {
     pub active_sessions: usize,
     pub waiting_sessions: usize,
     pub idle_sessions: usize,
-    /// Those that do nothing themselves while something they left running
-    /// goes on, or until a turn they scheduled is due.
+    /// Those that do nothing themselves while something they started runs,
+    /// whether or not they wait for it.
     #[serde(default)]
     pub background_sessions: usize,
+    /// Those that do nothing until a turn they scheduled is due.
+    #[serde(default)]
+    pub scheduled_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -134,6 +137,8 @@ pub struct ScopeRollup {
     /// See [`Topology::background_sessions`].
     #[serde(default)]
     pub background_sessions: usize,
+    #[serde(default)]
+    pub scheduled_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -173,8 +178,10 @@ impl ScopeRollup {
             self.waiting_sessions += 1;
         } else if member.session.state == ActivityState::Working {
             self.active_sessions += 1;
-        } else if goes_on(member) {
+        } else if member.session.state.runs_in_background() {
             self.background_sessions += 1;
+        } else if member.session.state == ActivityState::Scheduled {
+            self.scheduled_sessions += 1;
         } else {
             self.idle_sessions += 1;
         }
@@ -361,6 +368,7 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
         waiting_sessions: totals.waiting_sessions,
         idle_sessions: totals.idle_sessions,
         background_sessions: totals.background_sessions,
+        scheduled_sessions: totals.scheduled_sessions,
         exited_sessions: totals.exited_sessions,
         delegated_agents: totals.delegated_agents,
         pending_requests: totals.pending_requests,
@@ -522,15 +530,6 @@ fn is_waiting(member: &Member) -> bool {
     member.session.state.waits_on_user() || member.request.is_some()
 }
 
-/// Whether the agent goes on by itself, or something it left running does,
-/// though it is at rest.
-fn goes_on(member: &Member) -> bool {
-    matches!(
-        member.session.state,
-        ActivityState::Background | ActivityState::Scheduled
-    )
-}
-
 fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
     let caller_tier = if member.session.relation == Relation::Myself {
         0
@@ -543,7 +542,9 @@ fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
         0
     } else if member.session.state == ActivityState::Working {
         1
-    } else if goes_on(member) {
+    } else if member.session.state.runs_in_background()
+        || member.session.state == ActivityState::Scheduled
+    {
         2
     } else {
         3

@@ -8,7 +8,6 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(doc)]
 use super::ActivityState;
 use crate::{
     chat::schedule::{overdue, when},
@@ -65,20 +64,13 @@ pub struct Tasks {
     pub listed: Vec<Task>,
     /// How many more there are.
     pub more: u32,
-    /// Whether the provider starts the agent again when one of them ends.
-    /// Otherwise the agent learns of it only in its next turn, so nothing
-    /// says that it waits for them.
-    pub reports_back: bool,
 }
 
 impl Tasks {
-    pub fn new(tasks: impl IntoIterator<Item = Task>, reports_back: bool) -> Self {
+    pub fn new(tasks: impl IntoIterator<Item = Task>) -> Self {
         let mut tasks = tasks.into_iter();
-        let listed = tasks.by_ref().take(MAX_LISTED).collect::<Vec<_>>();
         Self {
-            // Nothing runs, so nothing is said of how it would report.
-            reports_back: reports_back && !listed.is_empty(),
-            listed,
+            listed: tasks.by_ref().take(MAX_LISTED).collect(),
             more: u32::try_from(tasks.count()).unwrap_or(u32::MAX),
         }
     }
@@ -92,8 +84,8 @@ impl Tasks {
     }
 }
 
-/// What an agent whose state is [`ActivityState::Background`] or
-/// [`ActivityState::Scheduled`] left going.
+/// What an agent whose state is [`ActivityState::Background`],
+/// [`ActivityState::LeftRunning`] or [`ActivityState::Scheduled`] left going.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Background {
     pub tasks: Tasks,
@@ -102,27 +94,19 @@ pub struct Background {
     /// When the next turn it is scheduled to start is due, in Unix
     /// milliseconds, where that is known.
     pub wakes_at: Option<u64>,
-    /// Whether what the user last asked for goes on: the agent's own turn is
-    /// held open by its tasks, or a subagent's work is. Without it the agent
-    /// finished, and only left something running.
-    pub unfinished: bool,
 }
 
 impl Background {
-    /// Whether the agent goes on by itself once what it left running ends,
-    /// as one waiting for a build does and one that left a server up doesn't.
-    pub fn is_awaited(&self) -> bool {
-        self.unfinished || self.subagents > 0 || self.tasks.reports_back
-    }
-
-    /// What goes on, without naming which tasks: "Waiting for a background
-    /// command".
-    pub fn headline(&self, now: u64) -> String {
+    /// What goes on for an agent in `state`, without naming which tasks:
+    /// "Waiting for a background command", or for one that finished, "A
+    /// background command is still running".
+    pub fn headline(&self, state: ActivityState, now: u64) -> String {
+        let waits = state == ActivityState::Background;
         let count = self.tasks.len();
         if count > 0 {
             let commands = self.tasks.listed.iter().all(|task| task.command);
             let noun = if commands { "command" } else { "task" };
-            return match (self.tasks.reports_back || self.unfinished, count) {
+            return match (waits, count) {
                 (true, 1) => format!("Waiting for a background {noun}"),
                 (true, count) => format!("Waiting for {count} background {noun}s"),
                 (false, 1) => format!("A background {noun} is still running"),
@@ -135,7 +119,7 @@ impl Background {
             count => return format!("Waiting for {count} subagents' background work"),
         }
         match self.wakes_at {
-            _ if self.unfinished => "Waiting for background work".into(),
+            _ if waits => "Waiting for background work".into(),
             Some(at) if !overdue(at, now) => format!("Runs again at {}", when(at, now)),
             _ => "Runs again by itself".into(),
         }
@@ -143,8 +127,8 @@ impl Background {
 
     /// What goes on, in a line that names it: "Waiting for a background
     /// command: cargo build".
-    pub fn sentence(&self, now: u64) -> String {
-        let headline = self.headline(now);
+    pub fn sentence(&self, state: ActivityState, now: u64) -> String {
+        let headline = self.headline(state, now);
         let named = self
             .tasks
             .listed
@@ -192,57 +176,45 @@ mod tests {
         }
     }
 
+    /// Only an agent whose turn is open waits: nothing says a finished one
+    /// waits for a server it was asked to bring up.
     #[test]
-    fn a_running_command_is_named() {
-        let build = running(Tasks::new([command("cargo build")], true));
-        assert_eq!(build.headline(0), "Waiting for a background command");
+    fn a_running_command_is_named_and_waited_for_only_by_an_open_turn() {
+        let server = running(Tasks::new([command("npm run dev")]));
         assert_eq!(
-            build.sentence(0),
-            "Waiting for a background command: cargo build"
+            server.headline(ActivityState::Background, 0),
+            "Waiting for a background command"
         );
-    }
-
-    /// Nothing says an agent waits for a command it will not be told of.
-    #[test]
-    fn a_command_that_does_not_report_back_is_only_still_running() {
-        let mut server = running(Tasks::new([command("npm run dev")], false));
         assert_eq!(
-            server.sentence(0),
-            "A background command is still running: npm run dev"
-        );
-        // Its turn stays open for it, so it does wait.
-        server.unfinished = true;
-        assert_eq!(
-            server.sentence(0),
+            server.sentence(ActivityState::Background, 0),
             "Waiting for a background command: npm run dev"
+        );
+        assert_eq!(
+            server.sentence(ActivityState::LeftRunning, 0),
+            "A background command is still running: npm run dev"
         );
     }
 
     #[test]
     fn many_commands_are_counted_past_the_first_two() {
-        let commands = (0..12).map(|n| command(&format!("step {n}")));
-        let tasks = Tasks::new(commands, true);
+        let tasks = Tasks::new((0..12).map(|n| command(&format!("step {n}"))));
         assert_eq!((tasks.listed.len(), tasks.more), (MAX_LISTED, 4));
         assert_eq!(
-            running(tasks).sentence(0),
-            "Waiting for 12 background commands: step 0, step 1 and 10 more"
+            running(tasks).sentence(ActivityState::LeftRunning, 0),
+            "12 background commands are still running: step 0, step 1 and 10 more"
         );
-        let mixed = Tasks::new(
-            [command("make"), Task::new(None, "watch the log", false)],
-            true,
-        );
+        let mixed = Tasks::new([command("make"), Task::new(None, "watch the log", false)]);
         assert_eq!(
-            running(mixed).sentence(0),
+            running(mixed).sentence(ActivityState::Background, 0),
             "Waiting for 2 background tasks: make, watch the log"
         );
     }
 
     #[test]
     fn a_task_nobody_named_is_not_shown_blank() {
-        let tasks = Tasks::new([command(" \n")], true);
         assert_eq!(
-            running(tasks).sentence(0),
-            "Waiting for a background command"
+            running(Tasks::new([command(" \n")])).sentence(ActivityState::LeftRunning, 0),
+            "A background command is still running"
         );
     }
 
@@ -261,16 +233,21 @@ mod tests {
             ..Background::default()
         };
         assert_eq!(
-            background.sentence(0),
+            background.sentence(ActivityState::Background, 0),
             "Waiting for a subagent's background work"
         );
         background.subagents = 0;
-        assert!(background.sentence(0).starts_with("Runs again at "));
-        assert_eq!(background.sentence(10 * 60_000), "Runs again by itself");
-        background.wakes_at = None;
-        assert_eq!(background.sentence(0), "Runs again by itself");
         // Its turn is open for something the provider does not name.
-        background.unfinished = true;
-        assert_eq!(background.sentence(0), "Waiting for background work");
+        assert_eq!(
+            background.sentence(ActivityState::Background, 0),
+            "Waiting for background work"
+        );
+        let scheduled = |background: &Background, now| {
+            background.sentence(ActivityState::Scheduled, now)
+        };
+        assert!(scheduled(&background, 0).starts_with("Runs again at "));
+        assert_eq!(scheduled(&background, 10 * 60_000), "Runs again by itself");
+        background.wakes_at = None;
+        assert_eq!(scheduled(&background, 0), "Runs again by itself");
     }
 }

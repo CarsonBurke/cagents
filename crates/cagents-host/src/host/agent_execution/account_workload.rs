@@ -154,7 +154,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> io::Result<()> {
                 Observation {
                     id,
                     account,
-                    working: handle.activity() == ActivityState::Working,
+                    working: handle.activity().goes_on(),
                     subagents: u16::try_from(handle.background_subagents().len())
                         .unwrap_or(u16::MAX),
                     finished_at: handle.finished_at(),

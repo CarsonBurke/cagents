@@ -412,17 +412,16 @@ impl Resident {
     /// What the conversation is doing, with what goes on for an agent that
     /// does nothing itself.
     pub(crate) fn status(&self) -> (ActivityState, Option<Background>) {
-        match (&self.background, self.activity) {
-            (Some(background), ActivityState::Idle | ActivityState::Working) => (
-                if self.scheduled {
-                    ActivityState::Scheduled
-                } else {
-                    ActivityState::Background
-                },
-                Some(background.clone()),
-            ),
-            (_, activity) => (activity, None),
-        }
+        let Some(background) = &self.background else {
+            return (self.activity, None);
+        };
+        let state = match self.activity {
+            ActivityState::Working => ActivityState::Background,
+            ActivityState::Idle if self.scheduled => ActivityState::Scheduled,
+            ActivityState::Idle => ActivityState::LeftRunning,
+            activity => return (activity, None),
+        };
+        (state, Some(background.clone()))
     }
 
     fn completed_without_work(&self) -> bool {

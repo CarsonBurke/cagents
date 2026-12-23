@@ -178,10 +178,7 @@ impl Codex {
     }
 
     fn publish_terminals(&mut self, step: &mut Step) {
-        let tasks = Tasks::new(
-            self.terminals.running.iter().map(|(_, task)| task.clone()),
-            false,
-        );
+        let tasks = Tasks::new(self.terminals.running.iter().map(|(_, task)| task.clone()));
         if tasks == self.terminals.published {
             return;
         }

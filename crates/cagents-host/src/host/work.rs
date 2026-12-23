@@ -2524,11 +2524,7 @@ impl Scanner {
             };
             in_use.insert(worktree.clone());
             // A build an agent left running is work in its checkout too.
-            if !matches!(
-                session.state,
-                ActivityState::Working | ActivityState::Background
-            ) && !session.state.waits_on_user()
-            {
+            if !session.state.is_unfinished() && !session.state.runs_in_background() {
                 continue;
             }
             working = true;

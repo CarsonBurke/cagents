@@ -617,10 +617,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// work can say what each card is and how much it changes; see
 /// `WORK_DESCRIPTIONS`.
 /// Version 323 is taken by #8935 and isn't served here until that lands.
-/// Version 324 appends `Background` and `Scheduled` to `ActivityState`, and
-/// what goes on for such an agent to `chat::Snapshot`,
+/// Version 324 appends `Background`, `LeftRunning` and `Scheduled` to
+/// `ActivityState`, and what goes on for such an agent to `chat::Snapshot`,
 /// `ServerMessage::ChatActivity`, `directory::Member` and `work::Session`: an
-/// agent that waits for a command it left running was told of as idle; see
+/// agent that left a command running was told of as idle; see
 /// `BACKGROUND_WORK`.
 pub const PROTOCOL_VERSION: u16 = 324;
 const TERMINAL_COPY_ERRORS: u16 = 297;

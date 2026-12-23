@@ -399,10 +399,8 @@ impl Server {
         let scheduled = state.activity() == ActivityState::Scheduled;
         // As a daemon from before background work reads them.
         let sampled_activity = match state.activity() {
-            ActivityState::Background | ActivityState::Scheduled if state.has_finished() => {
-                ActivityState::Idle
-            }
-            ActivityState::Background | ActivityState::Scheduled => ActivityState::Working,
+            ActivityState::Background => ActivityState::Working,
+            ActivityState::LeftRunning | ActivityState::Scheduled => ActivityState::Idle,
             activity => activity,
         };
         let work_hold = state.work_hold();

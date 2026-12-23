@@ -308,7 +308,7 @@ fn follow(
         else {
             return Some(unavailable("The terminal is no longer running this agent."));
         };
-        let activity = translate::activity(activity.state, None);
+        let activity = translate::activity(activity.state);
         let last_output_at = handle
             .activity()
             .and_then(|output| output.last_output_at_unix_ms.try_into().ok());

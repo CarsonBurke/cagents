@@ -146,9 +146,10 @@ pub fn before_image_steers<T>(_: &T) -> bool {
 }
 
 /// The first protocol that says what goes on for an agent that does nothing
-/// itself: `ActivityState::Background` and `ActivityState::Scheduled`, and
-/// beside them the tasks it left running. A client before it is told such an
-/// agent is idle, without the tasks.
+/// itself: `ActivityState::Background`, `ActivityState::LeftRunning` and
+/// `ActivityState::Scheduled`, and beside them the tasks it left running. A
+/// client before it is told an agent whose turn is open works, and any other
+/// is idle, without the tasks.
 pub const BACKGROUND_WORK: u16 = 324;
 
 pub fn before_background_work<T>(_: &T) -> bool {

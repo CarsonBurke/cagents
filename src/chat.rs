@@ -1856,8 +1856,10 @@ impl Snapshot {
             ActivityState::Waiting
         } else if self.model_at_work() {
             ActivityState::Working
-        } else if !self.left_running.is_empty() || self.is_working() {
+        } else if self.is_working() {
             ActivityState::Background
+        } else if !self.left_running.is_empty() {
+            ActivityState::LeftRunning
         } else if !self.schedule.paused && self.schedule.pending_until().is_some() {
             ActivityState::Scheduled
         } else {
@@ -1869,7 +1871,8 @@ impl Snapshot {
     /// running or scheduled: no turn is open, nothing is asked of the user,
     /// and no subagent goes on.
     pub fn has_finished(&self) -> bool {
-        self.activity().at_rest() && !self.is_working()
+        let activity = self.activity();
+        activity.at_rest() && !activity.is_unfinished()
     }
 
     /// Whether the agent or a subagent of it works itself, rather than
@@ -1889,19 +1892,18 @@ impl Snapshot {
     }
 
     /// What goes on for an agent that does nothing itself, in the states
-    /// that say so: [`ActivityState::Background`] and
-    /// [`ActivityState::Scheduled`].
+    /// that say so: [`ActivityState::Background`],
+    /// [`ActivityState::LeftRunning`] and [`ActivityState::Scheduled`].
     pub fn background(&self) -> Option<Background> {
         matches!(
             self.activity(),
-            ActivityState::Background | ActivityState::Scheduled
+            ActivityState::Background | ActivityState::LeftRunning | ActivityState::Scheduled
         )
         .then(|| Background {
             tasks: self.left_running.clone(),
             subagents: u32::try_from(self.subagent_activity().on_background_work)
                 .unwrap_or(u32::MAX),
             wakes_at: self.schedule.next_run(0),
-            unfinished: self.is_working(),
         })
     }
 }

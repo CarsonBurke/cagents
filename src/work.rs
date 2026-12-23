@@ -66,9 +66,8 @@ impl cagents_repository::work::WorkSession for Session {
         // One whose build still runs, or that goes on by itself in an hour,
         // is not done with the work, though nothing shows it at work now.
         match self.state {
-            ActivityState::Working | ActivityState::Background | ActivityState::Scheduled => true,
-            ActivityState::Idle | ActivityState::Unknown => false,
-            state => state.waits_on_user(),
+            ActivityState::LeftRunning | ActivityState::Scheduled => true,
+            state => state.is_unfinished(),
         }
     }
 
@@ -207,6 +206,7 @@ mod tests {
             (ActivityState::Working, true),
             (ActivityState::Approval, true),
             (ActivityState::Background, true),
+            (ActivityState::LeftRunning, true),
             (ActivityState::Scheduled, true),
             (ActivityState::Idle, false),
             (ActivityState::Unknown, false),

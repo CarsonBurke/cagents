@@ -103,7 +103,7 @@ impl SnapshotFacts {
                 .filter(|background| !background.tasks.is_empty())
                 .map(|background| {
                     background
-                        .sentence(chat::now_ms().unwrap_or_default())
+                        .sentence(snapshot.activity(), chat::now_ms().unwrap_or_default())
                         .into()
                 }),
             ..Self::default()
@@ -184,6 +184,16 @@ impl Runtime {
             .borrow_mut()
             .snapshot_facts(&self.snapshot)
             .children
+    }
+
+    /// Which commands go on while the agent does nothing itself.
+    pub(super) fn status_background(&self) -> Option<String> {
+        self.status
+            .borrow_mut()
+            .snapshot_facts(&self.snapshot)
+            .background
+            .as_deref()
+            .map(str::to_owned)
     }
 
     pub(super) fn status_is_working(&self) -> bool {
@@ -479,7 +489,7 @@ impl State {
             failed,
         } = if matches!(scope, Scope::Own) {
             Children::default()
-        } else if self.background.as_deref() == Some(label) {
+        } else if self.background.is_some() {
             // Naming the commands says what those subagents wait for.
             Children {
                 on_background_work: 0,
@@ -522,6 +532,12 @@ impl State {
             || (working == 0 && waiting == 0 && on_background_work == 0 && failed == 0)
         {
             parts.push(label.to_owned());
+        }
+        // Neither a failure nor a subagent's hides that commands go on.
+        if let Some(background) = self.background.as_deref()
+            && parts.iter().all(|part| part != background)
+        {
+            parts.push(background.to_owned());
         }
         let mut agent_parts = Vec::new();
         if working > 0 {

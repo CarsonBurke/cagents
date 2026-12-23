@@ -656,7 +656,9 @@ pub(super) fn list(
                 | ActivityState::Question
                 | ActivityState::Plan => 0,
                 ActivityState::Working => 1,
-                ActivityState::Background | ActivityState::Scheduled => 2,
+                ActivityState::Background
+                | ActivityState::LeftRunning
+                | ActivityState::Scheduled => 2,
                 ActivityState::Idle => 3,
                 ActivityState::Unknown => 4,
             },

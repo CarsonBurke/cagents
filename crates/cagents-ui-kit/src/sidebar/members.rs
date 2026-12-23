@@ -88,7 +88,7 @@ impl MemberState {
             ActivityState::Plan => Self::Plan,
             ActivityState::Question => Self::Question,
             ActivityState::Waiting => Self::Waiting,
-            ActivityState::Background => Self::Background,
+            ActivityState::Background | ActivityState::LeftRunning => Self::Background,
             // Its turn has yet to start; the row's clock says when.
             ActivityState::Idle | ActivityState::Scheduled => Self::Idle,
             ActivityState::Unknown => Self::Running,

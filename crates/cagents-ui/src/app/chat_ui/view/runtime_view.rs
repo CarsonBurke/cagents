@@ -515,13 +515,18 @@ impl Runtime {
                 Some((glyph, label))
             }
             // Commands go on in the background, with the turn open for them
-            // or without: a finished stamp alone would read as all being done.
+            // or beside the finished stamp, which alone would read as all
+            // being done.
             Some(Icon::AgentBackground) => Some((Icon::AgentBackground, label)),
             // A recent failed task stays actionable even after the lead finishes.
             Some(Icon::Error) if children.failed > 0 => Some((Icon::Error, label)),
             // Nothing is asked of the reader, but the finished stamp alone
             // would read as everything being done.
             _ if children.on_background_work > 0 => Some((Icon::AgentBackground, label)),
+            // The turn's own failure is told by its notice.
+            Some(Icon::Error | Icon::UsageLimit) => self
+                .status_background()
+                .map(|background| (Icon::AgentBackground, background)),
             _ => None,
         }
     }
@@ -1154,14 +1159,13 @@ impl Runtime {
     /// for the inline Scheduled link, from one reading of the clock.
     pub(in crate::app::chat_ui) fn closing(&self) -> Option<(String, String, Option<String>)> {
         let snapshot = &self.snapshot;
-        let idle = matches!(
-            snapshot.activity(),
-            crate::agent::ActivityState::Idle | crate::agent::ActivityState::Scheduled
-        ) || (self.silently_parked()
-            && !snapshot.busy
-            && !snapshot.waiting
-            && snapshot.requests.is_empty()
-            && !snapshot.is_working());
+        // What a finished agent left running is said beside this.
+        let idle = snapshot.has_finished()
+            || (self.silently_parked()
+                && !snapshot.busy
+                && !snapshot.waiting
+                && snapshot.requests.is_empty()
+                && !snapshot.is_working());
         if snapshot.has_later
             || !idle
             || !snapshot.queued_messages.is_empty()

@@ -791,14 +791,21 @@ impl SidebarState {
         self.resting_revision += 1;
     }
 
-    /// What `card`'s agent left running, if that is all that goes on: an
-    /// agent at work or waiting on the user shows that instead.
-    pub fn card_background(&self, card: CardId) -> Option<&crate::agent::background::Background> {
-        self.agent_activity
-            .get(&card)
-            .is_some_and(|entry| entry.activity.state == crate::agent::ActivityState::Background)
+    /// What `card`'s agent left running, and its state, if that is all that
+    /// goes on: an agent at work or waiting on the user shows that instead.
+    pub fn card_background(
+        &self,
+        card: CardId,
+    ) -> Option<(
+        crate::agent::ActivityState,
+        &crate::agent::background::Background,
+    )> {
+        let state = self.agent_activity.get(&card)?.activity.state;
+        state
+            .runs_in_background()
             .then(|| self.card_backgrounds.get(&card))
             .flatten()
+            .map(|background| (state, background))
     }
 
     /// What the resting chats each row outside the channels speaks for left
@@ -807,7 +814,13 @@ impl SidebarState {
         &self,
         durable: &crate::model::WorkspaceState,
         projects: &[SidebarProject],
-    ) -> BTreeMap<ChatRow, Vec<&crate::agent::background::Background>> {
+    ) -> BTreeMap<
+        ChatRow,
+        Vec<(
+            crate::agent::ActivityState,
+            &crate::agent::background::Background,
+        )>,
+    > {
         self.chat_rows(
             durable,
             projects,

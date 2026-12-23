@@ -902,7 +902,12 @@ impl Unfinished {
 /// accessible name say it: "Waiting for a background command: cargo build".
 /// `None` when there are none.
 pub fn background_line<'a>(
-    agents: impl IntoIterator<Item = &'a crate::agent::background::Background>,
+    agents: impl IntoIterator<
+        Item = (
+            crate::agent::ActivityState,
+            &'a crate::agent::background::Background,
+        ),
+    >,
     now: u64,
 ) -> Option<String> {
     /// Agents described before the rest are only counted.
@@ -911,7 +916,7 @@ pub fn background_line<'a>(
     let mut line = agents
         .by_ref()
         .take(DESCRIBED)
-        .map(|background| background.sentence(now))
+        .map(|(state, background)| background.sentence(state, now))
         .collect::<Vec<_>>();
     match agents.count() {
         0 => {}

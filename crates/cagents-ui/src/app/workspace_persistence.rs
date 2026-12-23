@@ -626,12 +626,8 @@ impl Cagents {
         let next = activity.map(|activity| activity.state);
         // One held open by what it left running has not finished, and is news
         // once that ends.
-        let went_on = previous.is_some_and(|previous| {
-            !previous.waits_on_user()
-                && previous.is_unfinished(self.sidebar_state.card_background(card))
-        });
-        let has_finished =
-            next.is_some_and(|next| next.at_rest() && !next.is_unfinished(background.as_ref()));
+        let went_on = previous.is_some_and(crate::agent::ActivityState::goes_on);
+        let has_finished = next.is_some_and(|next| next.at_rest() && !next.goes_on());
         self.sidebar_state.set_card_background(card, background);
         // Only an agent that carries on was answered. One that disconnects,
         // fails, or closes while waiting reports no state at all.
@@ -652,10 +648,7 @@ impl Cagents {
         }
         // A turn that ends has often pushed a branch or opened a pull request;
         // one that stops to ask for permission has not finished anything.
-        let finished = previous == Some(crate::agent::ActivityState::Working)
-            && !next.is_some_and(|next| {
-                next == crate::agent::ActivityState::Working || next.waits_on_user()
-            });
+        let finished = went_on && !next.is_some_and(crate::agent::ActivityState::is_unfinished);
         // Every terminal wake lands here, so a plain shell resolves nothing.
         let worktree = (finished || activity.is_some())
             .then(|| self.agent_worktree(card))

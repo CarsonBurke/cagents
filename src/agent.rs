@@ -160,11 +160,15 @@ pub enum ActivityState {
     /// Waiting for the user to review the plan it made, and approve it or
     /// keep it planning.
     Plan,
-    /// Doing nothing itself while something it started goes on: a command or
-    /// other task it left running, or a subagent's. What that is, and
-    /// whether the agent finished otherwise, is in its
+    /// Not finished, though no model is at work for it: its turn is held
+    /// open by a command or other task it started, or a subagent waits for
+    /// one of its own. What that is, is in its
     /// [`Background`](background::Background).
     Background,
+    /// Finished, though a command or other task it started still runs, such
+    /// as a server it was asked to bring up. What that is, is in its
+    /// [`Background`](background::Background).
+    LeftRunning,
     /// Finished, with a turn scheduled to start by itself. When is in its
     /// [`Background`](background::Background).
     Scheduled,
@@ -182,22 +186,30 @@ impl ActivityState {
 
     /// Whether no model is at work for the agent and nothing is asked of the
     /// user. Something it left running may still go on, and its turn may
-    /// still be open for that; see
-    /// [`Background::unfinished`](background::Background::unfinished).
+    /// still be open for that; see [`Self::is_unfinished`].
     pub const fn at_rest(self) -> bool {
-        matches!(self, Self::Idle | Self::Background | Self::Scheduled)
+        matches!(
+            self,
+            Self::Idle | Self::Background | Self::LeftRunning | Self::Scheduled
+        )
     }
 
-    /// Whether what the agent was asked still goes on, at work or in its
-    /// background, or waits on the user. One that finished may still have
-    /// left something running or scheduled, which `background` says.
-    pub fn is_unfinished(self, background: Option<&background::Background>) -> bool {
-        match self {
-            Self::Background => background.is_some_and(|background| background.unfinished),
-            Self::Working => true,
-            Self::Unknown | Self::Idle | Self::Scheduled => false,
-            Self::Waiting | Self::Approval | Self::Question | Self::Plan => true,
-        }
+    /// Whether what the agent was asked goes on without the user, by its
+    /// model or in its background.
+    pub const fn goes_on(self) -> bool {
+        matches!(self, Self::Working | Self::Background)
+    }
+
+    /// Whether what the agent was asked still goes on, or waits on the user.
+    /// One that finished may still have left something running or scheduled.
+    pub const fn is_unfinished(self) -> bool {
+        self.goes_on() || self.waits_on_user()
+    }
+
+    /// Whether something the agent started runs in its background, whether
+    /// or not it waits for that.
+    pub const fn runs_in_background(self) -> bool {
+        matches!(self, Self::Background | Self::LeftRunning)
     }
 
     /// What the state is, to someone who sees nothing else of the agent, in
@@ -211,7 +223,7 @@ impl ActivityState {
             Self::Approval => Some("Waiting for your permission"),
             Self::Question => Some("Waiting for your answer"),
             Self::Plan => Some("Waiting for you to review a plan"),
-            Self::Background => Some("Running something in the background"),
+            Self::Background | Self::LeftRunning => Some("Running something in the background"),
             Self::Scheduled => Some("Runs again by itself"),
         }
     }
@@ -238,7 +250,9 @@ impl ActivityState {
             // One word for every wait, as listings have always read it; what
             // a wait is for is the request's to say (`cagents agent requests`).
             Self::Waiting | Self::Approval | Self::Question | Self::Plan => "waiting",
-            Self::Background => "background",
+            // Whether it waits for that or only left it running, its
+            // background's words say.
+            Self::Background | Self::LeftRunning => "background",
             Self::Scheduled => "scheduled",
         }
     }
@@ -247,7 +261,8 @@ impl ActivityState {
 /// As derived, except that a client from before the kinds of wait were named
 /// is sent `Waiting`, which is what it was told before, and one from before
 /// plan waits is sent one as `Approval`, the permission it was told of. One
-/// from before background work was told such an agent is idle.
+/// from before background work is sent what that agent read as then: working
+/// while its turn is open, and otherwise idle.
 impl Serialize for ActivityState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use crate::terminal_ipc::{BACKGROUND_WORK, PLAN_WAITS, WAIT_KINDS, encoding_before};
@@ -256,7 +271,8 @@ impl Serialize for ActivityState {
                 Self::Waiting
             }
             Self::Plan if encoding_before(PLAN_WAITS) => Self::Approval,
-            Self::Background | Self::Scheduled if encoding_before(BACKGROUND_WORK) => Self::Idle,
+            Self::Background if encoding_before(BACKGROUND_WORK) => Self::Working,
+            Self::LeftRunning | Self::Scheduled if encoding_before(BACKGROUND_WORK) => Self::Idle,
             state => *state,
         };
         let name = match state {
@@ -268,6 +284,7 @@ impl Serialize for ActivityState {
             Self::Question => "Question",
             Self::Plan => "Plan",
             Self::Background => "Background",
+            Self::LeftRunning => "LeftRunning",
             Self::Scheduled => "Scheduled",
         };
         serializer.serialize_unit_variant("ActivityState", state as u32, name)

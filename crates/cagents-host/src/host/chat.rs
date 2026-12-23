@@ -832,15 +832,8 @@ fn changed_for_instance(
             return;
         }
         match &update {
-            Update::Activity {
-                state, background, ..
-            } if !stream.handle.is_ending() => {
-                super::unfinished::activity(
-                    &host,
-                    &stream.current_session(),
-                    *state,
-                    background.as_ref(),
-                );
+            Update::Activity { state, .. } if !stream.handle.is_ending() => {
+                super::unfinished::activity(&host, &stream.current_session(), *state);
             }
             Update::BackgroundCommands(commands) => {
                 if !stream.handle.is_ending() {
