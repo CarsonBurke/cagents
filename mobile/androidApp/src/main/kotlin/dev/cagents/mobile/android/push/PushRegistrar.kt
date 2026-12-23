@@ -31,8 +31,8 @@ import org.unifiedpush.android.connector.data.PushEndpoint
 import org.unifiedpush.android.connector.data.ResolvedDistributor
 
 /**
- * Keeps this phone's push registration in line with the person's switch,
- * what the system allows and the paired computer: subscribes with the
+ * Keeps this phone's push registration for one computer in line with the
+ * person's switch, what the system allows and that computer: subscribes with the
  * distributor for that computer's key, tells the computer the endpoint
  * while connected, and undoes both when it should no longer wake the phone.
  */
@@ -155,9 +155,17 @@ class PushRegistrar(
                 }
             }
         }
-        // Notifications about a computer, or from before they were turned off, go with it.
-        scope.launch { store.enabled.drop(1).collect { if (!it) notifications.clear() } }
-        scope.launch { settings.map { it.computerId }.distinctUntilChanged().drop(1).collect { notifications.clear() } }
+        // Notifications from before they were turned off go.
+        scope.launch { store.enabled.drop(1).collect { if (!it) notifications.clear(settings.value.computerId) } }
+    }
+
+    /** Stops the computer waking the phone, which is about to forget it: tells the distributor, and the computer if it is connected. */
+    suspend fun leave() {
+        val facts = facts.value
+        store.setEnabled(false)
+        store.subscription.value?.let { take(PushStep.Unsubscribe(it.instance)) }
+        val challenge = facts.challenge ?: return
+        store.receipt.value?.let { take(PushStep.Unregister(it.fingerprint, challenge)) }
     }
 
     /**

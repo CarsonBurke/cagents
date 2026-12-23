@@ -53,7 +53,7 @@ class ResumeMessagesTest {
     /** One life of the app, which ending it cancels. */
     private inner class App(private val test: TestScope) {
         private val scope = CoroutineScope(test.coroutineContext + Job()) + StandardTestDispatcher(test.testScheduler)
-        private val drafts = Drafts(DraftStore(dir), test, current = { DESK }, writer = StandardTestDispatcher(test.testScheduler))
+        private val drafts = Drafts(DraftStore(dir), test, known = { it == DESK }, writer = StandardTestDispatcher(test.testScheduler))
         val messages = ResumeMessages(drafts, scope, { "key ${++minted}" }) { DESK }
 
         fun sheet(conversation: String = SAVED) = messages.open(conversation).also { test.advanceUntilIdle() }

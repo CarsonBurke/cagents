@@ -1,7 +1,7 @@
 package dev.cagents.mobile.android.ssh
 
 import dev.cagents.mobile.android.data.ConnectionSettings
-import dev.cagents.mobile.android.data.SettingsStore
+import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.pairing.PairOutcome
 import dev.cagents.mobile.pairing.PairingCode
@@ -21,7 +21,8 @@ import java.io.IOException
 class Pairing(
     private val phoneKey: () -> PhoneKey,
     private val deviceName: () -> String,
-    private val settings: SettingsStore,
+    /** Changes the saved computers. */
+    private val update: ((Computers) -> Computers) -> Unit,
     private val hostKeys: HostKeyStore,
 ) {
     /**
@@ -71,21 +72,32 @@ class Pairing(
         return outcome
     }
 
-    /** Saves the computer as the one to connect to, its host key pinned for every address. */
-    private fun adopt(code: PairingCode) = settings.update { computers ->
-        val paired = ConnectionSettings(
-            hosts = code.hosts,
-            port = code.port,
-            user = code.user,
-            name = code.name,
-            hostKeys = mapOf(HostKeyStore.ED25519 to code.hostKey),
-        )
-        // The phone follows one computer: another takes its place.
-        computers.saving(paired, computers.all.firstOrNull(code::names)).onlyCurrent().also {
+    /** Saves the computer, and shows it, its host key pinned for every address. */
+    private fun adopt(code: PairingCode) = update { computers ->
+        computers.pairedWith(code).also {
             // Before anything can connect to it.
             hostKeys.pin(it.current!!.hostKeyIds, code.hostKey, HostKeyStore.ED25519)
         }
     }
+}
+
+/**
+ * These with the computer [code] is for, which shows: one the phone has is
+ * brought up to date, keeping what the person set for it and all the phone
+ * keeps for it; any other is added beside the rest.
+ */
+internal fun Computers.pairedWith(code: PairingCode): Computers {
+    val known = all.firstOrNull(code::names)
+    val paired = ConnectionSettings(
+        hosts = code.hosts,
+        port = code.port,
+        user = code.user,
+        command = known?.command ?: ConnectionSettings.DEFAULT_COMMAND,
+        name = known?.name?.ifBlank { null } ?: code.name,
+        hostKeys = mapOf(HostKeyStore.ED25519 to code.hostKey),
+        paired = true,
+    )
+    return saving(paired, known)
 }
 
 /**

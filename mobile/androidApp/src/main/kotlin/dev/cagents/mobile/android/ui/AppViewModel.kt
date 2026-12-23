@@ -1,0 +1,284 @@
+package dev.cagents.mobile.android.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.cagents.mobile.android.ComputerLink
+import dev.cagents.mobile.android.ConversationLinks
+import dev.cagents.mobile.android.data.Computers
+import dev.cagents.mobile.android.data.ConnectionSettings
+import dev.cagents.mobile.android.data.cleaned
+import dev.cagents.mobile.android.graph
+import dev.cagents.mobile.android.ssh.PhoneKey
+import dev.cagents.mobile.android.ssh.Replacement
+import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwareBacked: Boolean)
+
+/**
+ * What the app shows across the computers it follows, and what is the
+ * phone's own: which computer Projects and Work show, one Attention list,
+ * pairing, and the key the phone signs in with. Each computer's own screens
+ * have a [MainViewModel], kept for as long as the computer is.
+ */
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    private val graph = app.graph
+
+    private class Held(val link: ComputerLink, val vm: MainViewModel, val store: ViewModelStore, val messages: Job)
+
+    private var held = emptyList<Held>()
+    private val _computers = MutableStateFlow<List<MainViewModel>>(emptyList())
+
+    /** The computers, in the order they were added. */
+    val computers: StateFlow<List<MainViewModel>> = _computers.asStateFlow()
+
+    private val _messages = Channel<String>(Channel.BUFFERED)
+
+    /** Short messages for a snackbar, such as why an action failed, and with several computers on which. */
+    val messages: Flow<String> = _messages.receiveAsFlow()
+
+    init {
+        // At once for those there are, so the first screen has its computer.
+        viewModelScope.launch(Dispatchers.Main.immediate) { graph.computers.all.collect(::hold) }
+    }
+
+    /** The computer Projects and Work show; null before any is set up. */
+    val current: StateFlow<MainViewModel?> = combine(computers, graph.settings.computers) { all, saved -> shown(all, saved.current) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, shown(computers.value, graph.settings.computers.value.current))
+
+    private fun shown(all: List<MainViewModel>, chosen: ConnectionSettings?) =
+        all.firstOrNull { it.id == chosen?.computerId } ?: all.firstOrNull()
+
+    fun byId(computer: String): MainViewModel? = computers.value.firstOrNull { it.id == computer }
+
+    /** What Attention and the list of computers say of each. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal val standings: StateFlow<List<Standing>> = computers
+        .flatMapLatest { all -> if (all.isEmpty()) flowOf(emptyList()) else combine(all.map { it.standing }) { it.toList() } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, computers.value.map { it.standing.value })
+
+    /** What needs the person on any of them, for Attention and its badge. */
+    internal val attention: StateFlow<MergedAttention> = standings
+        .map(MergedAttention::of)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, MergedAttention.of(standings.value))
+
+    /** Has one [MainViewModel] for each of [links], and lets go of the rest. */
+    private fun hold(links: List<ComputerLink>) {
+        val gone = held.filter { it.link !in links }
+        held = links.map { link -> held.firstOrNull { it.link === link } ?: follow(link) }
+        _computers.value = held.map { it.vm }
+        // Once no screen can be given it any more.
+        gone.forEach(::letGo)
+    }
+
+    private fun follow(link: ComputerLink): Held {
+        val store = ViewModelStore()
+        val vm = ViewModelProvider.create(store, viewModelFactory { initializer { MainViewModel(getApplication(), link) } })[MainViewModel::class]
+        val messages = viewModelScope.launch {
+            vm.messages.collect { message ->
+                val name = vm.name.value
+                _messages.send(if (computers.value.size > 1 && name !in message) "$name: $message" else message)
+            }
+        }
+        return Held(link, vm, store, messages)
+    }
+
+    private fun letGo(held: Held) {
+        held.messages.cancel()
+        held.store.clear()
+    }
+
+    override fun onCleared() = held.forEach(::letGo)
+
+    /** Shows [computer]'s projects and work. */
+    fun show(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.choosing(it.key) } ?: all }
+
+    /** Calls [computer] [name] on this phone. */
+    fun rename(computer: String, name: String) = graph.computers.update { all -> all.byId(computer)?.let { all.naming(it.key, name) } ?: all }
+
+    /** How many messages to [computer] this phone keeps that weren't sent. */
+    suspend fun unsent(computer: String): Int = byId(computer)?.unsent() ?: 0
+
+    /** Takes [computer] off this phone, with everything kept for it. */
+    fun remove(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.removing(it.key) } ?: all }
+
+    /**
+     * Saves how a computer is reached, as typed by hand: [computer] in a new
+     * way, or, when null, another one, which then shows.
+     */
+    fun save(new: ConnectionSettings, computer: String?) = graph.computers.update { all ->
+        val old = known(all, new, computer)
+        saved(all, new, computer).also { saved ->
+            val now = saved.all.firstOrNull { it !in all.all }
+            if (old == null || now == null) return@also
+            graph.hostKeys.carry(now.hosts.associate { old.copy(port = now.port).hostKeyId(it) to now.hostKeyId(it) })
+            // A key trusted for another computer once at an address new to this one doesn't vouch for it.
+            graph.hostKeys.forget(now.strangers(besides = old.hostKeyIds, graph.hostKeys::typedKey))
+        }
+    }
+
+    /**
+     * Whether [save] would make [computer] another one, as another account on
+     * it is, so what the phone keeps for the old one goes.
+     */
+    fun replaces(new: ConnectionSettings, computer: String): Boolean = graph.settings.computers.value.let { all ->
+        all.byId(computer)?.let { old -> saved(all, new, computer).byKey(old.key) == null } ?: false
+    }
+
+    private fun known(all: Computers, new: ConnectionSettings, computer: String?) =
+        computer?.let(all::byId) ?: all.all.firstOrNull { it.reach == new.cleaned().reach }
+
+    private fun saved(all: Computers, new: ConnectionSettings, computer: String?): Computers {
+        val old = known(all, new, computer)
+        // The fields say nothing of what it is called, nor, set up over again, of how its key was learned.
+        val kept = new.copy(name = old?.name.orEmpty(), paired = new.paired || (computer == null && old?.paired == true))
+        return all.saving(kept, known = old, show = computer == null)
+    }
+
+    /**
+     * [target]'s sheet goes on with on [computer], with what was written in
+     * it, which stays here until it is kept there. Null when that computer is
+     * no longer on the phone.
+     */
+    internal fun startOn(target: NewWorkTarget, computer: String): NewWorkTarget? {
+        val to = byId(computer) ?: return null
+        val from = byId(target.computer)
+        val next = NewWorkTarget.of(to.projectToStartIn(), kind = target.kind, computer = computer)
+        val left = from?.newWork(target)
+        val run = to.newWork(next)
+        viewModelScope.launch {
+            val text = left?.prompt.orEmpty()
+            if (text.isNotBlank() && run.take(text)) left?.handedOver()
+            from?.closeNewWork(target.sheet)
+        }
+        return next
+    }
+
+    /** A conversation the app's own notification asked for, until it is shown. */
+    val requestedConversation: StateFlow<ConversationLinks.Requested?> = graph.conversationLinks.requested
+
+    /** It shows, in place of whatever was open over the lists: it is what the person wants now. */
+    fun conversationOpened(shown: ConversationLinks.Requested) {
+        endDeciding()
+        graph.conversationLinks.opened(shown)
+    }
+
+    /** A session whose request is open over the Attention list, on [computer]. */
+    data class Deciding(val computer: String, val session: String)
+
+    private val _deciding = MutableStateFlow<Deciding?>(null)
+
+    /**
+     * What is open over the Attention list, to answer it there. Kept here
+     * since the app lock takes the screen away while a notification can
+     * still open something else.
+     */
+    val deciding: StateFlow<Deciding?> = _deciding.asStateFlow()
+
+    fun decide(computer: String, session: String) {
+        _deciding.value = Deciding(computer, session)
+    }
+
+    fun endDeciding() {
+        _deciding.value = null
+    }
+
+    private val _phoneKey = MutableStateFlow<Result<PhoneKeyInfo>?>(null)
+    val phoneKey: StateFlow<Result<PhoneKeyInfo>?> = _phoneKey.asStateFlow()
+
+    private val _phoneKeyBusy = MutableStateFlow(false)
+    /** Whether the phone's key is being loaded again or made anew. */
+    val phoneKeyBusy: StateFlow<Boolean> = _phoneKeyBusy.asStateFlow()
+
+    private val _newPhoneKeys = Channel<Unit>(Channel.CONFLATED)
+    /** Each time the person made a new key, to show it to them. */
+    val newPhoneKeys: Flow<Unit> = _newPhoneKeys.receiveAsFlow()
+
+    init {
+        reloadPhoneKey()
+    }
+
+    /** Loads the phone's key again, such as after a failure that may have passed. */
+    fun reloadPhoneKey() = changePhoneKey { PhoneKey.reload(getApplication()) }
+
+    /** Loads the phone's key again if it failed, since the failure may have passed. */
+    fun recheckPhoneKey() {
+        if (_phoneKey.value?.isFailure == true) reloadPhoneKey()
+    }
+
+    /**
+     * Makes a new key in place of one that fails to load. Computers that
+     * trusted the old key must be told of the new one.
+     */
+    fun makeNewPhoneKey() = changePhoneKey { PhoneKey.replace(getApplication()) }
+
+    /** Unless the key is already changing, runs [change] off the main thread and shows the key it leaves. */
+    private fun changePhoneKey(change: () -> Replacement) {
+        if (_phoneKeyBusy.value) return
+        _phoneKeyBusy.value = true
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { runCatching(change) }
+                val failedBefore = _phoneKey.value?.isFailure == true
+                _phoneKey.value = result.map { PhoneKeyInfo(it.key.openSsh, it.key.fingerprint, it.key.hardwareBacked) }
+                val replacement = result.getOrNull() ?: return@launch
+                if (replacement.made) {
+                    _messages.trySend("Made a new key. Pair again with each of your computers, or add the new key there.")
+                    _newPhoneKeys.trySend(Unit)
+                    graph.exportPublicKeyForDevelopment()
+                }
+                // Connections held up for want of a usable key try again with this one.
+                if (failedBefore) graph.computers.all.value.forEach { it.controller.retryNow() }
+            } finally {
+                _phoneKeyBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Pairing codes other apps opened this one with, by offer, until a
+     * pairing screen takes them. Kept here rather than in the screen's
+     * route, which is saved with the activity, so a code's one-time key is
+     * never written out.
+     */
+    private val offeredLinks = mutableMapOf<Long, String>()
+
+    private val _pairingOffer = MutableStateFlow<Long?>(null)
+    /** The newest pairing code offered, to open a pairing screen for. */
+    val pairingOffer: StateFlow<Long?> = _pairingOffer.asStateFlow()
+
+    fun openPairingLink(link: String) {
+        // Random, so no offer matches a pairing screen restored from before
+        // the process was restarted.
+        val offer = Random.nextLong(1, Long.MAX_VALUE)
+        offeredLinks[offer] = link
+        _pairingOffer.value = offer
+    }
+
+    /** The pairing code for [offer], once; null after that, or after the process was restarted. */
+    fun takePairingLink(offer: Long): String? {
+        if (_pairingOffer.value == offer) _pairingOffer.value = null
+        return offeredLinks.remove(offer)
+    }
+}

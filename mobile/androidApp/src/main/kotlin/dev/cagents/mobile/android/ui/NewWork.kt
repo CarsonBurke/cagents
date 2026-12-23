@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -88,6 +89,7 @@ import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.KeptStart
 import dev.cagents.mobile.android.data.StartsUnderWay
+import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.Checkout
 import dev.cagents.mobile.client.CheckoutChoice
 import dev.cagents.mobile.client.ModelPick
@@ -102,7 +104,6 @@ import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.choice
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.automaticAccountDetail
 import dev.cagents.mobile.client.automaticAccountLabel
 import dev.cagents.mobile.client.automaticAccountProblem
@@ -127,6 +128,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -142,6 +144,8 @@ internal data class NewWorkTarget(
     val project: String?,
     val channel: String? = null,
     val kind: SessionSurface? = null,
+    /** The computer it starts on, by its ID. */
+    val computer: String = "",
 ) {
     /**
      * What its first message is kept as while it isn't sent, beside the
@@ -151,11 +155,11 @@ internal data class NewWorkTarget(
     val draft: String get() = if (channel == null) "new-chat" else "new-chat/$channel"
 
     companion object {
-        fun of(project: String?, channel: String? = null, kind: SessionSurface? = null) =
-            NewWorkTarget(UUID.randomUUID().toString(), project, channel, kind)
+        fun of(project: String?, channel: String? = null, kind: SessionSurface? = null, computer: String) =
+            NewWorkTarget(UUID.randomUUID().toString(), project, channel, kind, computer)
 
         val Saver: Saver<NewWorkTarget?, Any> = listSaver(
-            save = { target -> target?.let { listOf(it.sheet, it.project.orEmpty(), it.channel.orEmpty(), it.kind?.wire.orEmpty()) }.orEmpty() },
+            save = { target -> target?.let { listOf(it.sheet, it.project.orEmpty(), it.channel.orEmpty(), it.kind?.wire.orEmpty(), it.computer) }.orEmpty() },
             restore = { saved ->
                 if (saved.size < 4) {
                     null
@@ -163,6 +167,7 @@ internal data class NewWorkTarget(
                     NewWorkTarget(
                         saved[0], saved[1].ifEmpty { null }, saved[2].ifEmpty { null },
                         SessionSurface.entries.firstOrNull { it.wire == saved[3] && it != SessionSurface.Unknown },
+                        saved.getOrNull(4).orEmpty(),
                     )
                 }
             },
@@ -341,6 +346,26 @@ internal class NewWorkRun(
         if (restored && _progress.value.started == null) keeper.keep(Draft(prompt))
     }
 
+    /**
+     * Takes [text], written for a chat on another computer, after any message
+     * already kept here. False, leaving it where it was, when this message is
+     * already on its way or may have been sent.
+     */
+    suspend fun take(text: String): Boolean {
+        snapshotFlow { restored || _progress.value.started != null }.first { it }
+        if (_progress.value.run { busy || started != null || memory.agentFixed }) return false
+        val all = listOf(prompt.trimEnd(), text).filter(String::isNotBlank).joinToString("\n\n")
+        input = TextFieldValue(all, TextRange(all.length))
+        keepDraft()
+        return true
+    }
+
+    /** What was written went on to another computer's chat: it is no draft here any more. */
+    fun handedOver() {
+        input = TextFieldValue()
+        keepDraft()
+    }
+
     /** The message went with the agent it started: it is no draft any more. */
     private fun sent() = keeper.keep(Draft())
 
@@ -420,7 +445,7 @@ internal class NewWorkRuns(
      */
     fun open(target: NewWorkTarget, computer: String): NewWorkRun {
         val sheet = target.sheet
-        val draft = "$computer ${target.draft}"
+        val draft = StartsUnderWay.draftKey(computer, target.draft)
         // One that went through waits for its own sheet to come back and open it.
         val shown = held.firstOrNull { sheet in it.sheets }
             ?: held.firstOrNull { it.draft == draft && it.run.progress.value.started == null }?.also {
@@ -500,7 +525,7 @@ internal val ChoicesSaver: Saver<StartChoices, Any> = listSaver(
 )
 
 /** A choice of the sheet's whose list is open in its place. */
-internal enum class Picking { Project, Checkout, Agent, Account, Model, Effort, Permissions }
+internal enum class Picking { Computer, Project, Checkout, Agent, Account, Model, Effort, Permissions }
 
 /** A field of the sheet's that shows only once it is asked for. */
 private enum class Revealed { Branch, Name }
@@ -528,15 +553,19 @@ internal fun NewWorkSheet(
     channelTitle: String? = null,
     /** The worktree the channel works in, for a new agent in it. */
     channelWorktree: String? = null,
+    /** The computers it could start on instead; empty when there is no choice. */
+    computers: List<Standing> = emptyList(),
+    onComputer: (String) -> Unit = {},
     onStarted: (Started) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val link by vm.link.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
-    val where = computerName(settings.name, link.host, settings.host).ifBlank { "the computer" }
+    val where by vm.name.collectAsStateWithLifecycle()
     val live = link.live
     // The message, and what the start holds between presses, are kept by the run, outliving the app.
-    val run = remember(target.sheet) { vm.newWork(target) }
+    val run = remember(vm, target.sheet) { vm.newWork(target) }
+    // The sheet stays open as it goes on with another computer's.
+    val latestRun by rememberUpdatedState(run)
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { run.keepDraft() }
     val optionsState by run.options.state.collectAsStateWithLifecycle()
     val progress by run.progress.collectAsStateWithLifecycle()
@@ -596,7 +625,7 @@ internal fun NewWorkSheet(
     // Once something may have been made, leaving forgets the IDs that would find it again.
     val mayHaveMade = progress.memory.placeFixed || progress.memory.agentFixed
     val latestMayHaveMade by rememberUpdatedState(mayHaveMade)
-    var confirmLeave by rememberSaveable(target.sheet) { mutableStateOf(false) }
+    var confirmLeave by rememberSaveable { mutableStateOf(false) }
     var confirmStartOver by rememberSaveable(target.sheet) { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
@@ -606,8 +635,8 @@ internal fun NewWorkSheet(
                 value != SheetValue.Hidden -> true
                 latestBusy -> false
                 // A tap or swipe away from a list goes to the sheet, not out of it.
-                run.picking != null -> {
-                    run.picking = null
+                latestRun.picking != null -> {
+                    latestRun.picking = null
                     false
                 }
                 latestMayHaveMade -> {
@@ -662,14 +691,23 @@ internal fun NewWorkSheet(
     ) {
         // The keyboard and navigation bar, which the sheet's own insets leave to its content.
         val content = Modifier
+            .keepSheetInView(sheetState)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
             .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
             .padding(bottom = 16.dp)
         // A list that no longer applies, as once a start is under way, gives way to the sheet.
         // Added after the sheet's own, this is asked first, so Back out of a list goes to the sheet.
         BackHandler(enabled = run.picking != null) { run.picking = null }
-        val open = run.picking?.takeIf { if (it == Picking.Project || it == Picking.Checkout) !placeFixed else !agentFixed }
+        val open = run.picking?.takeIf { when (it) {
+                Picking.Computer -> computers.isNotEmpty() && !placeFixed && !agentFixed
+                Picking.Project, Picking.Checkout -> !placeFixed
+                else -> !agentFixed
+            } }
         LaunchedEffect(open) { run.picking = open }
+        if (open == Picking.Computer) {
+            ComputerPicker(computers, target.computer, onComputer, onBack = { run.picking = null }, content)
+            return@ModalBottomSheet
+        }
         if (open == Picking.Project) {
             ProjectPicker(
                 projects, project,
@@ -704,6 +742,7 @@ internal fun NewWorkSheet(
                     style = MaterialTheme.typography.titleLarge,
                     modifier = Modifier.semantics { heading() },
                 )
+                if (newChannel && computers.isNotEmpty()) return@Column
                 Text(
                     if (newChannel) "On $where" else "In ${channelTitle?.ifBlank { null } ?: "New channel"}, on $where",
                     style = MaterialTheme.typography.bodyMedium,
@@ -732,6 +771,9 @@ internal fun NewWorkSheet(
             // Where it works, above the composer, as on the desktop.
             FlowRow(Modifier.padding(horizontal = 8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 if (newChannel) {
+                    if (computers.isNotEmpty()) {
+                        Scope(Icons.Outlined.Computer, "Computer", where, !placeFixed && !agentFixed) { pick(Picking.Computer) }
+                    }
                     Scope(DesktopMark.Folder, "Project", projectName ?: "Choose a project", !placeFixed) { pick(Picking.Project) }
                     if (resolved != null && (options.offersCheckouts() || resolved.checkout != CheckoutChoice.Main)) {
                         Scope(CheckoutMark, "Checkout", checkoutTitle(resolved.checkout), !placeFixed) { pick(Picking.Checkout) }
@@ -1029,6 +1071,57 @@ private fun Control(
     )
 }
 
+/**
+ * The New chat sheet on the computer [target] says, which the person can
+ * change in it: [onChange] has the sheet go on there with what was written.
+ */
+@Composable
+internal fun NewChatSheet(
+    app: AppViewModel,
+    target: NewWorkTarget,
+    onChange: (NewWorkTarget) -> Unit,
+    /** Opens the channel it started in, by its [dev.cagents.mobile.client.ChannelPlace] key. */
+    onStarted: (computer: String, place: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val standings by app.standings.collectAsStateWithLifecycle()
+    val vm = app.byId(target.computer)
+    if (vm == null) {
+        // Taken off the phone meanwhile, or from before sheets said which.
+        val latestDismiss by rememberUpdatedState(onDismiss)
+        LaunchedEffect(target) { latestDismiss() }
+        return
+    }
+    NewWorkSheet(
+        vm, target,
+        computers = standings.takeIf { it.size > 1 }.orEmpty(),
+        onComputer = { chosen -> if (chosen != target.computer) app.startOn(target, chosen)?.let(onChange) },
+        onStarted = { onStarted(target.computer, ChannelPlace.channelKey(it.channel)) },
+        onDismiss = onDismiss,
+    )
+}
+
+/** The computers a new chat can start on, and why one can't. */
+@Composable
+private fun ComputerPicker(computers: List<Standing>, chosen: String, onChoose: (String) -> Unit, onBack: () -> Unit, modifier: Modifier) {
+    PickerPage(
+        "Computer",
+        computers.map { each ->
+            val link = each.link
+            val note = when {
+                each.away -> "Can’t be reached"
+                !link.loaded -> "Connecting…"
+                link.startWorkWithheld -> "Pair again to start agents there"
+                !link.startWork -> "Can’t start agents from the phone"
+                !link.canStartChat -> "No projects open"
+                else -> null
+            }
+            PickerOption(each.id, each.name, note, each.id == chosen, enabled = link.canStartChat) { onChoose(each.id) }
+        },
+        search = null, onBack, modifier,
+    )
+}
+
 /** The projects a new channel can be in. */
 @Composable
 private fun ProjectPicker(projects: List<Project>, chosen: String?, onChoose: (String) -> Unit, onBack: () -> Unit, modifier: Modifier) {
@@ -1072,7 +1165,7 @@ internal fun StartPicker(
     val provider = shown.provider
     when (picking) {
         // Listed by the sheet itself, before the computer has said what can start there.
-        Picking.Project -> Unit
+        Picking.Computer, Picking.Project -> Unit
         Picking.Checkout -> {
             val checkouts = listOf(CheckoutChoice.Main) + listOfNotNull(CheckoutChoice.New.takeIf { options.canCreateWorktrees }) +
                 options.worktrees.distinct().map(CheckoutChoice::Worktree)

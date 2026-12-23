@@ -86,7 +86,6 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.HistoryResults
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.promptProblem
@@ -109,13 +108,14 @@ internal fun HistoryScreen(
     onBack: (() -> Unit)?,
     /** Opens a session on its tab. */
     onOpen: (session: String) -> Unit,
+    /** Changes which computer shows; null with only one. */
+    onChooseComputer: (() -> Unit)?,
     /** Goes on to search them. */
     onSearch: () -> Unit,
     onSettings: () -> Unit,
 ) {
     val link by vm.link.collectAsStateWithLifecycle()
-    val settings by vm.settings.collectAsStateWithLifecycle()
-    val computer = computerName(settings.name, link.host, settings.host).ifBlank { "your computer" }
+    val computer by vm.name.collectAsStateWithLifecycle()
     val search = vm.history
     val results by search.results.collectAsStateWithLifecycle()
     var project by rememberSaveable { mutableStateOf<String?>(null) }
@@ -155,16 +155,7 @@ internal fun HistoryScreen(
                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
                     title = {
-                        Column {
-                            Text("Resume chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                "On $computer",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        ScreenTitle("Resume chat", "On $computer", onChooseComputer)
                     },
                     actions = {
                         // Projects has nothing to search until one is open.
@@ -441,14 +432,16 @@ internal fun SavedConversationSheet(
             onDismiss()
         }
     }
+    // While it starts the sheet stays, to say how it went.
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy })
     ModalBottomSheet(
         onDismissRequest = dismiss,
-        // While it starts the sheet stays, to say how it went.
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy }),
+        sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
         Column(
             Modifier
+                .keepSheetInView(sheet)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
                 .padding(bottom = 16.dp),

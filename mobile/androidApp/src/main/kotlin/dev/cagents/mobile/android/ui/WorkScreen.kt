@@ -56,7 +56,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.client.byNextStep
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.PullRequestState
 import dev.cagents.mobile.protocol.ReviewState
@@ -81,11 +80,13 @@ fun WorkScreen(
     onOpenWork: (item: String) -> Unit,
     onOpen: (session: String) -> Unit,
     onSettings: () -> Unit,
+    /** Changes which computer shows; null with only one. */
+    onChooseComputer: (() -> Unit)?,
 ) {
-    val settings by vm.settings.collectAsStateWithLifecycle()
-    DestinationScaffold("Work", vm, snackbar, onSettings) { link, padding ->
+    val computer by vm.name.collectAsStateWithLifecycle()
+    DestinationScaffold("Work", vm, snackbar, onSettings, onChooseComputer) { link, padding ->
         if (!link.work) {
-            AgentBranches(vm, computerName(settings.name, link.host, settings.host), selected, onOpen, padding)
+            AgentBranches(vm, computer, selected, onOpen, padding)
             return@DestinationScaffold
         }
         FollowWork(vm)

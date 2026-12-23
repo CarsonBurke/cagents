@@ -16,7 +16,10 @@ data class ConnectionSettings(
      * authorized_keys runs that command whatever this says.
      */
     val command: String = DEFAULT_COMMAND,
-    /** What to call the computer, from its pairing code; empty when set up by hand. */
+    /**
+     * What to call the computer: from its pairing code, or for one set up by
+     * hand what it calls itself once it answers, until the person changes it.
+     */
     val name: String = "",
     /**
      * What everything the phone keeps for this computer goes under. It
@@ -36,6 +39,8 @@ data class ConnectionSettings(
      * alone. Two computers can have the same address on different networks.
      */
     val ownPins: Boolean = false,
+    /** Whether its host key came from a pairing code, rather than being trusted on first use. */
+    val paired: Boolean = name.isNotEmpty(),
 ) {
     /** The preferred address. */
     val host: String get() = hosts.firstOrNull().orEmpty()
@@ -75,6 +80,9 @@ data class ConnectionSettings(
 
     /** [computer] as a short name that fits in a notification tag, a link or a push registration. */
     val computerId: String get() = idOf(computer)
+
+    /** The preferences its notifications' state is in: the one computer from before there could be several keeps its own. */
+    val pushFile: String get() = if (ownPins) "push-$computerId" else "push"
 
     companion object {
         const val DEFAULT_COMMAND = "cagents daemon bridge --mobile"

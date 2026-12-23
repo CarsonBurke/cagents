@@ -20,8 +20,8 @@ import kotlinx.coroutines.flow.first
  */
 class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        val uploads = applicationContext.graph.controller.uploads
-        if (uploads.value == 0) return Result.success()
+        val uploads = applicationContext.graph.uploads
+        if (uploads.first() == 0) return Result.success()
         try {
             setForeground(getForegroundInfo())
         } catch (e: IllegalStateException) {

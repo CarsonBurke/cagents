@@ -210,12 +210,17 @@ class DraftStoreTest {
     }
 
     @Test
-    fun clearForgetsEveryDraft() {
+    fun removingAComputerForgetsItsDraftsAndNoOthers() {
         store().save(HOME, "a", Draft("one"))
         store().save(HOME, "b", Draft(images = listOf(ImageAttachment("p.png", "AAAA"))))
-        store().clear()
+        // The same session ID on another computer is another chat.
+        store().save("laptop", "a", Draft("theirs"))
+        assertEquals(2, store().count(HOME))
+        store().forgetAll(HOME)
         assertNull(store().load(HOME, "a"))
         assertNull(store().load(HOME, "b"))
+        assertEquals(Draft("theirs"), store().load("laptop", "a"))
+        assertEquals(0, store().count(HOME))
     }
 
     @Test
@@ -224,7 +229,7 @@ class DraftStoreTest {
         val failures = mutableListOf<Throwable>()
         // A file where the directory should be: nothing can be written.
         val blocked = File(dir, "blocked").apply { writeText("") }
-        val drafts = Drafts(DraftStore(blocked), scope, current = { HOME }) { synchronized(failures) { failures += it } }
+        val drafts = Drafts(DraftStore(blocked), scope, known = { it == HOME }) { synchronized(failures) { failures += it } }
         drafts.save(HOME, "s", Draft("lost"))
         // Reads wait behind the writes asked for before them.
         assertNull(drafts.load(HOME, "s"))

@@ -3,6 +3,7 @@ package dev.cagents.mobile.android
 import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.ssh.names
+import dev.cagents.mobile.android.ssh.pairedWith
 import dev.cagents.mobile.pairing.PairingCode
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -124,6 +125,19 @@ class ComputersTest {
     }
 
     @Test
+    fun pairingAgainKeepsWhatThePersonSetAndAllThatIsKept() {
+        val code = PairingCode("workstation", "sam", 2222, "SHA256:workstation", listOf("10.9.9.9"), ByteArray(32), 1_800_000_300)
+        val one = Computers.before(workstation.copy(name = "Desk", command = "/opt/cagents mobile bridge"), trusted)
+        val again = one.saving(studio).pairedWith(code)
+        assertEquals(listOf("Desk", "studio"), again.all.map { it.name })
+        assertEquals(one.current?.computerId, again.current?.computerId)
+        assertEquals("/opt/cagents mobile bridge", again.current?.command)
+        assertEquals(listOf("10.9.9.9") to 2222, again.current?.run { hosts to port })
+        // Any other is added, by its code's name.
+        assertEquals("workstation", Computers().pairedWith(code).current?.name)
+    }
+
+    @Test
     fun removingTheOneThatShowsLeavesAnother() {
         val both = Computers.before(workstation, trusted).saving(studio)
         assertEquals("workstation", both.removing(both.current!!.key).current?.name)
@@ -137,6 +151,28 @@ class ComputersTest {
         assertEquals("Desk", named.current?.name)
         assertEquals(named, named.naming(named.all[0].key, "  "))
         assertEquals(workstation.computerId, named.current?.computerId)
+    }
+
+    @Test
+    fun computersWithTheSameNameAreToldApart() {
+        val one = Computers().saving(studio).saving(workstation)
+        assertEquals(listOf("studio", "workstation"), one.names.values.toList())
+        val placed = one.saving(studio.copy(hosts = listOf("10.0.0.7"), hostKeys = mapOf(ED to "SHA256:twin")))
+        assertEquals(listOf("studio (studio.example)", "workstation", "studio (10.0.0.7)"), placed.names.values.toList())
+        // Even at the same address, on two networks.
+        val alike = Computers().saving(studio).saving(studio.copy(hostKeys = mapOf(ED to "SHA256:twin")))
+        assertEquals(2, alike.names.values.toSet().size)
+    }
+
+    @Test
+    fun aComputerSetUpTwiceByHandIsOne() {
+        val one = Computers().saving(studio)
+        val again = one.saving(studio.copy(hosts = listOf("10.0.0.7"), name = "", hostKeys = emptyMap()))
+        assertEquals(2, again.all.size)
+        val known = again.trusting(again.all[1].key, ED, "SHA256:studio")
+        assertEquals(listOf(one.all[0].computerId), known.all.map { it.computerId })
+        assertTrue("10.0.0.7" in known.all[0].hosts)
+        assertEquals("studio", known.all[0].name)
     }
 
     @Test
