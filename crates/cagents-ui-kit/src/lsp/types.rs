@@ -563,6 +563,13 @@ pub enum LspEvent {
         progress: LspProgress,
         delivery: LspDelivery,
     },
+    /// The server had an error to show the person, such as a workspace it
+    /// couldn't load.
+    ServerMessage {
+        doc: LspDocumentId,
+        text: String,
+        delivery: LspDelivery,
+    },
     /// A request produced no usable answer. Superseded requests report
     /// [`LspError::Cancelled`].
     RequestFailed {
@@ -592,6 +599,7 @@ impl LspEvent {
             | Self::Locations { doc, .. }
             | Self::Status { doc, .. }
             | Self::Progress { doc, .. }
+            | Self::ServerMessage { doc, .. }
             | Self::RequestFailed { doc, .. }
             | Self::DocumentDesynced { doc, .. } => *doc,
         }

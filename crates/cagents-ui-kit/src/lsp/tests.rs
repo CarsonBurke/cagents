@@ -5259,6 +5259,39 @@ fn progress_reaches_only_the_documents_of_the_emitting_session() {
     });
 }
 
+/// #1135: an error a server asks to have shown reaches the person; its
+/// routine chatter does not.
+#[test]
+fn an_error_the_server_shows_reaches_its_documents() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let slot = install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        let handle = handle_of(&slot).await;
+        await_ready(&events, doc).await;
+        for (kind, message) in [
+            (3, "Indexing finished"),
+            (2, "Slow disk"),
+            (1, " Failed to load the workspace\n"),
+        ] {
+            handle.notify(
+                "window/showMessage",
+                json!({ "type": kind, "message": message }),
+            );
+        }
+        let shown = next_matching(&events, |event| match event {
+            LspEvent::ServerMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(shown, "Failed to load the workspace");
+        manager.shutdown();
+    });
+}
+
 #[test]
 fn a_second_binding_on_one_uri_resynchronises_and_survives_the_first_close() {
     block_on(async {

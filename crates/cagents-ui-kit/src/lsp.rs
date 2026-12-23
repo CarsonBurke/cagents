@@ -770,6 +770,7 @@ enum StagedClass {
     Diagnostics(LspDocumentId),
     Status(LspDocumentId),
     Progress(LspDocumentId),
+    Message(LspDocumentId),
     Resources(LspDocumentId),
 }
 
@@ -804,7 +805,9 @@ impl PendingInner {
 
     fn accepts(&self, event: &LspEvent) -> bool {
         match event {
-            LspEvent::Status { doc, delivery, .. } | LspEvent::Progress { doc, delivery, .. } => {
+            LspEvent::Status { doc, delivery, .. }
+            | LspEvent::Progress { doc, delivery, .. }
+            | LspEvent::ServerMessage { doc, delivery, .. } => {
                 delivery.active() && self.deliveries.get(doc) == Some(delivery)
             }
             _ => true,
@@ -828,6 +831,7 @@ impl PendingInner {
             }
             LspEvent::Status { doc, .. } => StagedClass::Status(*doc),
             LspEvent::Progress { doc, .. } => StagedClass::Progress(*doc),
+            LspEvent::ServerMessage { doc, .. } => StagedClass::Message(*doc),
             LspEvent::Resources { doc } => StagedClass::Resources(*doc),
             _ => {
                 // Terminal: dropping one would leave the application waiting
@@ -873,6 +877,7 @@ impl PendingInner {
             StagedClass::Diagnostics(doc),
             StagedClass::Status(doc),
             StagedClass::Progress(doc),
+            StagedClass::Message(doc),
             StagedClass::Resources(doc),
         ] {
             self.replaceable.remove(&class);
@@ -881,6 +886,7 @@ impl PendingInner {
             StagedClass::Diagnostics(at)
             | StagedClass::Status(at)
             | StagedClass::Progress(at)
+            | StagedClass::Message(at)
             | StagedClass::Resources(at) => *at != doc,
         });
         self.diagnostic_versions.remove(&doc);
@@ -899,6 +905,7 @@ fn event_doc(event: &LspEvent) -> Option<LspDocumentId> {
         | LspEvent::Locations { doc, .. }
         | LspEvent::Status { doc, .. }
         | LspEvent::Progress { doc, .. }
+        | LspEvent::ServerMessage { doc, .. }
         | LspEvent::RequestFailed { doc, .. }
         | LspEvent::DocumentDesynced { doc, .. } => Some(*doc),
     }
@@ -1384,7 +1391,10 @@ fn build_router(context: &SessionContext) -> Router<RouterState> {
         publish_progress(state, &params);
         ControlFlow::Continue(())
     });
-    router.notification::<notification::ShowMessage>(|_, _| ControlFlow::Continue(()));
+    router.notification::<notification::ShowMessage>(|state, params| {
+        publish_message(state, &params);
+        ControlFlow::Continue(())
+    });
     router.notification::<notification::LogMessage>(|_, _| ControlFlow::Continue(()));
     router.notification::<notification::TelemetryEvent>(|_, _| ControlFlow::Continue(()));
     router.notification::<notification::LogTrace>(|_, _| ControlFlow::Continue(()));
@@ -1503,6 +1513,33 @@ fn publish_progress(state: &mut RouterState, params: &lsp_types::ProgressParams)
         state.events.emit_now(LspEvent::Progress {
             doc,
             progress: progress.clone(),
+            delivery,
+        });
+    }
+}
+
+/// The most of a server's message that is kept.
+const MAX_MESSAGE_CHARS: usize = 4096;
+
+/// Passes on an error the server asks to have shown. Servers send warnings and
+/// information about their routine work, which would replace something worth
+/// reading.
+fn publish_message(state: &mut RouterState, params: &lsp_types::ShowMessageParams) {
+    let text = params.message.trim();
+    if params.typ != lsp_types::MessageType::ERROR
+        || text.is_empty()
+        || state.retired.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let text: String = text.chars().take(MAX_MESSAGE_CHARS).collect();
+    for doc in state.snapshots.docs_for_session(&state.key) {
+        let Some(delivery) = state.events.session_delivery(doc, &state.retired) else {
+            continue;
+        };
+        state.events.emit_now(LspEvent::ServerMessage {
+            doc,
+            text: text.clone(),
             delivery,
         });
     }

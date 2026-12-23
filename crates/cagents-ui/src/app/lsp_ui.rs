@@ -659,6 +659,11 @@ impl Cagents {
                 state.refresh_notice();
                 None
             }
+            RuntimeEventOutcome::ServerMessage(text) => {
+                state.failure = Some(text);
+                state.refresh_notice();
+                None
+            }
             RuntimeEventOutcome::RequestFailed(error) => {
                 state.failure = Some(error.to_string());
                 state.refresh_notice();

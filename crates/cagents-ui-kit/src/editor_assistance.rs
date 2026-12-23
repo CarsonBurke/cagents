@@ -191,6 +191,8 @@ pub enum RuntimeEventOutcome {
     Status(LspStatus),
     /// Server progress changed (`Some(label)` while active, `None` when done).
     Progress(Option<String>),
+    /// The server had an error to show the person.
+    ServerMessage(String),
     /// A request this buffer is still waiting on failed for a reason the
     /// user should see. Failures of superseded requests, and the routine
     /// failures [`LspError::is_superseded`] names, are [`Self::Ignored`].
@@ -940,6 +942,7 @@ impl AttachmentState {
                     });
                     RuntimeEventOutcome::Progress(label)
                 }
+                LspEvent::ServerMessage { text, .. } => RuntimeEventOutcome::ServerMessage(text),
                 LspEvent::RequestFailed { request, error, .. } => {
                     // Correlated by request identity first: a failure of a
                     // request this buffer has moved past says nothing about

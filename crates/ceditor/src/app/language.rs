@@ -103,6 +103,9 @@ impl Editor {
                     tab.lsp_error = None;
                 }
             }
+            RuntimeEventOutcome::ServerMessage(text) => {
+                tab.lsp_error = Some(text);
+            }
             RuntimeEventOutcome::RequestFailed(error) | RuntimeEventOutcome::Desynced(error) => {
                 tab.lsp_error = Some(error.to_string());
             }
