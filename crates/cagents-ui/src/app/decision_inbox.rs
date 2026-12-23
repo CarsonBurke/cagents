@@ -1651,6 +1651,50 @@ mod tests {
         assert!(app.decision_inbox.triage.is_none());
     }
 
+    /// The strip counts what the marks show: an agent waiting in a terminal
+    /// has its turn after the chats, and around again.
+    #[test]
+    fn next_decision_reaches_an_agent_waiting_in_a_terminal() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (chat, _, session) = add_live_chat(&mut app, "asks");
+        let card = crate::app::tests::terminal_card_state();
+        let terminal = card.id;
+        Arc::make_mut(&mut app.durable).cards.push(card);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        publish_requests(
+            &mut app,
+            chat,
+            vec![sample_request(RequestKind::Approval, "r", "Allow", "cmd")],
+        );
+        app.observe_agent_activity_for_card(
+            terminal,
+            Some(crate::agent::Activity::new(
+                Provider::Claude,
+                ActivityState::Approval,
+            )),
+        );
+        app.sync_decision_inbox_summary();
+        assert_eq!(app.sidebar_state.decisions().pending, 2);
+        let queue = app.decision_queue();
+        assert_eq!(queue.asking, [terminal]);
+        assert_eq!(queue.other_pending_count(session), 1);
+        assert_eq!(
+            queue.next_waiting(Some(session), Some(chat)),
+            Some(Step::Agent(terminal))
+        );
+        assert_eq!(next_chat(&queue, None), Some(session));
+        assert!(matches!(
+            queue.next_waiting(None, Some(terminal)),
+            Some(Step::Chat(entry)) if entry.session == session
+        ));
+
+        drop(app.focus_workspace_card(chat));
+        drop(app.open_next_decision());
+        assert_eq!(app.workspace.focused(), Some(terminal));
+        drop(app.open_next_decision());
+        assert_eq!(app.workspace.focused(), Some(chat));
+    }
+
     #[test]
     fn reading_without_answering_and_unrelated_messages_keep_pending_decision_visible() {
         let mut app = super::super::tests::context_inspector_test_app(false);

@@ -2099,10 +2099,12 @@ fn project() -> SidebarProject {
     project
 }
 
-/// Existing row interaction contracts exercise the Expanded presentation.
+/// Existing row interaction contracts exercise the Expanded presentation,
+/// with the Attention list's Working section open.
 fn expanded_worktree_state() -> SidebarState {
     let mut state = SidebarState::default();
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Expanded);
+    state.unfold_in_progress();
     state
 }
 
@@ -5831,7 +5833,11 @@ fn a_status_is_its_marks_and_a_failures_word() {
                     &renderer,
                     &mut collect,
                 );
-                let texts: Vec<_> = collect.texts.iter().map(|(text, _)| text.as_str()).collect();
+                let texts: Vec<_> = collect
+                    .texts
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect();
                 let expected: Vec<_> = word
                     .filter(|_| shown == FailureWord::Shown)
                     .into_iter()
@@ -5943,9 +5949,10 @@ fn a_scheduled_channel_shows_its_loop_mark_below_attention() {
         "the loop mark takes the count's place"
     );
     let news = row(120);
-    let layout = channel_row_layout(&news, 280.0, false);
-    let (count, _) = layout.badge().expect("unread news outranks the loop mark");
-    assert_eq!(count, "99+");
+    assert!(
+        channel_row_layout(&news, 280.0, false).badge().is_none(),
+        "unread news is a mark, never a number"
+    );
     assert!(
         !SidebarChannel::new(
             ChannelId::new(),
@@ -6074,6 +6081,7 @@ fn a_wide_channel_status_gives_way_to_its_title_and_hides_under_delete() {
         1,
     );
     channel.attention.unread = 120;
+    channel.attention = channel.attention.failing(Some(Failure::CutOff));
     let cover = quick_delete_width(
         channel_status(channel.attention, channel.chats, None)
             .expect("the channel has news")
@@ -6086,17 +6094,16 @@ fn a_wide_channel_status_gives_way_to_its_title_and_hides_under_delete() {
     for width in (160..=360).step_by(20) {
         let width = width as f32;
         let row = channel_row_layout(&channel, width, false);
-        let (count, badge) = row.badge().expect("the row draws its unread count");
-        assert_eq!(count, "99+");
+        let (count, badge) = row.badge().expect("the row says how it failed");
+        assert_eq!(count, "cut off");
         assert!(
             row.title.x + row.title.width <= badge.x,
-            "at {width}px the title {:?} runs under the count {badge:?}",
+            "at {width}px the title {:?} runs under the word {badge:?}",
             row.title
         );
-        // The figures sit inside the pill's 5 px inset.
         assert!(
-            badge.x - 5.0 >= width - cover,
-            "at {width}px the count {badge:?} peeks past the delete fill, {cover}px wide"
+            badge.x >= width - cover,
+            "at {width}px the word {badge:?} peeks past the delete fill, {cover}px wide"
         );
     }
 }
@@ -6117,6 +6124,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
     let mut row_state = WorktreeRowState::default();
     row_state.attention.unread = 120;
     row_state.attention.waiting = 1;
+    row_state.attention = row_state.attention.failing(Some(Failure::Crashed));
     let bound = worktree_status(&row_state)
         .expect("the worktree has news")
         .width_bound;
@@ -6149,8 +6157,8 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
         let badge = collect
             .texts
             .iter()
-            .find(|(text, _)| text == "99+")
-            .expect("the row draws its unread count")
+            .find(|(text, _)| text == "crashed")
+            .expect("the row says how it failed")
             .1;
         let delete = collect
             .controls
@@ -6172,13 +6180,13 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
             })
             .min_by(|a, b| a.width.total_cmp(&b.width))
             .expect("the delete button has a fill wider than itself");
-        // The status ends with the waiting mark's column after the pill,
-        // whose figures sit inside its 5 px inset. A font drawing the status
+        // The status ends with the failure's mark and the waiting one after
+        // the word. A font drawing the status
         // as wide as its bound must still be covered, so the fill reaches
         // the bound back from that end, not just the figures drawn here.
         // The fill fades in over the title before it is opaque.
         let opaque = fill.x + QUICK_DELETE_LEAD;
-        let status_end = badge.x + badge.width + 5.0 + ATTENTION_COUNT_GAP + ROW_STATUS_WIDTH;
+        let status_end = badge.x + badge.width + 2.0 * (STATUS_GAP + ROW_STATUS_WIDTH);
         assert!(
             status_end - bound >= opaque - 0.5,
             "at {width}px a status {bound}px wide ending at {status_end} peeks past the \
@@ -10041,7 +10049,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     for name in [
         "Open pane Agent in main, 1 agent waiting for your input",
-        "Collapse In progress, 2 agents working",
+        "Collapse Working, 2 agents working",
         "Open channel Investigate in Cagents, 1 agent working",
         "Open pane Agent in Cagents › fix-sidebar, 1 agent working",
     ] {
@@ -10051,7 +10059,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
     assert!(
         compact
             .iter()
-            .any(|name| name == "Collapse In progress, 2 agents working"),
+            .any(|name| name == "Collapse Working, 2 agents working"),
         "{compact:?}"
     );
 
@@ -10059,7 +10067,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
     let press = frame_enter_presses(&renderer, project_list(&model, &state, false, false))
         .into_iter()
         .find(|action| *action == SidebarAction::ToggleInProgress)
-        .expect("the In progress header");
+        .expect("the Working header");
     let expanded = sidebar_props(&model, &state);
     state.apply(&press);
     assert_ne!(expanded, sidebar_props(&model, &state), "folding redraws");
@@ -10069,7 +10077,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
         assert!(
             names
                 .iter()
-                .any(|name| name == "Expand In progress, 2 agents working"),
+                .any(|name| name == "Expand Working, 2 agents working"),
             "compact={compact}: {names:?}"
         );
         // Folded, the In progress rows are gone; the project header still
@@ -10083,16 +10091,28 @@ fn attention_lists_working_rows_last_under_in_progress() {
     }
     let mut restored = SidebarState::default();
     restored.restore_view(state.saved_view());
-    assert!(restored.in_progress_collapsed(), "the fold is remembered");
+    assert!(restored.in_progress_collapsed());
+    let mut opened = state.clone();
+    opened.apply(&SidebarAction::ToggleInProgress);
+    restored.restore_view(opened.saved_view());
+    assert!(
+        !restored.in_progress_collapsed(),
+        "the choice is remembered"
+    );
     let legacy: SidebarView = serde_json::from_value(serde_json::json!({
         "query": "",
         "controls_expanded": false,
         "collapsed_projects": [],
         "selection": null,
+        // Written for everyone while the section started open.
+        "in_progress_collapsed": false,
     }))
     .unwrap();
     restored.restore_view(legacy);
-    assert!(!restored.in_progress_collapsed(), "the section starts open");
+    assert!(
+        restored.in_progress_collapsed(),
+        "the section starts folded"
+    );
     state.apply(&SidebarAction::ToggleInProgress);
 
     // A working pane that comes to need the user moves up.
@@ -10311,7 +10331,7 @@ fn in_progress_rows_say_where_they_are() {
             "Open pane Agent in Cagents › {}, 1 agent working",
             feature.label()
         ),
-        "Collapse In progress, 2 agents working".to_owned(),
+        "Collapse Working, 2 agents working".to_owned(),
     ] {
         assert!(names.contains(&name), "{name}: {names:?}");
     }
@@ -10363,7 +10383,7 @@ fn in_progress_rows_say_where_they_are() {
     assert!(
         names
             .iter()
-            .any(|name| name == "Collapse In progress, 1 agent working"),
+            .any(|name| name == "Collapse Working, 1 agent working"),
         "{names:?}"
     );
 }
@@ -10505,7 +10525,7 @@ fn attention_search_matching_only_in_progress_rows_shows_no_empty_state() {
     );
     refresh_attention(&mut state, &mut model, &durable);
     let idle = texts(&model, &state);
-    assert!(idle.iter().any(|text| text == "In progress"), "{idle:?}");
+    assert!(idle.iter().any(|text| text == "Working"), "{idle:?}");
     assert!(!idle.iter().any(|text| text == "No matches"), "{idle:?}");
 
     let title = "flaky";
@@ -10521,7 +10541,7 @@ fn attention_search_matching_only_in_progress_rows_shows_no_empty_state() {
     );
     let searched = texts(&model, &state);
     assert!(
-        searched.iter().any(|text| text == "In progress"),
+        searched.iter().any(|text| text == "Working"),
         "{searched:?}"
     );
     assert!(
@@ -12377,6 +12397,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     use crate::agent::{Activity, ActivityState, Provider};
     use cosmic::iced::{Point, advanced::mouse};
     let mut sidebar = Sidebar::roomy();
+    sidebar.state.unfold_in_progress();
     let mut folder = project().with_kind(ProjectKind::Folder);
     folder.worktrees.clear();
     let root = compact_attention_terminal(CardId::new());
@@ -18263,16 +18284,10 @@ fn a_history_row_reads_its_time_again_when_it_comes_due() {
 
 #[test]
 fn a_folded_project_names_what_it_holds() {
-    let of = |channels, others| {
-        let contents = super::FoldedContents::of(channels, others, "worktree");
-        (contents.badge, contents.described)
-    };
-    assert_eq!(of(0, 1), ("1 worktree".into(), "1 worktree".into()));
-    assert_eq!(of(3, 0), ("3 channels".into(), "3 channels".into()));
-    assert_eq!(
-        of(1, 2),
-        ("3 items".into(), "1 channel, 2 worktrees".into())
-    );
+    let of = |channels, others| folded_contents(channels, others, "worktree");
+    assert_eq!(of(0, 1), "1 worktree");
+    assert_eq!(of(3, 0), "3 channels");
+    assert_eq!(of(1, 2), "1 channel, 2 worktrees");
 }
 
 #[test]
@@ -19076,22 +19091,36 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
     assert!(state.set_decisions(DecisionSummary {
         pending: 1,
         needs_refresh: 0,
+        failed: 0,
     }));
     assert!(
         !names(&state)
             .iter()
             .any(|name| name.contains("Next decision"))
     );
+    assert!(
+        names(&state)
+            .iter()
+            .any(|name| name == "Show projects needing attention, 1 new"),
+        "the attention control says so meanwhile"
+    );
     state.release_list_hold();
-    assert!(names(&state).iter().any(|name| name == "Next decision (1)"));
+    assert!(
+        names(&state)
+            .iter()
+            .any(|name| name == "Next decision, 1 waiting for you")
+    );
 
     // Pending decisions render the Next decision control with exact distinct count.
     assert!(state.set_decisions(DecisionSummary {
         pending: 3,
         needs_refresh: 1,
+        failed: 2,
     }));
     assert!(
-        names(&state).iter().any(|name| name == "Next decision (3)"),
+        names(&state)
+            .iter()
+            .any(|name| name == "Next decision, 3 waiting for you"),
         "{:?}",
         names(&state)
     );
@@ -19103,11 +19132,25 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
     let held = names(&state);
     assert!(
         held.iter().any(|name| name == "No pending decisions")
-            && held.iter().any(|name| name == "All decisions current"),
+            && held.iter().any(|name| name == "No failed chats"),
         "{held:?}"
     );
     // Switching filter releases the hold cleanly without leaking.
     state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    // The strip is there whatever the list shows.
+    assert!(state.set_decisions(DecisionSummary {
+        pending: 0,
+        needs_refresh: 0,
+        failed: 2,
+    }));
+    assert!(
+        names(&state)
+            .iter()
+            .any(|name| name == "Next failed chat, 2 failed"),
+        "{:?}",
+        names(&state)
+    );
+    assert!(state.set_decisions(DecisionSummary::default()));
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     assert!(
         !names(&state)
@@ -19119,11 +19162,12 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
     assert!(state.set_decisions(DecisionSummary {
         pending: 0,
         needs_refresh: 1,
+        failed: 0,
     }));
     assert!(
         names(&state)
             .iter()
-            .any(|name| name == "Refresh decisions (1)"),
+            .any(|name| name == "Refresh decisions, 1 disconnected"),
         "{:?}",
         names(&state)
     );
