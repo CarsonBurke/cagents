@@ -1023,9 +1023,9 @@ mod tests {
                     &renderer,
                 );
                 assert_eq!(messages.len(), 1, "every press must publish one resize");
-                match messages[0] {
+                match &messages[0] {
                     Message::Resize(next) => {
-                        width = next;
+                        width = *next;
                         resize_publications += 1;
                     }
                     other => panic!("keyboard resize published {other:?} before key release"),
