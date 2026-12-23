@@ -22,23 +22,42 @@ impl Cagents {
             }
             return self.draft_native_thread_at(directory, &quote);
         };
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&chat) {
-            let mut text = runtime.composer.text();
-            text.truncate(text.trim_end().len());
-            if !text.is_empty() {
-                text.push_str("\n\n");
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&chat) else {
+            return Task::none();
+        };
+        // A sent message shown again isn't what they were writing.
+        runtime.restore_unsent_after_recall();
+        let target = runtime.target;
+        let written = runtime.composer.lines().count();
+        let blank = runtime.composer.lines().fold(0, |blank, line| {
+            if line.text.trim().is_empty() {
+                blank + 1
+            } else {
+                0
             }
-            text.push_str(&quote);
-            let mut composer = text_editor::Content::with_text(&text);
-            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-            runtime.replace_edited_draft(composer);
-            self.persist();
-        }
-        cosmic::task::message(Message::FocusCard(chat))
+        });
+        let gap = if blank == written {
+            ""
+        } else {
+            ["\n\n", "\n", ""][blank.min(2)]
+        };
+        let pasted = Arc::new(format!("{gap}{quote}"));
+        // As a paste, it can be undone and leaves the draft's images alone.
+        let edits = [
+            text_editor::Action::Move(text_editor::Motion::DocumentEnd),
+            text_editor::Action::Edit(text_editor::Edit::Paste(pasted)),
+        ]
+        .map(|edit| self.handle_chat_ui(Action::Composer(target, edit)));
+        self.persist();
+        Task::batch(
+            edits
+                .into_iter()
+                .chain([cosmic::task::message(Message::FocusCard(chat))]),
+        )
     }
 
     /// The chat used last among the panes beside `card` that works in
-    /// `directory`. A pull request's lines are asked about in any of them:
+    /// `directory` and can take a message. A pull request's lines are asked about in any of them:
     /// they aren't those of the files in a chat's folder either way.
     fn chat_beside(&self, card: CardId, directory: &Path) -> Option<CardId> {
         let pull_request = matches!(
@@ -51,14 +70,21 @@ impl Cagents {
             .cards()
             .iter()
             .map(|pane| pane.id)
-            .filter(|pane| matches!(self.cards.get(pane), Some(CardRuntime::Chat(_))))
+            .filter(|pane| self.takes_messages(*pane))
             .filter(|pane| self.card_elsewhere_device(*pane) == device)
             .filter(|pane| {
                 pull_request
                     || self
                         .card_state(*pane)
                         .and_then(worktree_ui::card_directory)
-                        .is_some_and(|folder| folder.starts_with(directory))
+                        .is_some_and(|folder| {
+                            // A worktree inside the repository has files of
+                            // its own.
+                            folder.starts_with(directory)
+                                && self
+                                    .worktree_scope_for(folder)
+                                    .is_none_or(|root| directory.starts_with(root))
+                        })
             })
             .min_by_key(|pane| {
                 recent
@@ -67,11 +93,29 @@ impl Cagents {
                     .unwrap_or(usize::MAX)
             })
     }
+
+    /// Whether `card` is a chat whose message box can be sent from, now or
+    /// once it is done starting or reconnecting.
+    fn takes_messages(&self, card: CardId) -> bool {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return false;
+        };
+        !matches!(
+            self.chat_send_refusal(runtime.target),
+            Some((
+                SendRefusal::PaneClosed
+                    | SendRefusal::PaneClosing
+                    | SendRefusal::ConversationUnavailable
+                    | SendRefusal::AccountRecoveryRequired,
+                _
+            ))
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{chat_runtime, live_chat_in, write};
+    use super::super::tests::{chat_runtime, chat_runtime_mut, live_chat_in, write};
     use super::*;
 
     const QUOTE: &str = "About src/retry.rs:6, in the unstaged changes:\n\n```rs\nlet a;\n```\n\n";
@@ -126,5 +170,46 @@ mod tests {
             folder.path()
         );
         assert_eq!(runtime.composer.text().trim_end(), QUOTE.trim_end());
+    }
+
+    /// A sent message being looked at again gives way to the draft it
+    /// replaced, and one undo takes the lines back out.
+    #[test]
+    fn lines_follow_the_unsent_draft_and_can_be_undone() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let chat = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("open"));
+        write(&mut app, chat, "Not sent yet.");
+        let runtime = chat_runtime_mut(&mut app, chat);
+        runtime.remember_with_attachments("Sent before".into(), Vec::new());
+        runtime.recall(true);
+        let target = runtime.target;
+        assert_eq!(draft(&app, chat).trim_end(), "Sent before");
+        let diff = diff_of(&mut app, folder.path());
+        drop(app.ask_about_lines(diff, QUOTE.into()));
+        assert_eq!(
+            draft(&app, chat).trim_end(),
+            format!("Not sent yet.\n\n{}", QUOTE.trim_end())
+        );
+        drop(app.handle_chat_ui(Action::ComposerUndo(target, false)));
+        assert_eq!(draft(&app, chat).trim_end(), "Not sent yet.");
+    }
+
+    /// A worktree kept inside the repository has other files, and a chat
+    /// closed in another window can't be sent from.
+    #[test]
+    fn lines_pass_over_a_nested_worktree_and_a_closed_chat() {
+        let folder = tempfile::tempdir().unwrap();
+        let nested = folder.path().join(".worktrees/other");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.known_worktree_roots
+            .extend([folder.path().to_owned(), nested.clone()]);
+        let inside = live_chat_in(&mut app, Provider::Claude, &nested, Some("inside"));
+        let diff = diff_of(&mut app, folder.path());
+        assert_eq!(app.chat_beside(diff, folder.path()), None);
+        assert_eq!(app.chat_beside(diff, &nested), Some(inside));
+        chat_runtime_mut(&mut app, inside).closed_elsewhere = true;
+        assert_eq!(app.chat_beside(diff, &nested), None);
     }
 }
