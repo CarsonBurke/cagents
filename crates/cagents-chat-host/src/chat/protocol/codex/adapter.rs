@@ -340,6 +340,14 @@ impl Adapter for Codex {
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), terminal_ids_overflowed: false })?;
+                        // Codex answers a start before its turn runs. Whoever
+                        // sent the message hears that answer, so a refused
+                        // one goes back to them rather than being lost.
+                        step.prompt_acknowledgement = step
+                            .writes
+                            .last()
+                            .and_then(|frame| frame["id"].as_str())
+                            .map(|id| PromptAcknowledgement::Pending(id.to_owned()));
                         self.activity.set_reserved(true);
                         self.turn_boundary.retire();
                         step.notification_preview = Some(Default::default());

@@ -2927,6 +2927,33 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
     );
     assert_eq!(state.detail, "Claude turn complete");
 
+    // A failure reads as one whatever the provider calls its idle state.
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Failed,
+        },
+    );
+    assert_eq!(state.detail, crate::chat::TURN_FAILED);
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded,
+        },
+    );
+    apply_event(
+        &mut state,
+        &mut indices,
+        status(false, "Claude turn complete"),
+    );
+    assert_eq!(state.detail, "Claude turn complete");
+
     // A message withdrawn before it started, with no turn of its own, says
     // nothing about the turn already settled.
     apply_event(
@@ -6801,7 +6828,7 @@ sys.stdin.read()
     handle.command(Command::Interrupt).unwrap();
 
     let (run, state, result) = receive.recv_timeout(Duration::from_secs(15)).unwrap();
-    assert_eq!((run, state), (first, State::Failed));
+    assert_eq!((run, state), (first, State::Interrupted));
     assert_eq!(result.text, "Partial answer");
     assert_eq!(
         (result.usage.input_tokens, result.usage.output_tokens),

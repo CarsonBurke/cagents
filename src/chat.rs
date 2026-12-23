@@ -2810,6 +2810,11 @@ pub const TURN_INTERRUPTED: &str = "Turn interrupted";
 /// [`TURN_INTERRUPTED`]; an older client takes it for an ordinary finish.
 pub const TURN_OUTCOME_UNKNOWN: &str = "Turn outcome unknown";
 
+/// The status detail of a conversation whose last turn the provider ended
+/// with a failure, whichever provider ran it. Clients read it from a
+/// snapshot's `detail`, as they read [`TURN_INTERRUPTED`].
+pub const TURN_FAILED: &str = "Turn failed";
+
 /// Evidence kept when a turn settled without a confirmed provider outcome.
 #[cfg(feature = "host")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

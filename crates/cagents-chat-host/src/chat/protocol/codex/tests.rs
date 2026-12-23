@@ -1144,6 +1144,32 @@ fn rejected_turn_start_releases_optimistic_activity_for_sign_in_recovery() {
         |event| matches!(event, Event::Status { busy: false, detail } if detail == "Turn failed")
     ));
     assert!(rejected.events.iter().any(|event| matches!(event, Event::Error { message, fatal: false } if chat::requires_sign_in(crate::agent::Provider::Codex, message))));
+    // Whoever sent it hears that it was refused, so it is theirs again.
+    assert!(matches!(
+        submitted.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Pending(ref id)) if request["id"] == *id
+    ));
+    assert!(matches!(
+        rejected.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Settled { request: ref id, result: Err(ref reason) })
+            if request["id"] == *id && reason.contains("Please sign in again")
+    ));
+    assert!(rejected.events.iter().any(|event| matches!(
+        event,
+        Event::TurnFinished {
+            key: Some(_),
+            outcome: crate::notifications::Kind::Failed
+        }
+    )));
+    // The turn before it was stopped, which is no longer the latest news.
+    let mut live = Snapshot {
+        turn_outcome: Some(crate::notifications::Kind::Cancelled),
+        ..Snapshot::default()
+    };
+    crate::chat::runtime::project_events_for_test(&mut live, rejected.events);
+    assert_eq!(live.detail, chat::TURN_FAILED);
+    assert_eq!(live.turn_outcome, Some(crate::notifications::Kind::Failed));
+    assert!(!live.busy);
     assert!(!adapter.activity.is_busy());
     assert!(adapter.turn().is_none());
     assert!(

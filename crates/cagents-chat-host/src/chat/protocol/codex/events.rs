@@ -322,9 +322,20 @@ impl Codex {
                     self.activity.end_turn();
                     self.history_turn = None;
                     step.events.push(Event::Waiting(false));
+                    // The message got no turn, and its failure is still how
+                    // the conversation's latest exchange ended.
+                    if !step.suppress_current_notification {
+                        step.events.push(Event::TurnAdopted);
+                        TurnBoundary::Settled.publish(&mut step.events);
+                        TurnBoundary::Finished {
+                            key: frame["id"].as_str().map(|id| format!("codex-request:{id}")),
+                            outcome: crate::notifications::Kind::Failed,
+                        }
+                        .publish(&mut step.events);
+                    }
                     step.events.push(Event::Status {
                         busy: false,
-                        detail: "Turn failed".into(),
+                        detail: chat::TURN_FAILED.into(),
                     });
                 }
                 let fatal = matches!(pending, Pending::Initialize | Pending::Attach { .. });
@@ -340,6 +351,14 @@ impl Codex {
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string())
                 );
+                if matches!(pending, Pending::Turn { .. })
+                    && let Some(request) = frame["id"].as_str()
+                {
+                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+                        request: request.to_owned(),
+                        result: Err(message.clone()),
+                    });
+                }
                 step.events
                     .push(if matches!(pending, Pending::History { .. }) {
                         Event::HistoryError(message)
@@ -829,6 +848,13 @@ impl Codex {
                     terminal_ids_overflowed,
                 } => {
                     self.materialized = true;
+                    step.prompt_acknowledgement =
+                        frame["id"]
+                            .as_str()
+                            .map(|request| PromptAcknowledgement::Settled {
+                                request: request.to_owned(),
+                                result: Ok(()),
+                            });
                     let id = string(&result["turn"], "id")?;
                     let owns_current = notification_revision == self.notification_revision
                         || self.turn_boundary.current() == Some(id);

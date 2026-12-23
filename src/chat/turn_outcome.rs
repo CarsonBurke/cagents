@@ -25,7 +25,7 @@ impl TurnOutcome {
         match snapshot.detail.as_str() {
             super::TURN_INTERRUPTED => Self::Stopped,
             super::TURN_OUTCOME_UNKNOWN => Self::Unknown,
-            "Turn failed" => Self::Failed,
+            super::TURN_FAILED => Self::Failed,
             _ => Self::Finished,
         }
     }

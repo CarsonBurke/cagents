@@ -3,7 +3,10 @@
 //! https://github.com/openai/codex/tree/rust-v0.153.4/codex-rs/app-server-protocol
 //! Pending requests are replayed to joining connections with the original ID;
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
-use super::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, ServerIdentity, Step, TransportSpec};
+use super::{
+    Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
+    TransportSpec,
+};
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
@@ -1664,7 +1667,7 @@ fn stopped_marker(turn: &str) -> Item {
 fn turn_detail(status: &Value) -> String {
     match status.as_str() {
         Some("interrupted") => chat::TURN_INTERRUPTED.into(),
-        Some("failed") => "Turn failed".into(),
+        Some("failed") => chat::TURN_FAILED.into(),
         _ => String::new(),
     }
 }
