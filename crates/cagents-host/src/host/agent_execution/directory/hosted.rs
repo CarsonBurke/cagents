@@ -268,7 +268,7 @@ pub(in crate::host) fn live_session(host: &SharedHost, id: TerminalId) -> Option
     )
 }
 
-pub(super) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {
+pub(in crate::host) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {
     let now = super::super::now();
     let approvals = host.services().sandbox_approvals();
     Hosted::capture(host)

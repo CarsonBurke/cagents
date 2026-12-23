@@ -3,8 +3,7 @@
 
 mod hosted;
 
-use hosted::hosted_sessions;
-pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
+pub(in crate::host) use hosted::{Live, hosted_sessions, live_session, live_sessions, tally};
 
 use super::{SharedHost, caller, registry};
 use crate::host::model::SessionDirectorySnapshot;
