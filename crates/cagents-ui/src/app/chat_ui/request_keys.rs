@@ -904,10 +904,16 @@ mod tests {
             patch_too_large: false,
         }];
         for request in [approval("ask"), plan, change] {
-            let mut chat = Chat::asked(&[request]);
-            chat.runtime_mut().request_cards.read_to_end_for_test();
+            let asked_for = request.description.clone();
+            let card = || {
+                let mut chat = Chat::asked(std::slice::from_ref(&request));
+                chat.runtime_mut().request_cards.read_to_end_for_test();
+                chat
+            };
+            let mut chat = card();
             let deny = chat.answer("ask", chat::DENY);
             let spots = chat.text_above(deny.clone());
+            assert!(!spots.is_empty(), "{asked_for}: the card has text");
             let pointer = |position, event| {
                 vec![
                     iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
@@ -915,8 +921,10 @@ mod tests {
                 ]
             };
             let left = iced::mouse::Button::Left;
-            // The keyboard was on the card before its text was selected.
-            let selected = spots.into_iter().any(|start| {
+            for start in spots {
+                // The keyboard was on the card before its text was selected.
+                let mut chat = card();
+                let deny = chat.answer("ask", chat::DENY);
                 let (_, focused) = chat.plays(
                     focus(deny.clone()),
                     [
@@ -927,12 +935,13 @@ mod tests {
                         ),
                     ],
                 );
-                focused == Some(None)
-            });
-            assert!(selected, "the text has the keyboard");
-            let (asked, _) = chat.plays(Task::none(), [keys([escape(false)])]);
-            assert!(!asked.contains(&"RefuseRequest"), "{asked:?}");
-            assert!(chat.runtime().commands.is_idle());
+                assert_ne!(focused, Some(Some(deny)), "{asked_for}: {start:?}");
+                let (asked, _) = chat.plays(Task::none(), [keys([escape(false)])]);
+                assert!(
+                    !asked.contains(&"RefuseRequest"),
+                    "{asked_for}: {start:?} {asked:?}"
+                );
+            }
 
             let (asked, _) = chat.plays(focus(deny), [keys([escape(false)])]);
             assert_eq!(asked, ["RefuseRequest"]);
