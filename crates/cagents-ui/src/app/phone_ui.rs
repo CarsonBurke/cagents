@@ -113,11 +113,17 @@ impl Question {
     }
 }
 
-/// What the person agrees to by allowing a phone: all of
-/// [`Allowed::asked`]. A phone allowed by other words than these isn't
-/// allowed more until the person is asked again.
-const ALLOWS: &str = "It will be able to read your conversations, answer approvals, send \
-     messages and start agents in your projects, as you. You can remove it here at any time.";
+/// What a phone allowed all of [`Allowed::asked`] can do, both in the question
+/// about allowing one and beside those already paired. One allowed before it
+/// could be asked about an ability isn't allowed that until the person is asked
+/// again; its row says what it lacks.
+const CAN: &str = "read your conversations, code and pull requests, message your agents, approve \
+     what they ask, and start agents in your projects, as you";
+
+/// What the person agrees to by allowing a phone.
+fn allows() -> String {
+    format!("It will be able to {CAN}. You can remove it here at any time.")
+}
 
 /// Of a phone in `authorized_keys` that nobody allowed, whose name is only
 /// what its line says.
@@ -832,7 +838,7 @@ impl Cagents {
                 .spacing(space::S);
                 widget::column::with_children(vec![
                     design::heading(format!("Allow “{}” to connect?", request.name)).into(),
-                    design::body(ALLOWS).into(),
+                    design::body(allows()).into(),
                     key_to_check(&request.key.fingerprint()),
                     widget::container(actions).align_right(Length::Fill).into(),
                 ])
@@ -1078,7 +1084,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                             None => format!("Allow {} to connect?", phone.name),
                         })
                         .into(),
-                        design::body(ALLOWS).into(),
+                        design::body(allows()).into(),
                     ]
                     .into_iter()
                     .chain(
@@ -1175,6 +1181,14 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
             )
             .into(),
         );
+    }
+    // For those paired when the question said less. A question that is open
+    // says it itself.
+    if state.asking.is_none()
+        && status.unknown.is_none()
+        && phones.iter().any(|paired| paired.allowed.is_some())
+    {
+        rows.push(inset(muted(format!("Paired phones can {CAN}."))).into());
     }
     rows
 }

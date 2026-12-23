@@ -40,8 +40,8 @@ agent and X11 forwarding and the terminal; the bridge needs none of them.
 it.
 
 The bridge acts with the person's own authority, like the desktop app: anyone
-holding the key can read the person's conversations, answer approvals and send
-messages. It exposes only this API, never the daemon's internal protocol. It
+holding the key can read the person's conversations, code and pull requests,
+message their agents and approve what those ask. It exposes only this API, never the daemon's internal protocol. It
 refuses to run inside an agent's shell, and starts the daemon if it isn't
 running.
 
@@ -162,8 +162,8 @@ Once the request is in front of the person, the computer answers:
 ```
 
 The computer asks the person whether the phone may read their conversations,
-answer approvals, send messages and start agents in their projects, as them,
-and then, when the person decides, answers with one of these and closes the
+code and pull requests, message their agents, approve what those ask, and
+start agents in their projects, as them, and then, when the person decides, answers with one of these and closes the
 connection.
 The code must be used before it expires; the person then has five more
 minutes to answer.
