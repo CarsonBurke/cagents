@@ -540,18 +540,19 @@ mod tests {
     fn sending_connects_first_and_delivers_once() {
         let (mut app, card, target) = unconnected(Provider::Claude);
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        let attempt = app.chat_ui.attempt(card).expect("it connects").clone();
+        let attempt = app.chat_ui.attempt(card).expect("it connects");
         assert_eq!(attempt.intent, chat::Intent::RetryStart);
+        let attempt = attempt.target;
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
             "Kept words"
         );
         // A second press adds nothing.
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        assert_eq!(chat_runtime_attempt(&app, card), attempt.target);
+        assert_eq!(chat_runtime_attempt(&app, card), attempt);
 
         let handle = fixture_handle(&app, card, Some(THREAD));
-        answer_start(&mut app, attempt.target, Ok(handle));
+        answer_start(&mut app, attempt, Ok(handle));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.connected());
         assert!(runtime.saved_view.is_none());
