@@ -245,6 +245,37 @@ impl ControlClient {
         })
     }
 
+    /// Which session holds each card on the Work board of `scope`; see
+    /// [`crate::work::holders`]. `Ok(None)` from a daemon that predates this
+    /// read, which a caller tells from nobody holding any.
+    pub fn work_holders(
+        &mut self,
+        scope: crate::work::Scope,
+    ) -> Result<Option<crate::work::holders::Holders>, ControlError> {
+        let reply = self.request_named(crate::terminal_ipc::named::WorkHolders { scope })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// One pull request or card and who worked on it, asked for as
+    /// `authority`'s session; see [`crate::work::show`]. `Ok(None)` from a
+    /// daemon that predates this read. The daemon may first scan the project
+    /// and ask GitHub, so this waits up to `timeout`.
+    pub fn work_show(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        asked: crate::work::show::Asked,
+        timeout: Duration,
+    ) -> Result<Option<crate::work::show::Shown>, ControlError> {
+        use crate::terminal_ipc::named::WorkShow;
+        if !self.supports(WorkShow::CAPABILITY) {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + timeout;
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named_until(WorkShow { authority, asked }, deadline)?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// Reads or keeps what the person did with items of the Work board, and
     /// answers with the record of each item `request` names. `Ok(None)` from
     /// a daemon that predates it, which is sent nothing.

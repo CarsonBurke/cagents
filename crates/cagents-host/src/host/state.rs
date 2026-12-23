@@ -2491,6 +2491,9 @@ impl HostState {
             self.watchers_state.notifications_changed();
         }
         self.mobile_chat_ended(id);
+        if let Some(work) = self.services.work() {
+            work.activity_changed(id);
+        }
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
             courier.wake();

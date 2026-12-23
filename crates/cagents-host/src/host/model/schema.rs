@@ -14,7 +14,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// The current schema has 149 named objects. Keep room to diagnose a small
+// Schema 66 has 149 named objects, the most yet. Keep room to diagnose a small
 // layout mismatch and read one extra row to detect oversized input.
 const MAX_SCHEMA_OBJECTS: usize = 151;
 
@@ -250,13 +250,13 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
         match step {
             // An older daemon carries on no conversation a limit stopped.
             68 => super::limit_waits::downgrade(&tx)?,
-            // Schema 67 retires the steward queue, on a branch of its own.
-            67 => {}
+            // An older daemon keeps receipts of stewarded candidates.
+            67 => super::retired_automation_steward::migrate(&tx)?,
             // An older daemon would carry on a run a usage limit holds as
             // though an update had stopped it.
             66 => super::execution::limits::downgrade(&tx)?,
             // An older daemon knows no candidate-steward automations or receipts.
-            65 => super::automation_steward::downgrade(&tx)?,
+            65 => super::retired_automation_steward::remove(&tx)?,
             // An older daemon does not record which agent lineage created a
             // channel.
             64 => tx

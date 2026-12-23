@@ -17,7 +17,8 @@
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
 #       review context, file, discussion and checkout reads, and marking its
 #       files viewed or not, which rewrites their viewerViewedState here.
-#       fixtureReviewThreads supplies the review threads, when present.
+#       fixtureReviewThreads and fixtureReviews supply its review threads and
+#       its reviews, when present.
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
@@ -101,7 +102,7 @@ checks_jq='
             else . end))};'
 browser_jq="$checks_jq"'
     def browser_row:
-        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureReviews)
         | .headRepository.owner = .headRepositoryOwner
         | .commits = {nodes: [{commit: {statusCheckRollup:
             (if (.statusCheckRollup // [] | length) == 0 then null
@@ -540,12 +541,14 @@ review_read() {
             | connection(.[$offset:$offset + 100];
                 if length > $offset + 100 then ($offset + 100 | tostring) else null end);
         (if $section == "context" then
-            del(.fixtureReviewFiles, .fixtureReviewThreads) + {viewerDidAuthor: (.author.login == $login),
-                reviews: connection([]; null), files: files}
+            del(.fixtureReviewFiles, .fixtureReviewThreads, .fixtureReviews) + {viewerDidAuthor: (.author.login == $login),
+                reviews: connection(.fixtureReviews // []; null), files: files}
          elif $section == "files" then
             {files: files}
          elif $section == "reviewThreads" then
             {reviewThreads: connection(.fixtureReviewThreads // []; null)}
+         elif $section == "reviews" then
+            {reviews: connection(.fixtureReviews // []; null)}
          elif $section == "checkout" then
             checkout_head
          else
@@ -737,7 +740,7 @@ api() {
                     | {data: {rateLimit: {cost: 1}, repository: ($asked | map({key: .[0], value: {nodes:
                         (.[1] as $branch | $seeds | map(select(.headRefName == $branch))
                         | sort_by(.updatedAt) | reverse
-                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureReviews)
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
@@ -766,7 +769,7 @@ api() {
                                  stateReason: (.stateReason // (if .state == "CLOSED" then "COMPLETED" else null end)),
                                  url, updatedAt, author: (.author // {login: "octocat"})} end)
                           else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureReviews)
                             | .__typename = "PullRequest"
                             | .headRepository.owner = .headRepositoryOwner
                             | (.statusCheckRollup // []) as $rollup
@@ -798,7 +801,7 @@ api() {
                     | ($asked | map(.[1] as $number | [.[0], ($seeds
                         | map(select((.number | tostring) == $number)) | first
                         | if . == null then null else
-                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads, .fixtureReviews)
                             | .headRepository.owner = .headRepositoryOwner
                             | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
