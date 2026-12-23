@@ -176,8 +176,9 @@ class PushRegistrar(
             }
         }
         scope.launch {
-            facts.collectLatest { facts ->
-                val step = PushPlan.next(facts) ?: return@collectLatest
+            facts.collectLatest {
+                // By what is so now: these facts may be from before the last step was kept.
+                val step = PushPlan.next(currentFacts()) ?: return@collectLatest
                 if (synchronized(refused) { step in refused }) return@collectLatest
                 // A step the phone itself couldn't take is tried again, until
                 // the facts change; it must not end this watch, or crash the app.
