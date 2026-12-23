@@ -90,7 +90,8 @@ pub(super) enum Standing {
 
 /// Said of a Stop for a turn that ended before the Stop arrived, while the
 /// agent's next one runs on.
-pub(super) const STOP_CAME_LATE: &str = "That turn had already ended.";
+pub(super) const STOP_CAME_LATE: &str =
+    "That turn had already ended. Press Stop again to stop the next one.";
 
 impl Runtime {
     /// What the composer says now, if anything.

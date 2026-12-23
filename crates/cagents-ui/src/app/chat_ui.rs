@@ -4291,9 +4291,9 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
-    /// The publication the last Stop said was on screen: see
-    /// [`Self::name_seen_turn`].
-    pub(super) stop_named: Option<u64>,
+    /// The turn on screen as the last Stop said what it was for, and whether
+    /// that Stop came late: see [`Self::name_seen_turn`].
+    pub(super) stop_named: Option<(u64, bool)>,
     /// The identity the daemon last reserved an account for, for this
     /// draft's conversation. A Send that didn't start it routes again under
     /// the same identity, which moves that reservation rather than adding

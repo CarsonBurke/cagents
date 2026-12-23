@@ -1770,14 +1770,15 @@ impl Runtime {
     }
 
     /// What a Stop given now says was on screen, as [`Self::stops_only_seen`]
-    /// has it. Only one Stop says so of a publication: with the screen still
-    /// the same, another is for whatever runs, however far behind the screen
-    /// has fallen.
+    /// has it. Once one came late for a turn, another given while that turn
+    /// is still shown is for whatever runs, however far behind the screen has
+    /// fallen.
     pub(super) fn name_seen_turn(&mut self) -> Option<u64> {
+        let turn = self.snapshot.turn_generation;
         let seen = self
             .stops_only_seen()
-            .filter(|seen| self.stop_named != Some(*seen))?;
-        self.stop_named = Some(seen);
+            .filter(|_| self.stop_named != Some((turn, true)))?;
+        self.stop_named = Some((turn, false));
         Some(seen)
     }
 
@@ -4504,8 +4505,15 @@ mod tests {
         };
         let (mut app, card, target) = holding_for_the_next_turn(&[]);
         let shown = chat_runtime(&app, card).snapshot.generation;
-        let (late, saw) = press(&mut app, card, target);
+        let (taken, saw) = press(&mut app, card, target);
         assert_eq!(saw, Some(shown));
+        drop(app.update(Message::ChatUi(Action::CommandFinished(
+            target,
+            taken,
+            Ok(()),
+        ))));
+        let (late, saw) = press(&mut app, card, target);
+        assert_eq!(saw, Some(shown), "no Stop has come late yet");
 
         drop(app.update(Message::ChatUi(Action::StopCameLate(target, late))));
         let runtime = chat_runtime(&app, card);
@@ -4513,6 +4521,7 @@ mod tests {
         assert!(!runtime.commands.stopping());
         assert_eq!(runtime.followups_go, None, "the reader stopped no turn");
 
+        publish(&mut app, card, |_| {});
         let (again, saw) = press(&mut app, card, target);
         assert_eq!(saw, None, "the screen still shows what ended");
         assert_eq!(chat_runtime(&app, card).composer_note(), None);
@@ -4524,7 +4533,7 @@ mod tests {
 
         publish(&mut app, card, |snapshot| snapshot.turn_generation += 1);
         let (_, saw) = press(&mut app, card, target);
-        assert_eq!(saw, Some(shown + 1), "the screen has caught up");
+        assert_eq!(saw, Some(shown + 2), "the screen has caught up");
     }
 
     /// Stop moves the keyboard to the composer when it puts text there, and

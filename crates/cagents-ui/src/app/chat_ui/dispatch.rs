@@ -2752,6 +2752,9 @@ impl Cagents {
                     // The reader stopped no turn: one stopped elsewhere holds
                     // back what is written next, as it would have.
                     runtime.followups_go = None;
+                    if let Some((_, late)) = &mut runtime.stop_named {
+                        *late = true;
+                    }
                     runtime.note_stop_came_late();
                 }
                 return finished;
