@@ -2953,6 +2953,13 @@ impl Cagents {
             .is_some_and(|since| now_ms().saturating_sub(since) < WAIT_MS)
     }
 
+    /// Whether a sign-in to the account `id` is open.
+    pub(in crate::app) fn signing_in(&self, id: &AccountId) -> bool {
+        self.account_ui
+            .account(id)
+            .is_some_and(|state| self.account_sign_in_running(&state.account))
+    }
+
     pub(in crate::app) fn account_sign_in_running(&self, account: &Account) -> bool {
         let listed = self
             .account_ui

@@ -312,10 +312,8 @@ impl Cagents {
         }
         let followed = match signing_in.terminal {
             None => {
-                let account = &signing_in.account;
-                self.account_ui
-                    .account(account)
-                    .is_some_and(|state| self.account_sign_in_running(&state.account))
+                let account = signing_in.account.clone();
+                self.signing_in(&account)
             }
             Some(terminal) => self.durable.cards.iter().any(|card| match &card.kind {
                 CardKind::Terminal(session) => {
@@ -735,10 +733,7 @@ impl Cagents {
             | Readiness::Unreported
             | Readiness::Unconfirmed { signed_in_at: None } => {
                 let account = account()?;
-                let running = self
-                    .account_ui
-                    .account(&account)
-                    .is_some_and(|state| self.account_sign_in_running(&state.account));
+                let running = self.signing_in(&account);
                 button("Sign in")
                     .instead("Signing in…", running)
                     .name(format!("Sign in to {name}"))

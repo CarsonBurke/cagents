@@ -497,7 +497,7 @@ impl State {
         state
     }
 
-    pub(super) fn account(&self, id: &AccountId) -> Option<&AccountState> {
+    fn account(&self, id: &AccountId) -> Option<&AccountState> {
         self.accounts.iter().find(|account| &account.id == id)
     }
 
@@ -1520,7 +1520,7 @@ pub(super) const BAR_CONTROL_ID: &str = "account.bar";
 struct AccountState {
     /// Replacements get a new owner even when a home changes back to its old path.
     owner: u64,
-    pub(super) account: Account,
+    account: Account,
     id: AccountId,
     probe: ProbeOwner,
     /// A probe that came due while another account of the same provider was
