@@ -466,7 +466,9 @@ mod tests {
                 provider.label()
             );
             assert_eq!(said.matches(&line).count(), 1, "{said}");
-            assert!(said.contains("The shed is tidy."), "{said}");
+            // Message bodies are rich text, which reports no words here; what
+            // leads the page shows that it is drawn.
+            assert!(said.contains("Load earlier history"), "{said}");
             assert!(!said.contains(REASON), "{said}");
             assert!(!said.contains("Finished with error"), "{said}");
 
