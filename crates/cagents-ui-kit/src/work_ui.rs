@@ -27,7 +27,10 @@ use crate::{
         popover, popover_choice, popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
-    work::{ActivitySource, Board, Column, Forge, Item, ItemKey, PullRequestState},
+    work::{
+        ActivitySource, Board, Column, Forge, Item, ItemKey, PullRequestState,
+        holders::{SendBack, SentBack},
+    },
 };
 
 /// The width of the column of card ages, which fits the longest, `Yesterday`.
@@ -178,6 +181,8 @@ pub enum Watch {
         board: Arc<Board>,
         first: bool,
     },
+    /// What became of the problems of the board's pull requests, all of them.
+    SentBack(Vec<SentBack>),
     /// The subscription failed and is being retried.
     Lost(String),
 }
@@ -253,7 +258,12 @@ pub enum Action {
     CardMenu(CardRef),
     OpenDestination(CardRef, Destination),
     OpenUrl(CardRef, String),
+    /// Chooses a folder to open as a project, where none is open.
+    OpenFolder,
     FocusSession(CardRef, TerminalId),
+    /// Drafts a chat about the card's pull request, of this number, whose
+    /// agent the person closed.
+    StartAgent(CardRef, u64),
     Copy(CardRef, String),
     /// Pins a card to a column, or unpins it with `None`.
     Pin(CardRef, Option<Column>),
@@ -292,7 +302,15 @@ pub enum Effect {
         url: String,
     },
     OpenUrl(String),
+    OpenFolder,
     FocusSession(TerminalId),
+    /// Draft a chat about pull request `number`, in its worktree if it has
+    /// one, for the person to send.
+    StartAgent {
+        project: PathBuf,
+        number: u64,
+        worktree: Option<PathBuf>,
+    },
     Copy(String),
 }
 
@@ -312,6 +330,9 @@ pub struct State {
     /// The newest the window has seen of each pull request, which the cards
     /// show.
     pull_requests: Arc<crate::pull_request_observations::Observations>,
+    /// What became of the problems of each project's pull requests, by
+    /// number.
+    sent_back: HashMap<PathBuf, HashMap<u64, SendBack>>,
     /// The daemon's last board, which a refused pin reverts to.
     confirmed: Option<Arc<Board>>,
     /// Each card's searchable text, lowercase, in board order.
@@ -599,6 +620,18 @@ impl State {
                 self.apply_pins();
                 None
             }
+            Action::Watched(generation, Watch::SentBack(sent))
+                if generation == self.watch_generation =>
+            {
+                self.sent_back.clear();
+                for sent in sent {
+                    self.sent_back
+                        .entry(sent.project)
+                        .or_default()
+                        .insert(sent.number, sent.state);
+                }
+                None
+            }
             Action::Watched(generation, Watch::Lost(error))
                 if generation == self.watch_generation =>
             {
@@ -752,6 +785,7 @@ impl State {
                 self.close_card_menu(&card);
                 Some(Effect::OpenUrl(url))
             }
+            Action::OpenFolder => Some(Effect::OpenFolder),
             Action::FocusSession(card, id) => {
                 if !self
                     .item(&card)?
@@ -763,6 +797,21 @@ impl State {
                 }
                 self.close_card_menu(&card);
                 Some(Effect::FocusSession(id))
+            }
+            Action::StartAgent(card, number) => {
+                let item = self.item(&card)?;
+                if item.pull_request.as_ref()?.number != number
+                    || self.send_back(item) != Some(&SendBack::AgentClosed)
+                {
+                    return None;
+                }
+                let worktree = item.worktree.as_ref().map(|worktree| worktree.path.clone());
+                self.close_card_menu(&card);
+                Some(Effect::StartAgent {
+                    project: card.project,
+                    number,
+                    worktree,
+                })
             }
             Action::Copy(card, text) => {
                 if copy_branch(self.item(&card)?) != Some(&text) {
@@ -1156,6 +1205,9 @@ impl State {
                 .detail(
                     "Open a Git project and its worktrees, branches and pull requests appear here.",
                 )
+                .action(crate::ui_controls::open_folder(
+                    (!modal_open).then_some(Action::OpenFolder),
+                ))
                 .into(),
             Some(_) => match self.layout {
                 Layout::Board => self.board_view(width),
@@ -1713,10 +1765,14 @@ impl State {
                 .into(),
             );
         }
+        if let Some((said, action)) = self.send_back_line(item, true) {
+            lines.push(crate::ui_controls::on_label_column(said).into());
+            lines.extend(action.map(|action| crate::ui_controls::on_label_column(action).into()));
+        }
         let content = widget::column::with_children(lines).spacing(space::XS);
         let selected = self.menu.as_ref() == Some(&card);
         let button = widget::button::custom(content)
-            .name(open_name(item, state_holds))
+            .name(self.open_name(item, state_holds))
             .id(card.control_id("open"))
             .class(card_style(selected))
             .padding(space::S)
@@ -1781,10 +1837,22 @@ impl State {
                 .into(),
             );
         }
+        if let Some((said, action)) = self.send_back_line(item, false) {
+            let mut parts = vec![said];
+            parts.extend(action);
+            lines.push(
+                crate::ui_controls::on_label_column(
+                    widget::row::with_children(parts)
+                        .spacing(space::S)
+                        .align_y(Alignment::Center),
+                )
+                .into(),
+            );
+        }
         let selected = self.menu.as_ref() == Some(&card);
         let button =
             widget::button::custom(widget::column::with_children(lines).spacing(space::XXS))
-                .name(open_name(item, state_holds))
+                .name(self.open_name(item, state_holds))
                 .id(card.control_id("open"))
                 .class(card_style(selected))
                 .padding([space::XS + space::XXS, space::S])
@@ -1794,6 +1862,72 @@ impl State {
             (card.clone(), destination),
             widget::mouse_area(button).on_right_press(Action::CardMenu(card)),
         )
+    }
+
+    /// What became of the problems of the card's pull request, while it is
+    /// open.
+    fn send_back(&self, item: &Item) -> Option<&SendBack> {
+        let pull_request = item
+            .pull_request
+            .as_ref()
+            .filter(|pull_request| pull_request.state == PullRequestState::Open)?;
+        self.sent_back.get(&item.project)?.get(&pull_request.number)
+    }
+
+    /// The line that says so, whole on a card, which `wraps` it, and the
+    /// control that starts another agent where the person closed the one
+    /// that had it.
+    fn send_back_line<'a>(
+        &'a self,
+        item: &'a Item,
+        wraps: bool,
+    ) -> Option<(Element<'a, Action>, Option<Element<'a, Action>>)> {
+        let state = self.send_back(item)?;
+        let label = state.label()?;
+        let ink: fn(&Theme) -> iced::widget::text::Style = if state.needs_you() {
+            design::warning_text
+        } else {
+            design::muted_text
+        };
+        let ink = cosmic::theme::Text::Custom(ink);
+        let said = if wraps {
+            design::caption(label)
+                .class(ink)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into()
+        } else {
+            crate::interaction::tooltip(
+                crate::ui_controls::FadeText::caption(label.clone())
+                    .class(ink)
+                    .width(Length::Fill),
+                label,
+            )
+        };
+        let number = item.pull_request.as_ref()?.number;
+        let action = (*state == SendBack::AgentClosed).then(|| {
+            let card = CardRef::of(item);
+            owned(
+                (card.clone(), number),
+                widget::button::custom(
+                    design::caption("Start an agent").wrapping(iced::widget::text::Wrapping::None),
+                )
+                .name(format!("Start an agent for #{number}"))
+                .class(crate::ui_controls::control_style(false, None))
+                .padding([space::XXS, space::S])
+                .on_press(Action::StartAgent(card, number)),
+            )
+        });
+        Some((said, action))
+    }
+
+    /// What pressing the card opens and how it stands, aloud.
+    fn open_name(&self, item: &Item, holds: Holds) -> String {
+        let name = open_name(item, holds);
+        match self.send_back(item).and_then(SendBack::label) {
+            Some(label) => format!("{name}. {label}"),
+            None => name,
+        }
     }
 
     /// How long ago the card's last activity was, in a column of its own so

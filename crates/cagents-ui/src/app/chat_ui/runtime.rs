@@ -1719,6 +1719,7 @@ impl Runtime {
             closed_elsewhere: false,
             files_elsewhere: None,
             usage_limit: None,
+            limit_wait: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -3045,6 +3046,15 @@ impl Runtime {
     /// What to say of the agent while its account has no usage left.
     pub(in crate::app) fn out_of_usage(&self) -> Option<String> {
         crate::agents_ui::out_of_usage(
+            self.usage_limit.as_ref()?,
+            self.session.launch.provider,
+            self.source_now_ms().unwrap_or_default(),
+        )
+    }
+
+    /// The same for the row that speaks for its chat.
+    pub(in crate::app) fn limit_fact(&self) -> Option<crate::chat::unfinished::Fact> {
+        crate::agents_ui::limit_fact(
             self.usage_limit.as_ref()?,
             self.session.launch.provider,
             self.source_now_ms().unwrap_or_default(),

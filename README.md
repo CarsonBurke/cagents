@@ -95,10 +95,11 @@ cagents ui
 ```
 
 [Getting started](https://cagents.carsonburke.com/docs/getting-started/) goes from
-here to a first finished piece of work. In short: add a repository in
-**Projects**, select a worktree, and open a terminal with
-`Ctrl+Shift+T` on Linux or `Cmd+Shift+T` on a Mac. Start your agent there, or
-choose **New tab → New thread** for a native chat.
+here to a first finished piece of work. In short: choose **Open folder…** to add
+a project. The same page shows which of your agents are ready, and how to sign
+in to or install the others. With one ready, the folder opens on a new
+conversation. Open a terminal beside it with `Ctrl+Shift+T` on Linux or
+`Cmd+Shift+T` on a Mac.
 
 Choose **New tab → Resume conversation** to reopen a saved chat, including
 conversations from configured provider history. Move between panes with

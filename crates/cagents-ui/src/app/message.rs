@@ -8,6 +8,7 @@ pub enum Message {
     Device(device_ui::Action),
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
+    Start(start_ui::Action),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,

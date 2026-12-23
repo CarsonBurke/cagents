@@ -33,6 +33,15 @@ Launch **cagents** from the application menu, or run `cagents ui`. If you have
 just installed it, [Getting started](getting-started.md) goes from an empty
 window to a first finished piece of work.
 
+Until a project is open, the workspace has the two steps to a first
+conversation: **Open folder…**, and the agents with how each stands. An agent
+is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
+row has what gets it there: **Sign in**, **Check again**, or **How to
+install**, which shows the command to run and updates once the agent is found.
+Opening a folder with an agent ready starts a conversation in it; without one,
+the conversation opens as soon as an agent is. The latest saved conversations
+are listed there too, if there are any.
+
 ## Workspace
 
 ### Open a project or folder
@@ -949,9 +958,14 @@ can't tell for certain which agent a pull request belongs to, it tells nobody.
 Each computer counts its own messages, so two computers with agents on the same
 pull request can each send that many.
 
-`cagents work` says beside the pull request how it stands, such as "Sent back to
-its agent" or "Needs you: `test` still fails after two tries". To stop all of it,
-turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
+The Work board and `cagents work` say with the pull request how it stands, such as
+"Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
+you closed the agent, **Start an agent** on the board drafts a chat about the pull
+request in its worktree, or in a new channel of its project when it has none.
+Nothing starts until you send it, and as a chat started in the window, it is not
+told of later problems.
+
+To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 
 ### How the board stays current
 

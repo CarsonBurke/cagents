@@ -419,7 +419,7 @@ impl Cagents {
                 self.sync_decision_inbox_summary();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
-                    self.refresh_candidate_halts();
+                    self.refresh_limit_rows();
                 }
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
@@ -442,6 +442,11 @@ impl Cagents {
                     refresh_limits,
                     if reported_limit {
                         self.refresh_alternates_for_limit(target)
+                    } else {
+                        Task::none()
+                    },
+                    if limit_changed {
+                        self.ask_limit_wait(target)
                     } else {
                         Task::none()
                     },
@@ -476,13 +481,18 @@ impl Cagents {
                 runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
-                    self.refresh_candidate_halts();
+                    self.refresh_limit_rows();
                 }
-                if reported_limit {
-                    self.refresh_alternates_for_limit(target)
-                } else {
-                    Task::none()
-                }
+                // The daemon tells of the same limit again when what the
+                // conversation waits for changes.
+                Task::batch([
+                    if reported_limit {
+                        self.refresh_alternates_for_limit(target)
+                    } else {
+                        Task::none()
+                    },
+                    self.ask_limit_wait(target),
+                ])
             }
             // A hidden conversation's row learns this way that it
             // will run again by itself, without its transcript.

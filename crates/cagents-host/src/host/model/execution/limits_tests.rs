@@ -353,18 +353,24 @@ fn closing_an_agent_ends_its_run_as_the_limit_stopped_it() {
     }
 }
 
-/// An account someone chose for the agent is kept, and so is a person's hold
-/// on what it does next: neither run waits.
+/// It waits for the account someone chose for its agent.
 #[test]
-fn only_a_run_the_daemon_may_move_is_held() {
-    for case in ["account", "interactive", "other failure", "cancelled"] {
-        let (mut registry, _directory, mut spawn) = fixture();
-        if case == "account" {
-            let Destination::New(spec) = &mut spawn.destination else {
-                unreachable!()
-            };
-            spec.account = Some("claude/system".parse().unwrap());
-        }
+fn a_run_whose_account_was_named_is_held() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.account = Some("claude/system".parse().unwrap());
+    let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+    report(&mut registry, head.run.id, State::Failed, limited(), 5);
+    assert!(registry.agent_run_is_held(head.run.id).unwrap());
+}
+
+/// A person who took the agent over decides what it does next.
+#[test]
+fn only_a_run_the_daemon_decides_about_is_held() {
+    for case in ["interactive", "other failure", "cancelled"] {
+        let (mut registry, _directory, spawn) = fixture();
         let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
         if case == "interactive" {
             registry

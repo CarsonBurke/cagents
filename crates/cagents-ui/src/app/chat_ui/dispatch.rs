@@ -3664,6 +3664,12 @@ impl Cagents {
                     runtime.dismiss_composer_note();
                 }
             }
+            Action::ChangeLimitWait(target, change) => {
+                return self.change_limit_wait(target, change);
+            }
+            Action::LimitWaitRead(target, asked, answer) => {
+                return self.limit_wait_read(target, &asked, answer);
+            }
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
             }
@@ -3674,7 +3680,7 @@ impl Cagents {
                 if matches!(self.cards.get(&target.card),
                     Some(CardRuntime::Chat(runtime)) if runtime.target == target)
                 {
-                    return self.move_draft_off_missing_provider(target.card);
+                    return self.move_draft_off_unusable_provider(target.card);
                 }
             }
             Action::CopyQueued(target, source) => {

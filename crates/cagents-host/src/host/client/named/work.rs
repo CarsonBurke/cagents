@@ -1,4 +1,5 @@
-//! Which session holds each card of the Work board, and one card in full.
+//! Which session holds each card of the Work board, what became of its pull
+//! requests' problems, and one card in full.
 
 use super::*;
 
@@ -13,6 +14,19 @@ pub(super) fn holders(
         .held(host, &scope)
         .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
     reply::<WorkHolders>(frame, proof, WorkHoldersReply(holders), Vec::new())
+}
+
+pub(super) fn sent_back(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let WorkSentBack { scope } = payload::<WorkSentBack>(frame)?;
+    let sent = work_reader(host, client_id, &scope)?
+        .sent_back(host, &scope)
+        .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
+    reply::<WorkSentBack>(frame, proof, WorkSentBackReply(sent), Vec::new())
 }
 
 pub(super) fn show(

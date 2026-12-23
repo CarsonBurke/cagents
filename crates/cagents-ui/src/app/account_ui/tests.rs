@@ -2,6 +2,14 @@ use super::*;
 use crate::account::WindowKind;
 use crate::app::tests::context_inspector_test_app;
 
+/// A window that shows no accounts until a test has it show some: with a
+/// project to choose, its start page lists no agents.
+fn app_without_accounts_shown() -> Cagents {
+    let mut app = context_inspector_test_app(false);
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app
+}
+
 const NOW: Millis = 1_790_000_000_000;
 
 #[test]
@@ -40,7 +48,7 @@ fn hidden_explicit_account_policy_waits_for_the_authoritative_startup_read() {
             }
         })
         .unwrap();
-    let mut app = context_inspector_test_app(false);
+    let mut app = app_without_accounts_shown();
     app.account_ui = State::new(None, Some(store.clone()), None).into();
     app.settings.show_status_bar = false;
     app.refresh_ui.focused = true;
@@ -111,7 +119,7 @@ fn antigravity_automatic_usage_checks_need_a_visible_chat_and_an_enabled_cli() {
         (true, true, false),
         (true, true, true),
     ] {
-        let mut app = context_inspector_test_app(false);
+        let mut app = app_without_accounts_shown();
         app.settings.show_status_bar = false;
         app.refresh_ui.focused = true;
         app.account_ui
@@ -171,7 +179,7 @@ fn antigravity_limit_reports_only_probe_visible_enabled_accounts() {
         (true, false, true),
         (true, true, false),
     ] {
-        let mut app = context_inspector_test_app(false);
+        let mut app = app_without_accounts_shown();
         app.settings.show_status_bar = visible;
         app.settings.set_uses_provider(provider, enabled);
         app.account_ui.set_turned_off(&app.settings);
@@ -218,7 +226,7 @@ fn an_antigravity_limit_wake_rechecks_visibility_and_provider_availability() {
         (true, false, true),
         (true, true, false),
     ] {
-        let mut app = context_inspector_test_app(false);
+        let mut app = app_without_accounts_shown();
         app.settings.show_status_bar = true;
         app.account_ui.set_cli_for_test(provider, true);
         app.refresh_ui.focused = true;
@@ -268,7 +276,7 @@ fn an_antigravity_limit_wake_rechecks_visibility_and_provider_availability() {
 
 #[test]
 fn an_antigravity_probe_completion_drops_background_checks_after_the_surface_closes() {
-    let mut app = context_inspector_test_app(false);
+    let mut app = app_without_accounts_shown();
     let provider = Provider::Antigravity;
     app.settings.show_status_bar = true;
     app.settings.set_uses_provider(provider, true);
@@ -589,6 +597,7 @@ fn provider_status_asks_to_sign_in_only_when_known_to_be_signed_out() {
 fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
     for provider in [Provider::Claude, Provider::Codex] {
         let mut state = State::new(None, None, None);
+        state.now_ms = NOW;
         state.installed.insert(provider, true);
         let system = Account::system(provider).id();
         let account = state.account_mut(&system).unwrap();
@@ -598,7 +607,7 @@ fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
         });
         account.usage_for_test().snapshot =
             Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
-        assert_eq!(state.provider_status(provider), "Sign in again");
+        assert_eq!(state.provider_status(provider), "Signed out");
         assert_eq!(
             state
                 .account(&system)
@@ -616,10 +625,10 @@ fn provider_status_does_not_treat_retained_signed_out_identity_as_available() {
         let account = state.account_mut(&managed).unwrap();
         account.usage_for_test().identity = Some(Identity::default());
         account.usage_for_test().snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
-        assert_eq!(state.provider_status(provider), "Account available");
+        assert_eq!(state.provider_status(provider), "Ready");
 
         state.installed.insert(provider, false);
-        assert_eq!(state.provider_status(provider), "CLI not found on PATH");
+        assert_eq!(state.provider_status(provider), "Not installed");
     }
 }
 

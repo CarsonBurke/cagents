@@ -404,6 +404,59 @@ impl Cagents {
         selected: bool,
         now: i64,
     ) -> Element<'a, Message> {
+        let content = self.resume_row_content(row, now);
+        let button = widget::button::custom(content)
+            .id(row_id(row.card))
+            .name(format!("Resume {}", row.title))
+            .selected(selected)
+            .class(sidebar::navigation_row_style(selected))
+            .padding(0)
+            .width(Length::Fill)
+            .on_press_maybe(
+                self.resume_row_admitted(row)
+                    .then_some(Message::ResumeConversation(Action::Resume(row.card))),
+            );
+        // Pointing at a row selects it, so the preview always describes
+        // the highlighted row. A row does not hear the pointer leave the
+        // list, so a pointer-only preview could outlive the pointer.
+        // Only the rows in and near view are built, so each says where it
+        // is among all the matches.
+        crate::ui_controls::listbox::option_of(
+            iced::widget::mouse_area(button)
+                .on_enter(Message::ResumeConversation(Action::Point(index, row.card))),
+            selected,
+            index,
+            self.resume_ui.visible.len(),
+        )
+    }
+
+    /// The newest `count` conversations, for the start page. Each opens as
+    /// it does from the picker.
+    pub(in crate::app) fn latest_conversations(&self, count: usize) -> Vec<Element<'_, Message>> {
+        let state = &self.resume_ui;
+        let now = chat::now_ms().map_or(0, |now| now as i64);
+        state
+            .visible
+            .iter()
+            .take(count)
+            .filter_map(|&index| state.rows.get(index))
+            .map(|row| {
+                widget::button::custom(self.resume_row_content(row, now))
+                    .name(format!("Resume {}", row.title))
+                    .class(sidebar::navigation_row_style(false))
+                    .padding(0)
+                    .width(Length::Fill)
+                    .on_press_maybe(
+                        (self.resume_row_admitted(row) && !state.loading)
+                            .then_some(Message::ResumeConversation(Action::Resume(row.card))),
+                    )
+                    .into()
+            })
+            .collect()
+    }
+
+    /// What a row says of its conversation.
+    fn resume_row_content<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
         let mark = crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
             crate::ui_controls::provider_icon(row.provider),
             design::ROW_ICON_SIZE,
@@ -442,7 +495,7 @@ impl Cagents {
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
-        let content = widget::container(
+        widget::container(
             widget::row::with_children(vec![mark, text.into()])
                 .spacing(design::list::GAP)
                 .align_y(Alignment::Center),
@@ -450,30 +503,8 @@ impl Cagents {
         .padding([0.0, design::list::INSET])
         .height(ROWS.height)
         .width(Length::Fill)
-        .align_y(Alignment::Center);
-        let button = widget::button::custom(content)
-            .id(row_id(row.card))
-            .name(format!("Resume {}", row.title))
-            .selected(selected)
-            .class(sidebar::navigation_row_style(selected))
-            .padding(0)
-            .width(Length::Fill)
-            .on_press_maybe(
-                self.resume_row_admitted(row)
-                    .then_some(Message::ResumeConversation(Action::Resume(row.card))),
-            );
-        // Pointing at a row selects it, so the preview always describes
-        // the highlighted row. A row does not hear the pointer leave the
-        // list, so a pointer-only preview could outlive the pointer.
-        // Only the rows in and near view are built, so each says where it
-        // is among all the matches.
-        crate::ui_controls::listbox::option_of(
-            iced::widget::mouse_area(button)
-                .on_enter(Message::ResumeConversation(Action::Point(index, row.card))),
-            selected,
-            index,
-            self.resume_ui.visible.len(),
-        )
+        .align_y(Alignment::Center)
+        .into()
     }
 
     /// What a row says of the conversation's state, in the tone it says it.

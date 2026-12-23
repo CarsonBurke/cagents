@@ -3099,7 +3099,7 @@ mod keyboard_table_tests {
             accounts: Vec::new(),
             providers: account::Account::REPORTED
                 .into_iter()
-                .map(|provider| (provider, "Account available".into()))
+                .map(|provider| (provider, "Ready".into()))
                 .collect(),
             updates: UpdateSummary {
                 status: String::new(),

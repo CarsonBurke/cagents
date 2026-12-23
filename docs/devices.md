@@ -23,9 +23,12 @@ provider credential files to your desktop.
 Use the current-device control at the bottom right of the status bar. Its menu
 lists **This computer** and your saved devices, with a check beside the one this
 window works on. Choose **Connect to a device…** below the list to
-enter an SSH host alias and remote executable (by default
-`~/.local/bin/cagents`, where the installer links it), then **Save and switch
-device**.
+enter its SSH address, which is `user@host` or a host alias from your SSH
+configuration, and a name to list it by. **Location of cagents on that device**
+stays `~/.local/bin/cagents`, where the installer links it, unless it was
+installed somewhere else. Then choose **Connect**. When SSH would have asked
+for a password or about a host key, the error names which and the command to
+run in a terminal.
 The profiles are stored in `devices.json` beside `settings.toml` in the desktop's cagents configuration
 directory (`~/.config/cagents/devices.json` on Linux; the development instance uses
 its own configuration directory):
