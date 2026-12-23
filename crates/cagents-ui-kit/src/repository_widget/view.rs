@@ -1,5 +1,6 @@
 use super::*;
 use crate::text_selection::document::Document as _;
+use std::borrow::Cow;
 
 pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
     view_with_review(card, runtime, None, TabFocus::default())

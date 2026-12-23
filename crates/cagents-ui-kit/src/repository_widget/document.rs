@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor_history::Excerpt;
 
 impl EditorDocument {
     /// Whether the buffer is written as prose, Markdown or plain text, which
