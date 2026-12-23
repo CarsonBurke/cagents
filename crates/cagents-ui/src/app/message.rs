@@ -534,6 +534,9 @@ pub enum Message {
     /// Finds text in the page, or zooms it.
     #[cfg(target_os = "linux")]
     BrowserView(CardId, browser_view::Action),
+    /// Answers the dialog the page waits on.
+    #[cfg(target_os = "linux")]
+    BrowserDialog(CardId, browser_dialog::Action),
     #[cfg(target_os = "linux")]
     BrowserImport(browser_import_ui::Action),
     #[cfg(target_os = "linux")]

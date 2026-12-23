@@ -197,11 +197,26 @@ impl Cagents {
     ) -> Task<Message> {
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-        workspace_widget::focus_unless_held_outside(
-            self.workspace_scroll_id.clone(),
+        self.focus_unless_held_outside(
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
             None,
+        )
+    }
+
+    /// Focuses `target` unless a control outside the panes and their tabs
+    /// has the keyboard.
+    pub(super) fn focus_unless_held_outside(
+        &self,
+        target: widget::Id,
+        held_outside: Option<Message>,
+        before_focus: Option<Message>,
+    ) -> Task<Message> {
+        workspace_widget::focus_unless_held_outside(
+            [self.workspace_scroll_id.clone(), chrome_ui::tabs_id()],
+            target,
+            held_outside,
+            before_focus,
         )
         .map(cosmic::Action::App)
     }
@@ -238,13 +253,11 @@ impl Cagents {
         if !self.automation_pane_needs_open(card) {
             return self.focus_pane_keyboard_unless_held_outside(card);
         }
-        workspace_widget::focus_unless_held_outside(
-            self.workspace_scroll_id.clone(),
+        self.focus_unless_held_outside(
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
             Some(Message::AutomationPaneHoverReady(card)),
         )
-        .map(cosmic::Action::App)
     }
 
     /// The keyboard after the window is activated: the focused pane's own
@@ -980,6 +993,13 @@ impl Cagents {
                 Some(target) => target,
                 None => self.card_header_widget_id(card),
             },
+            // A page that waits on a dialog takes no typing, and its dialog
+            // the keys that answer it.
+            #[cfg(target_os = "linux")]
+            Some(CardRuntime::Browser(browser)) => browser.dialog.as_ref().map_or_else(
+                || self.card_header_widget_id(card),
+                |asked| browser_dialog::focus_id(card, asked),
+            ),
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),
