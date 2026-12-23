@@ -265,7 +265,10 @@ def work(history, turn, step):
         return
 
     if not checkout.exists():
-        git(project, "worktree", "add", "-q", "-b", thing, str(checkout), "origin/main")
+        # Each writes its branch to the repository's own config, whose lock Git doesn't wait for.
+        with open(root / "worktrees.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            git(project, "worktree", "add", "-q", "-b", thing, str(checkout), "origin/main")
         note(root, event="worktree", thing=thing, session=session)
         tool(step, f"git worktree add -b {thing} .worktrees/{thing} origin/main", "")
         return
