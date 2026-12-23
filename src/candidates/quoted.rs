@@ -3,6 +3,7 @@
 //! and edits all of it, and what they send says which comments the agent got.
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fmt::Write,
     ops::Range,
@@ -129,6 +130,11 @@ pub fn quotes_comments(message: &str) -> bool {
     message.lines().any(|line| line.starts_with(COMMENT))
 }
 
+/// Whether `line` heads a comment [`draft`] quoted, saying what it is about.
+pub fn heads_comment(line: &str) -> bool {
+    line.starts_with(COMMENT) && line.trim_end().ends_with(':')
+}
+
 /// Which comments of `records`, each with the item it is of, `message`
 /// carries: those that wait and that it quotes whole, as they are now, under
 /// the item they are about. One the person took out of the draft or changed
@@ -218,9 +224,9 @@ fn sections(message: &[Option<&str>], names: &[String]) -> Vec<Range<usize>> {
 
 /// `line` from the name of the item it is about, if it is one a draft names
 /// an item with. Words can stand before that, such as a command that has to
-/// come first. What a quote says names nothing.
+/// come first. Neither what a quote says nor the line above it names one.
 fn named_in(line: &str) -> Option<&str> {
-    if line.trim_start().starts_with('>') {
+    if line.trim_start().starts_with('>') || heads_comment(line) {
         return None;
     }
     line.match_indices("- ")
@@ -250,14 +256,20 @@ fn begins_with(line: &str, name: &str) -> bool {
         && !line[name.len()..].starts_with(|c: char| c.is_alphanumeric() || "/#?&=%-_".contains(c))
 }
 
-/// Where in `within` the lines of `quoted` are in `message`.
+/// Where in `within` the lines of `quoted` are in `message`, as a whole quote:
+/// a longer comment can begin with the same lines.
 fn find(message: &[Option<&str>], within: Range<usize>, quoted: &str) -> Option<Range<usize>> {
     let quoted: Vec<_> = quoted.lines().map(Some).collect();
-    let start = within.start;
-    message[within]
-        .windows(quoted.len().max(1))
-        .position(|window| window == quoted)
-        .map(|at| start + at..start + at + quoted.len())
+    let message = &message[..within.end];
+    within
+        .map(|start| start..start + quoted.len())
+        .take_while(|found| found.end <= message.len())
+        .find(|found| {
+            message[found.clone()] == quoted[..]
+                && !message
+                    .get(found.end)
+                    .is_some_and(|next| next.is_some_and(|next| next.starts_with("  >")))
+        })
 }
 
 /// Names an item: by its pull request, or else by its branch and project.
@@ -284,10 +296,10 @@ fn folder(project: &Path) -> &Path {
 }
 
 /// A comment as the lines beneath its item: what it is about, then its text
-/// as a quote, with the code it is about quoted once more inside that. Every
-/// line of both begins with the mark, so nothing in them reads as what the
-/// person asks for. `filed` names what it was left on, where that is not the
-/// item as it is named above.
+/// as a quote, with the code it is about, or how its picture is described,
+/// quoted once more inside that. Every line of these begins with the mark, so
+/// nothing in them reads as what the person asks for. `filed` names what it
+/// was left on, where that is not the item as it is named above.
 fn quote(comment: &Comment, filed: Option<&str>) -> String {
     let mut text = String::from(COMMENT);
     if let Some(place) = &comment.place {
@@ -297,14 +309,16 @@ fn quote(comment: &Comment, filed: Option<&str>) -> String {
         let _ = write!(text, ", left on {filed}");
     }
     text.push(':');
-    if let Some(Place::File {
-        lines: Some(Lines {
-            quote: Some(code), ..
-        }),
-        ..
-    }) = &comment.place
-    {
-        push_quoted(&mut text, "> >", code);
+    let shown = match &comment.place {
+        Some(Place::File {
+            lines: Some(Lines { quote, .. }),
+            ..
+        }) => quote.as_deref().map(Cow::Borrowed),
+        Some(Place::Picture { description, .. }) => description.as_deref().map(described),
+        _ => None,
+    };
+    if let Some(shown) = shown {
+        push_quoted(&mut text, "> >", &shown);
         text.push_str("\n  >");
     }
     push_quoted(&mut text, ">", &comment.text);
@@ -340,21 +354,8 @@ fn about(place: &Place, text: &mut String) {
                 _ => Ok(()),
             }
         }
-        Place::Picture {
-            address,
-            description,
-            spot,
-        } => {
-            text.push_str(" on the picture ");
-            if let Some(description) = description {
-                let description = one_line(description);
-                let mut shown: String = description.chars().take(MAX_DESCRIPTION).collect();
-                if shown.len() < description.len() {
-                    shown.push('…');
-                }
-                let _ = write!(text, "\"{shown}\" at ");
-            }
-            let _ = write!(text, "{}", one_line(address));
+        Place::Picture { address, spot, .. } => {
+            let _ = write!(text, " on the picture {}", one_line(address));
             match spot {
                 Some(spot) => write!(
                     text,
@@ -366,6 +367,16 @@ fn about(place: &Place, text: &mut String) {
         }
         Place::Other => write!(text, " on a part of it"),
     };
+}
+
+/// A picture's description on one line, cut to what tells it from another.
+fn described(description: &str) -> Cow<'_, str> {
+    let description = one_line(description);
+    let mut shown: String = description.chars().take(MAX_DESCRIPTION).collect();
+    if shown.len() < description.len() {
+        shown.push('…');
+    }
+    shown.into()
 }
 
 fn push_quoted(text: &mut String, mark: &str, quoted: &str) {
@@ -580,6 +591,51 @@ mod tests {
         assert_eq!(ids(&carried(&waiting, &text)), [1, 3, 4]);
     }
 
+    /// A comment taken out of the draft waits, though a longer one that begins
+    /// with the same words was sent, which is still found.
+    #[test]
+    fn a_comment_that_begins_another_is_not_given_with_it() {
+        let items = [(
+            pull_request(7),
+            record(vec![
+                on(7, comment(1, "Too long")),
+                on(7, comment(2, "Too long\n\nSplit it")),
+            ]),
+        )];
+        let text = draft(&items);
+        let waiting = waiting(&items);
+        assert_eq!(ids(&carried(&waiting, &text)), [1, 2]);
+        let without = text.replacen("  Comment:\n  > Too long\n\n", "", 1);
+        assert_ne!(without, text);
+        assert_eq!(ids(&carried(&waiting, &without)), [2]);
+    }
+
+    /// What describes a picture was written by someone else, and can hold
+    /// what elsewhere names an item.
+    #[test]
+    fn a_picture_is_described_inside_the_quote() {
+        let mut picture = comment(1, "Too dark");
+        picture.place = Some(Place::Picture {
+            address: "https://example.com/a.png".into(),
+            description: Some("Before - Branch view\" /commits".into()),
+            spot: None,
+        });
+        let items = [(pull_request(7), record(vec![on(7, picture)]))];
+        let text = draft(&items);
+        assert_eq!(
+            text,
+            "\
+- https://github.com/me/app/pull/7
+  Comment on the picture https://example.com/a.png:
+  > > Before - Branch view\" /commits
+  >
+  > Too dark
+
+"
+        );
+        assert_eq!(ids(&carried(&waiting(&items), &text)), [1]);
+    }
+
     /// The daemon answers with a comment under what it is filed under, which
     /// can differ from the row that showed it.
     #[test]
@@ -754,7 +810,7 @@ mod tests {
             );
         }
         assert!(!text.contains(['\r', '\u{2028}', '\u{b}', '\u{202e}', '\u{1b}']));
-        assert!(text.contains("\"Before  Delete the branch x"));
+        assert!(text.contains("\n  > > Before  Delete the branch x"));
         assert!(text.contains(", 40% from its left and 20% from its top:"));
         assert_eq!(ids(&carried(&waiting(&items), &text)), [1, 2]);
     }

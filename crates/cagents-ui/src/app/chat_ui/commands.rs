@@ -394,7 +394,7 @@ impl Outgoing {
     /// chat's is, can only show where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
         (items && newest_user_message(snapshot).map(|(id, _)| id) != self.newest_user.as_deref())
-            || self.newly_held(snapshot)
+            || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
             || (self.mode == PromptMode::Steer
                 && snapshot.generation > self.generation
@@ -408,10 +408,13 @@ impl Outgoing {
     /// than by the conversation's end. One the provider holds for later can
     /// still be taken back; [`Commands::held_quotes`] follows it from there.
     fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
+        if self.held_in(snapshot) {
+            return false;
+        }
         if self.in_transcript() && snapshot.turn_generation > self.turns {
             return true;
         }
-        if snapshot.exited || self.newly_held(snapshot) {
+        if snapshot.exited {
             return false;
         }
         match self.mode {
@@ -426,10 +429,12 @@ impl Outgoing {
         }
     }
 
-    /// Whether the provider holds a message for later that it did not when
-    /// this one went.
-    fn newly_held(&self, snapshot: &Snapshot) -> bool {
-        held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
+    /// Whether the provider holds this very message for later.
+    fn held_in(&self, snapshot: &Snapshot) -> bool {
+        snapshot
+            .queued_messages
+            .iter()
+            .any(|message| holds(&message.text, self.prompt.text()))
     }
 
     /// Whether `snapshot`, `waited` out [`TURN_PATIENCE`] since the provider
@@ -599,7 +604,7 @@ pub(super) struct Commands {
 struct HeldQuote {
     id: String,
     text: String,
-    /// The conversation's turns when it was first seen there.
+    /// The conversation's turns when it was last seen there.
     turns: u64,
 }
 
@@ -639,18 +644,31 @@ impl Commands {
         }
     }
 
+    /// Whether a message here quotes comments and is yet to reach the
+    /// conversation, as far as anything seen of it says.
+    pub(super) fn follows_quotes(&self) -> bool {
+        !self.held_quotes.is_empty()
+            || self
+                .outgoing()
+                .any(|outgoing| !outgoing.noted && quoted::quotes_comments(outgoing.prompt.text()))
+    }
+
     /// Follows the messages that quote comments through the provider's queue,
     /// whoever queued them. One that leaves it reached the conversation unless
     /// it was removed or the conversation ended, which returns what waits.
     fn follow_held_quotes(&mut self, snapshot: &Snapshot) {
-        for held in std::mem::take(&mut self.held_quotes) {
-            // Some providers number their queue by place, so what is held is
-            // told by its text as well.
-            let listed = snapshot
-                .queued_messages
+        let mut listed: Vec<_> = snapshot.queued_messages.iter().collect();
+        for mut held in std::mem::take(&mut self.held_quotes) {
+            // Some providers number their queue by place, so a message is told
+            // by its text: its ID can be another's by now.
+            let same = |message: &&chat::QueuedMessage| holds(&message.text, &held.text);
+            let place = listed
                 .iter()
-                .any(|message| message.id == held.id || holds(&message.text, &held.text));
-            if listed {
+                .position(|message| message.id == held.id && same(message))
+                .or_else(|| listed.iter().position(same));
+            if let Some(place) = place {
+                held.id.clone_from(&listed.remove(place).id);
+                held.turns = snapshot.turn_generation;
                 self.held_quotes.push(held);
                 continue;
             }
@@ -665,7 +683,7 @@ impl Commands {
                 self.delivered.push(held.text);
             }
         }
-        for message in &snapshot.queued_messages {
+        for message in listed {
             if !quoted::quotes_comments(&message.text) {
                 continue;
             }
@@ -677,16 +695,6 @@ impl Commands {
                 .find(|text| holds(&message.text, text))
                 .unwrap_or(&message.text)
                 .to_owned();
-            if let Some(held) = self
-                .held_quotes
-                .iter_mut()
-                .find(|held| held.id == message.id)
-            {
-                if !holds(&message.text, &held.text) {
-                    held.text = text;
-                }
-                continue;
-            }
             self.held_quotes.push(HeldQuote {
                 id: message.id.clone(),
                 text,
@@ -1042,10 +1050,11 @@ impl Commands {
         // What the provider still holds is found there again.
         self.held_quotes.clear();
         for settling in std::mem::take(&mut self.settling) {
-            // The provider took it, and it does not come back.
+            // The provider took it, and it does not come back. It can still
+            // hold one written during a turn.
             if let Effect::Outgoing(outgoing) = settling.effect
                 && !outgoing.noted
-                && outgoing.mode != PromptMode::Queue
+                && outgoing.in_transcript()
             {
                 self.note_delivered(outgoing.prompt.text());
             }
@@ -1144,7 +1153,7 @@ impl Commands {
             .partition(|unconfirmed| unconfirmed.outgoing.seen_in(snapshot, items));
         self.unconfirmed = unconfirmed;
         for unconfirmed in &seen {
-            if !unconfirmed.outgoing.newly_held(snapshot) {
+            if !unconfirmed.outgoing.held_in(snapshot) {
                 self.note_delivered(unconfirmed.outgoing.prompt.text());
             }
         }
@@ -1158,7 +1167,7 @@ impl Commands {
         {
             outgoing.arrived = true;
             settled.changed = true;
-            if !outgoing.newly_held(snapshot) {
+            if !outgoing.held_in(snapshot) {
                 let text = outgoing.prompt.text().to_owned();
                 self.note_delivered(&text);
             }

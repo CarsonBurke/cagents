@@ -229,9 +229,10 @@ impl Runtime {
         self.awaits_answer.filter(|_| !self.presents())
     }
 
-    /// Whether something here acts on the chat's metadata while it is hidden.
-    pub(in crate::app) fn sends_while_hidden(&self) -> bool {
-        self.queued.is_some() || !self.followups.is_empty()
+    /// Whether something here acts on the chat's metadata while it is hidden:
+    /// it sends what waits, or learns that a message quoting comments arrived.
+    pub(in crate::app) fn acts_while_hidden(&self) -> bool {
+        self.queued.is_some() || !self.followups.is_empty() || self.commands.follows_quotes()
     }
 
     /// Whether this chat's presentation stays in place while it is hidden.
@@ -436,7 +437,7 @@ impl Runtime {
         let frozen = self.retains_source_body();
         let retain_body = !frozen && (self.presents() || self.awaits_answer.is_some());
         let interested =
-            !frozen && (self.visible.load(Ordering::Relaxed) || self.sends_while_hidden());
+            !frozen && (self.visible.load(Ordering::Relaxed) || self.acts_while_hidden());
         match self.handle() {
             Some(handle) if frozen || handle.is_connected() => {
                 let result = if frozen {

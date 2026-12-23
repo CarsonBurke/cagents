@@ -105,6 +105,10 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
                 &text.display
             }
             .trim();
+            // It says what the quote beneath it is about, not what to do.
+            if crate::candidates::quoted::heads_comment(line) {
+                return None;
+            }
             let quoted = source.starts_with('>');
             let source = source.trim_start_matches(['>', ' ']);
             if source.starts_with("```") || source.starts_with("~~~") {
@@ -1070,6 +1074,17 @@ Review irrelevant expanded context";
             let text = format!("{}](", unit.repeat(64));
             assert_eq!(without_markdown_links(&text).display, text);
         }
+    }
+
+    #[test]
+    fn what_a_quoted_comment_is_about_is_no_task() {
+        assert_eq!(
+            channel_title_from_prompt(
+                "- https://github.com/me/app/pull/7\n  Comment on src/list.rs, lines 12 to 13:\n  > Too long\n\nDo these please"
+            )
+            .as_deref(),
+            Some("Do these please")
+        );
     }
 
     #[test]

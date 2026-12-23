@@ -39,10 +39,10 @@ impl Runtime {
         {
             // Nothing it reads is prepared where nobody sees it. A chat only
             // waiting for an answer shows what it read once it is shown.
-            if !self.sends_while_hidden() {
+            if !self.acts_while_hidden() {
                 return;
             }
-            // One with queued work acts on its metadata meanwhile, so it goes
+            // One with work of its own acts on its metadata meanwhile, so it goes
             // cold and follows that as any other hidden chat does.
             self.cool();
         }
@@ -107,7 +107,12 @@ impl Runtime {
         if !self.presents() {
             self.observe_plan(&snapshot);
             self.release_transcript_presentation();
+            let acted = self.acts_while_hidden();
             self.settle_commands(&snapshot, false);
+            if acted && !self.acts_while_hidden() {
+                // It was read only for what has now settled.
+                let _ = self.present();
+            }
             Arc::make_mut(&mut snapshot).evict_transcript();
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);

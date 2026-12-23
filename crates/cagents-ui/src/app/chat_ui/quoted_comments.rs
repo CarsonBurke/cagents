@@ -361,6 +361,99 @@ mod tests {
         }
     }
 
+    /// A chat hidden before its message arrived is read until it did, though
+    /// it keeps what it shows, and no longer.
+    #[test]
+    fn a_hidden_chat_learns_that_its_message_arrived() {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Claude,
+            project.path(),
+            Some("asked"),
+        );
+        let text = quoted::draft(&work());
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.set_visible(true).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(&text));
+        submit(&mut app, card);
+        answer(&mut app, card, Ok(()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.set_visible(false).unwrap();
+        assert!(runtime.warm_stamp().is_some());
+        assert!(runtime.handle().unwrap().is_visible_for_test());
+        assert!(delivered(&mut app).is_empty());
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+        });
+        assert_eq!(delivered(&mut app), [text.trim_end()]);
+        let handle = chat_runtime(&app, card).handle().unwrap();
+        assert!(!handle.is_visible_for_test(), "nothing more is awaited");
+    }
+
+    /// What the queue lists of others says nothing of a message that isn't
+    /// in it.
+    #[test]
+    fn a_message_steered_into_the_turn_is_told_from_one_queued_beside_it() {
+        let project = tempfile::tempdir().unwrap();
+        let text = quoted::draft(&work());
+        for (queued, arrived) in [("Then the tests", true), (text.trim_end(), false)] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = super::super::tests::live_chat_in(
+                &mut app,
+                Provider::Codex,
+                project.path(),
+                Some("asked"),
+            );
+            publish(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+                snapshot.capabilities.queue = true;
+                snapshot.capabilities.steer = true;
+            });
+            chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&text));
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
+            answer(&mut app, card, Ok(()));
+            assert!(delivered(&mut app).is_empty());
+            publish(&mut app, card, |snapshot| {
+                snapshot.queued_messages =
+                    vec![chat::QueuedMessage::new("q".into(), queued.into())];
+            });
+            assert_eq!(!delivered(&mut app).is_empty(), arrived, "{queued}");
+        }
+    }
+
+    /// Some providers number their queue by place, so a message takes the ID
+    /// of the one before it.
+    #[test]
+    fn messages_are_followed_through_a_queue_that_renumbers_them() {
+        let [first, second] = work().map(|item| quoted::draft(&[item]));
+        let listing = |messages: &[&String], busy, turn_generation| Snapshot {
+            busy,
+            turn_generation,
+            queued_messages: messages
+                .iter()
+                .enumerate()
+                .map(|(place, text)| chat::QueuedMessage::new(place.to_string(), (*text).clone()))
+                .collect(),
+            ..Snapshot::default()
+        };
+        let mut commands = commands::Commands::default();
+        commands.settle(&listing(&[&first, &second], true, 1), false);
+        assert!(commands.take_delivered().is_empty());
+        commands.settle(&listing(&[&second], true, 2), false);
+        assert_eq!(commands.take_delivered(), [first.as_str()]);
+        // The turn it waited out ends, and then the conversation is cleared.
+        commands.settle(&listing(&[&second], false, 2), false);
+        assert!(commands.follows_quotes());
+        commands.settle(&listing(&[], false, 2), false);
+        assert!(commands.take_delivered().is_empty());
+        assert!(!commands.follows_quotes());
+    }
+
     /// The daemon is asked what waits, page by page, and told of what the
     /// message carries of it. One it can't be asked about is an error, so it
     /// is asked again.
