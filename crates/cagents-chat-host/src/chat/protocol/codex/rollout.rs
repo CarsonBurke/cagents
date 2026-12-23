@@ -128,7 +128,7 @@ impl Rollout {
                 })
             {
                 let rest = self.span(end, length.saturating_sub(end));
-                return Ok(Some(parse_from(rest, line)));
+                return Ok(Some(parse_from(rest, line, &self.stopped_by_updates)));
             }
         }
         Ok(None)
