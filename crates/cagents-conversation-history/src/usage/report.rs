@@ -2,8 +2,8 @@
 use super::locate::{self, Locator};
 use super::split::{self, Fit};
 use super::store::{Recorded, Row, SLOT_MS};
-use crate::account::WindowKind;
 use crate::account::history::{UsageHistory, WindowHistory};
+use crate::account::{AccountId, WindowKind};
 use crate::agent::Provider;
 use cagents::usage::{
     self as wire, Breakdown, Coverage, Figures, Group, Missing, MissingReason, Part, PartKind,
@@ -23,6 +23,8 @@ const UNITS: f64 = 10_000.0;
 /// What the daemon knows beyond the counts.
 #[derive(Debug, Default)]
 pub struct Known {
+    /// Every account set up here, by its cache key.
+    pub accounts: HashMap<String, AccountId>,
     pub projects: Vec<PathBuf>,
     /// The names of the conversations it ran, by session.
     pub titles: HashMap<(Provider, String), String>,
@@ -84,7 +86,15 @@ pub fn report(
     }
     let account = query.account.as_deref();
     let chosen = |id: i64| {
-        account.is_none_or(|account| recorded.accounts.get(&id).is_some_and(|key| key == account))
+        account.is_none_or(|account| {
+            recorded.accounts.get(&id).is_some_and(|key| {
+                key == account
+                    || known
+                        .accounts
+                        .get(key)
+                        .is_some_and(|id| id.as_str() == account)
+            })
+        })
     };
 
     let mut total = Sum::default();
@@ -158,6 +168,7 @@ pub fn report(
             let key = recorded.accounts.get(&id)?;
             let name = key.split_once(':').map_or(key.as_str(), |(name, _)| name);
             Some(wire::Account {
+                id: known.accounts.get(key).cloned(),
                 provider: Provider::ALL
                     .into_iter()
                     .find(|provider| provider.executable() == name)?,

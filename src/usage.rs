@@ -3,6 +3,7 @@
 //!
 //! The daemon counts every conversation its computer has records of, open or
 //! not, and says which ones it has no figures for.
+use crate::account::AccountId;
 use crate::agent::Provider;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -11,7 +12,9 @@ use std::path::PathBuf;
 pub const MAX_DAYS: usize = 400;
 
 /// What the total is broken down by.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Breakdown {
     /// By project, and by worktree within one.
@@ -29,7 +32,8 @@ pub struct Query {
     pub days: Vec<i64>,
     #[serde(default)]
     pub by: Breakdown,
-    /// Only this account's, by its cache key.
+    /// Only this account's, by its ID, or by its [`Account::key`] where it
+    /// has none.
     #[serde(default)]
     pub account: Option<String>,
     /// Whether to count conversations that something other than cagents ran.
@@ -42,6 +46,18 @@ fn included() -> bool {
 }
 
 impl Query {
+    /// Asks about the last `days` days by this process's clock and time zone,
+    /// today among them. `None` where the clock can't be read.
+    pub fn last_days(days: usize) -> Option<Self> {
+        let now = i64::try_from(crate::chat::now_ms()?).ok()?;
+        Some(Self {
+            days: day_starts(days, now / 1_000)?,
+            by: Breakdown::default(),
+            account: None,
+            outside: true,
+        })
+    }
+
     /// Why it can't be answered.
     pub fn problem(&self) -> Option<&'static str> {
         if !(2..=MAX_DAYS + 1).contains(&self.days.len()) {
@@ -195,7 +211,11 @@ pub struct Conversation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
-    /// Its cache key.
+    /// `None` for one no longer set up in cagents, or never.
+    #[serde(default)]
+    pub id: Option<AccountId>,
+    /// Its provider and home, `claude:/home/reader/.claude`. Nothing follows
+    /// the provider where chats paid with a key of their own.
     pub key: String,
     pub provider: Provider,
     pub figures: Figures,
@@ -250,4 +270,71 @@ pub enum MissingReason {
     /// Its agent has no record of it: that was deleted before it was counted,
     /// or it never got an answer.
     NoRecord,
+}
+
+/// Where each of the last `days` days began, the one `now` is in being the
+/// last of them, and where that one ends: in Unix milliseconds, for `now` in
+/// seconds. Days are not all as long where clocks change.
+fn day_starts(days: usize, now: i64) -> Option<Vec<i64>> {
+    let now = libc::time_t::try_from(now).ok()?;
+    // SAFETY: a zeroed `tm` is valid, and `localtime_r` only writes to it.
+    let mut today: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut today) }.is_null() {
+        return None;
+    }
+    (today.tm_hour, today.tm_min, today.tm_sec) = (0, 0, 0);
+    // Whether it is summer time then is for the system to say.
+    today.tm_isdst = -1;
+    let days = i32::try_from(days).ok()?;
+    let mut starts = (1 - days..=1)
+        .map(|day| {
+            let mut start = today;
+            // A day before the first of the month is one of the last month.
+            start.tm_mday = start.tm_mday.checked_add(day)?;
+            // SAFETY: it reads and normalizes only the `tm` it is given.
+            let seconds = unsafe { libc::mktime(&mut start) };
+            (seconds != -1).then(|| i64::from(seconds) * 1_000)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    starts.dedup();
+    Some(starts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_days_are_whole_and_end_with_today() {
+        let now = 1_796_119_200;
+        let days = day_starts(31, now).unwrap();
+        assert_eq!(days.len(), 32);
+        assert!(days[30] <= now * 1_000 && now * 1_000 < days[31]);
+        for day in days.windows(2) {
+            assert!((23..=25).contains(&((day[1] - day[0]) / 3_600_000)));
+        }
+        for start in days {
+            let start = crate::chat::local_time(start / 1_000).unwrap();
+            // Where clocks change at midnight, the day begins at one.
+            assert!(start.hour <= 1 && start.minute == 0);
+        }
+    }
+
+    #[test]
+    fn a_query_covers_days_that_follow_each_other() {
+        let mut query = Query::last_days(7).unwrap();
+        assert_eq!((query.days.len(), query.problem()), (8, None));
+        assert!(query.from_ms() < query.until_ms());
+        query.days.swap(1, 2);
+        assert!(query.problem().is_some());
+        query.days.truncate(1);
+        assert!(query.problem().is_some());
+    }
+
+    #[test]
+    fn a_query_from_an_older_client_counts_everything() {
+        let query: Query = serde_json::from_str(r#"{"days":[0,1]}"#).unwrap();
+        assert!(query.outside);
+        assert_eq!((query.by, query.account), (Breakdown::Project, None));
+    }
 }

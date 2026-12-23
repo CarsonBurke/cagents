@@ -1836,7 +1836,7 @@ mod tests {
             query: Query {
                 days: vec![1_000, 86_401_000, 172_801_000],
                 by: Breakdown::Project,
-                account: Some("claude:/home/reader/.claude".into()),
+                account: Some("claude/system".into()),
                 outside: false,
             },
         };
@@ -1874,6 +1874,7 @@ mod tests {
                 figures,
             }],
             accounts: vec![Account {
+                id: Some("claude/system".parse().unwrap()),
                 key: "claude:/home/reader/.claude".into(),
                 provider: Provider::Claude,
                 figures,

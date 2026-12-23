@@ -258,13 +258,24 @@ fn an_account_is_chosen_without_hiding_the_others() {
     let mut record = example();
     record.0.accounts.insert(1, "claude:/other".into());
     record.used(0, 0, SITE, OPUS, 300_000).account = 1;
-    let report = made(
-        &Query {
-            account: Some("claude:/other".into()),
-            ..query(Breakdown::Project)
-        },
-        &record,
-    );
+    let known = Known {
+        accounts: HashMap::from([("claude:/other".into(), "claude/system".parse().unwrap())]),
+        ..Known::default()
+    };
+    let chosen = |account: &str| {
+        report(
+            &Query {
+                account: Some(account.into()),
+                ..query(Breakdown::Project)
+            },
+            &record.0,
+            &known,
+            &UsageHistory::default(),
+            &Recorded::default(),
+        )
+    };
+    let report = chosen("claude/system");
+    assert_eq!(report, chosen("claude:/other"));
     assert_eq!(shares(&report.groups), [("site", 1.0)]);
     let mut accounts: Vec<_> = report
         .accounts

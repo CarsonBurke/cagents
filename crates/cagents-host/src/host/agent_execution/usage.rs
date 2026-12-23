@@ -22,7 +22,7 @@ use cagents_conversation_history::usage::{
 };
 
 use crate::{
-    account::{cache::Cache, home::Homes, registry::Store},
+    account::{Account, cache::Cache, home::Homes, registry::Store},
     agent::Provider,
     host::{model::usage::Ran, service, state::SharedHost},
     model::TerminalId,
@@ -151,12 +151,8 @@ fn watch(
                 Some(account) => account.clone(),
                 None => {
                     // The registry is read only for a chat not seen before.
-                    let candidates = candidates.get_or_insert_with(|| {
-                        Store::installation()
-                            .and_then(|store| store.try_load().ok())
-                            .filter(|registry| !registry.is_newer())
-                            .map(|registry| Candidates::new(registry.all_accounts(homes.as_ref())))
-                    });
+                    let candidates = candidates
+                        .get_or_insert_with(|| known_accounts(homes.as_ref()).map(Candidates::new));
                     let Some(candidates) = candidates else {
                         continue;
                     };
@@ -323,15 +319,16 @@ fn settle(
     )
 }
 
+/// Every account set up here, or `None` while they can't be read.
+fn known_accounts(homes: Option<&Homes>) -> Option<Vec<Account>> {
+    let registry = Store::installation()?.try_load().ok()?;
+    (!registry.is_newer()).then(|| registry.all_accounts(homes))
+}
+
 /// Where the providers of every account on this computer keep their records,
 /// or `None` while the accounts can't be read.
 fn find_roots(homes: Option<&Homes>) -> Option<Vec<Root>> {
-    let registry = Store::installation()?
-        .try_load()
-        .ok()
-        .filter(|registry| !registry.is_newer())?;
-    let mut roots: Vec<Root> = registry
-        .all_accounts(homes)
+    let mut roots: Vec<Root> = known_accounts(homes)?
         .into_iter()
         .filter_map(|account| {
             Some(Root {
@@ -390,6 +387,11 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
         .unwrap_or_else(|p| p.into_inner())
         .execution_connection()?;
     let mut known = Known {
+        accounts: known_accounts(Homes::installation().as_ref())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|account| Some((account.cache_key()?, account.id())))
+            .collect(),
         projects: connection
             .projects()?
             .into_iter()

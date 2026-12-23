@@ -151,6 +151,11 @@ fn info_json(report: &Report) -> Result<Value, AppError> {
     Ok(data)
 }
 
+/// Every account as last read, for what a listing calls them.
+pub(super) fn usage_names(client: &mut ControlClient) -> Result<Report, AppError> {
+    read_report(client, effective_authority(), list::query(None))
+}
+
 fn read_report(
     client: &mut ControlClient,
     authority: Authority,
