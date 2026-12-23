@@ -1704,6 +1704,31 @@ impl State {
             .map_or((0, 0), |file| (file.comments, file.unresolved))
     }
 
+    /// The file a comment was started on and not sent, which it stays with
+    /// while the review shows another or its description.
+    pub(super) fn draft_path(&self) -> Option<&str> {
+        let holding = |holds: &dyn Fn(&PullRequestReviewThread) -> bool| {
+            self.discussion
+                .conversation
+                .as_ref()?
+                .threads
+                .iter()
+                .find(|thread| holds(thread))
+                .map(|thread| thread.path.as_str())
+        };
+        match &self.discussion.composer.as_ref()?.destination {
+            Destination::Line(anchor) => Some(&anchor.path),
+            Destination::File(path) => Some(path),
+            Destination::Reply(id) => holding(&|thread| thread.id == *id),
+            Destination::Edit(id) => holding(&|thread| {
+                thread
+                    .comments
+                    .iter()
+                    .any(|comment| comment.id.as_ref() == Some(id))
+            }),
+        }
+    }
+
     pub fn annotation_revision(&self) -> (u64, u64) {
         (self.generation, self.discussion.revision)
     }

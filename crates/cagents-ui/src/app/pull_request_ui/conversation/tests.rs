@@ -1367,7 +1367,7 @@ fn a_rows_number_and_link_name_its_pull_request() {
     delegated.pull_request = None;
     assert_eq!(number_label(Some(&list), &delegated), "upstream/repo#2");
     assert!(
-        matches!(open(&delegated), Some(Action::Open { repository, number: 2, url })
+        matches!(open(&delegated, false), Some(Action::Open { repository, number: 2, url, .. })
             if repository == repo("upstream")
                 && url.as_str() == "https://github.com/upstream/repo/pull/2")
     );
@@ -1436,7 +1436,11 @@ fn a_rows_menu_offers_what_the_row_has() {
     };
     assert!(matches!(
         action("Review pull request"),
-        Some(Action::Open { number: 9, .. })
+        Some(Action::Open {
+            number: 9,
+            changes: true,
+            ..
+        })
     ));
     assert!(matches!(
         action("Link"),

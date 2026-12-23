@@ -637,15 +637,17 @@ pub mod test_support {
             }
         }
 
-        /// Shows the review of #7 in `state`, loaded as the pane loads it,
-        /// so Check out pull request can ask for this checkout.
+        /// Shows the review of #7, which changes `src/main.rs`, in `state`,
+        /// loaded as the pane loads it, so Check out pull request can ask for
+        /// this checkout.
         pub fn open_review(&self, state: &mut State) {
             drop(state.update(super::super::Action::Open(ReviewTarget {
                 repository: self.key.clone(),
                 worktree: self.repository.clone(),
                 pull_request: Arc::new(self.pull_request()),
             })));
-            let mut loaded = super::super::test_support::loaded(Vec::new(), Vec::new());
+            let file = super::super::test_support::entry("src/main.rs", ChangeKind::Modified);
+            let mut loaded = super::super::test_support::loaded(vec![file], Vec::new());
             loaded.pull_request = self.pull_request();
             loaded.context.head_oid = self.head.as_str().to_owned();
             loaded.range = self.range();

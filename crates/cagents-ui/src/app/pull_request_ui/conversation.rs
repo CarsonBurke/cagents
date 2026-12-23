@@ -1417,7 +1417,7 @@ fn work_row<'a>(
     }
     let subtitle = subtitle(subtitle_diff, files, counts_tip, marks, subtitle_number);
     let press = match work {
-        Work::PullRequest { row, .. } => open(row),
+        Work::PullRequest { row, .. } => open(row, false),
         Work::Worktree(worktree) => Some(Action::OpenChanges {
             card,
             path: worktree.path.clone(),
@@ -1435,7 +1435,11 @@ fn work_row<'a>(
     }
     let opens = work.pull_request().and_then(|row| {
         let browser = Url::parse(&row.url()).ok()?;
-        Some((row.number, review.then(|| open(row)).flatten(), browser))
+        Some((
+            row.number,
+            review.then(|| open(row, true)).flatten(),
+            browser,
+        ))
     });
     let region = crate::ui_controls::hover_reveal::Region::new();
     let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(4);
@@ -1719,7 +1723,7 @@ fn menu_entries(
         ));
     }
     if let Some(row) = work.pull_request() {
-        if review && let Some(opening) = open(row) {
+        if review && let Some(opening) = open(row, true) {
             entries.push(item("Review pull request", Icon::PullRequest, opening));
         }
         if let Ok(url) = Url::parse(&row.url()) {
@@ -1886,12 +1890,14 @@ fn repository_label(repository: &GitHubRepoKey) -> String {
     }
 }
 
-/// Opening the row's pull request, where the settings send pull requests.
-fn open(row: &ConversationPullRequest) -> Option<Action> {
+/// Opening the row's pull request, or its `changes`, where the settings send
+/// pull requests.
+fn open(row: &ConversationPullRequest, changes: bool) -> Option<Action> {
     Url::parse(&row.url()).ok().map(|url| Action::Open {
         repository: row.repository.clone(),
         number: row.number,
         url,
+        changes,
     })
 }
 

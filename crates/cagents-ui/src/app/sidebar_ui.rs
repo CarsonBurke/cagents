@@ -579,7 +579,7 @@ impl Cagents {
                     if self.pull_request_target(project_id, number).is_some()
                         && !self.project_elsewhere(project_id) =>
                 {
-                    self.review_pull_request(project_id, number)
+                    self.review_pull_request(project_id, number, false)
                 }
                 // A pull request the project's GitHub state no longer
                 // lists can still be read on GitHub.
