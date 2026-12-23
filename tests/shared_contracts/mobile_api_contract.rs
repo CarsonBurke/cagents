@@ -410,6 +410,45 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             ),
         ),
         (
+            "file.resume",
+            request(
+                93,
+                Call::ResumeFile(FileToResume {
+                    upload: "5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into(),
+                    name: "build.log".into(),
+                    total: 11,
+                    sha256: "7ba4c6a4bc4d2b0cb0b1f5b2a62ae0ff6b8e0f3ab8e1f3bb1c1e1c1b7e3f9a55"
+                        .into(),
+                }),
+            ),
+        ),
+        (
+            "ok received",
+            server(ServerLine::Ok {
+                id: 93,
+                reply: Reply {
+                    received: Some(6),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "welcome resume uploads",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::AttachFiles,
+                    Feature::ResumeUploads,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
             "conversation.send_files",
             request(
                 92,

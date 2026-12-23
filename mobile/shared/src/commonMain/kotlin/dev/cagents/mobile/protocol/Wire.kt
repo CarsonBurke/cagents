@@ -62,6 +62,7 @@ sealed interface ServerLine {
         val done: WorkDone? = null,
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
+        val received: Long? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -114,6 +115,7 @@ fun decodeServerLine(line: String): ServerLine {
             done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
+            received = obj.long("received"),
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -481,6 +483,20 @@ sealed class Call(val op: String) {
             put("sha256", sha256)
             put("offset", offset)
             put("base64", base64)
+        }
+    }
+
+    /**
+     * Asks how much of a file the computer has from an earlier connection,
+     * before its first part on this one, under [Feature.ResumeUploads]. The
+     * answer is [ServerLine.Ok.received]: the offset of the next part.
+     */
+    data class ResumeFile(val upload: String, val name: String, val total: Long, val sha256: String) : Call("file.resume") {
+        override fun params() = buildJsonObject {
+            put("upload", upload)
+            put("name", name)
+            put("total", total)
+            put("sha256", sha256)
         }
     }
 

@@ -29,6 +29,7 @@ mod details;
 mod files;
 mod history;
 mod overview;
+mod partials;
 mod presence;
 mod publish;
 mod push;
@@ -453,8 +454,8 @@ impl Daemon {
 /// The welcome, offering [`api::Feature::PushWake`] only with this
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
-/// [`api::Feature::LimitWaits`] and [`api::Feature::AttachFiles`] only when
-/// the daemon serves them. What `scope` doesn't allow is withheld.
+/// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`] and
+/// [`api::Feature::ResumeUploads`] only when the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
@@ -475,6 +476,7 @@ fn welcome(
     }
     if daemon.stages_files {
         features.push(api::Feature::AttachFiles);
+        features.push(api::Feature::ResumeUploads);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -1140,6 +1142,13 @@ impl Bridge {
                 let daemon = self.welcomed();
                 self.files
                     .stage(id, part, daemon, &self.outbox)
+                    .map_err(Failure::Refused)?;
+                Ok(Answered::Later)
+            }
+            api::Call::ResumeFile(file) => {
+                let daemon = self.welcomed();
+                self.files
+                    .resume(id, file, daemon, &self.outbox)
                     .map_err(Failure::Refused)?;
                 Ok(Answered::Later)
             }

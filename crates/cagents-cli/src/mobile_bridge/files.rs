@@ -13,9 +13,13 @@
 //! message can't be sent with it twice, and what no message took is removed
 //! when the phone drops it or the connection ends. A bridge that is killed
 //! leaves its files to the store, which keeps none for long.
+//!
+//! A phone that asks to can pick a file up where an earlier connection left
+//! it: a copy of what arrived ([`Partials`]) is then given to the store again
+//! before the rest.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -34,7 +38,11 @@ use cagents::{
 use cagents_mobile_api as api;
 use uuid::Uuid;
 
-use super::{Outbox, Welcomed, bad_request, conversation, not_given, work::error};
+use super::{
+    Outbox, Welcomed, bad_request, conversation, not_given,
+    partials::{Partial, Partials},
+    work::error,
+};
 
 /// Parts that may wait for the one being stored. A phone sends the next once
 /// the last was answered.
@@ -47,6 +55,8 @@ pub struct Ledger {
     held: Mutex<Held>,
     /// Where the daemon keeps them, from which it removes the unsent.
     store: Option<PathBuf>,
+    /// What arrived of those the phone may resume on another connection.
+    partials: Partials,
 }
 
 impl Default for Ledger {
@@ -54,6 +64,7 @@ impl Default for Ledger {
         Self {
             held: Mutex::default(),
             store: file_upload::store_directory(),
+            partials: Partials::default(),
         }
     }
 }
@@ -63,6 +74,8 @@ struct Held {
     /// The connection ended: nothing more is kept.
     closed: bool,
     files: HashMap<Uuid, File>,
+    /// The uploads the phone asked to resume, whose copies are kept.
+    resumable: HashSet<Uuid>,
 }
 
 struct File {
@@ -74,6 +87,13 @@ struct File {
     received: u64,
     /// Where the store keeps it, once whole.
     path: Option<PathBuf>,
+}
+
+impl File {
+    /// Whether `part` is of this file.
+    fn holds(&self, part: &api::FilePart) -> bool {
+        self.name == part.name && self.total == part.total && self.sha256 == part.sha256
+    }
 }
 
 impl Ledger {
@@ -133,9 +153,7 @@ impl Ledger {
             file.path.is_none()
                 && file.received == part.offset
                 && bytes <= file.total - file.received
-                && file.name == part.name
-                && file.total == part.total
-                && file.sha256 == part.sha256
+                && file.holds(part)
         });
         match expected {
             Some(file) => Ok(file.stored),
@@ -162,12 +180,42 @@ impl Ledger {
         Err(error(api::ErrorCode::Unavailable, INTERRUPTED))
     }
 
+    /// How much of the file `part` is of this connection holds already, all
+    /// of it once whole. Otherwise what arrives of it is kept from now on.
+    fn resume(&self, upload: Uuid, part: &api::FilePart) -> Result<Option<u64>, api::Error> {
+        let mut held = self.held();
+        if held.closed {
+            return Err(error(api::ErrorCode::Unavailable, INTERRUPTED));
+        }
+        held.resumable.insert(upload);
+        match held.files.get(&upload) {
+            None => Ok(None),
+            Some(file) if file.holds(part) => Ok(Some(file.received)),
+            Some(_) => Err(bad_request("That file was already sent.")),
+        }
+    }
+
+    /// Whether what arrives of `upload` is kept.
+    fn resumable(&self, upload: Uuid) -> bool {
+        self.held().resumable.contains(&upload)
+    }
+
+    /// Keeps `bytes` of `file` from `offset`, unless it was dropped meanwhile.
+    fn keep(&self, file: &Partial, upload: Uuid, offset: u64, bytes: &[u8]) {
+        // Under the lock, so that dropping it can't be overtaken.
+        let held = self.held();
+        if held.files.contains_key(&upload) {
+            self.partials.keep(file, offset, bytes);
+        }
+    }
+
     /// Drops `upload`, whole or not.
     fn discard(&self, upload: Uuid) {
         let file = self.held().files.remove(&upload);
         if let Some(file) = file {
             self.remove(file.path.as_deref());
         }
+        self.partials.remove(upload);
     }
 
     /// Drops `upload` if it isn't whole.
@@ -270,6 +318,13 @@ pub struct Sent {
 }
 
 impl Sent {
+    /// The conversation has the message, and with it the files.
+    pub fn delivered(self) {
+        for (upload, _) in &self.files {
+            self.ledger.partials.remove(*upload);
+        }
+    }
+
     /// The conversation didn't take the message, so they are staged as
     /// before it.
     pub fn refused(self) {
@@ -302,6 +357,10 @@ enum Job {
         id: u64,
         part: api::FilePart,
     },
+    Resume {
+        id: u64,
+        file: api::FileToResume,
+    },
     /// Files were dropped, which may leave none arriving.
     Dropped,
 }
@@ -326,6 +385,22 @@ impl Files {
         daemon: Welcomed,
         outbox: &Outbox,
     ) -> Result<(), api::Error> {
+        self.queue(Job::Part { id, part }, daemon, outbox)
+    }
+
+    /// Finds what an earlier connection left of `file`, as [`Self::stage`]
+    /// stores a part.
+    pub(super) fn resume(
+        &mut self,
+        id: u64,
+        file: api::FileToResume,
+        daemon: Welcomed,
+        outbox: &Outbox,
+    ) -> Result<(), api::Error> {
+        self.queue(Job::Resume { id, file }, daemon, outbox)
+    }
+
+    fn queue(&mut self, job: Job, daemon: Welcomed, outbox: &Outbox) -> Result<(), api::Error> {
         if self.jobs.is_none() {
             let (jobs, waiting) = mpsc::sync_channel(WAITING_PARTS);
             let (ledger, outbox) = (self.ledger.clone(), outbox.clone());
@@ -341,14 +416,13 @@ impl Files {
             self.jobs = Some(jobs);
         }
         let jobs = self.jobs.as_ref().expect("started above");
-        jobs.try_send(Job::Part { id, part })
-            .map_err(|refused| match refused {
-                TrySendError::Full(_) => error(
-                    api::ErrorCode::Unavailable,
-                    "The computer is still taking the last part of a file.",
-                ),
-                TrySendError::Disconnected(_) => error(api::ErrorCode::Unavailable, INTERRUPTED),
-            })
+        jobs.try_send(job).map_err(|refused| match refused {
+            TrySendError::Full(_) => error(
+                api::ErrorCode::Unavailable,
+                "The computer is still taking the last part of a file.",
+            ),
+            TrySendError::Disconnected(_) => error(api::ErrorCode::Unavailable, INTERRUPTED),
+        })
     }
 
     /// Drops the files `uploads` name, those still arriving too.
@@ -377,23 +451,38 @@ impl Files {
 /// by. It lasts while a file is arriving; the store drops an unfinished file
 /// with it.
 fn store_parts(waiting: &Receiver<Job>, daemon: &Welcomed, ledger: &Ledger, outbox: &Outbox) {
+    ledger.partials.prune();
     let mut client: Option<ControlClient> = None;
     for job in waiting {
-        if let Job::Part { id, part } = job {
-            let stored = store_part(part, ledger, |operation| {
-                if client.is_none() {
-                    client = Some(daemon.connect()?);
+        let store = |operation| {
+            if client.is_none() {
+                client = Some(daemon.connect()?);
+            }
+            let control = client.as_mut().expect("connected above");
+            control.device_operation(operation).map_err(|failure| {
+                if !matches!(failure, ControlError::Remote { .. }) {
+                    client = None;
+                    ledger.interrupted();
                 }
-                let control = client.as_mut().expect("connected above");
-                control.device_operation(operation).map_err(|failure| {
-                    if !matches!(failure, ControlError::Remote { .. }) {
-                        client = None;
-                        ledger.interrupted();
-                    }
-                    refusal(failure)
-                })
-            });
-            outbox.answer(id, stored.map(|()| api::Reply::default()));
+                refusal(failure)
+            })
+        };
+        match job {
+            Job::Part { id, part } => {
+                let stored = store_part(part, ledger, store);
+                outbox.answer(id, stored.map(|()| api::Reply::default()));
+            }
+            Job::Resume { id, file } => {
+                let found = resume_file(file, ledger, store);
+                outbox.answer(
+                    id,
+                    found.map(|received| api::Reply {
+                        received: Some(received),
+                        ..api::Reply::default()
+                    }),
+                );
+            }
+            Job::Dropped => {}
         }
         if !ledger.arriving() {
             client = None;
@@ -406,39 +495,51 @@ fn store_part(
     ledger: &Ledger,
     store: impl FnOnce(Operation) -> Result<Reply, api::Error>,
 ) -> Result<(), api::Error> {
-    let upload =
-        Uuid::parse_str(&part.upload).map_err(|_| bad_request("The file has no identifier."))?;
-    let stored = store_admitted(upload, part, ledger, store);
-    if stored.is_err() {
+    let upload = upload_id(&part.upload)?;
+    let stored = store_decoded(upload, part, ledger, store);
+    if let Err(refusal) = &stored {
         // The phone starts over; one that came whole before stays.
         ledger.abandon(upload);
+        if refusal.code != api::ErrorCode::Unavailable {
+            // The bytes themselves may be why.
+            ledger.partials.remove(upload);
+        }
     }
     stored
 }
 
-fn store_admitted(
-    upload: Uuid,
-    part: api::FilePart,
-    ledger: &Ledger,
-    store: impl FnOnce(Operation) -> Result<Reply, api::Error>,
-) -> Result<(), api::Error> {
-    if part.name.trim().is_empty() || part.name.len() > api::MAX_FILE_NAME_BYTES {
+fn upload_id(upload: &str) -> Result<Uuid, api::Error> {
+    Uuid::parse_str(upload).map_err(|_| bad_request("The file has no identifier."))
+}
+
+/// Refuses a file whose name or size the store would.
+fn check_file(name: &str, total: u64) -> Result<(), api::Error> {
+    if name.trim().is_empty() || name.len() > api::MAX_FILE_NAME_BYTES {
         return Err(bad_request("The file's name is missing or too long."));
     }
-    let name = Path::new(&part.name)
+    let name = Path::new(name)
         .file_name()
         .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    if part.total == 0 {
+        .to_string_lossy();
+    if total == 0 {
         return Err(bad_request(&format!("{name} is empty.")));
     }
-    if part.total > api::MAX_UPLOAD_FILE_BYTES {
+    if total > api::MAX_UPLOAD_FILE_BYTES {
         return Err(bad_request(&format!(
             "{name} is over {}, the most a phone can send.",
             cagents::artifact::size_label(api::MAX_UPLOAD_FILE_BYTES)
         )));
     }
+    Ok(())
+}
+
+fn store_decoded(
+    upload: Uuid,
+    part: api::FilePart,
+    ledger: &Ledger,
+    store: impl FnOnce(Operation) -> Result<Reply, api::Error>,
+) -> Result<(), api::Error> {
+    check_file(&part.name, part.total)?;
     let malformed = || bad_request("That part of the file couldn't be read.");
     if part.base64.len() > api::MAX_FILE_PART_BYTES.div_ceil(3) * 4 {
         return Err(malformed());
@@ -451,15 +552,35 @@ fn store_admitted(
     {
         return Err(malformed());
     }
+    let copy = ledger
+        .resumable(upload)
+        .then(|| Partial::new(upload, part.total, &part.sha256))
+        .flatten()
+        .map(|file| (file, bytes.clone()));
+    store_bytes(upload, &part, bytes, ledger, store)?;
+    if let Some((file, bytes)) = copy {
+        ledger.keep(&file, upload, part.offset, &bytes);
+    }
+    Ok(())
+}
+
+/// Gives the store `bytes`, which start at `part`'s offset in its file.
+fn store_bytes(
+    upload: Uuid,
+    part: &api::FilePart,
+    bytes: Vec<u8>,
+    ledger: &Ledger,
+    store: impl FnOnce(Operation) -> Result<Reply, api::Error>,
+) -> Result<(), api::Error> {
     let received = part.offset + bytes.len() as u64;
-    let stored = ledger.admit(upload, &part, bytes.len() as u64)?;
+    let stored = ledger.admit(upload, part, bytes.len() as u64)?;
     let reply = store(Operation::StageFilePart(file_upload::FilePart {
         upload: stored,
         // The store has one rule for every provider's files.
         provider: Provider::Claude,
-        name: part.name,
+        name: part.name.clone(),
         total: part.total,
-        sha256: part.sha256,
+        sha256: part.sha256.clone(),
         offset: part.offset,
         bytes,
     }))?;
@@ -476,6 +597,51 @@ fn store_admitted(
         return Err(error(api::ErrorCode::Internal, INTERRUPTED));
     }
     ledger.advance(upload, received, path)
+}
+
+/// Stages what an earlier connection left of `file`, and answers how much
+/// that is. A copy the store won't have is worth nothing: the phone then
+/// starts over, and hears why if the file itself is refused.
+fn resume_file(
+    file: api::FileToResume,
+    ledger: &Ledger,
+    mut store: impl FnMut(Operation) -> Result<Reply, api::Error>,
+) -> Result<u64, api::Error> {
+    let upload = upload_id(&file.upload)?;
+    check_file(&file.name, file.total)?;
+    let mut part = api::FilePart {
+        upload: file.upload,
+        name: file.name,
+        total: file.total,
+        sha256: file.sha256,
+        offset: 0,
+        base64: String::new(),
+    };
+    if let Some(received) = ledger.resume(upload, &part)? {
+        return Ok(received);
+    }
+    let Some(kept) = Partial::new(upload, part.total, &part.sha256) else {
+        return Ok(0);
+    };
+    let held = ledger.partials.held(&kept).min(part.total);
+    while part.offset < held {
+        let count = (held - part.offset).min(api::MAX_FILE_PART_BYTES as u64);
+        let given = ledger
+            .partials
+            .read(&kept, part.offset, count as usize)
+            .map_err(|failure| error(api::ErrorCode::Internal, &failure.to_string()))
+            .and_then(|bytes| store_bytes(upload, &part, bytes, ledger, &mut store));
+        if let Err(refusal) = given {
+            ledger.abandon(upload);
+            if refusal.code == api::ErrorCode::Unavailable {
+                return Err(refusal);
+            }
+            ledger.partials.remove(upload);
+            return Ok(0);
+        }
+        part.offset += count;
+    }
+    Ok(held)
 }
 
 /// Why the store refused a part. It speaks of itself as the device, which to

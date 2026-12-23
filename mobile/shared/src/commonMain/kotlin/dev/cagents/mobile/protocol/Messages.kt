@@ -99,6 +99,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** Sending files that aren't photos with a message, where the conversation takes attachments. */
     AttachFiles("attach_files"),
 
+    /** Going on with a file whose connection dropped from what the computer has of it, with [Call.ResumeFile]. */
+    ResumeUploads("resume_uploads"),
+
     /** Reading the computer's accounts and what each has left, with [Call.ReadAccounts]. */
     Usage("usage"),
 

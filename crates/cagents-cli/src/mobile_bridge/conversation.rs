@@ -991,7 +991,12 @@ impl Connection {
                 ),
             },
             Some(Pending::Chat { id, attached, .. }) => match envelope.message {
-                ServerMessage::Response { .. } => self.outbox.ok(id),
+                ServerMessage::Response { .. } => {
+                    if let Some(attached) = attached {
+                        attached.files.delivered();
+                    }
+                    self.outbox.ok(id);
+                }
                 ServerMessage::Error(error) => {
                     // Staged again before the phone hears, so it can drop
                     // them. Any other failure leaves it open whether the
