@@ -945,8 +945,13 @@ its first part:
 `total` when the file is already whole and staged. After it the file is staged
 on this connection as far as that, and counts toward what the connection holds.
 A file whose bytes don't match its `sha256` at the end is refused and forgotten,
-so asking again answers 0. The computer keeps what arrived for a day, until a
-message has taken the file or until `file.discard`.
+so asking again answers 0.
+
+What arrived is removed once a message has taken the file, or with
+`file.discard`. Otherwise it stays for at least a day after its last part,
+unless what phones left comes to over 256 MiB: the oldest beyond that go first.
+The computer removes both when a phone next connects, and when a connection
+first sends a file, so while no phone does, it can stay longer than a day.
 
 ### Messages whose answer was lost
 

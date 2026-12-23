@@ -209,6 +209,11 @@ impl Ledger {
         }
     }
 
+    /// Removes what phones that never came back left to resume.
+    pub fn forget_abandoned(&self) {
+        self.partials.prune();
+    }
+
     /// Drops `upload`, whole or not.
     fn discard(&self, upload: Uuid) {
         let file = self.held().files.remove(&upload);
