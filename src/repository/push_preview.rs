@@ -258,7 +258,7 @@ fn changed_gitlinks(raw: &[u8]) -> BTreeMap<Vec<u8>, Vec<Oid>> {
         if *mode != "160000" {
             continue;
         }
-        let Ok(oid) = Oid::parse_object(oid) else {
+        let Ok(oid) = Oid::parse_object(*oid) else {
             continue;
         };
         let commits = changed.entry(path.to_vec()).or_default();
