@@ -1196,7 +1196,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         sticky_viewport.clone(),
     );
     // Under the pointer, the control neither comes nor goes: it would move
-    // the In progress rows below it.
+    // the Working rows below it.
     if nav
         .list_hold
         .get()
@@ -2998,7 +2998,7 @@ fn compact_project<'a>(
     // the full project aggregate. In All, a Folder root has no row of its
     // own and hidden checkouts leave their panes' rows, so the chip keeps
     // what no drawn channel or pane carries. The Attention list draws every
-    // row it counts, in its main section or In progress, so its chip
+    // row it counts, in its main section or Working, so its chip
     // repeats none of them, as the expanded header does not.
     let badge = if members.is_empty() {
         Some(nav.project_attention(entity.id))
@@ -4079,7 +4079,7 @@ pub fn in_progress_focus_id() -> Id {
     stable_id("attention.in_progress")
 }
 
-/// Whether keyboard focus is on one of the In progress rows drawn now.
+/// Whether keyboard focus is on one of the Working rows drawn now.
 ///
 /// Folding the section takes those rows out of the widget tree and their
 /// focus with them, which would leave the next Tab to start over from the
@@ -4253,7 +4253,7 @@ pub(super) fn in_progress_section(
     }
 }
 
-/// An "In progress" row, drawn like the row it stands for: its kind, its
+/// A "Working" row, drawn like the row it stands for: its kind, its
 /// title and where it is, and its work in the indicator slot. The section
 /// gathers rows from every project, so the place names the project, and for
 /// a pane also its checkout: "Claude Code · cagents › fix-sidebar".

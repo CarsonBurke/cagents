@@ -191,7 +191,7 @@ impl SidebarState {
         }
     }
 
-    /// Grows the hold with the In progress rows that arrived since it was
+    /// Grows the hold with the Working rows that arrived since it was
     /// taken, in the order they arrived, so each keeps its slot as later
     /// ones come and go. The application runs this at the tail of every
     /// update.
@@ -1691,7 +1691,7 @@ impl SidebarState {
         !self.nav.in_progress_open
     }
 
-    /// Toggles In progress for a press the application handles, and says
+    /// Toggles Working for a press the application handles, and says
     /// whether that press asks to fold it.
     ///
     /// Folding takes the rows out of the tree, so the fold waits until a
@@ -1723,7 +1723,7 @@ impl SidebarState {
         pending
     }
 
-    /// Unfolds In progress, so a row in it can be shown, and drops any fold
+    /// Unfolds Working, so a row in it can be shown, and drops any fold
     /// still waiting on its probe.
     pub fn unfold_in_progress(&mut self) {
         if !self.nav.in_progress_open {

@@ -3360,7 +3360,7 @@ impl NavigationListState {
 
     /// Whether the list draws a row for `card`, a pane of `project`: every
     /// pane while the project's checkouts are hidden, and in the Attention
-    /// list one needing the user, kept there, or working under In progress.
+    /// list one needing the user, kept there, or at work under Working.
     fn draws_pane(&self, project: &SidebarProject, card: &SidebarCard) -> bool {
         self.lists_panes(project)
             || (self.filter == SidebarFilter::Attention
@@ -3469,7 +3469,7 @@ impl NavigationListState {
         self.list_hold.is_held()
     }
 
-    /// Whether the held list kept `row` in its In progress section.
+    /// Whether the held list kept `row` in its Working section.
     fn held_in_progress(&self, row: SelectionRow) -> bool {
         self.list_hold
             .get()
@@ -3540,7 +3540,7 @@ impl NavigationListState {
     /// for what needs the user, and its indicator says which; the work
     /// spinner there would claim the row is listed for its work, which In
     /// progress is for. A row kept there after the user dealt with it has no
-    /// news to show, so its work still shows: it never moves to In progress.
+    /// news to show, so its work still shows: it never moves to Working.
     /// Rows elsewhere draw everything.
     fn shown_attention(&self, attention: AttentionSummary) -> AttentionSummary {
         if self.filter == SidebarFilter::Attention && attention.needs_attention() {
@@ -3573,7 +3573,7 @@ impl NavigationListState {
 
     /// Whether the Attention list's main section lists `row`, which `live`
     /// says it would now. While the pointer holds the list, a row it listed
-    /// stays, and one held in In progress keeps its slot there, whatever its
+    /// stays, and one held in Working keeps its slot there, whatever its
     /// agent has done since. A row whose agent `asks` the user for something
     /// joins at once: a new approval or question must not wait for the
     /// pointer. Other news, such as an unread reply, waits for the pointer to
@@ -3582,7 +3582,7 @@ impl NavigationListState {
     /// (#4770); the header's attention control counts it meanwhile.
     fn held_in_list(&self, row: SelectionRow, live: bool, asks: bool) -> bool {
         match self.list_hold.get() {
-            // A folded In progress section shows no slot to keep.
+            // A folded Working section shows no slot to keep.
             Some(hold) => {
                 hold.listed.contains(&row)
                     || (live
@@ -3798,7 +3798,7 @@ pub struct SidebarState {
     /// Automations counts them, since no channel row can, and its list says
     /// which: each reads Paused.
     automation_attention: usize,
-    /// A press asked to fold In progress, and the fold waits on a probe of
+    /// A press asked to fold Working, and the fold waits on a probe of
     /// where keyboard focus is; see [`Self::toggle_in_progress`].
     in_progress_fold_pending: bool,
     /// The pane workspace focus names, as the application last reported it.
@@ -3993,7 +3993,7 @@ pub enum SidebarAction {
     /// The pointer came over the project list, or left it. See
     /// [`SidebarState::hover_list`].
     ListHover(bool),
-    /// Folds or unfolds the Attention list's "In progress" section.
+    /// Folds or unfolds the Attention list's "Working" section.
     ToggleInProgress,
     /// Shows or hides the search controls. Hiding them returns the keyboard
     /// to the search toggle.

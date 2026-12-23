@@ -2575,7 +2575,7 @@ fn hidden_checkouts_give_every_open_pane_a_row_in_their_place() {
     );
 
     // The Attention list is unchanged: the idle pane is not in it, and the
-    // working one waits under In progress.
+    // working one waits under Working.
     state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
     assert_eq!(
         visible_selection_rows(&model, &state, false),
@@ -9472,7 +9472,7 @@ fn settle(state: &mut SidebarState, model: &SidebarModel, card: CardId) {
 /// One open terminal pane per card, each scoped to its checkout, as the
 /// workspace holds unchanneled panes.
 /// One project's header and rows as the list draws them, without the
-/// rest of the list, In progress included.
+/// rest of the list, Working included.
 fn project_section(
     model: &SidebarModel,
     state: &SidebarState,
@@ -9657,9 +9657,7 @@ fn attention_keeps_read_rows_listed_and_dimmed_until_hidden() {
     for compact in [false, true] {
         let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
         assert!(
-            names
-                .iter()
-                .any(|name| name == "Hide read and handled rows"),
+            names.iter().any(|name| name == "Hide handled"),
             "compact={compact}: {names:?}"
         );
     }
@@ -9871,7 +9869,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
         names.contains(&format!("{collapsed_name}, 1 agent waiting for your input")),
         "the collapsed project button describes its waiting indicator: {names:?}"
     );
-    // The working pane's own row, under In progress, draws a spinner;
+    // The working pane's own row, under Working, draws a spinner;
     // the project's header and rows must not.
     assert!(
         !draws_work_spinner(&project_section(&model, &state, project, false)),
@@ -9971,7 +9969,7 @@ fn attention_keeps_a_pane_whose_waiting_agent_was_answered() {
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(listing(&model, &state), Listing::Read);
 
-    // Hidden, the working pane moves to In progress.
+    // Hidden, the working pane moves to Working.
     state.apply(&SidebarAction::HideReadAttention);
     refresh_attention(&mut state, &mut model, &durable);
     assert!(filtered_projects(&model, &state, false).is_empty());
@@ -9990,7 +9988,7 @@ fn attention_keeps_a_pane_whose_waiting_agent_was_answered() {
 }
 
 /// Rows whose only news is that an agent is working sit last, under
-/// "In progress", apart from everything that needs the user. The section
+/// "Working", apart from everything that needs the user. The section
 /// folds, stays folded across sessions, and keyboard order follows what
 /// it draws.
 #[test]
@@ -10080,7 +10078,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
                 .any(|name| name == "Expand Working, 2 agents working"),
             "compact={compact}: {names:?}"
         );
-        // Folded, the In progress rows are gone; the project header still
+        // Folded, the Working rows are gone; the project header still
         // counts the work in its checkouts.
         assert!(
             !names
@@ -10185,7 +10183,7 @@ fn drawn_texts(mut element: Element<'_, SidebarAction>, width: f32) -> Vec<(Stri
 
 /// The Attention list's main section lists a row for what needs the
 /// user, and its indicator says which. A row with unread news whose agent
-/// is also working shows the news: the spinner means In progress there.
+/// is also working shows the news: the spinner means Working there.
 /// All keeps its one ranking, in which work outranks unread news.
 #[test]
 fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
@@ -10299,7 +10297,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
 }
 
-/// Two working panes in one project read apart: each In progress row
+/// Two working panes in one project read apart: each Working row
 /// names the project and the checkout its pane runs in, and is drawn as
 /// every other row is, its kind first and its work in the indicator slot,
 /// where the header keeps its count too.
@@ -12498,10 +12496,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         rows.iter()
             .any(|(name, _)| name == "Open pane Agent, 1 agent working, read")
     );
-    assert!(
-        rows.iter()
-            .any(|(name, _)| name == "Hide read and handled rows")
-    );
+    assert!(rows.iter().any(|(name, _)| name == "Hide handled"));
     sidebar
         .state
         .apply(&SidebarAction::ToggleProject(folder.id));
@@ -12529,7 +12524,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         .state
         .apply(&SidebarAction::ToggleProject(folder.id));
 
-    // Hidden, the working root pane moves to In progress.
+    // Hidden, the working root pane moves to Working.
     sidebar.state.apply(&SidebarAction::HideReadAttention);
     refresh_attention(&mut sidebar.state, &mut sidebar.model, &durable);
     assert_eq!(
@@ -12906,7 +12901,7 @@ fn compact_folder_root_badge_survives_a_visible_channel() {
     );
     assert_eq!(unread_counts(&model, &state), vec![1, 1]);
 
-    // A root pane that is only working is listed under In progress, so the
+    // A root pane that is only working is listed under Working, so the
     // Attention list's chip must not repeat it as a spinner.
     let busy = compact_attention_terminal(CardId::new());
     Arc::make_mut(&mut durable).cards.push(busy.clone());
@@ -17413,7 +17408,7 @@ fn attention_rows_hold_still_under_the_pointer() {
     assert!(visible_selection_rows(&model, &state, false).contains(&SelectionRow::Card(asking)));
     state.hover_list(&model, false, false);
     assert!(!state.list_held());
-    // Settled: the waiting card now works, under In progress, last.
+    // Settled: the waiting card now works, under Working, last.
     assert_eq!(
         visible_selection_rows(&model, &state, false).last(),
         Some(&SelectionRow::Card(waiting))
@@ -17469,7 +17464,7 @@ fn unread_news_under_the_pointer_waits_rather_than_pushing_held_rows_down() {
     );
 }
 
-/// Work that starts while the pointer is on the list joins In progress after
+/// Work that starts while the pointer is on the list joins Working after
 /// the rows held there.
 #[test]
 fn work_starting_under_the_pointer_joins_in_progress_after_held_rows() {

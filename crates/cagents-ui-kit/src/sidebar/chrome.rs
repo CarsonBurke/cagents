@@ -946,9 +946,9 @@ pub(super) fn cards_in_display_order<'a>(
 /// change moved rows between the Attention list's sections, or in and out of
 /// the compact rail, under a resting pointer. While the pointer stays, each
 /// row stays where it was and shows its new state: a row kept in the main
-/// list stays there, an In progress row keeps its slot even once its agent
+/// list stays there, a Working row keeps its slot even once its agent
 /// finishes or asks something, and a rail row stays drawn. Work that starts
-/// meanwhile joins In progress after the held rows. Anything else waits for
+/// meanwhile joins Working after the held rows. Anything else waits for
 /// the pointer to leave; the header's attention control still counts it.
 /// The one exception is a row whose agent asks the user for something, an
 /// approval, plan, question or wait: it joins at once, even above a held
@@ -957,7 +957,7 @@ pub(super) fn cards_in_display_order<'a>(
 pub(super) struct ListHold {
     /// The rows the Attention list's main section listed.
     pub(super) listed: BTreeSet<SelectionRow>,
-    /// The In progress section's rows, in order.
+    /// The Working section's rows, in order.
     pub(super) in_progress: crate::interaction::hover_hold::Held<SelectionRow>,
     /// The channel and worktree rows the compact rail drew.
     pub(super) rail: BTreeSet<SelectionRow>,
@@ -1031,7 +1031,7 @@ impl ListHold {
     }
 }
 
-/// One row of the Attention list's "In progress" section: a channel or a
+/// One row of the Attention list's "Working" section: a channel or a
 /// pane whose agents are working and that needs nothing from the user.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct InProgressRow<'a> {
@@ -1080,7 +1080,7 @@ pub enum PaneRowPlace {
     /// Under its project: in the Attention list's main section, or in a
     /// project whose checkouts are hidden.
     Project(ProjectId),
-    /// In the Attention list's In progress section.
+    /// In the Attention list's Working section.
     InProgress,
 }
 
@@ -1115,7 +1115,7 @@ pub fn pane_row_place(
     })
 }
 
-/// The Attention list's "In progress" rows, in project order and then each
+/// The Attention list's "Working" rows, in project order and then each
 /// project's own row order. A row here is never also in the main list: that
 /// one holds whatever needs the user or was dealt with there.
 pub(super) fn in_progress_rows<'a>(
