@@ -158,7 +158,8 @@ by hand instead**:
    ```
 
    It can then read your conversations, code and pull requests, message your
-   agents, approve what they ask, and start agents in your projects. With `--follow-only`, it can't start any.
+   agents, approve what they ask, start agents in your projects, commit changes, push them and
+   open pull requests. With `--follow-only`, it can't start agents, commit or push.
 4. Tap **Connect**. On first connection the app shows the computer's host key
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.

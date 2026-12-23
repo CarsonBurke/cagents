@@ -643,12 +643,12 @@ impl Call {
             | Self::CreateWorktree { .. }
             | Self::CreateChannel { .. }
             | Self::StartSession { .. }
-            | Self::ReadWorkNext { .. }
-            | Self::CommitWork { .. }
-            | Self::PushWork { .. }
-            | Self::OpenPullRequest { .. }
             | Self::ReopenConversation { .. }
             | Self::ResumeConversation { .. } => Access::StartWork,
+            Self::ReadWorkNext { .. }
+            | Self::CommitWork { .. }
+            | Self::PushWork { .. }
+            | Self::OpenPullRequest { .. } => Access::Publish,
         }
     }
 }
@@ -667,9 +667,11 @@ pub enum Access {
     /// commands on the computer.
     Direct,
     /// Starts new work: a worktree, a channel or an agent, and what there is
-    /// to start. Commits, pushes and opens pull requests, as an agent the
-    /// phone starts could. Under [`Feature::StartWork`].
+    /// to start. Under [`Feature::StartWork`].
     StartWork,
+    /// Commits, pushes and opens pull requests, and reads what there is to.
+    /// Under [`Feature::Publish`].
+    Publish,
 }
 
 /// How a message reaches a conversation that is already working.

@@ -460,7 +460,10 @@ fn an_unfinished_merge_is_left_to_the_computer() {
         &["commit", "--quiet", "--allow-empty", "-m", "Elsewhere"],
     );
     git(root, &["switch", "--quiet", "feature"]);
-    git(root, &["merge", "--quiet", "--no-commit", "--no-ff", "other"]);
+    git(
+        root,
+        &["merge", "--quiet", "--no-commit", "--no-ff", "other"],
+    );
 
     let next = desk.next();
 
@@ -551,9 +554,18 @@ fn a_remotes_credentials_are_not_shown() {
         .unwrap()
     };
     for (url, shown) in [
-        ("https://ada:hunter2@github.com/acme/shop.git", "github.com/acme/shop"),
-        ("https://ada:hunter2@git.example.com:8443/a/b/c", "git.example.com:8443/a/b/c"),
-        ("https://git.example.com/a/b/c?token=hunter2#x", "git.example.com/a/b/c"),
+        (
+            "https://ada:hunter2@github.com/acme/shop.git",
+            "github.com/acme/shop",
+        ),
+        (
+            "https://ada:hunter2@git.example.com:8443/a/b/c",
+            "git.example.com:8443/a/b/c",
+        ),
+        (
+            "https://git.example.com/a/b/c?token=hunter2#x",
+            "git.example.com/a/b/c",
+        ),
         ("ada@git.example.com:a/b/c.git", "git.example.com:a/b/c.git"),
         ("/srv/git/shop.git", "/srv/git/shop.git"),
     ] {

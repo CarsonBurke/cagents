@@ -49,8 +49,8 @@ running.
 
 That line lets the key run the bridge; it doesn't allow the phone anything.
 The daemon keeps which phones the person allowed, by key fingerprint, and how
-much: to follow and answer agents, or also to start work, as [Starting
-work](#starting-work) describes. It changes that only for the person: when
+much: to follow and answer agents, or also to [start work](#starting-work)
+and to [commit, push and open pull requests](#committing-pushing-and-pull-requests). It changes that only for the person: when
 they pair a phone, answer for one in the desktop's phone menu, or run one of
 these in their own terminal:
 
@@ -63,12 +63,12 @@ cagents mobile remove PHONE
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
 `authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
-`start_work` in `withheld` (see [Features](#features)). When the person allows
+`start_work` and `publish` in `withheld` (see [Features](#features)). When the person allows
 a phone more or less, or removes it, the bridges it has open say goodbye and
 exit; the next connection is served what the person allows by then.
 
 The record is `phone-access.json` in the data directory. It names each thing a
-phone may do beyond following and answering, such as `start_work`, and has
+phone may do beyond following and answering, such as `start_work` and `publish`, and has
 only what the question the person answered told them of: when cagents learns to
 let phones do more, no phone may until the person is asked again. A name this
 cagents doesn't know is kept and allows nothing. The daemon reads the record
@@ -248,7 +248,7 @@ Decide by features, never by comparing `server_version`.
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
-| `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to start work, and withheld with `start_work`. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
+| `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to allow it. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 
 - An absent `features` means the computer predates the list and has no
@@ -269,8 +269,8 @@ Decide by features, never by comparing `server_version`.
   before `features`. It is true exactly when `features` lists
   `conversation_details`. Later features are only in `features`.
 - `withheld` lists features this computer serves but this phone's pairing
-  doesn't allow, so they aren't in `features`: today `start_work` and `publish`, for
-  a phone paired before the person was asked about starting work. Their ops
+  doesn't allow, so they aren't in `features`: today `start_work` and
+  `publish`, each for a phone paired before the person was asked about it. Their ops
   are refused with `not_allowed`. Where the person would look for the
   control, say that the computer's phone menu allows it, as does pairing the
   phone again. An absent `withheld` withholds nothing.

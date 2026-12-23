@@ -87,12 +87,15 @@ pub struct Scope {
     /// It may start work: create worktrees and channels and start agents in
     /// open projects.
     pub start_work: bool,
+    /// It may commit, push and open pull requests.
+    pub publish: bool,
 }
 
 impl From<Allowed> for Scope {
     fn from(allowed: Allowed) -> Self {
         Self {
             start_work: allowed.allows(Ability::StartWork),
+            publish: allowed.allows(Ability::Publish),
         }
     }
 }
@@ -101,9 +104,10 @@ impl Scope {
     /// Refuses a call the person hasn't allowed this phone. Every call passes here
     /// before anything is asked of the daemon.
     fn admit(self, call: &api::Call) -> Result<(), api::Error> {
-        let allowed = match call.access() {
-            api::Access::Read | api::Access::Attend | api::Access::Direct => true,
-            api::Access::StartWork => self.start_work,
+        let (allowed, what) = match call.access() {
+            api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
+            api::Access::StartWork => (self.start_work, "start work"),
+            api::Access::Publish => (self.publish, "commit, push or open pull requests"),
         };
         if allowed {
             return Ok(());
@@ -111,19 +115,22 @@ impl Scope {
         Err(api::Error {
             open_url: None,
             code: api::ErrorCode::NotAllowed,
-            message: "This phone isn't allowed to start work on this computer. Allow it \
-                      from the phone menu in cagents there."
-                .into(),
+            message: format!(
+                "This phone isn't allowed to {what} on this computer. Allow it from the phone \
+                 menu in cagents there."
+            ),
         })
     }
 
     /// The features [`FEATURES`] lists that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
-        if self.start_work {
-            Vec::new()
-        } else {
-            vec![api::Feature::StartWork, api::Feature::Publish]
-        }
+        [
+            (self.start_work, api::Feature::StartWork),
+            (self.publish, api::Feature::Publish),
+        ]
+        .into_iter()
+        .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
+        .collect()
     }
 }
 

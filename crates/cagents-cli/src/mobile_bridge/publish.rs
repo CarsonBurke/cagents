@@ -305,12 +305,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                     operation.kind.noun()
                 )));
             }
-            if snapshot
-                .status
-                .area(ChangeArea::Conflict)
-                .next()
-                .is_some()
-            {
+            if snapshot.status.area(ChangeArea::Conflict).next().is_some() {
                 return Ok(Err(
                     "Files in this checkout have conflicts. Resolve them on the computer, or ask \
                      its agent to."
@@ -355,9 +350,9 @@ impl<R: Repository + Change> Steps<'_, R> {
             Some(at) if *at == head => return Ok(Ok(None)),
             Some(at) => {
                 let range = self.reader.range(object(at), object(&head))?;
-                let Some(range) = range.filter(|range| {
-                    range.merge_base == *at || range.merge_base == head
-                }) else {
+                let Some(range) =
+                    range.filter(|range| range.merge_base == *at || range.merge_base == head)
+                else {
                     return Ok(Err(format!(
                         "{}/{} has commits this branch lacks. Pull them on the computer, or ask \
                          its agent to, then push.",
@@ -876,7 +871,10 @@ fn push_address(remote: &RemoteRecord) -> Option<String> {
         let Ok(url) = Url::parse(address) else {
             return Some("an address that can't be read".into());
         };
-        let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+        let port = url
+            .port()
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
         return Some(format!(
             "{}{port}{}",
             url.host_str().unwrap_or_default(),
@@ -901,7 +899,9 @@ fn described(range: &WorkRange) -> (String, String) {
         // The first commit is what the branch was made for.
         [.., first] => {
             let subjects = range.commits.iter().rev();
-            let list: Vec<_> = subjects.map(|commit| format!("- {}", commit.subject)).collect();
+            let list: Vec<_> = subjects
+                .map(|commit| format!("- {}", commit.subject))
+                .collect();
             let title = if range.more_commits {
                 String::new()
             } else {

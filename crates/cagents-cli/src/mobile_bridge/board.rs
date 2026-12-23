@@ -27,10 +27,10 @@ use cagents::{
     github::{PullRequest, is_connection_failure},
     github_identity::PullRequestKey,
     repository::{
-        ChangeArea, ChangeKind, ChangedPath, CommitSummary, DiffBasis, DiffContent, DiffRequest, DiffSide,
-        HistoryRevision, Oid, PullRequestFetch, RepoPath, RepositoryReply, RepositoryRequest,
-        RepositorySnapshot,        ReviewAnswer, ReviewOperation, SnapshotOptions, SnapshotRead, ValidatedBranchName,
-        ValidatedRefName, WorkRange,
+        ChangeArea, ChangeKind, ChangedPath, CommitSummary, DiffBasis, DiffContent, DiffRequest,
+        DiffSide, HistoryRevision, Oid, PullRequestFetch, RepoPath, RepositoryReply,
+        RepositoryRequest, RepositorySnapshot, ReviewAnswer, ReviewOperation, SnapshotOptions,
+        SnapshotRead, ValidatedBranchName, ValidatedRefName, WorkRange,
     },
     unified_diff::unified,
     work::{
@@ -642,10 +642,7 @@ impl<'a, R: Repository> Reader<'a, R> {
     }
 
     /// What `head` adds to the project's default branch.
-    pub(super) fn range_from_base(
-        &mut self,
-        head: &Oid,
-    ) -> Result<Option<WorkRange>, api::Error> {
+    pub(super) fn range_from_base(&mut self, head: &Oid) -> Result<Option<WorkRange>, api::Error> {
         let Some(base) = self.project.and_then(|project| project.base.clone()) else {
             return Ok(None);
         };
