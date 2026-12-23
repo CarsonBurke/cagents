@@ -1582,8 +1582,7 @@ fn selected_group_survives_small_metadata_publication_and_next_advances() {
 #[test]
 fn visible_failure_is_explicit_and_retry_starts_new_intent() {
     let (mut app, target, _) = runtime("needle");
-    drop(app.handle_chat_ui(Action::Find(target, "n".repeat(700_000))));
-    let reply = raw_reply(app.resume_current_find(target, false));
+    let reply = raw_reply(app.handle_chat_ui(Action::Find(target, "n".repeat(700_000))));
     drop(app.handle_chat_ui(reply));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let old = runtime.find_navigation.search.load(Ordering::Acquire);
@@ -1596,4 +1595,101 @@ fn visible_failure_is_explicit_and_retry_starts_new_intent() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.find_error().is_none());
     assert_ne!(runtime.find_navigation.search.load(Ordering::Acquire), old);
+}
+
+/// How often `task` resumes the navigation before its deadline.
+fn resumes(task: Task<Message>) -> usize {
+    use iced::futures::StreamExt;
+    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+        return 0;
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut resumes = 0;
+            while let Some(effect) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(action))) =
+                    effect
+                {
+                    match action {
+                        Action::FindResume(..) => resumes += 1,
+                        Action::FindExpired(..) => break,
+                        _ => {}
+                    }
+                }
+            }
+            resumes
+        })
+}
+/// Every chunk of an answer, and every row prepared for it, asks Find to go
+/// on. They share one resume rather than each starting its own.
+#[test]
+fn a_navigation_is_resumed_once_however_many_ask() {
+    let (mut app, target, _) = runtime("needle");
+    let begun = find_for_test(&mut app, target, "needle".into());
+    let asked = (0..8).map(|_| app.resume_current_find(target, true));
+    let tasks = Task::batch(std::iter::once(begun).chain(asked.collect::<Vec<_>>()));
+    assert_eq!(resumes(tasks), 1);
+
+    let intent = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .guard();
+    drop(app.handle_chat_ui(Action::FindResume(target, intent)));
+    let asked = (0..8).map(|_| app.resume_current_find(target, true));
+    let tasks = Task::batch(asked.collect::<Vec<_>>());
+    assert_eq!(
+        resumes(tasks),
+        1,
+        "one that has come lets the next be asked for"
+    );
+}
+/// A navigation refused the worker slot goes on when the slot is free, and
+/// asks for nothing until then.
+#[test]
+fn a_navigation_without_a_slot_waits_for_it() {
+    preparation::retirement_barrier();
+    let (mut app, target, _) = runtime("needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let navigation = |app: &mut Cagents| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        (
+            runtime.find_navigation.guard(),
+            runtime.find_navigation.waits_for_slot(),
+        )
+    };
+    let (intent, waits) = navigation(&mut app);
+    assert!(!waits);
+    // The catalog is prepared first; the slot is for searching it.
+    let mut task = app.handle_chat_ui(Action::FindResume(target, intent.clone()));
+    let held = admit().unwrap();
+    while let Some(mut stream) = iced::runtime::task::into_stream(task) {
+        use iced::futures::StreamExt;
+        let prepared = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                while let Some(effect) = stream.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        action @ (Action::SelectionPrepared(..) | Action::FindResume(..)),
+                    ))) = effect
+                    {
+                        return action;
+                    }
+                }
+                panic!("the catalog is prepared");
+            });
+        task = app.handle_chat_ui(prepared);
+    }
+    assert!(navigation(&mut app).1);
+    drop(held);
+    let task = app.handle_chat_ui(Action::FindAvailable);
+    let reply = finish_indexing_for_test(&mut app, task);
+    assert!(matches!(reply, Action::FindIndexed(..)));
+    assert!(!navigation(&mut app).1);
 }

@@ -93,6 +93,27 @@ impl State {
         self.clock.fetch_add(1, Ordering::AcqRel);
         self.pending = None;
     }
+    /// Resumes the pending navigation in a frame's time, once however many
+    /// ask for it.
+    fn resume_later(&mut self, target: Target, geometry_changed: bool) -> Task<Message> {
+        let Some(pending) = &mut self.pending else {
+            return Task::none();
+        };
+        let asked = pending.resume.is_some();
+        *pending.resume.get_or_insert_default() |= geometry_changed;
+        if asked {
+            Task::none()
+        } else {
+            later(target, pending.intent.clone())
+        }
+    }
+    /// Whether a freed worker slot has something to do here.
+    fn waits_for_slot(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.wait_for_slot)
+            || !(self.raw.complete || self.raw.running() || self.raw.failed.is_some())
+    }
     pub(super) fn document_epoch(&self) -> DocumentEpoch {
         DocumentEpoch(self.document.load(Ordering::Acquire))
     }
@@ -119,15 +140,20 @@ struct Pending {
     intent: Intent,
     context: Option<String>,
     query: String,
-    /// The group and the item of the match, once there is one.
-    key: Option<String>,
-    item: Option<String>,
+    /// The group and the item of the match.
+    key: String,
+    item: String,
     sources: Vec<(String, Weak<chat::Item>)>,
     document: Option<DocumentEpoch>,
     hit: Option<Hit>,
     in_flight: bool,
     worker_alive: Option<Arc<AtomicBool>>,
     wait_for_shape: bool,
+    /// Whether the match waits for another Find's worker to finish.
+    wait_for_slot: bool,
+    /// The resume on its way, and whether geometry changed since it was asked
+    /// for. Whatever else asks meanwhile joins it.
+    resume: Option<bool>,
     passes: u8,
     previous: Option<(u8, f32)>,
     realized_pending: Option<(flow_layout::PendingGeometry, Hit)>,
@@ -200,19 +226,19 @@ fn document_epoch(runtime: &Runtime) -> DocumentEpoch {
     runtime.observe_selection_document();
     runtime.find_navigation.document_epoch()
 }
-fn later(target: Target, intent: Intent, geometry_changed: bool) -> Task<Message> {
+fn later(target: Target, intent: Intent) -> Task<Message> {
     cosmic::task::future(async move {
         tokio::time::sleep(Duration::from_millis(16)).await;
-        action(Action::FindResume(target, intent, geometry_changed))
+        action(Action::FindResume(target, intent))
     })
 }
 impl Cagents {
     pub(super) fn begin_find_navigation(
         &mut self,
         target: Target,
-        found: Option<(String, String)>,
+        key: String,
+        item: String,
     ) -> Task<Message> {
-        let (key, item) = found.unzip();
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -225,10 +251,7 @@ impl Cagents {
             action(Action::FindExpired(target, expiry))
         })
         .abortable();
-        let anchor = key
-            .as_ref()
-            .zip(item.as_ref())
-            .map(|(key, item)| runtime.find_plan_anchor(key, item));
+        let anchor = runtime.find_plan_anchor(&key, &item);
         runtime.find_navigation.pending = Some(Pending {
             intent: intent.clone(),
             context: runtime.selected_subagent.clone(),
@@ -241,18 +264,51 @@ impl Cagents {
             in_flight: false,
             worker_alive: None,
             wait_for_shape: false,
-            passes: u8::from(anchor.is_some()),
+            wait_for_slot: false,
+            resume: Some(false),
+            passes: 1,
             previous: None,
             realized_pending: None,
             _deadline: handle.abort_on_drop(),
         });
         Task::batch([
-            anchor.map_or_else(Task::none, |anchor| {
-                scroll::find_anchor(target, anchor, intent.clone()).map(cosmic::Action::App)
-            }),
-            later(target, intent, false),
+            scroll::find_anchor(target, anchor, intent.clone()).map(cosmic::Action::App),
+            later(target, intent),
             deadline,
         ])
+    }
+    /// The resume that was on its way has come.
+    pub(super) fn resume_due(&mut self, target: Target, intent: Intent) -> Task<Message> {
+        let due = self
+            .chat_runtime_mut(target)
+            .and_then(|runtime| runtime.find_navigation.pending.as_mut())
+            .filter(|pending| pending.intent.epoch == intent.epoch)
+            .and_then(|pending| pending.resume.take());
+        due.map_or_else(Task::none, |geometry_changed| {
+            self.resume_find_navigation(target, intent, geometry_changed)
+        })
+    }
+    /// A worker slot is free again: whichever Find on screen waits takes it.
+    pub(super) fn find_available(&mut self) -> Task<Message> {
+        let waiting: Vec<_> = self
+            .cards
+            .values()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime)
+                    if runtime.visible.load(Ordering::Relaxed)
+                        && runtime.find.is_some()
+                        && runtime.find_navigation.waits_for_slot() =>
+                {
+                    Some(runtime.target)
+                }
+                _ => None,
+            })
+            .collect();
+        Task::batch(
+            waiting
+                .into_iter()
+                .map(|target| self.resume_current_find(target, true)),
+        )
     }
     pub(super) fn resume_find_navigation(
         &mut self,
@@ -281,11 +337,7 @@ impl Cagents {
             runtime.find_navigation.cancel_navigation();
             return Task::none();
         }
-        let Some((key, item)) = pending.key.as_ref().zip(pending.item.as_ref()) else {
-            runtime.find_navigation.pending = Some(pending);
-            return Task::none();
-        };
-        let current = match_items(runtime, key, item);
+        let current = match_items(runtime, &pending.key, &pending.item);
         if current.is_empty() {
             runtime.find_navigation.cancel_navigation();
             return Task::none();
@@ -341,6 +393,7 @@ impl Cagents {
             pending.previous = None;
         }
         pending.wait_for_shape = false;
+        pending.wait_for_slot = false;
         let task = if let Some(hit) = &pending.hit {
             pending.worker_alive = None;
             pending.in_flight = true;
@@ -363,8 +416,9 @@ impl Cagents {
             // No waiting worker queue: rapid queries cannot accumulate
             // whole-context Arc catalogs.
             let Some(permit) = admit() else {
+                pending.wait_for_slot = true;
                 runtime.find_navigation.pending = Some(pending);
-                return later(target, intent, false);
+                return Task::none();
             };
             let ids = current.iter().map(|item| item.id.clone()).collect();
             let work = Work::new(Input::Catalog { catalog, ids }, permit);
@@ -422,20 +476,17 @@ impl Cagents {
         if let Some(window) = window {
             return Task::batch([window, whole]);
         }
-        let intent = self.chat_runtime_mut(target).and_then(|runtime| {
-            runtime
-                .find_navigation
-                .pending
-                .as_ref()
-                .map(|pending| pending.intent.clone())
-        });
-        let navigation = intent.map_or_else(Task::none, |intent| {
-            if geometry_changed {
-                later(target, intent, true)
-            } else {
-                self.resume_find_navigation(target, intent, false)
-            }
-        });
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return whole;
+        };
+        let navigation = if geometry_changed {
+            runtime.find_navigation.resume_later(target, true)
+        } else if let Some(pending) = &runtime.find_navigation.pending {
+            let intent = pending.intent.clone();
+            self.resume_find_navigation(target, intent, false)
+        } else {
+            Task::none()
+        };
         Task::batch([navigation, whole])
     }
     /// Searches for the text just typed, from where the reader is.
@@ -469,13 +520,12 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let window = if runtime.find_navigation.raw.complete {
-            Task::none()
-        } else {
-            self.begin_find_navigation(target, None)
-        };
+        if !runtime.find_navigation.raw.complete {
+            runtime.scroll_memory.cancel_history_wheel();
+            runtime.find_navigation.cancel_navigation();
+        }
         Task::batch([
-            window,
+            self.start_raw_find(target).unwrap_or_else(Task::none),
             self.read_find_origin(target),
             self.follow_whole_find(target),
         ])
@@ -645,15 +695,9 @@ impl Cagents {
             runtime.find_index = runtime.find_matches.get_index_of(&key).unwrap_or_default();
             runtime.restore_find_disclosures();
             runtime.apply_find_plan(&key, &item);
-            return self.begin_find_navigation(target, Some((key, item)));
+            return self.begin_find_navigation(target, key, item);
         }
-        // One without a match drives the search of the window.
-        if runtime
-            .find_navigation
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.key.is_some())
-        {
+        if runtime.find_navigation.pending.is_some() {
             runtime.find_navigation.cancel_navigation();
         }
         // A page on its way can move every place, so the window is asked for
@@ -726,7 +770,7 @@ impl Cagents {
                 // Matching metadata has no rendered plaintext byte. Keep the
                 // honest coarse anchor behavior without inventing glyph proof.
                 runtime.find_navigation.pending = None;
-                return Task::none();
+                return self.start_raw_find(target).unwrap_or_else(Task::none);
             }
         } else {
             pending.hit = None;
@@ -770,7 +814,7 @@ impl Cagents {
         }
         let Some(location) = location else {
             runtime.find_navigation.pending = Some(pending);
-            return later(target, intent, false);
+            return runtime.find_navigation.resume_later(target, false);
         };
         let same = pending.previous.is_some_and(|(stage, offset)| {
             stage == location.stage && (offset - location.offset).abs() <= 1.0
@@ -805,15 +849,18 @@ impl Cagents {
             scroll::apply_find_location(target, location.clone(), intent.clone(), Some(epoch))
                 .map(cosmic::Action::App);
         if location.exact {
-            return scroll;
+            // What was said meanwhile is searched now that the match is reached.
+            let window = self.start_raw_find(target).unwrap_or_else(Task::none);
+            return Task::batch([scroll, window]);
         } // Guard remains valid until any user navigation.
         pending.wait_for_shape = location.shape_pending.is_some() || (location.stage >= 2 && same);
-        let retry = if pending.wait_for_shape {
+        let settled = pending.wait_for_shape;
+        runtime.find_navigation.pending = Some(pending);
+        let retry = if settled {
             Task::none()
         } else {
-            later(target, intent, false)
+            runtime.find_navigation.resume_later(target, false)
         };
-        runtime.find_navigation.pending = Some(pending);
         Task::batch([scroll, retry])
     }
     pub(super) fn expire_find_navigation(&mut self, target: Target, intent: Intent) {
@@ -961,6 +1008,11 @@ struct RawState {
     highlight_context: Option<Arc<HighlightContext>>,
 }
 impl RawState {
+    fn running(&self) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|alive| alive.load(Ordering::Acquire))
+    }
     fn cancel(&mut self) {
         self.clock.fetch_add(1, Ordering::AcqRel);
         self.in_flight = None;
@@ -1913,31 +1965,23 @@ impl Cagents {
                 .find_navigation
                 .pending
                 .as_ref()
-                .is_some_and(|pending| {
-                    pending
-                        .key
-                        .as_ref()
-                        .is_none_or(|key| runtime.find_matches.contains(key))
-                })
+                .is_some_and(|pending| runtime.find_matches.contains(&pending.key))
         {
             return None;
         }
         if raw.failed.is_some() || raw.deferred == Some(metadata_epoch()) {
             return Some(Task::none());
         }
-        if raw
-            .in_flight
-            .as_ref()
-            .is_some_and(|alive| alive.load(Ordering::Acquire))
-        {
+        if raw.running() {
             return if raw.accepted.is_some() {
                 None
             } else {
                 Some(Task::none())
             };
         }
+        // Whoever has the slot says when it is free.
         let Some(permit) = admit() else {
-            return Some(later(target, runtime.find_navigation.guard(), false));
+            return Some(Task::none());
         };
         let context = runtime.selected_subagent.clone();
         let work = Work::new(Input::Raw(capture_raw(runtime)), permit);
@@ -2053,8 +2097,7 @@ impl Cagents {
             runtime.find_index = 0;
             runtime.refresh_find_work();
         }
-        let waiting = self.begin_find_navigation(target, None);
-        Task::batch([waiting, self.resume_current_find(target, false)])
+        self.resume_current_find(target, false)
     }
     /// Searches again for what a search left out.
     pub(super) fn try_whole_find_again(&mut self, target: Target) -> Task<Message> {
@@ -2281,7 +2324,7 @@ impl Cagents {
             entry
                 .borrow_mut()
                 .complete_find_highlights(target, &attempt, None);
-            return self.resume_current_find(target, true);
+            return Task::none();
         }
         let result = match ready
             .and_then(Ready::take)
@@ -2300,7 +2343,7 @@ impl Cagents {
         entry
             .borrow_mut()
             .complete_find_highlights(target, &attempt, result);
-        self.resume_current_find(target, true)
+        Task::none()
     }
 }
 
@@ -2715,7 +2758,7 @@ pub(super) fn query_epoch_for_test(runtime: &Runtime) -> u64 {
 #[cfg(test)]
 pub(super) fn lands_on_for_test(runtime: &Runtime, item: &str) -> bool {
     let pending = runtime.find_navigation.pending.as_ref();
-    pending.is_some_and(|pending| pending.item.as_deref() == Some(item))
+    pending.is_some_and(|pending| pending.item == item)
 }
 
 /// Settle the accepted current query after a publication/context change. Do
@@ -2750,19 +2793,7 @@ fn finish_raw_find_for_test(
             {
                 return app.handle_chat_ui(Action::FindFrom(target, None));
             }
-            let needs_reveal = app.chat_runtime_mut(target).is_some_and(|runtime| {
-                !runtime.find_matches.is_empty()
-                    && runtime
-                        .find_navigation
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.key.is_none())
-            });
-            return if needs_reveal {
-                app.resume_current_find(target, false)
-            } else {
-                task
-            };
+            return task;
         }
         let next = executor
             .block_on(async {
@@ -2771,9 +2802,7 @@ fn finish_raw_find_for_test(
                     while let Some(effect) = stream.next().await {
                         if let iced::runtime::Action::Output(cosmic::Action::App(
                             Message::ChatUi(
-                                action @ (Action::FindResume(..)
-                                | Action::FindGroups(..)
-                                | Action::FindAvailable),
+                                action @ (Action::FindResume(..) | Action::FindGroups(..)),
                             ),
                         )) = effect
                         {
@@ -2785,7 +2814,11 @@ fn finish_raw_find_for_test(
                 .await
                 .expect("real bounded Find group worker completes")
             })
-            .expect("Find produces a real continuation");
+            // One refused the slot goes on once it is free.
+            .unwrap_or_else(|| {
+                preparation::retirement_barrier();
+                Action::FindAvailable
+            });
         task = app.handle_chat_ui(next);
     }
     panic!("Find group preparation did not settle")

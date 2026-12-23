@@ -3691,8 +3691,7 @@ fn cold_child_find_acceptance_changes_retained_revision_without_another_query_ed
     handle.publish_snapshot_for_test(snapshot);
     app.chat_runtime_mut(target).unwrap().refresh();
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
-    drop(app.handle_chat_ui(Action::Find(target, "needle".into())));
-    let mut task = app.resume_current_find(target, false);
+    let mut task = app.handle_chat_ui(Action::Find(target, "needle".into()));
     // The admitted raw snapshot predates reader preparation. Its first
     // accepted Pattern cannot authorize uncapping a later ready reader.
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -3992,8 +3991,12 @@ fn actual_find_navigation_keeps_its_thirty_second_expiry() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    let mut stream = iced::runtime::task::into_stream(app.begin_find_navigation(target, None))
-        .expect("navigation owns its production deadline");
+    let mut stream = iced::runtime::task::into_stream(app.begin_find_navigation(
+        target,
+        "answer".into(),
+        "answer".into(),
+    ))
+    .expect("navigation owns its production deadline");
     executor.block_on(async {
         // Iced tasks yield before polling their futures. Receiving the
         // actual resume proves both batched timers have started.
