@@ -98,6 +98,10 @@ pub(in crate::host) struct LimitWait {
     /// Without it, nothing tells in another process whether someone went on.
     pub point: Option<ResumePoint>,
     pub kept: KeptSettings,
+    /// Whether the person chose that permission mode since the limit stopped
+    /// it, so it holds whatever the process shows.
+    #[serde(default)]
+    pub mode_chosen: bool,
     /// The agent's run that goes on with it.
     pub run: Option<RunId>,
     /// None until a look found no account with room. Until then the
@@ -124,6 +128,7 @@ impl LimitWait {
             on,
             point,
             kept,
+            mode_chosen: false,
             run,
             waits_for: None,
         }
@@ -234,6 +239,12 @@ impl Registry {
             )
             .map_err(sql)?;
         Ok(wait)
+    }
+
+    /// Whether nobody changed or ended `wait` since it was read.
+    pub(in crate::host) fn limit_wait_is_current(&self, wait: &LimitWait) -> Result<bool, String> {
+        let saved = self.limit_wait(wait.lineage)?;
+        Ok(saved.is_some_and(|saved| saved.revision == wait.revision))
     }
 
     /// Saves `wait` as it was changed. False, saving nothing, where someone

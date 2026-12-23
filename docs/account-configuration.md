@@ -291,12 +291,15 @@ itself today at 17:00, when Work resets." A chat whose account was chosen waits
 for that one alone. Where no reset is known, the line says so, and cagents
 reads the accounts' usage every quarter of an hour.
 
-- **Try now** has it look at the accounts again and go on at once if it can.
+- **Try now** has it go on at once, on an account with room or else on the one
+  it has, whatever cagents last read of that one's usage. If the account is
+  still out, the chat waits again.
 - **Don't continue** keeps it stopped, also after a restart, until you press
   **Continue by itself again** or, once usage is back, **Start now**. Stop does
   the same.
 - Sending a message or closing the chat ends the wait. So does closing every
-  pane that shows it, deleting its channel or removing its directory.
+  pane that shows it or deleting its channel, and a chat that has no process
+  once its directory has been missing for ten minutes.
 
 The wait is saved, so it outlasts the chat's process, the daemon and a reboot.
 The chat keeps its model, effort and permission mode, and is asked to go on
