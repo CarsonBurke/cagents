@@ -3810,7 +3810,11 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
                 "config/read" => serde_json::json!({"config":{}}),
-                "model/list" | "skills/list" | "thread/list" | "thread/queue/list" => {
+                "model/list"
+                | "skills/list"
+                | "thread/list"
+                | "thread/queue/list"
+                | "thread/backgroundTerminals/list" => {
                     serde_json::json!({"data":[],"nextCursor":null})
                 }
                 method => panic!("unexpected fixture method {method}"),

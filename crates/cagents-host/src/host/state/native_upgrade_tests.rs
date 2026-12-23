@@ -3315,7 +3315,10 @@ fn provider() {
                     json!({})
                 }
                 "thread/read" => json!({"thread":{"id":thread,"turns":[]}}),
-                "thread/turns/list" | "thread/queue/list" | "thread/list" => {
+                "thread/turns/list"
+                | "thread/queue/list"
+                | "thread/backgroundTerminals/list"
+                | "thread/list" => {
                     json!({"data":[],"nextCursor":null})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
