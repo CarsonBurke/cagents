@@ -290,8 +290,10 @@ in again** it offers **Continue on** another account that has usage left, or
 finishes the turn, and the line in it says that the last account is signed out.
 Subagents that shared the sign-in are stopped, since they can't work on either.
 If the message never reached the saved conversation, it is put back in the
-composer for you to send. Once you have signed in again, the chat stays where it
-is.
+composer for you to send, ahead of anything you typed meanwhile. If cagents can't
+tell, it puts the message back too and asks you to check first. Once you have
+signed in again in cagents, the chat stays where it is. If you signed in
+elsewhere, that holds from when cagents next reads the account.
 
 With no account left to move to, the chat waits for the first that is back and
 then goes on by itself, moving there if it isn't the one it has. The line above
