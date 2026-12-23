@@ -606,9 +606,9 @@ impl State {
     }
 
     /// What keeps the agents on `row` from finishing, by their chats: those in
-    /// its worktree, and the one that filed it, which the board no longer
-    /// lists once it exits. Nothing while an agent there goes on, or waits
-    /// for the person: the row says that instead.
+    /// its worktree, and the one that filed it unless it has gone on to other
+    /// work, as the board no longer lists it once it exits. Nothing while an
+    /// agent there goes on, or waits for the person: the row says that instead.
     fn halts(&self, row: &Row) -> HashMap<TerminalId, &Halt> {
         let agents = row
             .item
@@ -637,12 +637,40 @@ impl State {
             .filed
             .and_then(|filed| self.candidates.get(filed))
             .filter(|candidate| candidate.state != CandidateState::Discarded)
-            .and_then(|candidate| Some(candidate.author.as_ref()?.session));
+            .and_then(|candidate| Some((candidate, candidate.author.as_ref()?.session)))
+            .filter(|(candidate, chat)| {
+                self.halts.contains_key(chat) && !self.went_on(candidate, *chat)
+            })
+            .map(|(_, chat)| chat);
         agents
             .map(|session| session.id)
             .chain(filed_by)
             .filter_map(|chat| Some((chat, self.halts.get(&chat)?)))
             .collect()
+    }
+
+    /// Whether `chat`, which filed `candidate`, is known to have worked
+    /// elsewhere since: it is in another worktree now, or filed later work
+    /// from one. The main checkout says nothing, as agents file work of other
+    /// worktrees from there.
+    fn went_on(&self, candidate: &Candidate, chat: TerminalId) -> bool {
+        let is_elsewhere = self.board.as_ref().is_some_and(|board| {
+            board.items.iter().any(|item| {
+                item.worktree
+                    .as_ref()
+                    .is_some_and(|tree| !tree.primary && tree.path != candidate.worktree)
+                    && item.sessions.iter().any(|session| session.id == chat)
+            })
+        });
+        is_elsewhere
+            || self.candidates.iter().any(|later| {
+                later.created_ms > candidate.created_ms
+                    && later.worktree != candidate.worktree
+                    && later
+                        .author
+                        .as_ref()
+                        .is_some_and(|author| author.session == chat)
+            })
     }
 
     /// The one of [`Self::halts`] that `row` tells of: the latest to stop,

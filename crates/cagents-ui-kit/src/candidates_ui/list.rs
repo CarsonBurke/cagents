@@ -738,6 +738,11 @@ impl<'a> View<'a> {
         let unsent = entry
             .filed
             .and_then(|candidate| state.unsent.get(&candidate.id));
+        let trouble = entry.trouble().into_iter().next();
+        // The person can clear what blocks the work though its agent stopped.
+        let also = trouble
+            .clone()
+            .filter(|_| waiting.is_none() && halt.is_some());
         let (text, class): (Cow<'a, str>, TextClass) = if let Some(waiting) = waiting {
             (waiting.look().label.into(), design::warning_text)
         } else if let Some(halt) = halt {
@@ -746,8 +751,8 @@ impl<'a> View<'a> {
                 Halt::OutOfUsage(_) => design::muted_text,
                 Halt::Stopped(_) => design::warning_text,
             };
-            (halt_words(halt, calendar).into(), class)
-        } else if let Some(trouble) = entry.trouble().into_iter().next() {
+            (halt_words(halt, also.is_none(), calendar).into(), class)
+        } else if let Some(trouble) = trouble {
             (trouble.into(), design::destructive_text)
         } else if let Some(unsent) = unsent {
             let words = if unsent.is_sending() {
@@ -776,6 +781,7 @@ impl<'a> View<'a> {
             lead: lead.join(" · "),
             text,
             class,
+            also,
         })
     }
 
@@ -915,14 +921,12 @@ impl<'a> View<'a> {
         if let Some(words) = words {
             name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));
             name.extend((!words.text.is_empty()).then(|| words.text.to_string()));
+            name.extend(words.also.clone());
         }
         // What its status mark says, but for what the line about it does.
-        name.extend(
-            entry
-                .said()
-                .into_iter()
-                .filter(|said| words.is_none_or(|words| words.text != *said)),
-        );
+        name.extend(entry.said().into_iter().filter(|said| {
+            words.is_none_or(|words| words.text != *said && words.also.as_ref() != Some(said))
+        }));
         name.extend(size_words(&row.size));
         name.extend(touched.map(|touched| touched.said.clone()));
         name.join(", ")
@@ -1218,9 +1222,9 @@ impl Place {
     }
 }
 
-/// What a row says of an agent that can't go on, when that was, and what the
-/// person can do about it.
-fn halt_words(halt: &Halt, calendar: &Calendar) -> String {
+/// What a row says of an agent that can't go on, when that was, and, with
+/// room for `advice`, what the person can do about it.
+fn halt_words(halt: &Halt, advice: bool, calendar: &Calendar) -> String {
     match halt {
         Halt::OutOfUsage(words) => words.clone(),
         Halt::Stopped(fact) => {
@@ -1236,7 +1240,11 @@ fn halt_words(halt: &Halt, calendar: &Calendar) -> String {
                 .and_then(ui_controls::recorded_ms)
                 .map(|at| format!(" {}", calendar.recent(at).in_sentence()))
                 .unwrap_or_default();
-            format!("{words}{when}. Open its chat to carry on")
+            if advice {
+                format!("{words}{when}. Open its chat to carry on")
+            } else {
+                format!("{words}{when}")
+            }
         }
     }
 }
@@ -1271,6 +1279,8 @@ struct Words<'a> {
     lead: String,
     text: Cow<'a, str>,
     class: TextClass,
+    /// What keeps the work from landing, beside an agent that can't go on.
+    also: Option<String>,
 }
 
 /// How a run of text is drawn, read from the drawing theme.
@@ -1280,12 +1290,29 @@ impl<'a> Words<'a> {
     fn line(self) -> Element<'a, Action> {
         let class = cosmic::theme::Text::Custom(self.class);
         let line = match (self.lead.as_str(), self.text) {
-            ("", text) => FadeText::caption(text).class(class),
+            ("", text) if self.also.is_none() => FadeText::caption(text).class(class),
             (lead, text) if text.is_empty() => FadeText::caption(lead.to_owned()),
             (lead, text) => {
-                let line = format!("{lead} · {text}");
-                let said = line.len() - text.len()..line.len();
-                FadeText::caption(line).tint(said, class)
+                let mut line = match lead {
+                    "" => String::new(),
+                    lead => format!("{lead} · "),
+                };
+                let start = line.len();
+                line.push_str(&text);
+                let said = start..line.len();
+                let also = self.also.map(|also| {
+                    line.push_str(" · ");
+                    let start = line.len();
+                    line.push_str(&also);
+                    start..line.len()
+                });
+                let line = FadeText::caption(line).tint(said, class);
+                match also {
+                    Some(also) => {
+                        line.tint(also, cosmic::theme::Text::Custom(design::destructive_text))
+                    }
+                    None => line,
+                }
             }
         };
         line.size(design::TEXT_DESCRIPTION)
@@ -1387,6 +1414,7 @@ mod tests {
                     detail: None,
                     pull_request: None,
                 }),
+                true,
                 &calendar,
             )
         };
@@ -1399,6 +1427,9 @@ mod tests {
             "Crashed. Open its chat to carry on"
         );
         let limited = Halt::OutOfUsage("Out of usage until 17:00".into());
-        assert_eq!(halt_words(&limited, &calendar), "Out of usage until 17:00");
+        assert_eq!(
+            halt_words(&limited, true, &calendar),
+            "Out of usage until 17:00"
+        );
     }
 }

@@ -191,6 +191,7 @@ impl Cagents {
         }
         self.refresh_candidates_pane();
         self.show_candidates_board();
+        self.refresh_candidate_halts();
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         effects.extend(
             self.candidates_ui
@@ -208,7 +209,6 @@ impl Cagents {
     pub(super) fn show_candidates_board(&mut self) {
         if self.candidates_enabled() && self.work_ui.shows_candidates() {
             self.candidates_ui.show_board(self.work_ui.board());
-            self.refresh_candidate_halts();
         }
     }
 
