@@ -6744,13 +6744,10 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
         chat_runtime(&app, card).composer.text().trim(),
         "Retain this unsent message"
     );
-    assert!(
-        !chat_runtime(&app, card)
-            .session
-            .launch
-            .recipe
-            .environment
-            .contains_key(account::routing::AUTOMATIC_MARKER)
+    assert_eq!(
+        account::routing::Hold::recorded(&chat_runtime(&app, card).session.launch.recipe),
+        Some(account::routing::Hold::Pinned),
+        "naming the account a draft already shows still picks it"
     );
 }
 

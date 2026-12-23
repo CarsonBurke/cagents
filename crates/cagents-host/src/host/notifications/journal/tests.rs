@@ -892,6 +892,56 @@ fn event(session: TerminalId, key: &str) -> Event {
 }
 
 #[test]
+fn an_unread_failure_stays_when_overlapping_work_ends_well() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let session = TerminalId::new();
+    let outcome = |key: &str, kind| {
+        let mut event = event(session, key);
+        event.evidence.kind = kind;
+        event
+    };
+    let mut journal = Journal::open(&path).unwrap();
+    let failure = journal
+        .record(outcome("failed", Kind::Failed), false)
+        .unwrap()
+        .unwrap();
+    drop(journal);
+
+    let mut journal = Journal::open(&path).unwrap();
+    for (key, kind) in [
+        ("finished", Kind::Succeeded),
+        ("cancelled", Kind::Cancelled),
+        ("stopped", Kind::Interrupted),
+    ] {
+        assert!(journal.record(outcome(key, kind), false).unwrap().is_none());
+        let [notice] = &journal.list().unwrap()[..] else {
+            panic!("{kind:?} added a notice");
+        };
+        assert_eq!((notice.id, notice.acknowledged), (failure.id, false));
+    }
+
+    // Something the reader has to act on, or a second failure, is newer news.
+    let waiting = journal
+        .record(outcome("question", Kind::Waiting), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal.list().unwrap(), [waiting]);
+    let failure = journal
+        .record(outcome("failed again", Kind::Failed), false)
+        .unwrap()
+        .unwrap();
+
+    // Once it's read, or a new turn settles it, the next outcome replaces it.
+    journal.acknowledge(failure.id).unwrap();
+    let finished = journal
+        .record(outcome("finished later", Kind::Succeeded), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(journal.list().unwrap(), [finished]);
+}
+
+#[test]
 fn run_attention_survives_source_retirement_and_replay_keeps_dismissal() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite3");

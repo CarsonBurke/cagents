@@ -309,7 +309,7 @@ impl Executable {
                     Duration::from_secs(10),
                     cancellation,
                 )?;
-                Ok(serde_json::from_reader(output)?)
+                read_json(output)
             }
             #[cfg(target_os = "macos")]
             Self::Installed { path, original } => {

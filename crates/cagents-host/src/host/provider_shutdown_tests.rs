@@ -1460,7 +1460,9 @@ fn a_chat_reopened_in_place_after_a_reboot_keeps_its_agent_and_pane() {
         ..session.clone()
     };
     assert!(
-        registry.adopt_successor(&session, &same_boot).is_err(),
+        registry
+            .adopt_successor(&session, &same_boot, None)
+            .is_err(),
         "within one boot the process it replaces may still be running"
     );
 
@@ -1603,7 +1605,7 @@ fn a_chat_reopened_in_place_after_a_recorded_stop_keeps_its_agent() {
             .unwrap()
             .lock()
             .unwrap()
-            .adopt_successor(&session, &reopened)
+            .adopt_successor(&session, &reopened, None)
             .is_err(),
         "nothing yet proves the running process ended"
     );

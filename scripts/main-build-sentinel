@@ -136,7 +136,7 @@ TEST_THREADS = {"ui": "8"}
 # passes. A release can still demand the tests for its exact commit.
 TEST_PASS_COOLDOWN = 60 * 60
 # How long an automatic pass gives way to newer tips and other builds, from
-# its first attempt to run a lane. Every tip that merges meanwhile costs the
+# when it could first run a lane. Every tip that merges meanwhile costs the
 # pass a whole check between two lanes, over an hour on a busy host, so past
 # this it queues for its remaining lanes and runs them in one tick.
 TEST_PASS_YIELD_LIMIT = 2 * 60 * 60
@@ -172,6 +172,10 @@ INTERRUPTED_CHECKOUT_DEPTH = 1000
 # at most one of those built per interval, so the kept builds still reach back
 # a few hours and the builds cost a fraction of a slot.
 EVIDENCE_INTERVAL = 30 * 60
+# How long the evidence build gives way to newer tips. On a busy host main has
+# nearly always moved by the time a check ends, so without a limit no commit
+# would be kept built.
+EVIDENCE_YIELD_LIMIT = 2 * 60 * 60
 EVIDENCE_BUILD_ATTEMPTS = 3
 # How often the sentinel's own build directory is trimmed. The guard before
 # each of its builds keeps that build's directory out of the pruner's runs,
@@ -717,9 +721,11 @@ def keep_main_build(repository, directory, state):
     if not sha or state.get("compiled") != sha or state.get("built") == sha:
         return
     progress = state.get("background_tests", {})
-    # An overdue pass finishes in this tick; the build follows it.
-    if progress.get("sha") not in (None, sha) and (
-            pass_overdue(progress) or time.time() < state.get("built_at", 0) + EVIDENCE_INTERVAL):
+    # An overdue pass finishes in this tick. The build follows in a later one,
+    # so that main is checked between the two.
+    if pass_overdue(progress):
+        return
+    if progress.get("sha") not in (None, sha) and time.time() < state.get("built_at", 0) + EVIDENCE_INTERVAL:
         return
     builds = directory / "builds"
     builds.mkdir(exist_ok=True)
@@ -728,6 +734,13 @@ def keep_main_build(repository, directory, state):
     cached = (builds / sha).is_dir()
     attempts = state.get("evidence_attempts", {})
     if not cached and attempts.get(sha, 0) >= EVIDENCE_BUILD_ATTEMPTS:
+        return
+    # Kept as main moves on, until a build finishes, so that it does run out.
+    since = state.get("evidence_since")
+    if (not cached and (since is None or time.time() - since < EVIDENCE_YIELD_LIMIT)
+            and newer_tip(repository, directory, state)):
+        state.setdefault("evidence_since", time.time())
+        save(directory / "state.json", state)
         return
     if not cached and git(checkout, "rev-parse", "HEAD") != sha:
         # A bisection may have moved the worktree to an older revision.
@@ -779,6 +792,7 @@ def keep_main_build(repository, directory, state):
     attempts.pop(sha, None)
     state["built"] = sha
     state["built_at"] = time.time()
+    state.pop("evidence_since", None)
     save(directory / "state.json", state)
     with (builds / ".lock").open("a") as lock:
         # native-evidence holds this shared while it copies from a build.
@@ -849,6 +863,56 @@ def pass_overdue(progress):
 
 def main_fetch_due(state):
     return time.time() - state.get("last_fetch", 0) >= MAIN_FETCH_INTERVAL
+
+
+def queue_tip(repository, directory, state):
+    """Fetches main and queues its newest commit unless it is already checked."""
+    path = directory / "state.json"
+    # Saved first: it also bounds restarts, manual runs and failed fetches.
+    state["last_fetch"] = time.time()
+    save(path, state)
+    git(repository, "fetch", "--no-tags", "origin", "main")
+    tip = git(repository, "rev-parse", "origin/main")
+    previous = state.get("checked")
+    if previous:
+        # A force push needs a fresh baseline; never traverse unrelated history.
+        ancestor = subprocess.run(["git", "-C", str(repository), "merge-base",
+                                   "--is-ancestor", previous, tip]).returncode
+        commits = (git(repository, "rev-list", "--first-parent", "--reverse",
+                       f"{previous}..{tip}").splitlines() if ancestor == 0 else [tip])
+        if ancestor != 0:
+            state.pop("background_tests", None)
+    else:
+        commits = [tip]
+    # Only the tip is checked: a commit after it would have to fix
+    # what one before it broke for main to pass with a break hidden.
+    # The rest are kept to bisect if the tip fails.
+    state["queue"] = commits[-1:]
+    state["between"] = commits[:-1]
+    save(path, state)
+
+
+def newer_tip(repository, directory, state):
+    """Whether main has moved past the checked commit, so that work on that
+    commit or an older one waits while the next tick checks the new tip."""
+    # Main is not fetched again before a break is bisected and reported.
+    if state.get("bisect") or state.get("tests_pending"):
+        return False
+    if not state.get("queue"):
+        if not main_fetch_due(state):
+            return False
+        try:
+            queue_tip(repository, directory, state)
+        except subprocess.CalledProcessError as error:
+            # The next tick fetches again, and reports it if that fails too.
+            print(f"main-build-sentinel: could not look for a newer commit: {error}", flush=True)
+            return False
+        if not state["queue"]:
+            return False
+        # The next tick checks it, however soon that comes.
+        state["last_fetch"] = 0
+        save(directory / "state.json", state)
+    return True
 
 
 def enclosing_git_markers(environment, repository):
@@ -1175,8 +1239,9 @@ def report_tests(directory, state, verdict):
     state["tests_failing"] = True
 
 
-def test_main(repository, directory, state):
-    """Run the automatic test pass."""
+def test_main(repository, directory, state, overdue):
+    """Run the automatic test pass, which gives way to a newer tip unless it
+    was `overdue` before this tick's evidence build."""
     path = directory / "state.json"
     sha = state.get("checked")
     if state.get("tests_pending") or not sha:
@@ -1213,6 +1278,12 @@ def test_main(repository, directory, state):
                     finished = previous.get("finished")
                     if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
                         return
+        if not overdue and newer_tip(repository, directory, state):
+            # The pass ages from here even before its first lane, or merges
+            # could keep it from ever starting.
+            state.setdefault("background_tests", {}).setdefault("since", now)
+            save(path, state)
+            return
         verdict = test_commit(repository, directory, state, sha, background=True)
     if verdict.get("deferred"):
         return
@@ -1584,33 +1655,12 @@ def tick_locked(repository, directory, github_repository):
         prune_evidence(directory, state)
         if time.time() < state.get("retry_after", 0):
             return
-        # The timestamp also bounds restart/manual invocations and failed Git fetches.
         busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending")
                 or state.get("background_checks"))
         if not main_fetch_due(state) and not busy:
             return
         if not busy:
-            state["last_fetch"] = time.time()
-            save(path, state)
-            git(repository, "fetch", "--no-tags", "origin", "main")
-            tip = git(repository, "rev-parse", "origin/main")
-            previous = state.get("checked")
-            if previous:
-                # A force push needs a fresh baseline; never traverse unrelated history.
-                ancestor = subprocess.run(["git", "-C", str(repository), "merge-base",
-                                           "--is-ancestor", previous, tip]).returncode
-                commits = (git(repository, "rev-list", "--first-parent", "--reverse",
-                               f"{previous}..{tip}").splitlines() if ancestor == 0 else [tip])
-                if ancestor != 0:
-                    state.pop("background_tests", None)
-            else:
-                commits = [tip]
-            # Only the tip is checked: a commit after it would have to fix
-            # what one before it broke for main to pass with a break hidden.
-            # The rest are kept to bisect if the tip fails.
-            state["queue"] = commits[-1:]
-            state["between"] = commits[:-1]
-            save(path, state)
+            queue_tip(repository, directory, state)
         while state.get("pending") or state.get("queue"):
             if not state.get("pending"):
                 # A queue of every commit, as an earlier sentinel saved it.
@@ -1689,14 +1739,17 @@ def tick_locked(repository, directory, github_repository):
         try:
             report_pending_tests(directory, state)
         finally:
-            # The checks proved the tip compiles, and a test pass, run a lane
-            # a tick over the next hours, would keep evidence waiting for it.
-            # Evidence is optional: its failure must not stop the tests.
+            # A newer tip is checked before either. Evidence comes first, as a
+            # test pass, run a lane a tick over hours, would keep it waiting.
+            # Evidence is optional: its failure must not stop the tests. A
+            # pass that turns overdue during the build still lets main be
+            # checked between the two.
+            overdue = pass_overdue(state.get("background_tests", {}))
             try:
                 keep_main_build(repository, directory, state)
             except Exception as error:
                 print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
-        test_main(repository, directory, state)
+        test_main(repository, directory, state, overdue)
         report_pending_tests(directory, state)
         dispatch_release_qualification(repository, directory, state)
         return True
