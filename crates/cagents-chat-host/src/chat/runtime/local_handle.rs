@@ -810,7 +810,7 @@ impl LocalHandle {
                     .clone();
                 let without_usage = actor.adapter.execution_without_usage_at_exit();
                 let last_error =
-                    crate::process::last_readable_line(actor.stderr.make_contiguous());
+                    super::execution::last_error_line(actor.stderr.make_contiguous());
                 for (run, update) in actor.execution.ended(
                     cancelled,
                     exit,

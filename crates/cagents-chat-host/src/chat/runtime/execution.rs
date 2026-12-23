@@ -316,6 +316,23 @@ fn bounded(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+/// How much of the end of what a provider printed as errors is kept.
+pub(super) const STDERR_KEPT: usize = 16_384;
+
+/// The last line of `printed`, the end of what a provider printed as errors,
+/// that says something, without the credentials it names. Of a line whose
+/// start is gone nothing is said: the start can be what marks a credential.
+pub(super) fn last_error_line(printed: &[u8]) -> Option<String> {
+    let whole = if printed.len() < STDERR_KEPT {
+        printed
+    } else {
+        let cut = printed.iter().position(|&byte| byte == b'\n')?;
+        &printed[cut + 1..]
+    };
+    let line = crate::process::last_readable_line(whole)?;
+    Some(crate::chat::redact_credentials(&line).unwrap_or(line))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +633,17 @@ mod tests {
         };
         assert_eq!(state, State::Succeeded);
         assert_eq!(result.text, "Completed answer");
+    }
+
+    #[test]
+    fn the_last_error_line_names_no_credential() {
+        assert_eq!(
+            last_error_line(b"starting\nrefused x-api-key: abc123\n").as_deref(),
+            Some("refused x-api-key: [redacted]")
+        );
+        let mut cut = vec![b'a'; STDERR_KEPT];
+        assert_eq!(last_error_line(&cut), None, "its start is gone");
+        cut.splice(STDERR_KEPT - 10.., *b"\nit failed");
+        assert_eq!(last_error_line(&cut).as_deref(), Some("it failed"));
     }
 }
