@@ -197,6 +197,11 @@ both use the same fixture data and selected providers.
                   the projects and Claude Code and Codex histories a device
                   window lists there. Replaces that device, keeps the rest of
                   the fixture, and saves it as the seed.
+  with-slot [--wait-lock SECONDS] CMD...
+                  Run CMD holding one of the host's native slots, which each
+                  start it runs then uses instead of waiting for its own. CMD
+                  runs its sessions one after another, and keeps them within
+                  the 1800 seconds a slot may be held.
   status          Report the session and the host's native slots.
 
 --task may also come from CAGENTS_EVIDENCE_TASK.
@@ -1545,6 +1550,18 @@ native_slot_paths() {
 # nobody would drive or stop a session that began after that.
 wait_for_native_lock() {
     local wait_lock=$1 starter=$2 path descriptor queue_descriptor slot_descriptors=() arguments=() status=0 index
+    # `native_slots.py run` holds one slot for several sessions in turn. This
+    # one shares it, so the slot stays taken until both have let it go.
+    if [ -n "${CAGENTS_EVIDENCE_SLOT_FD:-}" ]; then
+        descriptor=$CAGENTS_EVIDENCE_SLOT_FD
+        unset CAGENTS_EVIDENCE_SLOT_FD
+        /usr/bin/python3 -I "$tool_root/scripts/native_slots.py" owns "$native_lock" "$descriptor" >"$state/slot" || {
+            printf 'the native slot this session was to share is not held\n' >"$state/failed"
+            return 1
+        }
+        exec 9>&"$descriptor" {descriptor}>&-
+        return
+    fi
     native_slot_paths >"$state/slot-paths" || {
         printf 'could not list the native slots; see %s\n' "$logs/session-$(cat "$state/side").log" >"$state/failed"
         return 1
@@ -2237,7 +2254,7 @@ cmd_start() {
     fi
     rm -f -- "$state/codex-executable-installed.json"
     rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice" \
-        "$state/notifications-seen" "$state/app-exited" "$state/stop-at"
+        "$state/notifications-seen" "$state/app-exited" "$state/stop-at" "$state/failed-drive"
     # Readiness belongs to one live session and one additional-window command.
     # A previous side must not satisfy a caller waiting for this side to map.
     rm -f -- "$state"/window-* "$state/replaying"
@@ -2458,7 +2475,14 @@ cmd_drive() {
     current_side >/dev/null
     nested_session_env
     # Healing moves the pointer, which would disturb hover states between shots.
-    exec timeout -k 5 300 niri-harness --no-heal --session "$session_name" "$@"
+    local status=0
+    timeout -k 5 300 niri-harness --no-heal --session "$session_name" "$@" || status=$?
+    # What a steps file that stops here couldn't do. Looking is not a step.
+    case " $* " in
+        *' observe '*) ;;
+        *) [ "$status" -eq 0 ] || printf '%s\n' "$*" >"$state/failed-drive" ;;
+    esac
+    return "$status"
 }
 
 cmd_nested() {
@@ -2597,6 +2621,19 @@ cmd_stop() {
     fi
 }
 
+# Runs a command that holds one native slot for the sessions it starts in
+# turn, which take the slot from CAGENTS_EVIDENCE_SLOT_FD instead of waiting.
+cmd_with_slot() {
+    local wait_lock=1800
+    if [ "${1:-}" = --wait-lock ]; then
+        [[ ${2:-} =~ ^[0-9]+$ ]] || die '--wait-lock needs whole seconds' 2
+        wait_lock=$2
+        shift 2
+    fi
+    [ "$#" -gt 0 ] || die 'with-slot needs a command' 2
+    exec /usr/bin/python3 -I "$tool_root/scripts/native_slots.py" run --wait "$wait_lock" "$native_lock" -- "$@"
+}
+
 cmd_status() {
     local remaining
     if live_session; then
@@ -2694,6 +2731,7 @@ case $command in
     seed) cmd_seed "$@" ;;
     seed-device) cmd_seed_device "$@" ;;
     status) cmd_status ;;
+    with-slot) cmd_with_slot "$@" ;;
     __build) run_build "$@" ;;
     __session) run_session "$@" ;;
     __inner) run_inner "$@" ;;

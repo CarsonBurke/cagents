@@ -2625,6 +2625,36 @@ class Evidence(unittest.TestCase):
         self.assertTrue(self.lock_is_free(second))
         self.assertIn("native slots: 2 free of 2", self.run_tool("status", extra=slots).stdout)
 
+    def test_sessions_run_under_with_slot_share_its_slot(self) -> None:
+        self.built()
+        task = f"{SCRIPT} --task {self.task}"
+        free = self.root / "between"
+        script = (f"{task} start after && {task} stop && "
+                  f"{{ flock -n {self.native_lock} true && echo free || echo held; }} > {free} && "
+                  f"{task} start after && {task} status && {task} stop")
+        result = self.run_tool("with-slot", "bash", "-c", script)
+        self.assertEqual(free.read_text(), "held\n")
+        self.assertIn("this session: slot 0", result.stdout)
+        self.assertTrue(self.lock_is_free(self.native_lock))
+        # A descriptor that holds no slot is refused, not run without one.
+        with open(self.root / "other", "a") as other:
+            os.set_inheritable(other.fileno(), True)
+            refused = subprocess.run([str(SCRIPT), "--task", str(self.task), "start", "after"], close_fds=False,
+                                     env={**self.env, "CAGENTS_EVIDENCE_SLOT_FD": str(other.fileno())},
+                                     capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("the native slot this session was to share is not held", refused.stderr)
+
+    def test_a_failed_drive_command_is_recorded_for_the_pair(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        write_executable(self.bin / "niri-harness", "#!/bin/bash\nexit 3\n", self.logs)
+        failed = self.task / "session" / "failed-drive"
+        self.assertEqual(self.run_tool("drive", "observe", check=False).returncode, 3)
+        self.assertFalse(failed.exists())
+        self.assertEqual(self.run_tool("drive", "click", "Undo discard", check=False).returncode, 3)
+        self.assertEqual(failed.read_text(), "click Undo discard\n")
+
     def test_start_names_every_busy_slot(self) -> None:
         self.built()
         second = Path(f"{self.native_lock}.1")
@@ -3733,7 +3763,8 @@ REMOTE_TOOL = """
     mkdir -p "$task/shots"
     : > "$task/.native-evidence"
     case $1 in
-        start) printf '%s\\n' "$2" > "$task/side"; echo "session ready: $2" ;;
+        start) printf '%s\\n' "$2" > "$task/side"; echo "session ready: $2"
+               printf '%s %s\\n' "$2" "${CAGENTS_EVIDENCE_SLOT_FD:-own}" >> "$STUB_LOG/slots" ;;
         stop) [ ! -e "$task/stop-fails" ] || exit 1
               if [ "${2:-}" = --after ]; then echo "ends by itself within $3 seconds"; exit 0; fi
               rm -f "$task/side"; echo stopped ;;
@@ -3765,6 +3796,13 @@ REMOTE_TOOL = """
                    esac
                fi ;;
         cli) printf '%s\\n' "$*" > "$task/cli" ;;
+        # The real one holds the slot on a descriptor its sessions share.
+        with-slot) shift; [ "$1" != --wait-lock ] || shift 2
+                   exec 40>> "$task/slot"
+                   CAGENTS_EVIDENCE_SLOT_FD=40 exec "$@" ;;
+        drive) mkdir -p "$task/session"
+               case "$*" in *missing*) echo "${*:2}" > "$task/session/failed-drive"
+                   echo "no control named ${*:3}" >&2; exit 1 ;; esac ;;
     esac
 """
 
@@ -4748,6 +4786,55 @@ class RemoteEvidence(unittest.TestCase):
                           " --restore-existing-only --launch-handshake", calls)
         self.assertIn("drive click Open repository", calls)
         self.assertEqual(calls.count("stop"), 2)
+
+    def test_a_pair_together_runs_both_sides_in_one_slot_even_when_one_fails(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text(
+            'evidence shot first\n'
+            # Nothing the steps start may keep the slot.
+            f'[ ! -e /dev/fd/40 ] || echo leaked >> {self.logs}/leaks\n'
+            '[ -z "${CAGENTS_EVIDENCE_SLOT_FD:-}" ]\n'
+            'if [ "$SIDE" = after ]; then evidence drive click "missing button"; fi\n'
+            'evidence shot last\n')
+        arguments = ("pair", "--together", "--before", str(before), "--after", str(after),
+                     "--steps", str(steps), "--width", "1200")
+        result = self.run_tool(*arguments, check=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("the after side stopped with status 1; the last command that failed: "
+                      "evidence drive click missing button", result.stderr)
+        calls = self.tool_calls()
+        # Neither side holds the slot while the other builds.
+        self.assertEqual([call.split()[1] for call in calls if call.startswith("build ")], ["after", "before"])
+        self.assertLess(max(index for index, call in enumerate(calls) if call.startswith("build ")),
+                        next(index for index, call in enumerate(calls) if call.startswith("with-slot ")))
+        self.assertEqual([call for call in calls if call.startswith("start ")],
+                         ["start after --width 1200 --limit 900", "start before --width 1200 --limit 900"])
+        self.assertEqual((self.logs / "slots").read_text(), "after 40\nbefore 40\n")
+        self.assertFalse((self.logs / "leaks").exists())
+        self.assertEqual({path.name for path in (self.task / "shots").glob("*.webp")},
+                         {"after-first.webp", "after-steps-stopped.webp", "before-first.webp", "before-last.webp"})
+        self.assertEqual((self.task / "shots" / "steps.tsv").read_text(),
+                         "after\t1\tclick missing button\nbefore\t0\t\n")
+        # The next run reports only its own shots.
+        steps.write_text("evidence shot last\n")
+        self.run_tool(*arguments)
+        self.assertEqual((self.task / "shots" / "steps.tsv").read_text(), "after\t0\t\nbefore\t0\t\n")
+        self.assertEqual((self.task / "shots" / "manifest.tsv").read_text(),
+                         "after-last.webp\tREV\nbefore-last.webp\tREV\n")
+
+    def test_sides_too_long_for_one_slot_each_take_their_own(self) -> None:
+        checkout = self.checkout("before", {"src.rs": "old\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot home\n")
+        self.run_tool("pair", "--together", "--before", str(checkout), "--after", str(checkout),
+                      "--steps", str(steps), "--limit", "1700")
+        self.assertEqual((self.logs / "slots").read_text(), "after own\nbefore own\n")
+        self.assertFalse([call for call in self.tool_calls() if call.startswith("with-slot")])
+        result = self.run_tool("pair", "--together", "--keep-on-failure", "60", "--before", str(checkout),
+                               "--after", str(checkout), "--steps", str(steps), check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_open_window_is_forwarded_to_the_owned_remote_task(self) -> None:
         checkout = self.checkout("after", {"src.rs": "new\n"})

@@ -10,9 +10,16 @@ among plain `flock` waiters there, and polls the other slots meanwhile. The
 order is not strict: a release wakes every blocked waiter, so one arriving at
 that moment can take the queue or slot 0 ahead of them.
 
-The caller opens every descriptor and owns the open files: a lock taken here
-is the caller's, and stays after this exits. Only the chosen slot remains
-locked; the queue and every other slot are released before this returns.
+With `acquire`, the caller opens every descriptor and owns the open files: a
+lock taken here is the caller's, and stays after this exits. Only the chosen
+slot remains locked; the queue and every other slot are released before this
+returns.
+
+`run` takes a slot for a command that starts several sessions one after
+another. The command gets the slot's descriptor, numbered in
+CAGENTS_EVIDENCE_SLOT_FD, and `native-evidence start` uses that slot instead of
+waiting for one. The slot is free again once the command and its sessions have
+closed the descriptor, however each of them ends.
 """
 import argparse
 import fcntl
@@ -30,6 +37,11 @@ POLL_SECONDS = 0.2
 # Exit statuses the shell callers read; a crash exits 1, so neither is that.
 BUSY = 69
 CANCELLED = 75
+
+HELD_SLOT = "CAGENTS_EVIDENCE_SLOT_FD"
+# Clear of the descriptors native-evidence and its callers number themselves,
+# and of those Bash picks from 10 up.
+HELD_SLOT_FROM = 40
 
 
 def slot_count(value=None):
@@ -206,6 +218,48 @@ def held(lock, slots):
     return busy
 
 
+def hold_and_run(lock, count, wait, command):
+    """Replaces this process with `command` once it holds a slot."""
+    def opened(path):
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
+
+    parent = os.getppid()
+
+    def cancelled():
+        if os.getppid() != parent:
+            raise Cancelled
+
+    queue = opened(f"{lock}.queue")
+    slots = [opened(slot_path(lock, index)) for index in range(count)]
+    try:
+        index = acquire(queue, slots, wait, cancelled)
+    except Cancelled:
+        return CANCELLED
+    if index is None:
+        print(f"native_slots: every native slot stayed busy for {wait} seconds (see scripts/lock-holders "
+              f"{' '.join(slot_path(lock, each) for each in range(count))})", file=sys.stderr)
+        return BUSY
+    # The copy shares the open file, and so its lock. The rest close on exec.
+    kept = fcntl.fcntl(slots[index], fcntl.F_DUPFD, HELD_SLOT_FROM)
+    os.execvpe(command[0], command, {**os.environ, HELD_SLOT: str(kept)})
+
+
+def owns(lock, count, descriptor):
+    """The slot `descriptor` holds through that very open file, or None."""
+    try:
+        opened = os.fstat(descriptor)
+    except OSError:
+        return None
+    for index in range(count):
+        try:
+            slot = os.stat(slot_path(lock, index))
+        except FileNotFoundError:
+            continue
+        if (slot.st_dev, slot.st_ino) == (opened.st_dev, opened.st_ino):
+            return index if try_lock(descriptor) else None
+    return None
+
+
 def main(arguments):
     parser = argparse.ArgumentParser(prog="native_slots.py", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -222,6 +276,13 @@ def main(arguments):
     paths.add_argument("lock")
     status = commands.add_parser("held", help="print the slots held now")
     status.add_argument("lock")
+    run = commands.add_parser("run", help="run a command that holds a slot for the sessions it starts")
+    run.add_argument("--wait", type=int, help="give up after this many seconds")
+    run.add_argument("lock")
+    run.add_argument("argv", nargs="+", metavar="COMMAND")
+    mine = commands.add_parser("owns", help="print the slot a descriptor holds, or fail")
+    mine.add_argument("lock")
+    mine.add_argument("descriptor", type=int)
     options = parser.parse_args(arguments)
     try:
         count = slot_count()
@@ -237,13 +298,18 @@ def main(arguments):
     if options.command == "held":
         print(" ".join(map(str, held(options.lock, count))))
         return 0
-
-    # A waiter whose caller is gone would take a slot nobody uses.
-    if os.getppid() != options.parent_pid:
-        return CANCELLED
+    if options.command == "owns":
+        index = owns(options.lock, count, options.descriptor)
+        if index is None:
+            return 1
+        print(index)
+        return 0
     if options.wait is not None and options.wait < 0:
         print("native_slots: --wait must not be negative", file=sys.stderr)
         return 2
+    # A waiter whose caller is gone would take a slot nobody uses.
+    if options.command == "acquire" and os.getppid() != options.parent_pid:
+        return CANCELLED
 
     def cancelled():
         if os.getppid() != options.parent_pid:
@@ -261,6 +327,8 @@ def main(arguments):
 
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, interrupted)
+    if options.command == "run":
+        return hold_and_run(options.lock, count, options.wait, options.argv)
     try:
         index = acquire(options.queue_fd, options.slot_fd, options.wait, cancelled)
     except Cancelled:
