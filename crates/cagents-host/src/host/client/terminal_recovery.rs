@@ -87,6 +87,16 @@ pub(super) fn answer(
     if request_abandoned(stream, true) {
         return Err(WireFailure::Abandoned);
     }
+    // Opening the pane of a held agent is what tries its console again, before
+    // the inventory can offer what is left of the one it lost. A window that
+    // asks only what became of the terminal leaves the agent held.
+    if request.open.is_some() {
+        let gate = super::control_gate(host);
+        // Held through the console's start, as for any other.
+        let _shared = gate.shared();
+        super::ensure_control_open(host)?;
+        crate::host::chat::reconnect_held_agent(host, source.id)?;
+    }
     let proof = host
         .lock()
         .unwrap_or_else(|error| error.into_inner())

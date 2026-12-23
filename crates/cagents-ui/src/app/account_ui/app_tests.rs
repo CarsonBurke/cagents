@@ -109,12 +109,14 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
         ],
     );
     let quota = shown(&app);
+    assert_eq!(quota.text, "Claude and GPT models · 5-hour: 14% left");
     assert!(
         quota
-            .text
-            .starts_with("Claude and GPT models · 5-hour: 14% left · "),
-        "{}",
-        quota.text
+            .when
+            .as_deref()
+            .is_some_and(|when| when.starts_with("resets in ")),
+        "{:?}",
+        quota.when
     );
     assert_eq!(quota.tone, ChipTone::Low);
     // Every pool's windows are behind it, with what is left of each.
@@ -280,6 +282,40 @@ fn a_finished_sign_in_settles_the_next_disagreement_and_a_closed_one_does_not() 
             "every completed sign-in verifies fresh profile metadata, independently of settlement eligibility"
         );
     }
+}
+
+/// A conversation asks its provider again once for each sign-in, so a
+/// reading that only finds the account as it was is not another.
+#[test]
+fn only_a_reading_after_a_sign_in_counts_as_one() {
+    let mut app = context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 516);
+    let read = |app: &mut Cagents, status| {
+        let reading = app.account_ui.reading_for_test(&id, status);
+        drop(app.update(Message::AccountUi(reading)));
+        let confirmed = app.account_login_confirmed(&id);
+        (confirmed.readings, confirmed.sign_ins)
+    };
+    assert_eq!(read(&mut app, UsageStatus::Ok), (1, 1));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (2, 1));
+    assert_eq!(read(&mut app, UsageStatus::NeedsLogin), (2, 1));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (3, 2));
+
+    // Signed in again here while the account still read as signed in.
+    let home = app
+        .account_ui
+        .account(&id)
+        .unwrap()
+        .account
+        .resolved_home()
+        .unwrap();
+    let _ = app.open_login(&id, Provider::Claude, false, Ok("/tools/claude".into()));
+    let card = app.sign_in_card(Provider::Claude, &home).unwrap();
+    app.cards
+        .insert(card, CardRuntime::Failed("fixture failure".into()));
+    app.refresh_login_watch(&id, now_ms());
+    assert_eq!(read(&mut app, UsageStatus::Ok), (4, 3));
+    assert_eq!(read(&mut app, UsageStatus::Ok), (5, 3));
 }
 
 #[test]
@@ -724,7 +760,10 @@ fn an_old_offstrip_close_cannot_retire_or_report_against_a_retried_sign_in() {
         .state(card)
         .map(|(exposure, residency)| (*exposure, residency.clone()));
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
-    app.status = Some(TransientNotice::warning("replacement is current"));
+    app.status = Some(TransientNotice::warning(
+        Raised::Background,
+        "replacement is current",
+    ));
     for result in [Ok(()), Err("old close failed".into())] {
         let task = app.update(Message::AccountUi(Action::OffstripClosed {
             card,
@@ -802,7 +841,10 @@ fn offstrip_close_requires_original_source_but_allows_its_legitimate_exit() {
             _ => unreachable!(),
         }
         let current = app.card_state(card).unwrap().clone();
-        app.status = Some(TransientNotice::warning("current state"));
+        app.status = Some(TransientNotice::warning(
+            Raised::Background,
+            "current state",
+        ));
         for result in [Ok(()), Err("stale failure".into())] {
             let task = app.update(Message::AccountUi(Action::OffstripClosed {
                 card,
@@ -1029,7 +1071,8 @@ fn a_turned_off_provider_is_neither_listed_offered_nor_checked_until_turned_on()
     state.usage_for_test().present = true;
     state.usage_for_test().snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
     assert!(app.account_ui.offers(Provider::Muse));
-    assert!(app.chip_lead(Provider::Muse).is_some());
+    let listed = |app: &Cagents| app.popup_accounts().any(|account| account.id == muse);
+    assert!(listed(&app));
     assert!(table::providers_for_test(&app.account_ui).contains(&Provider::Muse));
 
     let _ = app.update(Message::SettingsChanged {
@@ -1038,7 +1081,7 @@ fn a_turned_off_provider_is_neither_listed_offered_nor_checked_until_turned_on()
     });
     assert!(!app.settings.uses_provider(Provider::Muse));
     assert!(!app.account_ui.offers(Provider::Muse));
-    assert!(app.chip_lead(Provider::Muse).is_none());
+    assert!(!listed(&app));
     assert!(!table::providers_for_test(&app.account_ui).contains(&Provider::Muse));
     assert_eq!(
         app.account_ui.turned_off().collect::<Vec<_>>(),
@@ -1112,12 +1155,12 @@ fn the_status_bar_follows_its_setting_and_hiding_it_closes_the_popover() {
     assert!(!app.settings.show_status_bar);
     assert!(app.status_bar().is_none());
     let _ = app.update(Message::AccountUi(Action::Popover(Some(id))));
-    assert_eq!(app.account_ui.popover, None, "no hidden chip opens one");
+    assert_eq!(app.account_ui.popover, None, "no hidden bar opens one");
     assert_eq!(app.chrome_ui.open_popup(), None);
 }
 
 #[test]
-fn a_chip_toggles_its_popover_and_escape_closes_it_first() {
+fn the_bar_toggles_its_popover_and_escape_closes_it_first() {
     let mut app = context_inspector_test_app(false);
     let id = signed_out(&mut app);
     let _ = app.update(Message::AccountUi(Action::Popover(Some(id.clone()))));
@@ -1134,19 +1177,18 @@ fn a_chip_toggles_its_popover_and_escape_closes_it_first() {
     assert!(app.account_key_event(&escape()).is_none());
 }
 
-/// A chip's popover is a chrome popup: the one popup open at a time,
+/// The accounts popup is a chrome popup: the one popup open at a time,
 /// which a press beyond it or another popup closes, and which closes
-/// once the account it shows goes.
+/// once no account is left to show.
 #[test]
-fn a_chips_popover_is_the_one_chrome_popup() {
+fn the_accounts_popup_is_the_one_chrome_popup() {
     use super::super::chrome_ui::{self, Popup};
     let mut app = context_inspector_test_app(false);
     app.settings.show_status_bar = true;
     let id = signed_out(&mut app);
-    let provider = app.account_ui.account(&id).unwrap().account.provider;
     let open = |app: &mut Cagents| {
         let _ = app.update(Message::AccountUi(Action::Popover(Some(id.clone()))));
-        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Account(provider)));
+        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
         assert!(app.chrome_ui.is_open(), "it holds the keyboard");
     };
     open(&mut app);
@@ -1155,33 +1197,50 @@ fn a_chips_popover_is_the_one_chrome_popup() {
     let _ = app.update(Message::AccountUi(Action::AddMenu(true)));
     assert!(!app.account_ui.table.add_menu, "the pane's menu waits");
     let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Account(provider)));
+    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     assert_eq!(app.account_ui.popover, None, "a press beyond it closed it");
     open(&mut app);
     let _ = app.update(Message::Device(super::super::device_ui::Action::Menu(true)));
     assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Device));
     assert_eq!(app.account_ui.popover, None, "the chooser took its place");
-    // A press on the chip, beyond the chooser, closes it first.
+    // A press on the bar, beyond the chooser, closes it first.
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     open(&mut app);
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Account(provider)));
+    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
     app.account_ui.accounts.clear();
     let _ = app.update(Message::AccountUi(Action::SaveLive));
-    assert_eq!(app.chrome_ui.open_popup(), None, "its account went");
+    assert_eq!(app.chrome_ui.open_popup(), None, "its accounts went");
 }
 
+/// Looking at an account changes nothing: only the button in its details
+/// makes new chats start on it. Going back lists them all again.
 #[test]
-fn the_popover_selects_another_account_as_the_provider_default() {
+fn the_popover_opens_an_account_and_only_its_button_makes_it_the_default() {
     let mut app = context_inspector_test_app(false);
     let system = signed_out(&mut app);
     let managed = app.account_ui.add_managed_fixture(Provider::Claude, 3);
     assert_eq!(app.default_account(Provider::Claude).id(), system);
-    let _ = app.update(Message::AccountUi(Action::Popover(Some(system))));
-    let _ = app.update(Message::AccountUi(Action::ShowAccount(managed.clone())));
+    let _ = app.update(Message::AccountUi(Action::AccountList));
+    assert!(app.accounts_popup_is_open());
+    assert_eq!(app.account_ui.popover, None, "it opens on the list");
+    let _ = app.update(Message::AccountUi(Action::Popover(Some(managed.clone()))));
     assert_eq!(app.account_ui.popover.as_ref(), Some(&managed));
+    assert_eq!(app.default_account(Provider::Claude).id(), system);
+    let _ = app.update(Message::AccountUi(Action::SetDefault(managed.clone())));
     assert_eq!(app.default_account(Provider::Claude).id(), managed);
-    assert!(app.status_bar().is_some());
+    assert_eq!(app.account_ui.popover.as_ref(), Some(&managed));
+    let _ = app.update(Message::AccountUi(Action::AccountList));
+    assert!(app.accounts_popup_is_open());
+    assert_eq!(app.account_ui.popover, None);
+    // An account that goes while it is open leaves the list in its place.
+    let _ = app.update(Message::AccountUi(Action::Popover(Some(managed.clone()))));
+    app.account_ui
+        .accounts
+        .retain(|account| account.id != managed);
+    let _ = app.update(Message::AccountUi(Action::SaveLive));
+    assert_eq!(app.account_ui.popover, None);
+    assert!(app.accounts_popup_is_open());
 }
 
 #[test]
@@ -1835,8 +1894,6 @@ fn account_conflict_presentation_distinguishes_origin_and_expected_login() {
     );
     let previous = app.account_ui.registry.clone();
     let _ = app.update(Message::AccountUi(Action::SetDefault(id.clone())));
-    assert_eq!(app.account_ui.registry, previous);
-    let _ = app.update(Message::AccountUi(Action::ShowAccount(id)));
     assert_eq!(app.account_ui.registry, previous);
 }
 
@@ -3918,7 +3975,7 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         assert!(state.usage().identity.is_some() && state.usage().present);
                         assert!(app.account_ui.shown_in_switcher(state));
                         assert_eq!(app.account_ui.account_origin(state), None);
-                        assert!(app.provider_chip(provider, finished, false).is_some());
+                        assert!(app.popup_accounts().any(|account| account.id == id));
                         assert!(
                             chip(state, "Fixture system", finished, AccountUsageDisplay::Left)
                                 .usage_fraction
@@ -3950,7 +4007,7 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                     assert_eq!(state.schedule().failures(), 0);
                     assert_eq!(app.account_ui.catalog(provider), catalog.as_deref());
                     assert!(app.account_ui.shown_in_switcher(state));
-                    assert!(app.provider_chip(provider, finished, false).is_some());
+                    assert!(app.popup_accounts().any(|account| account.id == id));
                     assert_eq!(app.automatic_account(&current).unwrap().id(), id);
                 }
             }
@@ -4471,6 +4528,7 @@ fn an_account_found_on_the_shells_path_gets_its_cached_figures_late() {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         },
     };
     let judged = |present| {
@@ -6344,7 +6402,12 @@ fn omps_accounts_come_and_go_with_its_record_and_are_only_read() {
     assert_eq!(snapshot.source, UsageSource::Recorded);
     assert_eq!(snapshot.windows[0].used, 0.25);
     assert!(app.status_bar().is_some());
-    assert!(app.provider_chip(Provider::Omp, now, false).is_some());
+    assert_eq!(
+        app.popup_accounts()
+            .filter(|account| account.account.provider == Provider::Omp)
+            .count(),
+        2
+    );
     // Omp names and forgets its own accounts.
     let _ = app.update(Message::AccountUi(Action::Remove(anthropic.clone())));
     assert_eq!(app.account_ui.table.confirm_remove, None);
@@ -6490,10 +6553,8 @@ fn account_popover_header_reserves_actions_before_long_plan_metadata() {
             .usage_for_test()
             .snapshot = Some(usage);
         let account = app.account_ui.account(&shown).unwrap();
-        let content = app.account_popover_body(
-            Provider::Claude,
-            vec![app.account_details(account, NOW, Placement::Popover)],
-        );
+        let content =
+            app.account_popover_body(vec![app.account_details(account, NOW, Placement::Popover)]);
         let mut ui = UserInterface::build(
             content,
             iced::Size::new(320.0, 600.0),
@@ -6604,10 +6665,8 @@ fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_fai
         .snapshot = Some(usage);
     let mut render = |app: &Cagents| {
         let account = app.account_ui.account(&shown).unwrap();
-        let content = app.account_popover_body(
-            Provider::Codex,
-            vec![app.account_details(account, NOW, Placement::Popover)],
-        );
+        let content =
+            app.account_popover_body(vec![app.account_details(account, NOW, Placement::Popover)]);
         let mut ui = UserInterface::build(
             content,
             iced::Size::new(320.0, 600.0),
@@ -6908,12 +6967,9 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
         .snapshot = Some(usage);
     let account = app.account_ui.account(&shown).unwrap();
     let mut element = app.account_popover_body(
-        Provider::Codex,
-        vec![
-            app.account_details(account, NOW, Placement::Popover),
-            design::horizontal_rule(),
-            app.account_switcher(Provider::Codex, &shown, NOW),
-        ],
+        std::iter::once(app.account_details(account, NOW, Placement::Popover))
+            .chain(app.account_popover_list())
+            .collect(),
     );
     let renderer = crate::app::tests::headless_renderer();
     let mut tree = Tree::new(element.as_widget());
@@ -6936,7 +6992,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
         "fixture exercises overflow"
     );
     let mut bottom = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
-        widget::Id::new("account-popover-codex"),
+        widget::Id::new("account-popover-list"),
         iced::widget::scrollable::AbsoluteOffset {
             x: None,
             y: Some(f32::MAX),

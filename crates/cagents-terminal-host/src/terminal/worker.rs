@@ -23,6 +23,8 @@ mod search;
 mod viewport;
 mod visual;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use close_processes::fail_next_census_for_test;
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
 use pty_reader::Reader;
 pub use viewport::ViewportAnchor;

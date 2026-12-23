@@ -18,19 +18,19 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn daemon_eof_relaunches_only_the_console_and_keeps_its_running_turn() {
-    run_case(None, false);
+    run_case(None, false, WayOut::Restart);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn ready_rollback_restarts_only_the_source_console_and_keeps_its_running_turn() {
-    run_case(None, true);
+    run_case(None, true, WayOut::Restart);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn interrupted_rollback_recovers_the_exact_unpaired_console_from_its_journal() {
-    run_case(Some("unpair"), true);
+    run_case(Some("unpair"), true, WayOut::Restart);
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn interrupted_rollback_recovers_the_exact_unpaired_console_from_its_journal() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_a_crash_after_unpair_ack() {
-    run_case(Some("unpair"), false);
+    run_case(Some("unpair"), false, WayOut::Restart);
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn console_replacement_recovers_a_crash_after_unpair_ack() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_spawn_before_its_holder_receipt_is_saved() {
-    run_case(Some("spawn"), false);
+    run_case(Some("spawn"), false, WayOut::Restart);
 }
 
 #[test]
@@ -57,7 +57,400 @@ fn console_replacement_recovers_spawn_before_its_holder_receipt_is_saved() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_pair_ack_before_registry_commit() {
-    run_case(Some("pair"), false);
+    run_case(Some("pair"), false, WayOut::Restart);
+}
+
+/// Opening its pane is how a person brings a held agent back without
+/// restarting anything.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_reconnects_its_console() {
+    run_case(Some("unpair"), false, WayOut::Reopen);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_pairs_the_console_it_already_started() {
+    run_case(Some("spawn"), false, WayOut::Reopen);
+}
+
+/// The console that exited with the old daemon is still listed when nothing
+/// could replace it, as when the matched CLI is missing.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_replaces_the_console_that_exited() {
+    run_case(Some("close"), false, WayOut::Reopen);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_on_a_linked_device_reconnects_its_console() {
+    run_case(Some("close"), false, WayOut::ReopenLinked);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_ends_its_hold_when_nothing_replaced_its_console() {
+    run_case(
+        Some("close"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Attached,
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_ends_its_hold_and_its_provider() {
+    run_case(
+        Some("unpair"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Attached,
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_ends_the_console_it_never_paired() {
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Attached,
+        },
+    );
+}
+
+/// Its helper leaves no receipt when it is killed, so the Close settles what
+/// is left of it, and with that the hold.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_whose_helper_died_ends_its_hold() {
+    run_case(
+        Some("unpair"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Attached,
+        },
+    );
+}
+
+/// The replacement a failed reconnection started outlives the helper it was
+/// for, so the Close ends it too.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_whose_helper_died_ends_the_console_it_started() {
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Attached,
+        },
+    );
+}
+
+/// With no worker left here to ask, the relaunch record says that the console
+/// closed.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_an_agent_whose_helper_died_accepts_a_console_recorded_closed() {
+    run_case(
+        Some("unpair"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Unattached,
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_an_agent_whose_helper_died_refuses_while_its_console_runs_unattached() {
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Unattached,
+        },
+    );
+}
+
+/// A killed console leaves no receipt, which must not strand a Close that has
+/// already stopped the provider.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_accepts_a_console_that_was_killed() {
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Killed,
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_accepts_a_helper_and_console_that_were_killed() {
+    run_case(
+        Some("spawn"),
+        false,
+        WayOut::Close {
+            helper_died: true,
+            console: Console::Killed,
+        },
+    );
+}
+
+/// How an agent whose console could not reconnect stops being held.
+#[derive(Clone, Copy, PartialEq)]
+enum WayOut {
+    Restart,
+    Reopen,
+    /// From a window on another device, which asks this one to recover it.
+    ReopenLinked,
+    Close {
+        helper_died: bool,
+        console: Console,
+    },
+}
+
+/// What a Close of a held agent finds of its console.
+#[derive(Clone, Copy, PartialEq)]
+enum Console {
+    /// The worker the failed reconnection left in this daemon.
+    Attached,
+    /// That worker, after its holder and everything in it was killed.
+    Killed,
+    /// No worker in this daemon.
+    Unattached,
+}
+
+/// Only the agent whose console failed waits: the daemon is Ready, its
+/// accepted run is still its provider's, and nothing else is refused.
+fn assert_only_the_agent_is_held(
+    host: &SharedHost,
+    registry: &super::super::agent_execution::SharedRegistry,
+    root: &Path,
+    id: TerminalId,
+    agent: crate::model::AgentId,
+    run: crate::model::RunId,
+) {
+    use crate::terminal_ipc::StartupState;
+    let request = super::super::client::process_request;
+    assert_eq!(host.startup_state(), StartupState::Ready);
+    {
+        let state = host.lock().unwrap();
+        assert!(state.startup_recovery().is_none());
+        assert_eq!(state.held_agent(id).unwrap().agent, Some(agent));
+    }
+    let retained = retained_actor::retained_runs(host);
+    registry
+        .lock()
+        .unwrap()
+        .interrupt_unproven_agent_runs_except(2, &retained)
+        .unwrap();
+    assert_eq!(
+        registry.lock().unwrap().agent_run(run).unwrap().state,
+        State::Running,
+        "a console failure must not interrupt the run its provider still owns"
+    );
+
+    // Its pane is still that agent's, or a window would offer no way to
+    // reconnect it and closing the agent would leave the pane behind.
+    {
+        let registry = registry.lock().unwrap();
+        let model = registry.model().unwrap();
+        let held = registry.agent(agent).unwrap();
+        let card = CardId::from_uuid(agent.as_uuid());
+        let pane = model
+            .views
+            .iter()
+            .flat_map(|view| &view.panes)
+            .find(|pane| pane.id == card)
+            .unwrap();
+        assert!(
+            crate::workspace_model::views::ManagedDisplayIndex::new(&model)
+                .permits_projection(&held, pane),
+            "the pane shows {:?}, but its agent records {:?}",
+            pane.kind,
+            held.console
+        );
+    }
+
+    // Nor is its conversation reported as cut off, which it was not.
+    {
+        use super::super::unfinished;
+        let working = {
+            let state = host.lock().unwrap();
+            let held = state.held_agent(id).unwrap();
+            held.sources.last().unwrap().clone()
+        };
+        let (record, _writer) = unfinished::Handle::at(&root.join("chats.sqlite3")).unwrap();
+        host.services().set_unfinished(Some(record.clone()));
+        unfinished::activity(host, &working, crate::agent::ActivityState::Working);
+        unfinished::restored(host);
+        assert!(record.chats(host).is_empty());
+        host.services().set_unfinished(None);
+    }
+
+    host.lock().unwrap().register_client(7);
+    let shell = |id| {
+        crate::terminal_ipc::TerminalDescriptor::relaunchable(
+            id,
+            LaunchRecipe {
+                program: "/bin/sh".into(),
+                arguments: vec!["-c".into(), "exec sleep 1000".into()],
+                working_directory: root.join("project"),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            None,
+        )
+        .session
+    };
+    let healthy = TerminalId::new();
+    let spawn = |id| ClientRequest::Spawn {
+        session: shell(id),
+        options: Default::default(),
+    };
+    request(host, 7, spawn(healthy)).unwrap();
+    request(
+        host,
+        7,
+        ClientRequest::Input {
+            terminal_id: healthy,
+            bytes: b"typed".to_vec(),
+        },
+    )
+    .unwrap();
+    request(
+        host,
+        7,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: healthy,
+        },
+    )
+    .unwrap();
+
+    // A window takes a listed terminal for its pane's, and would save the pane
+    // as one that ended under this daemon.
+    {
+        use super::super::state::inventory;
+        assert!(
+            inventory::list(host, 7)
+                .iter()
+                .all(|row| row.session.id != id)
+        );
+        let (page, _) = inventory::next_page(host, 7, None, usize::MAX).unwrap();
+        assert!(page.iter().all(|row| row.session.id != id));
+    }
+
+    // A window that reconnects resumes its panes by itself. It must not take
+    // what is left of the console for one that merely exited.
+    let (resumed, _) = super::super::client::prepare_resume(
+        host,
+        7,
+        vec![crate::terminal_ipc::ResumeCursor {
+            terminal_id: id,
+            generation: 0,
+            event_sequence: 0,
+        }],
+        &host.proof().clone(),
+        1,
+        crate::terminal_ipc::PROTOCOL_VERSION,
+        None,
+    )
+    .unwrap();
+    assert!(resumed.is_empty());
+
+    // Opening its conversation is a way out, so only what needs the console
+    // it lacks is refused.
+    let conversation = {
+        let state = host.lock().unwrap();
+        let held = state.held_agent(id).unwrap();
+        held.sources.last().unwrap().clone()
+    };
+    super::super::recovery_admission::admit(
+        host,
+        &ClientRequest::ChatAttach {
+            session: conversation,
+        },
+    )
+    .unwrap();
+    let typed = ClientRequest::Input {
+        terminal_id: id,
+        bytes: b"typed".to_vec(),
+    };
+    let refused = super::super::recovery_admission::admit(host, &typed).unwrap_err();
+    assert!(refused.message.contains("console could not reconnect"));
+
+    // The console and its conversation share this ID, which its relaunch owns.
+    let refused = request(host, 7, spawn(id)).unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains(&format!("cagents agent close {agent}")),
+        "{}",
+        refused.message
+    );
+    assert!(!refused.retryable);
+    let project = ModelEdit::CloseProject {
+        repository: root.join("project"),
+    };
+    let refused =
+        request(host, 7, ClientRequest::ApplyWorkspaceEdit { edit: project }).unwrap_err();
+    assert!(refused.message.contains("console could not reconnect"));
 }
 
 fn wait(mut ready: impl FnMut() -> bool, message: &str) {
@@ -73,7 +466,7 @@ fn executable(path: &Path, source: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn run_case(crash: Option<&'static str>, rollback: bool) {
+fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     use crate::upgrade::handoff::{Phase, Store};
 
     if crate::retained_fixture::run_isolated() {
@@ -452,9 +845,10 @@ while True:
             successor
                 .lock()
                 .unwrap()
-                .startup_recovery()
+                .held_agent(id)
                 .unwrap()
-                .to_owned()
+                .reason
+                .clone()
         } else {
             super::native_recovery::restore(&successor, 0, &before).unwrap_err()
         };
@@ -462,15 +856,13 @@ while True:
             error.contains("fixture crash"),
             "expected crash after {point}, got: {error}"
         );
-        assert!(successor.lock().unwrap().startup_recovery().is_some());
-        assert_eq!(
-            registry
-                .lock()
-                .unwrap()
-                .agent_run(accepted.run.id)
-                .unwrap()
-                .state,
-            State::Running
+        assert_only_the_agent_is_held(
+            &successor,
+            &registry,
+            &root,
+            id,
+            accepted.agent.id,
+            accepted.run.id,
         );
         assert!(identity.record.root.is_current());
         if rollback {
@@ -487,6 +879,102 @@ while True:
             assert_eq!(intent.closed_holder, pair);
             assert!(intent.replacement_holder.is_none());
         }
+    }
+    if let (
+        Some(crash),
+        WayOut::Close {
+            helper_died,
+            console: found,
+        },
+    ) = (crash, way_out)
+    {
+        if helper_died {
+            for process in [&identity.record.holder, &identity.record.root] {
+                super::retained_resolution_tests::stop_fixture_process(process);
+                wait(|| !process.is_current(), "the killed helper stayed alive");
+            }
+        }
+        let console = successor
+            .lock()
+            .unwrap()
+            .terminals
+            .get(&id)
+            .map(|record| record.handle.clone());
+        let view = console
+            .as_ref()
+            .and_then(|console| console.holder_identity())
+            .unwrap_or(&pair)
+            .clone();
+        assert_eq!(view != pair, crash == "spawn");
+        match (found, console) {
+            (Console::Killed, Some(console)) => {
+                console.use_product_shutdown_budget_for_test();
+                // The worker reaps its holder only once the root has exited too.
+                for process in [&view.holder, &view.root] {
+                    super::retained_resolution_tests::stop_fixture_process(process);
+                    wait(|| process.exited(), "the killed console stayed alive");
+                }
+                wait(
+                    || console.is_completed() || console.awaiting_natural_cleanup(),
+                    "the console's worker never noticed that it was killed",
+                );
+            }
+            (Console::Unattached, Some(console)) => {
+                if !console.is_completed() {
+                    console.preserve_for_restart().unwrap();
+                }
+                let retired = successor.lock().unwrap().retire_terminal(id);
+                drop(retired);
+            }
+            _ => {}
+        }
+        let closed = super::super::agent_execution::process(
+            &successor,
+            crate::agent_execution::Authority::default(),
+            crate::agent_execution::Operation::Close(accepted.agent.id),
+        );
+        if found == Console::Unattached && crash == "spawn" {
+            assert!(view.root.is_current());
+            let refused = closed.unwrap_err();
+            assert!(
+                refused.starts_with(super::LOST_EXECUTION_UNPROVED),
+                "{refused}"
+            );
+            assert!(successor.lock().unwrap().held_agent(id).is_some());
+            assert!(
+                !registry
+                    .lock()
+                    .unwrap()
+                    .agent(accepted.agent.id)
+                    .unwrap()
+                    .closed
+            );
+            super::retained_resolution_tests::stop_fixture_process(&view.holder);
+            super::retained_resolution_tests::stop_fixture_process(&view.root);
+            drop((notifications, successor, lease));
+            return;
+        }
+        closed.unwrap();
+        assert!(view.root.exited(), "its console is still running");
+        assert!(!successor.lock().unwrap().terminals.contains_key(&id));
+        assert!(successor.lock().unwrap().held_agent(id).is_none());
+        assert!(!successor.lifecycle().holds_originals());
+        wait(
+            || !identity.record.root.is_current(),
+            "closing the held agent left its provider running",
+        );
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .agent(accepted.agent.id)
+                .unwrap()
+                .closed
+        );
+        drop((notifications, successor, lease));
+        return;
+    }
+    if crash.is_some() && way_out == WayOut::Restart {
         let previous_view = successor
             .lock()
             .unwrap()
@@ -526,12 +1014,62 @@ while True:
         let unattached = store.unattached().unwrap();
         assert!(unattached.is_empty(), "{unattached:?}");
         assert!(successor.lock().unwrap().startup_recovery().is_none());
+    } else if way_out == WayOut::Reopen {
+        super::super::client::process_request(
+            &successor,
+            7,
+            ClientRequest::Attach {
+                terminal_id: id,
+                after_generation: 0,
+                after_event_sequence: 0,
+            },
+        )
+        .unwrap();
+    } else if way_out == WayOut::ReopenLinked {
+        use crate::terminal_ipc::named::{RecoverTerminal, TerminalRecoveryOpen};
+        // Recovery checks that this daemon still serves its public socket.
+        let _public = crate::descriptor::bind(&paths.socket).unwrap();
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let serving = Arc::clone(&successor);
+        let server = thread::spawn(move || {
+            super::super::client::serve_fixture_user(peer, 8, serving);
+        });
+        let mut client = crate::control::ControlClient::from_stream(stream).unwrap();
+        let mut recover = |open| {
+            client
+                .recover_terminal_on_device(RecoverTerminal {
+                    source: descriptor.session.clone(),
+                    open,
+                })
+                .unwrap()
+                .unwrap()
+        };
+        // Asking only what became of it starts nothing.
+        assert!(recover(None).completed);
+        assert!(successor.lock().unwrap().held_agent(id).is_some());
+        let opened = recover(Some(Box::new(TerminalRecoveryOpen {
+            explicit_retry: false,
+            options: Default::default(),
+            capture: None,
+        })));
+        assert!(!opened.completed && !opened.started_here);
+        assert_eq!(opened.session.id, id);
+        assert_eq!(
+            opened.worker,
+            successor.lock().unwrap().terminals[&id]
+                .handle
+                .execution_instance()
+        );
+        drop(client);
+        server.join().unwrap();
     } else {
         let request = Handle::inspect_remote(&identity.record, current.clone())
             .unwrap()
             .source;
         super::native_recovery::restore(&successor, 0, &request).unwrap();
     }
+    assert!(successor.lock().unwrap().held_agent(id).is_none());
+    assert!(!successor.lifecycle().holds_originals());
     let retained = retained_actor::retained_runs(&successor);
     registry
         .lock()
@@ -606,7 +1144,7 @@ while True:
         matches!(&saved.kind, CardKind::Terminal(view) if view.id == id && view.launch.program == matched_cli.display().to_string())
     );
     assert!(!registry.lock().unwrap().has_console_relaunch(id).unwrap());
-    let expected_views = if matches!(crash, Some("spawn" | "pair")) {
+    let expected_views = if matches!(crash, Some("spawn" | "pair")) && way_out == WayOut::Restart {
         2
     } else {
         1

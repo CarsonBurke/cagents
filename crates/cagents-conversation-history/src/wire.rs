@@ -77,6 +77,9 @@ pub enum Request {
     },
     /// The exact path listed by this device's history catalog.
     TranscriptMissing { path: PathBuf },
+    /// Search the histories of this computer's own accounts, for a client
+    /// that lists none itself, such as a paired phone's.
+    Search(crate::conversation_search::Search),
 }
 
 /// A remembered mode can enter the launch only if the device checked it.
@@ -118,6 +121,7 @@ pub enum Reply {
     DraftPermission(Option<String>),
     DraftPermissionResolved(DraftPermissionResolution),
     TranscriptMissing(bool),
+    Search(crate::conversation_search::Found),
 }
 
 fn yes() -> bool {

@@ -145,6 +145,21 @@ pub fn before_image_steers<T>(_: &T) -> bool {
     encoding_before(IMAGE_STEERS)
 }
 
+/// The first protocol whose daemon starts an agent on a conversation in its
+/// provider's history (`agent_execution::Destination::Saved`).
+pub const SAVED_CONVERSATIONS: u16 = 325;
+
+/// The first protocol that says what goes on for an agent that does nothing
+/// itself: `ActivityState::Background`, `ActivityState::LeftRunning` and
+/// `ActivityState::Scheduled`, and beside them the tasks it left running. A
+/// client before it is told an agent whose turn is open works, and any other
+/// is idle, without the tasks.
+pub const BACKGROUND_WORK: u16 = 324;
+
+pub fn before_background_work<T>(_: &T) -> bool {
+    encoding_before(BACKGROUND_WORK)
+}
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;
@@ -968,6 +983,71 @@ mod tests {
             }),
             image(false)
         );
+    }
+
+    /// What an agent left running reaches a client that knows of it. An older
+    /// one is told an agent that waits for it works and any other is idle, as
+    /// it was before, and an older source, which never says, is read as
+    /// saying nothing.
+    #[test]
+    fn an_older_peer_reads_an_agent_that_waits_for_a_command_as_working() {
+        use crate::{
+            agent::{
+                ActivityState, Provider,
+                background::{Background, Task, Tasks},
+            },
+            chat::Snapshot,
+            work::Session,
+        };
+        let tasks = Tasks::new([Task::new(Some("call".into()), "cargo build", true)]);
+        let session = Session {
+            id: crate::model::TerminalId::new(),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: ActivityState::Background,
+            background: Some(Background {
+                tasks: tasks.clone(),
+                subagents: 1,
+                wakes_at: Some(5),
+            }),
+        };
+        // With what follows each, which a misread field would shift.
+        let encode = || postcard::to_stdvec(&(&session, 7_u32)).unwrap();
+        let read = |bytes: &[u8]| postcard::from_bytes::<(Session, u32)>(bytes).unwrap();
+        assert_eq!(read(&encode()), (session.clone(), 7));
+        let older = encoding_for(BACKGROUND_WORK - 1, encode);
+        assert_eq!(
+            decoding_from(BACKGROUND_WORK - 1, || read(&older)),
+            (
+                Session {
+                    state: ActivityState::Working,
+                    background: None,
+                    ..session.clone()
+                },
+                7
+            )
+        );
+        for (state, told) in [
+            (ActivityState::Background, "Working"),
+            (ActivityState::LeftRunning, "Idle"),
+            (ActivityState::Scheduled, "Idle"),
+        ] {
+            let json = encoding_for(BACKGROUND_WORK - 1, || serde_json::to_value(state).unwrap());
+            assert_eq!(json, told);
+        }
+
+        let snapshot = Snapshot {
+            left_running: tasks,
+            ..Snapshot::default()
+        };
+        let encode = || postcard::to_stdvec(&(&snapshot, 7_u32)).unwrap();
+        let read = |bytes: &[u8]| postcard::from_bytes::<(Snapshot, u32)>(bytes).unwrap();
+        let (current, after) = read(&encode());
+        assert_eq!((current.activity(), after), (ActivityState::LeftRunning, 7));
+        assert_eq!(current.left_running, snapshot.left_running);
+        let older = encoding_for(BACKGROUND_WORK - 1, encode);
+        let (old, after) = decoding_from(BACKGROUND_WORK - 1, || read(&older));
+        assert_eq!((old.activity(), after), (ActivityState::Idle, 7));
     }
 
     /// What a waiting agent waits for reaches a client that knows the kinds,

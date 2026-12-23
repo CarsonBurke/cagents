@@ -311,7 +311,9 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
         .automatic_device_draft_source(target, PromptMode::Send)
         .unwrap();
     assert!(runtime_ref.is_draft());
-    let account = app.available_routing_account(&source_account).unwrap();
+    let account = app
+        .available_routing_account(&source_account, None)
+        .unwrap();
     assert_eq!(account.id(), alternate);
 
     let mut candidate = source.clone();

@@ -1084,7 +1084,7 @@ start_next_version() {
             --title "chore(release): start $next after $TAG" --body "$body" | sed -n 's#.*/pull/\([0-9]*\)$#\1#p') \
             || fail "cannot open the pull request from $branch"
         [[ -n $number ]] || fail "cannot open the pull request from $branch"
-        printf 'Opened #%s to start %s; landing it once its checks pass.\n' "$number" "$next"
+        printf 'Opened #%s to start %s; landing it.\n' "$number" "$next"
     fi
     "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
     if ((status == 3)); then

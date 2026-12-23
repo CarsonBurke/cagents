@@ -70,7 +70,7 @@ impl Cagents {
             .then(|| self.new_chat_harness(None).provider)
             .flatten()
         else {
-            self.note_replaced_defaults(None);
+            self.note_draft_stand_ins(None);
             return Task::none();
         };
         let untouched: Vec<_> = self
@@ -95,15 +95,24 @@ impl Cagents {
                 .map(|card| self.move_untouched_draft(card, provider))
                 .collect::<Vec<_>>(),
         );
-        self.note_replaced_defaults(None);
+        self.note_draft_stand_ins(None);
         moved
+    }
+
+    /// Says at each new chat, or only at `card`'s, what stands in there for
+    /// what was chosen: first for the person's choices for new chats, which
+    /// can leave it waiting for its permissions, and then for a model its own
+    /// account doesn't list.
+    pub(in crate::app) fn note_draft_stand_ins(&mut self, card: Option<CardId>) {
+        self.note_replaced_defaults(card);
+        self.note_unlisted_models(card);
     }
 
     /// Says at each new chat, or only at `card`'s, what it starts with in
     /// place of the person's choices for new chats, and takes that back once
     /// it no longer holds. It depends on those choices, on what Accounts
     /// reports, and on what was picked for the chat.
-    pub(in crate::app) fn note_replaced_defaults(&mut self, card: Option<CardId>) {
+    fn note_replaced_defaults(&mut self, card: Option<CardId>) {
         let defaults = self.new_chat_defaults();
         let notes: Vec<_> = self
             .cards
@@ -143,15 +152,22 @@ impl Cagents {
                     .filter(|(wanted_by, ..)| *wanted_by == provider)
             {
                 let account = self.chat_account(provider, &launch.recipe);
-                let catalog = self.account_ui.catalog_for(provider, account.as_ref());
-                replaced.push(Replaced::Model {
-                    provider,
-                    chosen: model.clone(),
-                    used: new_chats_settings::default_model_name(
-                        catalog.map_or(&[], |catalog| &catalog.models),
-                        catalog,
-                    ),
-                });
+                // Moved here from an account that lists it, the draft says
+                // which account doesn't ([`Self::note_unlisted_models`]).
+                let moved = account
+                    .as_ref()
+                    .is_some_and(|account| runtime.replaced_model(account).is_some());
+                if !moved {
+                    let catalog = self.account_ui.catalog_for(provider, account.as_ref());
+                    replaced.push(Replaced::Model {
+                        provider,
+                        chosen: model.clone(),
+                        used: new_chats_settings::default_model_name(
+                            catalog.map_or(&[], |catalog| &catalog.models),
+                            catalog,
+                        ),
+                    });
+                }
             }
         }
         if let Some(chosen) = defaults

@@ -21,7 +21,8 @@ its [features](#features). On computers with `conversation_details`, a client
 can also read saved command and tool output, reported file diffs and stored
 images, and send an image with a message; with `multiple_images`, several
 images with one message. With `terminal_history`, it can read what a terminal
-agent printed above its screen.
+agent printed above its screen. With `history`, it can find the conversations
+the computer's providers keep, open or not, and go on with one.
 
 ## Connecting
 
@@ -39,8 +40,8 @@ agent and X11 forwarding and the terminal; the bridge needs none of them.
 it.
 
 The bridge acts with the person's own authority, like the desktop app: anyone
-holding the key can read the person's conversations, answer approvals and send
-messages. It exposes only this API, never the daemon's internal protocol. It
+holding the key can read the person's conversations, code and pull requests,
+message their agents and approve what those ask. It exposes only this API, never the daemon's internal protocol. It
 refuses to run inside an agent's shell, and starts the daemon if it isn't
 running.
 
@@ -161,8 +162,8 @@ Once the request is in front of the person, the computer answers:
 ```
 
 The computer asks the person whether the phone may read their conversations,
-answer approvals, send messages and start agents in their projects, as them,
-and then, when the person decides, answers with one of these and closes the
+code and pull requests, message their agents, approve what those ask, and
+start agents in their projects, as them, and then, when the person decides, answers with one of these and closes the
 connection.
 The code must be used before it expires; the person then has five more
 minutes to answer.
@@ -246,6 +247,8 @@ Decide by features, never by comparing `server_version`.
 | `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts`, `default_account` and `preferred_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
+| `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
+| `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -306,6 +309,7 @@ The error `message` is written for the person and can be shown as is. The
 | `unavailable` | The daemon couldn't do it now; it may work later. |
 | `internal` | Something failed on the computer. |
 | `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. `request.answer` and the [Starting work](#starting-work) changes report it; those can be repeated as they were. |
+| `start_failed` | `history.resume` had its agent accepted, but it couldn't start, for the reason in the message. The same `idempotency_key` answers this again, so start again with a new one. |
 
 An `error` without an `id` answers a line that couldn't be read as a request.
 
@@ -345,10 +349,18 @@ Detail requests return one page in the request's `ok` reply.
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
-| `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
+| `work.options` | `project`, `worktree`, `fresh` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `work.watch` | | Sends `work` now and whenever what it lists changes. |
+| `work.unwatch` | | Stops those events. |
+| `work.pull_request` | `item` | Reads a listed item's pull request from GitHub, and answers with it in `pull_request`. See [Work in progress](#work-in-progress). |
+| `work.changes` | `item`, `range` | Answers with the item's commits, the files they change and what is uncommitted, in `changes`. |
+| `work.file` | `item`, `path`, `from`, `range`, `cursor` | Reads one changed file's patch, a `page` at a time. |
+| `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
+| `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
+| `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -384,6 +396,7 @@ or what to do instead. A note with any other action is refused with
 | `conversation_ended` | `session`, `message` describe why a watched conversation ended. Watch again to retry. |
 | `terminal_screen` | The current viewport and observed activity of a watched terminal agent. |
 | `terminal_ended` | `session`, `message` describe why a terminal watch ended. |
+| `work` | Every branch and pull request in progress. See [Work in progress](#work-in-progress). |
 | `closing` | `message`: the bridge is about to exit, such as when the daemon stops. |
 
 ### Notifications
@@ -518,6 +531,13 @@ state. On a listed terminal agent, `terminal_watchable: true` advertises
 `terminal.watch`. The existing `watchable` field describes
 `conversation.watch`.
 
+An agent that does nothing itself while a command or other task it left
+running goes on has `background`, which says so for a person: `Waiting for a
+background command: cargo build`. Its `activity` is `working` while its own
+work waits for that, and `idle` once it finished otherwise. A conversation's
+`state` has the same field. Computers from before it leave it out, and so does
+an agent with nothing running.
+
 On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
 `channel`, the channel it is shown in; and `worktree`, the linked worktree
 it works in, by branch, or by directory name when no branch is checked out
@@ -583,8 +603,10 @@ the conversation to answer it.
 
 The bridge offers the feature when the computer's cagents daemon takes
 answers through `chat.answer_pending.v1` and provides their tokens through
-`mobile.sessions.v1` or `chat.pending_requests.v1`. The combined session read
-returns the request summaries and their tokens with the session list.
+`mobile.sessions.v2`, `mobile.sessions.v1` or `chat.pending_requests.v1`.
+A `mobile.sessions` read returns the request summaries and their tokens with
+the session list; its second revision also says what each session left
+running or has scheduled.
 
 `request.answer` sends an answer, a `quick` one or one the person composed,
 with the `token` instead of the request's `id`, and needs no watch. It is
@@ -893,6 +915,93 @@ oldest.
 {"type":"request","id":68,"op":"terminal.history","params":{"session":"0b5f…","above":"412-80-8-9f86d081884c7d65"}}
 ```
 
+### Work in progress
+
+With the `work` feature, a client can show what the person could read,
+change or land: open pull requests, and branches with commits or uncommitted
+changes of their own. It is the list the desktop's Work shows, named in the
+same words. A phone needs no permission for it beyond being paired.
+
+```json
+{"type":"event","event":"work","data":{
+  "projects":[{"id":"/home/me/shop/.git","name":"shop"}],
+  "items":[{"id":"5f0c…","project":"/home/me/shop/.git",
+    "title":"Total invoices by currency",
+    "summary":"Invoices in two currencies no longer add up as one.",
+    "branch":"invoice-totals",
+    "pull_request":{"number":12,"url":"https://github.com/acme/shop/pull/12",
+      "state":"open","review":"required",
+      "checks":{"passed":3,"failed":1,"pending":0,"cancelled":0,"skipped":0},
+      "updated_at":1700000041000},
+    "size":{"added_lines":14,"removed_lines":3,"files":1},
+    "uncommitted":1,"unpushed":true,
+    "touched_at":1700000040000,"sessions":["8d4f…"]}]}}
+```
+
+`projects` has every project the computer follows work in, by the `id` the
+`sessions` event gives it, each with a `problem` when its work may be missing
+or out of date, and `reading` until its branches and pull requests have been
+read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
+its branch gets a pull request, and names nothing on the computer. `title` is
+the best name there is for the work, and `summary` the first sentence written
+about what it does. `branch` is absent for a pull request whose branch isn't on
+the computer. `size` counts what its commits change, once measured, and
+`uncommitted` the files changed in its checkout since; `unpushed` says the
+computer has commits the pull request lacks. `touched_at` is Unix
+milliseconds to the minute. A `stale` item is one nothing has touched for as
+long as the person's settings call stale, which a client may fold away.
+`sessions` are the `id`s of those at work in its checkout.
+
+A pull request's `state` is `open`, `merged` or `closed`, and `review`, when
+GitHub has a decision, `approved`, `changes_requested` or `required`.
+`checks` counts them by outcome; it is absent when there are none.
+`updated_at` is when GitHub last changed it, so what `work.pull_request` said
+stays good while the item's `pull_request` stays the same.
+
+`work.pull_request` reads the pull request as GitHub has it now: its `title`,
+`body` in GitHub's Markdown, `author`, the `head` branch and the `base` it
+merges into, `draft`, `conflicts` and `review`, and each of its `checks` with
+its `name`, `workflow`, `state` (`failed`, `pending`, `passed`, `cancelled` or
+`skipped`) and the `url` of its log. Those that failed come first. Its
+`range` names the commits it is about.
+
+`work.changes` lists what the commits of that `range` change, and goes on to
+those the computer has beyond the pull request's when the item is `unpushed`.
+Without a `range`, as for a branch with no pull request, it compares the branch
+on the computer with its project's default branch:
+
+```json
+{"type":"ok","id":73,"changes":{"range":"aaaa…..bbbb…",
+  "commits":[{"id":"bbbb…","subject":"Total invoices by currency",
+    "body":"Adding them as one was wrong.","author":"Ada","at":1700000000000}],
+  "files":[{"path":"src/totals.rs","change":"renamed","from":"src/sum.rs",
+    "added_lines":14,"removed_lines":3}],
+  "uncommitted":[{"path":"notes.md","change":"added",
+    "added_lines":2,"removed_lines":0}]}}
+```
+
+A pull request's commits that aren't on the computer are fetched first, into
+refs of cagents' own, which changes no branch or checkout. The answer's own
+`range` is what it compared, and is absent when the computer has nothing to
+compare the commits with. `commits` are
+newest first, at most 100, with `more_commits` when there are older ones.
+`files` is what the commits change and `uncommitted` what is changed in the
+checkout besides, as one change per file whether or not it is staged. They
+list 1,000 files between them, and `more_files` says how many are left out.
+
+`work.file` reads the patch of a listed file. Send its `path` and `from` as
+listed, with the answer's own `range` for one of `files`, and without `range`
+for one of `uncommitted`. The answer is a `page` as in [Transcript details
+and images](#transcript-details-and-images): a `diff` with one patch, whose
+`item` is empty, in pages of up to 64 KiB that end between lines. A file with
+no patch to show, such as one that isn't text, answers with a `note` page,
+whose `text` says why. A `cursor` whose file has changed since is refused
+with `bad_request`; read the file again. An uncommitted file is read only
+while Git lists it as changed, so nothing the person has Git ignore can be
+read by naming it.
+
+A few reads can be under way at once on a connection; more are `unavailable`.
+
 ### Starting work
 
 On a computer with the `start_work` feature, from a phone paired to allow
@@ -965,6 +1074,16 @@ account the agent would run on: the one chosen for the project, or, when the
 computer picks the account as the agent starts, those that every account it
 could pick allows. Ask for it each time the person starts something, since
 what is installed, turned off or allowed can change.
+
+The models are those the computer last read from each account. With
+`fresh: true`, the computer first reads again, for every account the answer
+offers, those that are more than five minutes old or came from a provider CLI
+replaced since, which starts that CLI but sends it no message and asks nothing
+about usage. That can take from a second to most of a minute, so ask without
+`fresh`, show the answer, and ask again with it. Two such requests run at a
+time, apart from the others; one more is refused as `unavailable`. An account
+whose models can't be read then keeps those last read. A computer whose
+cagents predates `fresh` ignores it.
 
 `worktree.create` makes a worktree on a new `branch`, as the desktop's New
 worktree does, in the project's managed worktree folder (`.worktrees` in its
@@ -1043,6 +1162,73 @@ U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
 separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
 any of which could make a name read otherwise than it is. Branch names take
 only ASCII letters, digits, `.`, `_`, `-` and `/`.
+
+### Saved conversations
+
+Claude Code, Codex and Oh My Pi keep a history of every conversation on the
+computer, whether or not cagents started it. On a computer with the `history`
+feature, `history.search` finds those that ran in its open projects. It
+doesn't find Antigravity's or Muse's, which only the agent itself lists:
+
+```json
+{"id":69,"op":"history.search","query":"invoice rounding","project":"/work/shop/.git","from":30}
+```
+
+Every word of `query` must be in a conversation's title, its project,
+worktree or branch, or what was said in it, and the best match comes first.
+Without `query`, the newest come first. `project` is a project's `id` from
+the `sessions` event; without it, every open project is searched. A closed
+project's conversations aren't found.
+
+The answer's `saved` has at most 30 `conversations`. `more` says that others
+matched: ask again with `from` as the number already read. `reading` says
+that the computer hasn't read all its histories yet, as just after it
+started, so asking again may find more or change the order; it reads for a
+while before it answers, so a client can ask again at once.
+
+The computer runs one of a phone's searches at a time. Of those that wait for
+it only the newest runs, so a client can search as the person types; the ones
+it replaced are `unavailable`.
+
+Each conversation has:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Names it to `history.resume`. Keep it as it is. |
+| `provider`, `provider_label` | As a session's. |
+| `title` | What it was named, or its first message; it can be empty. |
+| `project`, `project_id`, `worktree`, `branch` | Where it ran: the project's name and `id`, its worktree unless it was the main checkout, and the Git branch it was last on. |
+| `updated_at`, `messages` | When it last changed, in Unix milliseconds, and how many messages it holds. |
+| `last_prompt`, `last_reply` | The start of the person's last message and of the agent's last reply. |
+| `passage` | What was said around a word of `query`, when the title and place don't have it. |
+| `session` | The session it is open in on the computer. |
+| `unavailable` | Why it can't go on, to show the person, such as when its folder is gone. With `session`, it is why it can't once that session has stopped. |
+
+How to go on with one depends on `session`:
+
+- **It is open, and `sessions` lists that session.** Show it, as any session.
+- **It is open, but `sessions` doesn't list it**, because its provider
+  stopped. `history.reopen` starts the provider again and answers with the
+  `session` that has it, which may be a new one. One that `unavailable`
+  explains is in a terminal, which only the computer can start again;
+  `history.reopen` is a `bad_request` for it.
+- **Nothing has it open.** `history.resume` starts a chat agent with
+  `prompt` as the person's next message, in the folder and on the account
+  the conversation was in. In a worktree it works in that worktree's channel;
+  in the main checkout it gets a channel of its own.
+
+`history.reopen` and `history.resume` need the phone to be paired to start
+work, and are `not_allowed` otherwise. `prompt`, `idempotency_key`, the
+answer, `outcome_unknown` and the limit of one change at a time are as for
+[`session.start`](#starting-work). The computer never opens a conversation
+twice: a `history.resume` for one that has been opened since is refused, and
+`history.search` then says which session has it.
+
+`history.resume` answers once the agent has a session, or without `session`
+when it takes long to start. One that couldn't start is `start_failed` with
+the reason. To find out what became of a request whose answer was lost, repeat
+it: whatever has happened to the conversation since, the computer answers for
+the agent that key started, if it started one.
 
 ## Compatibility
 

@@ -6,6 +6,7 @@ use iced_accessibility::accesskit::Live;
 mod composer_view;
 mod default_footer;
 mod model_picker;
+mod new_chat_row;
 mod request_plan;
 mod runtime_view;
 mod schedule;
@@ -3247,8 +3248,11 @@ impl Cagents {
 
     /// Where the conversation works, and its current worktree branch when the
     /// user chooses to display it in the composer status bar.
-    fn chat_place(&self, card: CardId, directory: &std::path::Path) -> Place {
+    fn chat_place(&self, runtime: &Runtime) -> Place {
+        let card = runtime.target.card;
+        let directory = &runtime.session.launch.recipe.working_directory;
         Place {
+            scope: self.new_chat_scope(runtime),
             works_in: self
                 .card_chrome
                 .get(&card)
@@ -3301,7 +3305,7 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
-                let place = self.chat_place(card, &runtime.session.launch.recipe.working_directory);
+                let place = self.chat_place(runtime);
                 let accounts = self.chat_accounts(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -3510,6 +3514,8 @@ struct Place {
     works_in: Option<String>,
     /// Current worktree branch, shown when enabled in composer status bar settings.
     branch: Option<String>,
+    /// The project and device a new chat can still change.
+    scope: Option<super::new_chat_scope::NewChatScope>,
 }
 
 /// How much of a command an agent waits on its caption names. The caption
@@ -4731,7 +4737,7 @@ pub(super) fn linked_runtime_for_test(turns: usize) -> Runtime {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod prepared_disclosure_tests {

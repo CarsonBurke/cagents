@@ -634,6 +634,7 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
             sign_in: None,
         }),
         catalog: opened.catalog,
+        unread_resets: None,
     }
 }
 

@@ -305,7 +305,9 @@ fn watch_file(
     report: impl Fn(Edge) + Clone + Send + 'static,
 ) -> Result<PathWatcher, UpdateError> {
     let directory = snapshot.parent().expect("snapshot has a parent").to_owned();
-    let watcher = watch_paths(vec![snapshot], &[directory], report.clone())?;
+    // One window putting a failure away takes it out of the others.
+    let put_aside = directory.join(super::PUT_ASIDE);
+    let watcher = watch_paths(vec![snapshot, put_aside], &[directory], report.clone())?;
     if let Some(path) = lease {
         watch_lease(path, report)?;
     }

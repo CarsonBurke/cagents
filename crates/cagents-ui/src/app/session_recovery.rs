@@ -284,6 +284,11 @@ impl Cagents {
         }
     }
 
+    /// The control the open recovery question last gave the keyboard.
+    pub(super) fn session_recovery_focus(&self) -> widget::Id {
+        recovery_control_id(self.session_recovery.focus)
+    }
+
     fn close_session_recovery(&mut self) -> Task<Message> {
         self.session_recovery.target = None;
         self.session_recovery.review = None;
@@ -435,12 +440,15 @@ impl Cagents {
 }
 
 fn recovery_focus(index: usize) -> Task<Message> {
-    iced::widget::operation::focus(widget::Id::new(if index == 0 {
+    iced::widget::operation::focus(recovery_control_id(index)).map(cosmic::Action::App)
+}
+
+fn recovery_control_id(index: usize) -> widget::Id {
+    widget::Id::new(if index == 0 {
         "session-recovery.cancel"
     } else {
         "session-recovery.confirm"
-    }))
-    .map(cosmic::Action::App)
+    })
 }
 
 #[cfg(test)]

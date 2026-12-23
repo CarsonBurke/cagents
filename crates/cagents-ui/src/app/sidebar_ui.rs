@@ -327,11 +327,12 @@ impl Cagents {
         // `SidebarAction`s that arrive right here, so refusing
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
-        // The pointer's coming and going is reported whatever is open, so a
-        // hold does not outlast the dialog.
+        // A dialog that opens during a drag of the edge still lets it end,
+        // which saves the width.
         if self.modal_is_open()
             && !action.answers_confirmation()
-            && !matches!(action, SidebarAction::ListHover(_))
+            && !action.is_report()
+            && !matches!(action, SidebarAction::ResizeFinished)
         {
             return ControlFlow::Break(Task::none());
         }
@@ -474,11 +475,19 @@ impl Cagents {
         self.sidebar_state.apply(&action);
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
+            // A step of a drag, whose end saves it.
+            SidebarAction::SetProjectsCollapsed(collapsed) => {
+                self.set_projects_collapsed(collapsed);
+                Task::none()
+            }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)
                     .map(|channel| channel.cards.clone()).unwrap_or_default();
                 self.mark_cards_read(cards)
+            }
+            SidebarAction::MarkDone(row) => {
+                self.mark_row_done(row)
             }
             SidebarAction::ScrollProjects(y) => iced::widget::operation::scroll_by(
                 widget::Id::new("sidebar.projects.scroll"),
@@ -579,7 +588,7 @@ impl Cagents {
                     if self.pull_request_target(project_id, number).is_some()
                         && !self.project_elsewhere(project_id) =>
                 {
-                    self.review_pull_request(project_id, number)
+                    self.review_pull_request(project_id, number, false)
                 }
                 // A pull request the project's GitHub state no longer
                 // lists can still be read on GitHub.
@@ -646,7 +655,8 @@ impl Cagents {
                 let Some(repository) = self.repository_load.github_availability.get(&project_id).and_then(GitHubAvailability::repository_key).cloned()
                 else {
                     self.status = Some(TransientNotice::warning(
-                        "This repository is not associated with an authenticated GitHub remote",
+                        Raised::Asked,
+                        "This project isn't connected to a GitHub repository you're signed in to.",
                     ));
                     return ControlFlow::Break(Task::none());
                 };
@@ -731,6 +741,7 @@ impl Cagents {
             SidebarAction::OpenAutomations => self.open_automations(),
             SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),
+            SidebarAction::NextFailed => self.open_next_failed(),
             // The handle clamps to its own rendered bounds, and the
             // settings file accepts a narrower range, so the width is
             // clamped again before it can reach a rejected save.
@@ -741,7 +752,11 @@ impl Cagents {
             }
             SidebarAction::ResizeFinished => self.save_settings_task(false),
             SidebarAction::OpenBranchFile { key, path, old_path, base_ref, head, merge_base } => {
-                self.open_branch_file(key, path, old_path, base_ref, head, merge_base)
+                let opener = self.panel_opener();
+                let opened = path.clone();
+                let open = self.open_branch_file(key, path, old_path, base_ref, head, merge_base);
+                self.note_review_opener(opener, &opened);
+                open
             }
             // Disclosing `Untracked` is what decides whether the
             // snapshot walks for untracked paths at all, so the read
@@ -768,7 +783,13 @@ impl Cagents {
                 }
                 Task::none()
             }
-            SidebarAction::OpenCommitFile { key, oid, path } => self.open_commit_file(key, oid, path),
+            SidebarAction::OpenCommitFile { key, oid, path } => {
+                let opener = self.panel_opener();
+                let opened = path.clone();
+                let open = self.open_commit_file(key, oid, path);
+                self.note_review_opener(opener, &opened);
+                open
+            }
             SidebarAction::ToggleDirectory { key, path } if self.source_control_model(&key).is_some_and(|source| source.files.iter().any(|row| row.path == path && row.ignored)) => {
                 if let Some(source) = self.source_control_model_mut(&key) {
                     source.retry_ignored_directory(&path);
@@ -792,13 +813,14 @@ impl Cagents {
             | SidebarAction::CommitEditorCursor { .. }
             | SidebarAction::CommitSubjectEditorAction { .. }
             | SidebarAction::CommitEditorAction { .. }
-            | SidebarAction::AmendChanged { .. }
+            | SidebarAction::AmendedMessageRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
             | SidebarAction::CancelPublish
             // `apply` already cleared the pending discard, and the
             // dialog it was driving is gone with it.
             | SidebarAction::CancelDiscard
+            | SidebarAction::DismissDiscardUndo { .. }
             | SidebarAction::CancelGitConfirmation => Task::none(),
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. } => {
@@ -844,37 +866,19 @@ impl Cagents {
                 // side to show, so it is opened against the working
                 // tree like any other unstaged change.
                 let opener = self.panel_opener();
-                self.open_working_change(key, path, area, opener)
+                let opened = path.clone();
+                let open = self.open_working_change(key, path, area, opener);
+                self.note_review_opener(opener, &opened);
+                open
             }
             SidebarAction::Stage { key, selection } => {
-                let Some(operation) = self.begin_mutation(&key, MutationKind::Stage, None) else {
-                    return ControlFlow::Break(Task::none());
-                };
-                Self::stage_task(key, operation, selection)
+                self.change_index(key, IndexChangeKind::Stage, selection)
             }
             SidebarAction::ConfirmStageConflictMarkers { key, selection } => {
-                let Some(operation) = self.begin_mutation(&key, MutationKind::Stage, None) else {
-                    return ControlFlow::Break(Task::none());
-                };
-                let request = StageRequest {
-                    worktree: key.canonical_path.clone(),
-                    selection,
-                };
-                self.mutation_task(
-                    key,
-                    operation,
-                    MutationOperation::MarkResolved,
-                    RepositoryRequest::StageWithConflictMarkers(request),
-                    |reply| {
-                        (
-                            mutation_report(
-                                MutationOperation::MarkResolved,
-                                reply.and_then(RepositoryReply::into_mutation),
-                            ),
-                            false,
-                        )
-                    },
-                )
+                self.change_index(key, IndexChangeKind::MarkResolved, selection)
+            }
+            SidebarAction::Unstage { key, selection } => {
+                self.change_index(key, IndexChangeKind::Unstage, selection)
             }
             SidebarAction::ConfirmAbortOperation { key, kind } => {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Abort, None) else {
@@ -946,31 +950,7 @@ impl Cagents {
                     (mutation_report(action, outcome), applied)
                 })
             }
-            SidebarAction::Unstage { key, selection } => {
-                let Some(operation) = self.begin_mutation(&key, MutationKind::Unstage, None) else {
-                    return ControlFlow::Break(Task::none());
-                };
-                let request = UnstageRequest {
-                    worktree: key.canonical_path.clone(),
-                    selection,
-                };
-                self.mutation_task(
-                    key,
-                    operation,
-                    MutationOperation::Unstage,
-                    RepositoryRequest::Unstage(request),
-                    |reply| {
-                        (
-                            mutation_report(
-                                MutationOperation::Unstage,
-                                reply.and_then(RepositoryReply::into_mutation),
-                            ),
-                            false,
-                        )
-                    },
-                )
-            }
-            // The only arm that destroys work, and the only one the
+            // The only arm that takes work away, and the only one the
             // dialog can raise: `RequestDiscard` builds the request
             // with `confirmed: false`, the dialog rebuilds it with
             // `confirmed: true`, and the service refuses an
@@ -979,21 +959,18 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Discard, None) else {
                     return ControlFlow::Break(Task::none());
                 };
-                self.mutation_task(
-                    key,
-                    operation,
-                    MutationOperation::Discard,
-                    RepositoryRequest::Discard(request),
-                    |reply| {
-                        (
-                            mutation_report(
-                                MutationOperation::Discard,
-                                reply.and_then(RepositoryReply::into_mutation),
-                            ),
-                            false,
-                        )
-                    },
-                )
+                self.discard_task(key, operation, request)
+            }
+            SidebarAction::UndoDiscard { key } => {
+                let Some(undo) = self.sidebar_state.discard_undo(&key).cloned() else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let Some(operation) =
+                    self.begin_mutation(&key, MutationKind::RestoreDiscarded, None)
+                else {
+                    return ControlFlow::Break(Task::none());
+                };
+                self.undo_discard_task(key, operation, undo.recovery)
             }
             SidebarAction::Commit { key, message, amend } => {
                 let commit_revision = self.sidebar_state.submitted_commit_revision(&key, &message, amend);
@@ -1004,11 +981,12 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     message,
                 };
+                let amends = self.commit_to_amend(&key).filter(|_| amend);
                 self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
-                    RepositoryRequest::Commit { request, amend },
+                    RepositoryRequest::Commit { request, amend, amends },
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
             }
@@ -1033,6 +1011,49 @@ impl Cagents {
                     |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
                 )
             }
+            SidebarAction::Fetch { key, remote } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Fetch, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Fetch {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                };
+                let action = MutationOperation::Fetch;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::Pull {
+                key,
+                branch,
+                remote,
+                how,
+            } => {
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Pull, None) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let request = RepositoryRequest::Pull {
+                    worktree: key.canonical_path.clone(),
+                    remote,
+                    branch,
+                    how,
+                };
+                let action = MutationOperation::Pull;
+                self.mutation_task(key, operation, action, request, move |reply| {
+                    (mutation_report(action, reply.and_then(RepositoryReply::into_mutation)), false)
+                })
+            }
+            SidebarAction::TogglePullChoice { key } => {
+                let scope = self.inspector_panel_scope();
+                widget::text_input::focus(match self.source_control_model(&key) {
+                    Some(source) if self.sidebar_state.asks_how_to_pull(&key) => {
+                        sidebar::pull_choice_focus_id(scope, source)
+                    }
+                    _ => sidebar::pull_focus_id(scope, &key),
+                })
+            }
+            SidebarAction::AmendChanged { key, .. } => self.load_amended_message(&key),
             SidebarAction::CancelMutation { key } => {
                 self.cancel_mutation(&key);
                 Task::none()

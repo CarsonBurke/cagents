@@ -32,7 +32,7 @@ fn kept() -> &'static Mutex<Vec<Kept>> {
 /// What every listing has read, shared, as a window's picker shares it
 /// between openings. The listings hold it, so the daemon lets it go once it
 /// keeps none, and the next listing reads it back from the store.
-fn cache() -> Arc<Cache> {
+pub(crate) fn cache() -> Arc<Cache> {
     static CACHE: Mutex<Weak<Cache>> = Mutex::new(Weak::new());
     let mut cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     cache.upgrade().unwrap_or_else(|| {
@@ -130,6 +130,7 @@ pub fn execute<Admitted>(
         Request::TranscriptMissing { path } => {
             Reply::TranscriptMissing(crate::transcript_missing(&path))
         }
+        Request::Search(search) => Reply::Search(crate::search::installation(search, store)?),
     };
     serde_json::to_string(&reply).map_err(|error| {
         tracing::warn!(%error, "a conversation history reply could not be written");

@@ -24,20 +24,20 @@ use cagents::{
     },
     agent::Provider,
     agent_execution::{
-        Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
+        Accepted, Agent, Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
         valid_reasoning_effort,
     },
     chat::permission_mode,
     control::{ControlClient, ControlError},
     device_service,
-    model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind},
+    model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
     names::is_bidi_control,
     new_agents::{self, Computer, Defaults, Harness, Replaced, Subject},
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
 
-use super::{account_view::AccountView, translate};
+use super::{account_view::AccountView, history, translate};
 
 /// The longest channel title the phone may give, in characters.
 pub const MAX_TITLE_CHARS: usize = 200;
@@ -100,6 +100,7 @@ pub enum Request {
     Options {
         project: String,
         worktree: Option<String>,
+        fresh: bool,
     },
     CreateWorktree {
         project: String,
@@ -122,6 +123,9 @@ pub enum Request {
         prompt: String,
         idempotency_key: String,
     },
+    SearchHistory(history::Query),
+    ReopenConversation(TerminalId),
+    ResumeConversation(history::Resume),
 }
 
 impl Request {
@@ -129,7 +133,15 @@ impl Request {
     /// a call that isn't one of these.
     pub fn of(call: api::Call) -> Option<Result<Self, api::Error>> {
         Some(match call {
-            api::Call::WorkOptions { project, worktree } => Ok(Self::Options { project, worktree }),
+            api::Call::WorkOptions {
+                project,
+                worktree,
+                fresh,
+            } => Ok(Self::Options {
+                project,
+                worktree,
+                fresh,
+            }),
             api::Call::CreateWorktree { project, branch } => {
                 branch_folder(&branch).map(|_| Self::CreateWorktree { project, branch })
             }
@@ -199,14 +211,45 @@ impl Request {
                     idempotency_key,
                 })
             })(),
+            api::Call::SearchHistory {
+                query,
+                project,
+                from,
+            } => history::Query::of(query, project, from).map(Self::SearchHistory),
+            api::Call::ReopenConversation { session } => session
+                .parse()
+                .map(Self::ReopenConversation)
+                .map_err(|_| bad_request("Name the session by a UUID.")),
+            api::Call::ResumeConversation {
+                conversation,
+                prompt,
+                idempotency_key,
+            } => history::Resume::of(&conversation, prompt, idempotency_key)
+                .map(Self::ResumeConversation),
             _ => return None,
         })
     }
 
-    /// Whether it changes the computer, which one bridge at a time may do
-    /// ([`ChangeLock`]); reading the options doesn't.
+    /// Whether it changes the computer; reading the options or the histories
+    /// doesn't.
     pub fn changes(&self) -> bool {
-        !matches!(self, Self::Options { .. })
+        !matches!(self, Self::Options { .. } | Self::SearchHistory(_))
+    }
+
+    /// Whether one bridge at a time may do it ([`ChangeLock`]). Going on with
+    /// a conversation needs no turn: the daemon itself lets one agent have
+    /// it, and it may take a while to find.
+    pub fn takes_turns(&self) -> bool {
+        self.changes()
+            && !matches!(
+                self,
+                Self::ReopenConversation(_) | Self::ResumeConversation(_)
+            )
+    }
+
+    /// Whether it waits for provider CLIs, which can take most of a minute.
+    pub fn waits_for_providers(&self) -> bool {
+        matches!(self, Self::Options { fresh: true, .. })
     }
 
     /// Carries the request out over `control`, as the person, and says what
@@ -217,7 +260,11 @@ impl Request {
         settings: &AppSettings,
     ) -> Result<Done, api::Error> {
         match self {
-            Self::Options { project, worktree } => {
+            Self::Options {
+                project,
+                worktree,
+                fresh,
+            } => {
                 let model = read_model(control)?;
                 let project = open_project(&model, &project)?;
                 let main = main_checkout(project);
@@ -225,7 +272,10 @@ impl Request {
                     Some(name) => Some(self::worktree(project, &name)?),
                     None => main.clone(),
                 };
-                let accounts = Accounts::read(control);
+                let mut accounts = Accounts::read(control);
+                if fresh {
+                    accounts.renew_models(control, settings, &project.repository);
+                }
                 Ok(Done::Options(options(
                     project,
                     main.is_some(),
@@ -298,6 +348,9 @@ impl Request {
                 )?;
                 start(control, submit)
             }
+            Self::SearchHistory(query) => history::search(control, query),
+            Self::ReopenConversation(session) => history::reopen(control, session),
+            Self::ResumeConversation(resume) => history::resume(control, resume),
         }
     }
 }
@@ -312,9 +365,21 @@ pub enum Done {
         agent: String,
         session: Option<String>,
     },
+    Saved(api::SavedConversations),
+    Reopened(TerminalId),
 }
 
 impl Done {
+    pub(super) fn started(agent: &Agent) -> Self {
+        Self::Started {
+            agent: agent.id.to_string(),
+            session: agent
+                .session
+                .as_ref()
+                .map(|session| session.id().to_string()),
+        }
+    }
+
     pub fn reply(self) -> api::Reply {
         let nothing = api::Reply::default();
         match self {
@@ -335,15 +400,23 @@ impl Done {
                 session,
                 ..nothing
             },
+            Self::Saved(saved) => api::Reply {
+                saved: Some(Box::new(saved)),
+                ..nothing
+            },
+            Self::Reopened(session) => api::Reply {
+                session: Some(session.to_string()),
+                ..nothing
+            },
         }
     }
 }
 
-fn bad_request(message: &str) -> api::Error {
+pub(super) fn bad_request(message: &str) -> api::Error {
     error(api::ErrorCode::BadRequest, message)
 }
 
-fn not_found(message: &str) -> api::Error {
+pub(super) fn not_found(message: &str) -> api::Error {
     error(api::ErrorCode::NotFound, message)
 }
 
@@ -351,7 +424,7 @@ fn not_allowed(message: &str) -> api::Error {
     error(api::ErrorCode::NotAllowed, message)
 }
 
-fn error(code: api::ErrorCode, message: &str) -> api::Error {
+pub(super) fn error(code: api::ErrorCode, message: &str) -> api::Error {
     api::Error {
         open_url: None,
         code,
@@ -412,7 +485,7 @@ fn branch_folder(branch: &str) -> Result<String, api::Error> {
     Ok(folder)
 }
 
-fn read_model(control: &mut ControlClient) -> Result<WorkspaceModel, api::Error> {
+pub(super) fn read_model(control: &mut ControlClient) -> Result<WorkspaceModel, api::Error> {
     control.read_workspace_model().map_err(not_done)
 }
 
@@ -420,7 +493,10 @@ fn read_model(control: &mut ControlClient) -> Result<WorkspaceModel, api::Error>
 /// gives it as [`api::Project::id`]. The text is only ever compared with the
 /// open projects' own: one the person hasn't opened, or has closed, isn't
 /// found, whatever path it spells.
-fn open_project<'a>(model: &'a WorkspaceModel, id: &str) -> Result<&'a ModelProject, api::Error> {
+pub(super) fn open_project<'a>(
+    model: &'a WorkspaceModel,
+    id: &str,
+) -> Result<&'a ModelProject, api::Error> {
     let mut named = model.projects.iter().filter(|project| {
         !model.closed_projects.contains(&project.repository)
             && translate::path_text(&project.repository) == id
@@ -433,7 +509,7 @@ fn open_project<'a>(model: &'a WorkspaceModel, id: &str) -> Result<&'a ModelProj
 
 /// The project's linked worktrees on disk, each with the name the phone
 /// sees it under.
-fn worktrees(project: &ModelProject) -> Vec<(String, PathBuf)> {
+pub(super) fn worktrees(project: &ModelProject) -> Vec<(String, PathBuf)> {
     if project.kind != ProjectKind::Git {
         return Vec::new();
     }
@@ -466,7 +542,7 @@ fn worktree(project: &ModelProject, name: &str) -> Result<PathBuf, api::Error> {
 /// repository, as `cagents agent spawn` finds it. `None` when the repository
 /// has none it can be found from, such as a bare one, or a separate Git
 /// directory without a recorded checkout.
-fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
+pub(super) fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
     let repository = &project.repository;
     if project.kind == ProjectKind::Folder {
         return Some(repository.clone());
@@ -505,9 +581,53 @@ struct Accounts {
 
 impl Accounts {
     fn read(control: &mut ControlClient) -> Self {
+        Self::answered(control).unwrap_or_default()
+    }
+
+    /// What the daemon says of them, where it does.
+    fn answered(control: &mut ControlClient) -> Option<Self> {
         match control.device_operation(device_service::Operation::AccountsRead) {
-            Ok(device_service::Reply::Accounts(snapshot)) => Self::of(&snapshot),
-            _ => Self::default(),
+            Ok(device_service::Reply::Accounts(snapshot)) => Some(Self::of(&snapshot)),
+            _ => None,
+        }
+    }
+
+    /// Has the daemon ask again for the models of every account a new agent in
+    /// `repository` can run as or the phone can choose, where its lists are
+    /// out of date. One it can't read keeps what it last listed.
+    fn renew_models(
+        &mut self,
+        control: &mut ControlClient,
+        settings: &AppSettings,
+        repository: &std::path::Path,
+    ) {
+        let accounts: std::collections::BTreeSet<AccountId> = offered(settings, self)
+            .into_iter()
+            .flat_map(|provider| {
+                // Omp's own sign-ins are no account of the registry's.
+                let runs_as = match self.runs_as(repository, provider) {
+                    RunsAs::Fixed(account) => vec![account],
+                    RunsAs::Switched(accounts) => accounts,
+                    RunsAs::Unknown => Vec::new(),
+                };
+                runs_as.into_iter().chain(self.of_provider(provider))
+            })
+            .map(|account| account.id())
+            .collect();
+        if accounts.is_empty() {
+            return;
+        }
+        match control.account_models(accounts.into_iter().collect()) {
+            Ok(Some(listed)) => {
+                // These lists also stand in for those of accounts that have
+                // none, and a start is checked against that.
+                if let Some(renewed) = Self::answered(control) {
+                    *self = renewed;
+                }
+                self.account_catalogs.extend(listed);
+            }
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, "account models not read"),
         }
     }
 
@@ -1181,15 +1301,13 @@ fn submission(
 const DIFFERENT_START: &str = "idempotency key already identifies a different agent request";
 
 fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error> {
+    accept(control, submit).map(|accepted| Done::started(&accepted.agent))
+}
+
+/// Has the daemon accept a start, which it carries out after it answers.
+pub(super) fn accept(control: &mut ControlClient, submit: Submit) -> Result<Accepted, api::Error> {
     match control.agent(Authority::default(), Operation::Submit(submit)) {
-        Ok(Reply::Accepted(accepted)) => Ok(Done::Started {
-            agent: accepted.agent.id.to_string(),
-            session: accepted
-                .agent
-                .session
-                .as_ref()
-                .map(|session| session.id().to_string()),
-        }),
+        Ok(Reply::Accepted(accepted)) => Ok(accepted),
         // The daemon read the start, so it may have started the agent.
         Ok(_) => Err(error(
             api::ErrorCode::OutcomeUnknown,
@@ -1200,11 +1318,7 @@ fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error
         // which may have started its agent: a retry after the phone changed
         // the start, which it must not.
         Err(ControlError::Remote { message, .. }) if message.contains(DIFFERENT_START) => {
-            Err(error(
-                api::ErrorCode::OutcomeUnknown,
-                "An earlier start with this idempotency key asked for something else, and may \
-                 have started its agent. Look for it before starting another with a new key.",
-            ))
+            Err(different_start())
         }
         // Starting again with the same key answers with the agent it
         // started, if it did.
@@ -1215,10 +1329,18 @@ fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error
     }
 }
 
+pub(super) fn different_start() -> api::Error {
+    error(
+        api::ErrorCode::OutcomeUnknown,
+        "An earlier start with this idempotency key asked for something else, and may have \
+         started its agent. Look for it before starting another with a new key.",
+    )
+}
+
 /// Why a change the daemon was asked for failed: [`not_done`] when it
 /// refused it or never read it, and otherwise unknown, since the daemon
 /// read it and its answer was lost. `what` says what may have happened.
-fn unsure(error: ControlError, what: &str) -> api::Error {
+pub(super) fn unsure(error: ControlError, what: &str) -> api::Error {
     match error {
         error @ (ControlError::NotSent(_) | ControlError::Remote { .. }) => not_done(error),
         lost => self::error(
@@ -1229,7 +1351,7 @@ fn unsure(error: ControlError, what: &str) -> api::Error {
 }
 
 /// Why a request the daemon refused, or never read, wasn't done.
-fn not_done(error: ControlError) -> api::Error {
+pub(super) fn not_done(error: ControlError) -> api::Error {
     match error {
         ControlError::Remote {
             code,

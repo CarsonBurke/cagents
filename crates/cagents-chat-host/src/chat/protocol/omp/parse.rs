@@ -155,13 +155,6 @@ pub(super) fn session_title(value: &Value) -> Option<String> {
     });
     (!slug).then(|| name.to_owned())
 }
-pub(super) fn model_id(value: &Value) -> Option<String> {
-    Some(format!(
-        "{}/{}",
-        value["provider"].as_str()?,
-        value["id"].as_str()?
-    ))
-}
 pub(super) fn agent_continues(frame: &Value) -> bool {
     frame["isTerminal"].as_bool() == Some(false) || frame["willContinue"].as_bool() == Some(true)
 }

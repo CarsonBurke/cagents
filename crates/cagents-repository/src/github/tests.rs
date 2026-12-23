@@ -612,6 +612,26 @@ fn auth_json_capability_diagnosis_preserves_other_failures_and_valid_json() {
 }
 
 #[test]
+fn a_failure_to_connect_is_told_from_what_github_answered() {
+    for reason in [
+        "error connecting to api.github.com",
+        "Post \"https://api.github.com/graphql\": dial tcp 192.0.2.1:443: connect: network is unreachable",
+        "Get \"https://api.github.com/repos/owner/repo\": net/http: TLS handshake timeout",
+        "fatal: unable to access 'https://github.com/owner/repo/': Could not resolve host: github.com",
+        "fatal: unable to access 'https://github.com/owner/repo/': Failed to connect to github.com port 443 after 21 ms: Couldn't connect to server",
+    ] {
+        assert!(is_connection_failure(reason), "{reason}");
+    }
+    for reason in [
+        "gh: Could not resolve to a Repository with the name 'owner/repo'. (HTTP 404)",
+        "GitHub authentication is required for github.com",
+        "gh: Bad credentials (HTTP 401)",
+    ] {
+        assert!(!is_connection_failure(reason), "{reason}");
+    }
+}
+
+#[test]
 fn list_parser_accepts_unknown_remote_enum_values() {
     let output = br#"[{"number":7,"title":"Title","state":"FUTURE_STATE","isDraft":false,"headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","author":null,"updatedAt":"2026-01-01T00:00:00Z","url":"https://github.com/owner/repo/pull/7","mergeable":"FUTURE","mergeStateStatus":null,"reviewDecision":null,"labels":[]}]"#;
     let pull_requests = parse_pull_request_list(output, &repository()).unwrap();
