@@ -656,7 +656,6 @@ mod tests {
                 subject: None,
                 summary: None,
                 size: None,
-                record: Default::default(),
             }],
             linear_unavailable: None,
         });
@@ -706,7 +705,6 @@ mod tests {
                     subject: None,
                     summary: None,
                     size: None,
-                    record: crate::work::Record::default(),
                 }],
                 linear_unavailable: None,
             })

@@ -365,20 +365,18 @@ fn require_movable(
     require_recoverable(host, source, replacement, true)?;
     crate::host::account_lifecycle::ensure_idle(host)?;
     crate::host::worktree_removal::ensure_outside(host, &source.launch.recipe.working_directory)?;
-    if source
-        .launch
-        .recipe
-        .environment
-        .get(crate::account::routing::AUTOMATIC_MARKER)
-        .map(String::as_str)
-        != Some("1")
-    {
-        return Err(error("This conversation has an explicitly pinned account"));
-    }
     // An account the registry no longer lists is the replacement's, not the
     // original's, so it is refused as any other replacement would be. The
     // actual spawn still reauthorizes it at its own boundary.
-    check_launch_account(&replacement.launch)
+    check_launch_account(&replacement.launch)?;
+    if crate::host::agent_execution::account_selection::hold(host, source).map_err(unavailable)?
+        == crate::account::routing::Hold::Pinned
+    {
+        return Err(error(
+            "This conversation stays on the account chosen for it or its project",
+        ));
+    }
+    Ok(())
 }
 
 /// Continues `source`'s conversation on `replacement`'s account: an automatic

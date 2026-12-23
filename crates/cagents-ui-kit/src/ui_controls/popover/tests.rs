@@ -255,6 +255,93 @@ fn focus_within_walks_the_scope_alone() {
     assert_eq!(focused(&mut run), [second], "no stops leave the focus");
 }
 
+/// A line that has just listed more beneath it is brought near the top of
+/// its list, with some of what precedes it still in view, and no further
+/// than the list scrolls.
+#[test]
+fn a_line_is_revealed_with_some_of_its_list_above_it() {
+    use cosmic::iced::advanced::widget::{
+        Operation, Tree,
+        operation::{self, Outcome},
+    };
+    use cosmic::iced::advanced::{Layout, layout};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::{Rectangle, Size, Vector};
+
+    struct Offset(f32);
+    impl Operation for Offset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            _content: Rectangle,
+            translation: Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            self.0 = translation.y;
+        }
+    }
+
+    let renderer = headless_renderer();
+    let list = widget::Id::new("list");
+    let line = |line: usize| widget::Id::new(format!("line {line}"));
+    // 20 lines of 30 px in 200 px, so the list scrolls 400 px.
+    let lines: Vec<Element<'static, ()>> = (0..20)
+        .map(|index| {
+            widget::button::custom(widget::Space::new())
+                .id(line(index))
+                .padding(0)
+                .width(iced::Length::Fill)
+                .height(30.0)
+                .on_press(())
+                .into()
+        })
+        .collect();
+    let mut element: Element<'static, ()> =
+        widget::scrollable(widget::column::with_children(lines))
+            .id(list.clone())
+            .height(200.0)
+            .into();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0)),
+    );
+    let mut revealed = |index: usize| {
+        let task = reveal_near_top::<()>(line(index), list.clone(), 120.0);
+        let mut actions = cosmic::iced::runtime::task::into_stream(task).expect("an operation");
+        while let Some(Some(action)) = actions.next().now_or_never() {
+            let cosmic::iced::runtime::Action::Widget(mut operation) = action else {
+                continue;
+            };
+            loop {
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+        let mut offset = Offset(0.0);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut offset);
+        offset.0
+    };
+    assert_eq!(revealed(10), 300.0 - 120.0);
+    assert_eq!(revealed(2), 0.0, "nothing is above the first line");
+    assert_eq!(revealed(19), 400.0, "the list ends there");
+}
+
 /// A Work card's actions menu is a popover inside the card's
 /// `button::custom`; it must open beneath its anchor, not displaced by
 /// the card's origin.

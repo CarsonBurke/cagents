@@ -575,7 +575,7 @@ impl Runtime {
         let closed = self.closed_fold(turn);
         // What another agent sent within a closed fold folds with its work.
         let mut position = match closed {
-            Some(fold) if fold.line.is_none() => {
+            Some(fold) if !fold.asked => {
                 turn.prompt
                     .iter()
                     .filter_map(|&index| items.get(index))

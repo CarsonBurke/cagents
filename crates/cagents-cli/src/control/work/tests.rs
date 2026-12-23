@@ -74,7 +74,6 @@ pub(super) fn item() -> Item {
         subject: None,
         summary: None,
         size: None,
-        record: Default::default(),
     }
 }
 
@@ -100,7 +99,7 @@ fn board(projects: Vec<cagents::work::Project>, items: Vec<Item>) -> Board {
     }
 }
 
-fn card(branch: &str, column: Column) -> Item {
+pub(super) fn card(branch: &str, column: Column) -> Item {
     let mut item = item();
     item.key = ItemKey::Branch(branch.into());
     item.branch = Some(branch.into());
@@ -414,6 +413,23 @@ fn a_listing_shows_the_newest_cards_of_each_column_and_how_to_see_the_rest() {
                  `cagents work rm CARD --dry-run` shows what removing a landed worktree loses"
         ),
         "{human}"
+    );
+
+    // Several can be judged together, whichever of them are shown.
+    let mut several = board.clone();
+    several.items.push(card("done-too", Column::Landed));
+    for item in &mut several.items {
+        item.worktree = Some(Worktree {
+            path: format!("/repo/.worktrees/{}", item.label()).into(),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        });
+    }
+    assert!(
+        board_human(&several, &listing(1, true), NOW).ends_with(
+            "`cagents work rm --landed --dry-run` shows which landed worktrees can all go"
+        )
     );
 
     let all = board_human(&board, &listing(0, false), NOW);
@@ -931,7 +947,7 @@ fn local_user_context() -> ServiceRequestContext {
     }
 }
 
-fn hosted_agent_context() -> ServiceRequestContext {
+pub(super) fn hosted_agent_context() -> ServiceRequestContext {
     ServiceRequestContext {
         authority: Authority::session("test-token".into()),
         person_in_shell: Some(false),

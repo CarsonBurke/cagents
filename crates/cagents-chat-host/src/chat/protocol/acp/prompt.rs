@@ -74,6 +74,7 @@ pub(super) fn build(
                         path: printable.clone(),
                         description: attachment.label(),
                         reference: attachment.reference.clone(),
+                        steered: false,
                     },
                     at: None,
                 });

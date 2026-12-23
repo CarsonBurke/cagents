@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import rust_modules
 import script_loader
 
 SCRIPT = ROOT / "scripts" / "check-cli-only-tests"
@@ -146,6 +147,16 @@ class Tree(unittest.TestCase):
         failures, _ = self.check({"src/lib.rs": "mod missing;\n"})
         self.assertEqual(len(failures), 1)
         self.assertIn("crate::missing: cannot read", failures[0])
+
+
+class FocusedLanes(unittest.TestCase):
+    def test_a_mistyped_module_is_seen_in_the_source_of_every_lane(self):
+        # Nothing at a crate's root may hide it, as an unknown macro there would.
+        lanes = script_loader.load_script("test_lib_lanes", ROOT / "scripts/test-lib").LANES
+        for library in sorted({manifest.parent / "src/lib.rs" for _, manifest, _ in lanes.values()}):
+            with self.subTest(library=str(library.relative_to(ROOT))):
+                self.assertEqual(rust_modules.without_tests(library, ["no_such_module::"]),
+                                 {"no_such_module::": "the crate has no module no_such_module"})
 
 
 if __name__ == "__main__":

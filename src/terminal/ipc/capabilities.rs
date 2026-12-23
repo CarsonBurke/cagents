@@ -56,6 +56,8 @@ pub enum Capability {
     Arrange,
     WorktreeDeletion,
     CandidateItems,
+    WorktreeClearing,
+    PhoneAccess,
     WorkHolders,
     WorkShow,
 }
@@ -105,6 +107,8 @@ impl Capability {
         Self::Arrange,
         Self::WorktreeDeletion,
         Self::CandidateItems,
+        Self::WorktreeClearing,
+        Self::PhoneAccess,
         Self::WorkHolders,
         Self::WorkShow,
     ];
@@ -154,6 +158,8 @@ impl Capability {
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
             Self::CandidateItems => "candidate.items.v1",
+            Self::WorktreeClearing => "worktree.clearing.v1",
+            Self::PhoneAccess => "mobile.phone_access.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
         }

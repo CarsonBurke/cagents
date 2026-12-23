@@ -636,9 +636,14 @@ pub(super) fn source(
                         agent_seen = Some(observation.agent.is_some());
                         // Once the agent has left, only the conversation it
                         // was last seen in is still here to read.
-                        observation
-                            .hint
-                            .or_else(|| recorded.filter(|hint| hinted_conversation(hint).is_some()))
+                        let left = observation.agent.is_none();
+                        let names_conversation =
+                            |hint: &String| hinted_conversation(hint).is_some();
+                        left.then(|| handle.last_agent_hint())
+                            .flatten()
+                            .filter(names_conversation)
+                            .or(observation.hint)
+                            .or_else(|| recorded.filter(names_conversation))
                     }
                     Err(_) => recorded,
                 }

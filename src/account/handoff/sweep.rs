@@ -5,7 +5,7 @@ use crate::{
     daemon::holder_registry::{Process, exited_as_absent},
     fs_safety,
 };
-use std::{collections::BTreeSet, ffi::OsStr, fs, io, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::BTreeMap, ffi::OsStr, fs, io, os::unix::fs::MetadataExt, path::Path};
 use uuid::Uuid;
 
 pub(super) fn stage_name() -> io::Result<String> {
@@ -73,6 +73,17 @@ fn owned(metadata: &fs::Metadata) -> bool {
     metadata.uid() == unsafe { libc::geteuid() }
 }
 
+/// Leaves this user the only one who can write to a history directory of
+/// theirs. Claude makes some with the process's umask, which often lets the
+/// user's group write.
+pub(super) fn exclude_other_writers(directory: &fs_safety::Root) -> io::Result<()> {
+    let metadata = directory.metadata()?;
+    if owned(&metadata) && metadata.mode() & 0o022 != 0 {
+        fs_safety::set_directory_permissions(directory, metadata.mode() & 0o7755)?;
+    }
+    Ok(())
+}
+
 pub(super) fn require_owned(directory: &fs_safety::Root) -> io::Result<()> {
     let metadata = directory.metadata()?;
     if !owned(&metadata) || metadata.mode() & 0o022 != 0 {
@@ -87,46 +98,47 @@ pub(super) fn require_owned(directory: &fs_safety::Root) -> io::Result<()> {
     Ok(())
 }
 
-/// Sweep each registered Codex home, including the system and archived
-/// accounts. The account registry lease is released before scanning history.
-pub fn sweep_codex() -> io::Result<()> {
-    let mut homes: BTreeSet<_> = Account::system(Provider::Codex)
-        .resolved_home()
-        .into_iter()
-        .collect();
+/// Where a provider keeps its history beneath a home, and how many levels of
+/// directories are swept there.
+const HISTORY: [(Provider, &str, usize); 3] = [
+    // The rollout readers' dated, legacy flat and archived layouts.
+    (Provider::Codex, "sessions", 3),
+    (Provider::Codex, "archived_sessions", 0),
+    // Projects, conversations, and more than Claude nests beside a transcript.
+    (Provider::Claude, "projects", 8),
+];
+
+/// Sweep each registered home, including the system and archived accounts, of
+/// the copies interrupted switches left. The account registry lease is
+/// released before scanning history.
+pub fn sweep_interrupted() -> io::Result<()> {
     let registry = Store::installation()
         .map(|store| store.try_load())
         .transpose();
-    if let Ok(Some(registry)) = &registry {
-        let managed = Homes::installation();
-        homes.extend(
-            registry
-                .all_accounts(managed.as_ref())
-                .into_iter()
-                .filter(|account| account.provider == Provider::Codex)
-                .filter_map(|account| account.resolved_home()),
-        );
-    }
+    let accounts = match &registry {
+        Ok(Some(registry)) => registry.all_accounts(Homes::installation().as_ref()),
+        _ => Account::system_accounts().into(),
+    };
+    let homes: BTreeMap<_, _> = accounts
+        .into_iter()
+        .filter_map(|account| Some((account.resolved_home()?, account.provider)))
+        .filter(|(home, _)| home.is_absolute())
+        .collect();
     let mut result = registry.map(|_| ());
-    for home in homes.into_iter().filter(|home| home.is_absolute()) {
-        if let Err(error) = codex_home(&home)
-            && result.is_ok()
-        {
-            result = Err(error);
-        }
+    for (home, provider) in homes {
+        result = result.and(home_history(provider, &home));
     }
     result
 }
 
-fn codex_home(home: &Path) -> io::Result<()> {
+fn home_history(provider: Provider, home: &Path) -> io::Result<()> {
     let mut result = Ok(());
-    // Match the rollout readers' dated, legacy flat and archived layouts.
-    for (relative, depth) in [("sessions", 3), ("archived_sessions", 0)] {
+    for (_, relative, depth) in HISTORY.iter().filter(|(kept, ..)| *kept == provider) {
         let path = home.join(relative);
         let root = crate::secure_file::reject_symlink_components(&path)
             .and_then(|()| fs_safety::Root::open_local(&path));
         let scanned = match root {
-            Ok(root) => copies_in(&root, depth),
+            Ok(root) => copies_in(&root, *depth),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         };
@@ -243,7 +255,7 @@ mod tests {
         let hard_link = day.join(legacy());
         fs::hard_link(&retained[3].0, &hard_link).unwrap();
 
-        codex_home(home).unwrap();
+        home_history(Provider::Codex, home).unwrap();
 
         for path in old.into_iter().chain([dead]) {
             assert!(!path.exists(), "old stage survived at {}", path.display());
@@ -254,6 +266,20 @@ mod tests {
             .chain([alias, hard_link])
         {
             assert!(path.exists(), "unexpectedly removed {}", path.display());
+        }
+
+        let subagents = home.join("projects/-work/11111111-1111-4111-8111-111111111111/subagents");
+        let beside = subagents.join("workflows/run");
+        fs::create_dir_all(&beside).unwrap();
+        let copies = [subagents.join(legacy()), beside.join(legacy())];
+        let kept = subagents.join("agent-a1.jsonl");
+        for path in copies.iter().chain([&kept]) {
+            write(path, ABANDONED);
+        }
+        home_history(Provider::Claude, home).unwrap();
+        assert!(kept.exists());
+        for path in copies {
+            assert!(!path.exists(), "old copy survived at {}", path.display());
         }
     }
 }

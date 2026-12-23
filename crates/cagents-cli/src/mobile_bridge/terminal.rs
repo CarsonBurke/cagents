@@ -16,14 +16,14 @@ use cagents::{
     agent::Provider,
     control::ControlClient,
     model::{HostSessionProof, TerminalId},
-    terminal::{RenderSnapshot, TerminalEvent},
+    terminal::{RenderSnapshot, RowSnapshot, TerminalEvent},
 };
 
-use super::{Outbox, PendingScreen, WatchSocket, translate};
+use super::{Outbox, PendingScreen, WatchSocket, terminal_history::History, translate};
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ROWS: usize = 128;
-const MAX_ROW_BYTES: usize = 2048;
+pub(super) const MAX_ROW_BYTES: usize = 2048;
 const MAX_SCREEN_BYTES: usize = 32 * 1024;
 /// The phone shows about ten screens a second. Its acknowledgement releases
 /// the daemon's next capture, so acknowledging every frame as it arrives
@@ -37,6 +37,10 @@ pub(super) struct Watch {
     _stop: Sender<()>,
     lookup: WatchSocket,
     publisher: Publisher,
+    /// What the phone asked to read above the screen, once it has.
+    history: Option<History>,
+    socket: PathBuf,
+    proof: HostSessionProof,
 }
 
 impl Watch {
@@ -57,6 +61,7 @@ impl Watch {
             outbox,
         };
         let worker = publisher.clone();
+        let (daemon, host) = (socket.clone(), proof.clone());
         thread::Builder::new()
             .name("mobile-terminal".into())
             .spawn(move || {
@@ -75,7 +80,46 @@ impl Watch {
             _stop: stop,
             lookup,
             publisher,
+            history: None,
+            socket: daemon,
+            proof: host,
         })
+    }
+
+    /// Reads what the terminal printed above its screen for the phone's
+    /// request `id`, which this answers: the page above `above`, as the one
+    /// below it named that place, or the newest rows.
+    pub fn read_history(&mut self, id: u64, above: Option<&str>) -> Result<(), api::Error> {
+        let above = above.map(str::parse).transpose()?;
+        // Until the first screen the terminal may not be an agent's at all.
+        match *self.publisher.state.lock().unwrap() {
+            Some(State::Open) => {}
+            Some(State::Opening(_)) => {
+                return Err(unavailable(
+                    "The terminal is still opening. Try again in a moment.",
+                ));
+            }
+            None => return Err(not_followed()),
+        }
+        let history = match &mut self.history {
+            Some(history) => history,
+            none => none.insert(
+                History::start(self.session, self.socket.clone(), self.proof.clone()).map_err(
+                    |error| unavailable(format!("Could not read the terminal: {error}")),
+                )?,
+            ),
+        };
+        history.read(id, above, self.publisher.outbox.clone());
+        Ok(())
+    }
+}
+
+/// Why the history of a terminal the phone doesn't follow isn't read.
+pub(super) fn not_followed() -> api::Error {
+    api::Error {
+        open_url: None,
+        code: api::ErrorCode::NotWatching,
+        message: "Open the terminal before reading its earlier output.".into(),
     }
 }
 
@@ -141,7 +185,7 @@ impl Publisher {
     }
 }
 
-fn unavailable(message: impl Into<String>) -> api::Error {
+pub(super) fn unavailable(message: impl Into<String>) -> api::Error {
     api::Error {
         open_url: None,
         code: api::ErrorCode::Unavailable,
@@ -149,7 +193,7 @@ fn unavailable(message: impl Into<String>) -> api::Error {
     }
 }
 
-fn exited(exit_code: u32, signal: Option<&str>) -> api::Error {
+pub(super) fn exited(exit_code: u32, signal: Option<&str>) -> api::Error {
     api::Error {
         open_url: None,
         code: api::ErrorCode::NotWatchable,
@@ -328,6 +372,36 @@ impl Acknowledgement {
     }
 }
 
+/// A row's plain text in at most `limit` bytes, and whether it was cut to fit.
+pub(super) fn row_text(row: &RowSnapshot, limit: usize) -> (String, bool) {
+    // Work on cell text only: no terminal sequences, hyperlinks or styles
+    // cross the bridge. Cap at a character boundary before allocating.
+    let mut line = String::new();
+    let mut covered_until = 0;
+    let mut cut = false;
+    'cells: for (column, cell) in row.cells.iter().enumerate() {
+        if cell.text.is_empty() && column < covered_until {
+            // The leading cell already accounted for this wide glyph.
+            continue;
+        }
+        let text = if cell.style.invisible || cell.text.is_empty() {
+            " "
+        } else {
+            cell.text.as_str()
+        };
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            if line.len() + ch.len_utf8() > limit {
+                cut = true;
+                break 'cells;
+            }
+            line.push(ch);
+        }
+        covered_until = column + text.width().max(1);
+    }
+    line.truncate(line.trim_end().len());
+    (line, cut)
+}
+
 fn screen(
     session: TerminalId,
     frame: &RenderSnapshot,
@@ -338,31 +412,8 @@ fn screen(
     let mut remaining = MAX_SCREEN_BYTES;
     let mut clipped = frame.lines.len() > MAX_ROWS;
     for row in frame.lines.iter().rev().take(MAX_ROWS) {
-        let mut line = String::new();
-        // Work on cell text only: no terminal sequences, hyperlinks or styles
-        // cross the bridge. Cap at a character boundary before allocating.
-        let limit = remaining.min(MAX_ROW_BYTES);
-        let mut covered_until = 0;
-        'cells: for (column, cell) in row.cells.iter().enumerate() {
-            if cell.text.is_empty() && column < covered_until {
-                // The leading cell already accounted for this wide glyph.
-                continue;
-            }
-            let text = if cell.style.invisible || cell.text.is_empty() {
-                " "
-            } else {
-                cell.text.as_str()
-            };
-            for ch in text.chars().filter(|ch| !ch.is_control()) {
-                if line.len() + ch.len_utf8() > limit {
-                    clipped = true;
-                    break 'cells;
-                }
-                line.push(ch);
-            }
-            covered_until = column + text.width().max(1);
-        }
-        line.truncate(line.trim_end().len());
+        let (line, cut) = row_text(row, remaining.min(MAX_ROW_BYTES));
+        clipped |= cut;
         remaining -= line.len();
         lines.push(line);
         if remaining == 0 {
@@ -379,9 +430,10 @@ fn screen(
         rows: frame.rows,
         lines,
         clipped,
+        earlier: frame.scroll.scrollable(),
     }
 }
 
 #[cfg(test)]
 #[path = "terminal_tests.rs"]
-mod tests;
+pub(super) mod tests;

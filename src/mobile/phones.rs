@@ -1,0 +1,200 @@
+//! The person's changes to which phones may act for them here: what the
+//! daemon records ([`super::access`]) and the phone's line in
+//! `authorized_keys` ([`super::pairing`]), kept in step. Only the desktop
+//! and the CLI in the person's own terminal make them.
+//!
+//! The record is the one that allows a phone anything, so it changes first:
+//! a line without it lets nobody in, and a phone the daemon no longer allows
+//! is cut off even when its line can't be taken out.
+
+use std::path::Path;
+
+use super::{
+    access::{Allowed, AllowedPhone, Reply, Request, standing},
+    pairing::{AuthorizedKeys, Phone, PublicKey},
+};
+use crate::control::ControlClient;
+
+/// A phone in `authorized_keys`, and what it may do here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paired {
+    pub phone: Phone,
+    /// `None` for one the person hasn't allowed, which can't connect.
+    pub allowed: Option<Allowed>,
+}
+
+const OLDER_DAEMON: &str = "The cagents service on this computer is older than this version. \
+     Restart cagents, then try again.";
+
+fn ask(daemon: &mut ControlClient, request: Request) -> Result<Reply, String> {
+    daemon
+        .phone_access(request)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| OLDER_DAEMON.into())
+}
+
+/// The phones the person allowed.
+pub fn recorded(daemon: &mut ControlClient) -> Result<Vec<AllowedPhone>, String> {
+    match ask(daemon, Request::List)? {
+        Reply::Phones(allowed) => Ok(allowed),
+        _ => Err("The cagents service gave an unexpected answer.".into()),
+    }
+}
+
+fn allowed(recorded: &[AllowedPhone], phone: &str) -> Option<Allowed> {
+    recorded
+        .iter()
+        .find(|recorded| recorded.phone == phone)
+        .map(|recorded| recorded.allowed.clone())
+}
+
+/// What each of `phones` may do.
+pub fn paired(daemon: &mut ControlClient, phones: Vec<Phone>) -> Result<Vec<Paired>, String> {
+    let recorded = recorded(daemon)?;
+    Ok(phones
+        .into_iter()
+        .map(|phone| Paired {
+            allowed: standing(&phone, allowed(&recorded, &phone.key.fingerprint())),
+            phone,
+        })
+        .collect())
+}
+
+/// Allows the phone with this key fingerprint exactly `allowed`, then pairs
+/// it with `line`. If that fails, the phone is allowed what it was before.
+pub fn pair<T>(
+    daemon: &mut ControlClient,
+    phone: &str,
+    allowed: &Allowed,
+    line: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let before = self::allowed(&recorded(daemon)?, phone);
+    allow(daemon, phone, allowed)?;
+    line().map_err(|error| {
+        let phone = phone.to_owned();
+        let undo = match before {
+            Some(allowed) => Request::Allow { phone, allowed },
+            None => Request::Remove { phone },
+        };
+        match ask(daemon, undo) {
+            Ok(_) => error,
+            Err(undo) => format!("{error} It is still allowed here, though: {undo}"),
+        }
+    })
+}
+
+/// Allows the phone with this key fingerprint exactly `allowed`.
+pub fn allow(daemon: &mut ControlClient, phone: &str, allowed: &Allowed) -> Result<(), String> {
+    ask(
+        daemon,
+        Request::Allow {
+            phone: phone.to_owned(),
+            allowed: allowed.clone(),
+        },
+    )
+    .map(drop)
+}
+
+/// Allows a phone already paired exactly `allowed`, and has its line name it.
+/// When the line can't be changed the phone stays allowed, and still does no
+/// more than its line says.
+pub fn allow_paired(
+    daemon: &mut ControlClient,
+    keys: &AuthorizedKeys,
+    phone: &Phone,
+    allowed: &Allowed,
+    cli: &Path,
+) -> Result<(), String> {
+    allow(daemon, &phone.key.fingerprint(), allowed)?;
+    keys.renew_phone(&phone.key, cli).map_err(|error| {
+        format!(
+            "{} is allowed, but its line in {} couldn't be updated, so it can do no more than \
+             that line says. {error}",
+            phone.name,
+            keys.path().display()
+        )
+    })
+}
+
+/// Removes a phone, which ends its connection if it has one.
+pub fn remove(
+    daemon: Result<ControlClient, String>,
+    keys: &AuthorizedKeys,
+    key: &PublicKey,
+) -> Result<(), String> {
+    let removed = unpair(daemon, keys, key);
+    // The daemon stops waking a phone that is no longer paired in any case;
+    // this also deletes its push subscription at once.
+    if let Some(path) = super::push::enrolments_path() {
+        let _ = super::push::forget(&path, &key.fingerprint());
+    }
+    removed
+}
+
+/// Has the daemon allow a phone nothing and takes out its line, each whether
+/// or not the other could be done.
+pub fn unpair(
+    daemon: Result<ControlClient, String>,
+    keys: &AuthorizedKeys,
+    key: &PublicKey,
+) -> Result<(), String> {
+    let phone = key.fingerprint();
+    let disallowed = disallow(daemon, &phone);
+    let line = keys.remove_phone(key);
+    match (disallowed, line) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (Ok(Disallowed::Recorded), Err(error)) => Err(format!(
+            "The phone can no longer connect, but its key is still in {}: take its line out \
+             there. {error}",
+            keys.path().display()
+        )),
+        (Ok(Disallowed::NoRecord), Err(error)) => Err(error),
+        (Err(error), Ok(_)) => Err(format!(
+            "The phone's key is removed, but cagents may still have it as allowed. To finish, \
+             run `cagents mobile remove {phone}`. {error}"
+        )),
+        (Err(daemon), Err(line)) => Err(format!("The phone isn't fully removed. {line} {daemon}")),
+    }
+}
+
+/// How the daemon came to allow a phone nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disallowed {
+    Recorded,
+    /// It is from before there was a record, and goes by the phone's line.
+    NoRecord,
+}
+
+/// Has the daemon allow the phone with this key fingerprint nothing.
+pub fn disallow(daemon: Result<ControlClient, String>, phone: &str) -> Result<Disallowed, String> {
+    let request = Request::Remove {
+        phone: phone.to_owned(),
+    };
+    match daemon?.phone_access(request) {
+        Ok(Some(_)) => Ok(Disallowed::Recorded),
+        Ok(None) => Ok(Disallowed::NoRecord),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The phone among `phones` that the person means by its name or its key's
+/// fingerprint.
+pub fn find<'a>(
+    phones: impl Iterator<Item = &'a Phone> + Clone,
+    wanted: &str,
+) -> Result<&'a Phone, &'static str> {
+    if let Some(exact) = phones
+        .clone()
+        .find(|phone| phone.key.fingerprint() == wanted)
+    {
+        return Ok(exact);
+    }
+    let mut named = phones.filter(|phone| phone.name == wanted);
+    let found = named
+        .next()
+        .ok_or("No paired phone matches that name or fingerprint")?;
+    if named.any(|phone| phone.key != found.key) {
+        return Err("More than one phone has that name. Use its SSH fingerprint.");
+    }
+    Ok(found)
+}

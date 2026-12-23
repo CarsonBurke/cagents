@@ -402,7 +402,6 @@ fn expanded_work_counts_require_a_matching_client_before_reading_or_pinning() {
             subject: None,
             summary: None,
             size: None,
-            record: Default::default(),
         }))),
     }));
 }
