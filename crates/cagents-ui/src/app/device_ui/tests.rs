@@ -321,6 +321,39 @@ fn an_unsaved_automation_blocks_switching_but_can_open_another_window() {
     assert!(app.window_exit.exit.is_none());
 }
 
+/// Choosing a device twice finds the window the first choice opened, and the
+/// window a chat was handed from (#9114).
+#[test]
+fn choosing_a_device_again_names_the_window_already_open_there() {
+    let slot = crate::device::scoped_window_slot("build-host", "window-2");
+    let target = |device: &str, placed: Option<&str>, beside: Option<&str>| {
+        let origin = WindowOrigin::of_device_window(&slot, placed.map(str::to_owned), || {
+            beside.map(str::to_owned)
+        });
+        OpenedSwitch::target(device, origin).1
+    };
+    // The window it was opened from is still open beside it, and keeps its
+    // place when this one switches on.
+    let back = target("local", None, Some("window-2"));
+    assert_eq!(back.slot, "window-2");
+    let on = target("laptop", None, Some("window-2"));
+    let there = crate::device::scoped_window_slot("laptop", "window-2");
+    assert_eq!(on.slot, there);
+    assert!(on.placement().is_none());
+    // A switch replaced that window, so this one is it.
+    let moved = target("laptop", Some("window-2"), None);
+    assert_eq!(moved.slot, there);
+    assert!(moved.placement().is_some());
+    // Opened on its own, it has none to go back to but the one it opens.
+    for device in ["local", "laptop"] {
+        let first = target(device, None, None);
+        assert_eq!(first.slot, target(device, None, None).slot);
+        assert_ne!(first.slot, "window-2");
+        crate::instance::validate_window_slot(&first.slot).unwrap();
+        assert!(first.placement().is_none());
+    }
+}
+
 #[test]
 fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window() {
     use super::super::tests::{editing_repository_app, repository_runtime};
@@ -333,7 +366,10 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
     app.device_ui.devices = vec!["fixture-device".into()];
-    let (window_name, opened) = OpenedSwitch::target("fixture-device", None);
+    let (window_name, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin::of_device_window("device-w0123456789abcde", None, || None),
+    );
     let slot = opened.slot.clone();
     assert_eq!(
         slot,
@@ -419,7 +455,13 @@ fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
-    let (_, opened) = OpenedSwitch::target("fixture-device", Some("primary".into()));
+    let (_, opened) = OpenedSwitch::target(
+        "fixture-device",
+        WindowOrigin {
+            name: "primary".into(),
+            takes_place: true,
+        },
+    );
     let slot = opened.slot.clone();
     app.device_ui.ready_switch = Some(opened);
 

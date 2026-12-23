@@ -336,7 +336,8 @@ pub enum Action {
     },
 }
 
-/// The exact window the opener found ready, including for a slotless source.
+/// The exact window the opener found ready. `origin` is the slot whose device
+/// a switch changes, when this window has one.
 #[derive(Debug, Clone)]
 pub struct OpenedSwitch {
     pub(super) device: String,
@@ -344,20 +345,51 @@ pub struct OpenedSwitch {
     pub(super) origin: Option<String>,
 }
 
+/// The name this window shares with its counterparts on other devices, which
+/// is how choosing a device finds the one already open there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WindowOrigin {
+    pub(super) name: String,
+    /// Whether this is that window of this computer, or took its place in a
+    /// switch, so that it reopens on the device it switches to. Otherwise the
+    /// window of that name is one beside it, which keeps its own.
+    pub(super) takes_place: bool,
+}
+
+impl WindowOrigin {
+    /// For window `slot` of `device`: the window a switch replaced with it,
+    /// if `placed`, or the one `beside` it that it was opened from. One opened
+    /// on its own has neither and is known by its own slot, so that choosing a
+    /// device again finds the window the last choice opened.
+    pub(super) fn of_device_window(
+        slot: &str,
+        placed: Option<String>,
+        beside: impl FnOnce() -> Option<String>,
+    ) -> Self {
+        if let Some(name) = placed {
+            return Self {
+                name,
+                takes_place: true,
+            };
+        }
+        Self {
+            name: beside().unwrap_or_else(|| {
+                format!("switch-{}", slot.strip_prefix("device-").unwrap_or(slot))
+            }),
+            takes_place: false,
+        }
+    }
+}
+
 impl OpenedSwitch {
-    pub(super) fn target(device: &str, origin: Option<String>) -> (String, Self) {
-        // A switch from an independently opened device window has no saved
-        // placement. Still give its destination a name so Finish can reach
-        // that exact window without running the launcher again.
-        let name = origin.clone().unwrap_or_else(|| {
-            let id = uuid::Uuid::new_v4().simple().to_string();
-            format!("switch-{}", &id[..20])
-        });
+    pub(super) fn target(device: &str, origin: WindowOrigin) -> (String, Self) {
+        let WindowOrigin { name, takes_place } = origin;
         let slot = if device == "local" {
             name.clone()
         } else {
             crate::device::scoped_window_slot(device, &name)
         };
+        let origin = takes_place.then(|| name.clone());
         (
             name,
             Self {
