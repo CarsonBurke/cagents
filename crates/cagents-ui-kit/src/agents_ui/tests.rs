@@ -366,7 +366,7 @@ fn a_helper_with_no_name_is_not_called_what_its_channel_is() {
     state.update(Action::ToggleHelpers(session(1)));
     assert_eq!(
         lines(&state),
-        ["Done 1", "Search chores +2", "> Claude chat", "> Survey"]
+        ["Done 1", "Search chores +2", "> New chat", "> Survey"]
     );
 }
 
