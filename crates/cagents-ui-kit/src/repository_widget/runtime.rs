@@ -3934,6 +3934,14 @@ impl RepositoryRuntime {
         }
     }
 
+    /// The comparison of the working tree with the index that is ready.
+    fn shown_working_model(&self) -> Option<&Arc<DiffModel>> {
+        match self.diff_state(&DiffBasis::IndexToWorktree) {
+            Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
+            _ => None,
+        }
+    }
+
     pub(super) fn wanted_working_diff_mode(&self) -> WorkingDiffMode {
         match self.source_surface {
             SourceSurface::Diff => WorkingDiffMode::Full,
@@ -4009,6 +4017,12 @@ impl RepositoryRuntime {
             || self.working_diff.timer.is_some()
             || self.working_diff.desired.is_none()
             || self.working_diff_settled()
+            // Colouring the saved file twice at once would only be slower.
+            || (mode == WorkingDiffMode::Full
+                && !self.is_dirty()
+                && self
+                    .shown_working_model()
+                    .is_some_and(|model| model.awaits_colors()))
         {
             return Task::none();
         }
@@ -4093,6 +4107,12 @@ impl RepositoryRuntime {
             mode,
             cancellation: cancellation.clone(),
         });
+        // Opening a file compares it as it is saved, which the buffer mostly
+        // still is: those rows are these.
+        let shown = self
+            .shown_working_model()
+            .filter(|model| !model.awaits_colors() && model.syntax_theme() == syntax_theme)
+            .cloned();
         cosmic::task::future(async move {
             let baseline = Arc::clone(&before);
             let result = tokio::task::spawn_blocking(move || match mode {
@@ -4104,6 +4124,12 @@ impl RepositoryRuntime {
                 }
                 WorkingDiffMode::Full => {
                     let after = snapshot.without_cached_text().text();
+                    if let Some(shown) = shown
+                        && Arc::ptr_eq(&shown.before, &baseline)
+                        && *shown.after == *after
+                    {
+                        return Some(WorkingDiffOutcome::Full(Box::new((*shown).clone())));
+                    }
                     build_document_diff(baseline, after, &source, syntax_theme, font, &cancellation)
                         .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
                 }

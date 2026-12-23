@@ -6273,6 +6273,67 @@ async fn entering_diff_holds_the_editor_line_until_stale_rows_rebuild() {
     }
 }
 
+/// Colours arrive under a reader who has already scrolled, and only for the
+/// comparison that asked for them. The live comparison waits for them, then
+/// finds that the saved file is what it would compare.
+#[tokio::test]
+async fn colors_arriving_later_leave_a_shown_comparison_in_place() {
+    let card = CardId::new();
+    let before = (0..200)
+        .map(|line| format!("let line_{line} = {line};\n"))
+        .collect::<String>();
+    let after = before.replace("line_150 = 150", "line_150 = 151");
+    let (mut runtime, identity) = RepositoryRuntime::lsp_open_fixture(card, &after);
+    runtime.source_surface = SourceSurface::Diff;
+    let token = CancellationToken::new();
+    let plain = staged_text_diff(crate::diff_view::build_diff(&before, &after));
+    let colored = plain
+        .colored(Path::new("sample.rs"), Font::MONOSPACE, &token)
+        .expect("not cancelled");
+    let arrive = |runtime: &mut RepositoryRuntime, request| {
+        drop(runtime.update(RepositoryAction::DiffColored {
+            identity: identity.clone(),
+            basis: DiffBasis::IndexToWorktree,
+            request,
+            content: Some(Box::new(colored.clone())),
+        }));
+    };
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(plain.awaiting_colors(4, token.clone())),
+    );
+    runtime.diff_viewport.offset = 90.0;
+    let rows = runtime
+        .diff_layout()
+        .unwrap()
+        .folded(DiffMode::Inline)
+        .clone();
+    drop(runtime.working_diff_task(card));
+    assert_eq!(runtime.working_diff.timer, None);
+
+    arrive(&mut runtime, 3);
+    assert!(runtime.diff_model().unwrap().awaits_colors());
+    arrive(&mut runtime, 4);
+    let shown = Arc::clone(runtime.shared_diff_model().unwrap());
+    assert!(!shown.awaits_colors());
+    assert!(!shown.syntax.line(false, Some(151), true).is_empty());
+    assert_eq!(runtime.diff_viewport.offset, 90.0);
+    assert_eq!(
+        runtime.diff_layout().unwrap().folded(DiffMode::Inline),
+        &rows
+    );
+    assert!(token.is_cancelled(), "nothing shows the plain rows");
+
+    drop(runtime.working_diff_task(card));
+    let ticket = runtime.working_diff.timer.expect("the live comparison");
+    runtime.working_diff.deadline = Some(Instant::now());
+    let task = runtime.start_working_diff(card, ticket);
+    finish_navigation_task(&mut runtime, task).await;
+    assert!(runtime.working_model_current());
+    assert!(runtime.diff_model().unwrap().syntax == shown.syntax);
+    assert_eq!(runtime.diff_viewport.offset, 90.0);
+}
+
 #[test]
 fn entering_a_loading_diff_places_the_editor_line_when_rows_arrive() {
     let card = CardId::new();

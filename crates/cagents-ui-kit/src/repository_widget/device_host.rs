@@ -18,14 +18,13 @@ use super::{
 use crate::{
     device_folders::DeviceSession,
     device_service::FileSaveFailure,
-    diff_view::RenderedDiff,
     editor::{
         FileContent, FileIoError, LoadedFile, MAX_EDITABLE_FILE_BYTES, OversizeKind, PdfTone,
         PdfZoom, ReadOnlyReason, SaveDurability, SaveOutcome,
     },
     fs_safety::FileRevision,
     repository::{
-        CancellationToken, DiffBasis, FileInventoryDigest, HeadState, HistoryRequest,
+        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest,
         HistoryRevision, RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead,
         ValidatedRefName,
         editor_file::{
@@ -373,27 +372,16 @@ pub(super) fn list_directory(
     session.listing(worktree, relative, true)
 }
 
-/// One path's comparison, compared by the device's Git and rendered here.
-#[allow(clippy::too_many_arguments)]
+/// Both sides of one path's comparison, read by the device's Git.
 pub(super) fn diff(
     session: &mut dyn DeviceSession,
     worktree: &Path,
     pathspec: &Path,
     basis: &DiffBasis,
     old_path: Option<&Path>,
-    syntax_theme: crate::settings::SyntaxTheme,
-    font: cosmic::iced::Font,
-    cancellation: &CancellationToken,
-) -> RenderedDiff {
-    let content = crate::diff_view::diff_request(worktree, pathspec, basis, old_path)
-        .and_then(|request| ask(session, RepositoryRequest::Diff(request)))
-        .and_then(RepositoryReply::into_diff);
-    match content {
-        Ok(content) => {
-            RenderedDiff::from_content(content, pathspec, syntax_theme, font, cancellation)
-        }
-        Err(error) => RenderedDiff::Error(error),
-    }
+) -> Result<DiffContent, String> {
+    let request = crate::diff_view::diff_request(worktree, pathspec, basis, old_path)?;
+    ask(session, RepositoryRequest::Diff(request)).and_then(RepositoryReply::into_diff)
 }
 
 /// [`super::resolve_basis`], asked of the device's Git.
