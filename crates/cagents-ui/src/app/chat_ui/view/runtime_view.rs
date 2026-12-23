@@ -1072,9 +1072,10 @@ impl Runtime {
         let tooltip: Cow<'_, str> = if transitioning {
             "Wait for the conversation to finish changing before sending queued messages.".into()
         } else if held {
+            let these = if one { "this one goes" } else { "these go" };
             format!(
-                "Send {it} to {provider} now, starting the next turn. The next message you send \
-                 takes {it} along."
+                "Send {it} to {provider} now, starting the next turn. Or send another message, \
+                 and {these} with it."
             )
             .into()
         } else {

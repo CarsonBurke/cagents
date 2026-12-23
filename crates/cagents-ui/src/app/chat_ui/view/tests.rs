@@ -14211,7 +14211,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     assert!(
         stop.1.ends_with(
             "Queued messages return to the composer. Send now delivers them without \
-                 cancelling the turn."
+                 stopping the turn."
         ),
         "{stop:?}"
     );

@@ -106,7 +106,7 @@ impl Runtime {
         };
         let armed = self.interrupt_armed.is_some() && at_stake > 0;
         // Stop brings the queue back rather than leave it to start by
-        // itself. Send now reaches the turn without cancelling it, so while
+        // itself. Send now reaches the turn without stopping it, so while
         // it is on offer Stop points there.
         let queued = match (self.can_send_now(), at_stake > 0) {
             (true, true) => Some(
@@ -115,7 +115,7 @@ impl Runtime {
             ),
             (true, false) => Some(
                 "Queued messages return to the composer. Send now delivers them without \
-                 cancelling the turn.",
+                 stopping the turn.",
             ),
             (false, _) if self.can_take_back_all() && self.turn_running() => {
                 Some("Queued messages return to the composer.")
