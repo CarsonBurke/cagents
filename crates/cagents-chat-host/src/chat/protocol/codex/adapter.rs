@@ -278,6 +278,16 @@ impl Adapter for Codex {
         }
         let mut step = self.command(command)?;
         let request = sent_request(&step, "turn/start")?;
+        // Codex saves this with the message, so the turn can still be found
+        // once this process, which numbers its requests, is gone.
+        let message = uuid::Uuid::new_v4().to_string();
+        if let Some(frame) = step
+            .writes
+            .iter_mut()
+            .find(|frame| frame["method"] == "turn/start")
+        {
+            frame["params"]["clientUserMessageId"] = json!(message);
+        }
         self.execution = Some(Execution {
             run,
             request: request.clone(),
@@ -287,7 +297,7 @@ impl Adapter for Codex {
         step.events.insert(
             0,
             RunActivity::Started {
-                key: format!("codex-request:{request}"),
+                key: format!("codex:{message}"),
             }
             .event(run),
         );

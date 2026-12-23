@@ -1074,6 +1074,10 @@ fn start_with_interrupt(
         run: run.clone(),
         created: true,
     };
+    // Before its conversation is opened again, which can fail.
+    if cut_off && let Some(HostedSession::Chat(session)) = &agent.session {
+        count_cut_turn(host, &registry, id, session);
+    }
     match provider(host, &registry, &agent, interrupt)? {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
@@ -2260,6 +2264,38 @@ fn dispatch(
         chat::runtime::Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
     Ok(())
+}
+
+/// Adds what the turn `run` was cut off in said and used to its result, from
+/// the conversation its provider saved: no process is left to report it. Once
+/// the run goes on or fails to, its owner hears nothing more of that turn.
+/// Where it can't be read, the run goes on without it.
+fn count_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId, chat: &chat::Session) {
+    let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let counted = (|| {
+        let uncounted = locked().uncounted_cut_turn(run)?;
+        let Some(key) = uncounted else {
+            return Ok(());
+        };
+        // An agent's record keeps the descriptor it launched, which may not
+        // name the conversation; the pane that shows it does.
+        let pane = match chat.launch.session_id {
+            Some(_) => None,
+            None => locked().chat_pane_descriptor(chat.id)?,
+        };
+        let chat = pane
+            .as_ref()
+            .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
+            .unwrap_or(chat);
+        // Read outside the registry: a long conversation takes a while.
+        if let Some(turn) = transcript::turn(host, chat, &key)? {
+            locked().count_cut_turn(run, &key, turn)?;
+        }
+        Ok::<_, String>(())
+    })();
+    if let Err(error) = counted {
+        tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+    }
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed

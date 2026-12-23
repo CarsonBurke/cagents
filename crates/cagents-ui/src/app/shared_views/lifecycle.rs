@@ -1624,6 +1624,35 @@ impl Cagents {
         }
     }
 
+    /// Drops this window's unanswered edits of `panes` in `scope`, which the
+    /// registry removed. It refuses them now, and a refused insertion would
+    /// close a pane that has moved on to another view.
+    pub(in crate::app) fn forget_pending_view_edits(
+        &mut self,
+        scope: &Scope,
+        panes: &HashSet<CardId>,
+    ) {
+        let settled: HashSet<uuid::Uuid> = self
+            .shared_views
+            .pending
+            .iter()
+            .filter(|(_, owner, change)| owner == scope && panes.contains(&change.pane_id()))
+            .map(|(operation, _, _)| *operation)
+            .collect();
+        if settled.is_empty() {
+            return;
+        }
+        self.shared_views
+            .pending
+            .retain(|(operation, _, _)| !settled.contains(operation));
+        self.shared_views
+            .source_bases
+            .retain(|operation, _| !settled.contains(operation));
+        self.shared_views
+            .peer_presentation
+            .retain(|operation, _| !settled.contains(operation));
+    }
+
     pub(super) fn matches_live_automation_pane(
         &self,
         id: CardId,
