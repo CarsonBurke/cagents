@@ -261,7 +261,7 @@ fn finish_watch(removed: bool) {
                 retryable: false,
             }),
         );
-        "The conversation was closed."
+        "The chat was closed."
     } else {
         daemon.respond(
             &final_read,
@@ -278,7 +278,7 @@ fn finish_watch(removed: bool) {
             next_line(&lines),
             api::ServerLine::Event(api::Event::Conversation(update)) if update.state.exited
         ));
-        "The conversation ended."
+        "The chat ended."
     };
     assert_eq!(
         ending.recv_timeout(WAIT).unwrap(),
@@ -547,13 +547,14 @@ fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands(
     }));
     assert!(shared.reserve().is_none());
     let upload_slot = Arc::new(());
-    assert!(watch.send(Command::ImagePrompt {
+    assert!(watch.send(Command::AttachedPrompt {
         id: 4,
         text: String::new(),
         images: vec![api::ImageUpload {
             name: "photo.png".into(),
             png_base64: String::new(),
         }],
+        files: files::Taken::default(),
         mode: api::SendMode::Send,
         slot: upload_slot.clone(),
     }));

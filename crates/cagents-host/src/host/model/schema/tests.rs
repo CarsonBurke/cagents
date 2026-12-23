@@ -925,6 +925,8 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
                 "agents",
                 ", workspace_visible INTEGER NOT NULL DEFAULT 1 CHECK(workspace_visible IN (0,1))",
             ),
+            ("agent_runs", ", stop_asked INTEGER NOT NULL DEFAULT 0"),
+            ("agent_policies", ", permission_mode TEXT"),
             ("automation_firings", ", previous_firing TEXT"),
             ("automation_firings", ", input TEXT"),
             ("automations", ", builtin TEXT"),
@@ -1613,7 +1615,7 @@ fn each_actual_migration_failure_rolls_back_all_prior_steps_and_header() {
     for step in [
         1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
         27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
-        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
     ] {
         let dir = fixture_dir();
         let path = dir.path().join("rollback.sqlite3");

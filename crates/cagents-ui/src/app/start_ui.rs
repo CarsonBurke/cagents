@@ -501,9 +501,9 @@ impl Cagents {
         let mut content = vec![introduction(
             "Choose a project",
             if more {
-                "Pick one from the sidebar to see its conversations and start new ones."
+                "Pick one from the sidebar to see its chats and start new ones."
             } else {
-                "Its conversations open here, and you can start new ones."
+                "Its chats open here, and you can start new ones."
             },
         )];
         if !rows.is_empty() {
@@ -561,8 +561,7 @@ impl Cagents {
             content.push(section(
                 "No agent is ready yet",
                 // The list says so itself where every agent is turned off.
-                (!all_off)
-                    .then_some("Sign in to one, or install it, to start a conversation here."),
+                (!all_off).then_some("Sign in to one, or install it, to start a chat here."),
                 self.agent_list(self.agent_to_fix()),
             ));
         }
@@ -583,9 +582,9 @@ impl Cagents {
             workspace_widget::shortcut_tooltip(shortcut, &self.settings.keyboard_shortcuts)
         };
         let conversation = if needs_agent {
-            button::secondary("New conversation")
+            button::secondary("New chat")
         } else {
-            button::primary("New conversation")
+            button::primary("New chat")
         };
         let mut actions: Vec<Element<'_, Message>> = vec![
             crate::interaction::tooltip(
@@ -596,7 +595,7 @@ impl Cagents {
             ),
             quick(
                 Icon::History,
-                "Resume conversation".into(),
+                "Resume chat".into(),
                 "empty.resume-conversation",
                 Message::ResumeConversation(resume_ui::Action::Open),
             ),
@@ -796,9 +795,9 @@ impl Cagents {
         }
         let device = project_ui::device_label();
         let title = if remote {
-            format!("Saved conversations on {device}")
+            format!("Saved chats on {device}")
         } else {
-            "Saved conversations".to_owned()
+            "Saved chats".to_owned()
         };
         let show_all = || {
             button::quiet("Show all…")
@@ -810,7 +809,7 @@ impl Cagents {
                 .spacing(space::S)
                 .into()
         } else if self.start_page_conversations_pending() {
-            design::body(format!("Looking for saved conversations on {device}…"))
+            design::body(format!("Looking for saved chats on {device}…"))
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into()
         } else if self.resume_ui.error.is_some() {

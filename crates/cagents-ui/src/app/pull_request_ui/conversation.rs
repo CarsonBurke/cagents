@@ -259,7 +259,7 @@ impl State {
                 conversation,
                 error,
             } => {
-                tracing::debug!(%conversation, %error, "conversation pull requests unavailable")
+                tracing::debug!(%conversation, %error, "chat pull requests unavailable")
             }
         }
     }
@@ -1028,7 +1028,7 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
 fn coverage_note(coverage: &TranscriptCoverage) -> Option<String> {
     match coverage {
         TranscriptCoverage::Partial | TranscriptCoverage::Empty { partial: true } => {
-            Some("Read from the latest part of this long conversation.".to_owned())
+            Some("Read from the latest part of this long chat.".to_owned())
         }
         TranscriptCoverage::Unavailable { reason } => Some(reason.clone()),
         TranscriptCoverage::Complete

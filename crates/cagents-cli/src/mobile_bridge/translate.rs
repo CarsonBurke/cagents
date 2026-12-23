@@ -124,6 +124,13 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
             .map(request_summary),
         exited: member.exited,
         failure: member.failure.clone(),
+        limit: member.limit.as_ref().map(|limit| api::SessionLimit {
+            resets_at: limit
+                .resets_at
+                .and_then(|seconds| u64::try_from(seconds).ok())
+                .map(|seconds| seconds.saturating_mul(1_000)),
+            reset: limit.reset.clone(),
+        }),
         active_at: member.active_at,
         agent: entry.delegation.as_ref().map(|delegation| api::Agent {
             id: delegation.agent.to_string(),

@@ -148,7 +148,7 @@ const CONSOLE_DISCONNECTED: (&str, &str) = (
 );
 const RETRY_CONSOLE: &str = "Retry reconnects the console. Nothing the agent did is run again.";
 const RETRY_AFTER_RESTORING: &str = "Once restoring has finished, Retry reconnects this terminal, or starts it again if it wasn't restored.";
-const RETRY_AFTER_RESTORING_RESUME: &str = "Once restoring has finished, Retry resumes the saved conversation in this pane, unless a restored terminal already holds it.";
+const RETRY_AFTER_RESTORING_RESUME: &str = "Once restoring has finished, Retry resumes the saved chat in this pane, unless a restored terminal already holds it.";
 const RETRY_AFTER_RESTORING_SHELL: &str =
     "Once restoring has finished, Retry starts a new shell in this pane.";
 const RETRY_AFTER_RESTORING_FRESH: &str = "Once restoring has finished, Retry runs the saved command again from the beginning in this pane.";
@@ -157,31 +157,31 @@ const RETRY_REFUSED_RESTORING: &str =
 const RETRY_REFUSED: &str = "Retry didn't start anything. Open a new terminal to keep working.";
 // A failure isn't re-evaluated, and either obstacle can go away, so these keep
 // the Retry button and say when it can work.
-const RETRY_BLOCKED_RETIRED: &str =
-    "Retry can't restore it while this daemon is running. Open a new terminal to keep working.";
-const RETRY_BLOCKED_RESUME: &str = "That terminal keeps its work. Once it has stopped, Retry resumes the saved conversation in this pane.";
-const RETRY_BLOCKED_REFUSED: &str = "That terminal keeps its work. Even once it has stopped, cagents can't restart this agent: its saved command may reopen a conversation the agent has since left. Open a new terminal to keep working.";
-const RETRY_BLOCKED_PICKER: &str = "That terminal keeps its work. Once it has stopped, Retry opens the agent's conversation picker in this pane.";
+const RETRY_BLOCKED_RETIRED: &str = "Retry can't restore it while this background service is running. Open a new terminal to keep working.";
+const RETRY_BLOCKED_RESUME: &str =
+    "That terminal keeps its work. Once it has stopped, Retry resumes the saved chat in this pane.";
+const RETRY_BLOCKED_REFUSED: &str = "That terminal keeps its work. Even once it has stopped, cagents can't restart this agent: its saved command may reopen a chat the agent has since left. Open a new terminal to keep working.";
+const RETRY_BLOCKED_PICKER: &str = "That terminal keeps its work. Once it has stopped, Retry opens the agent's chat picker in this pane.";
 const RETRY_BLOCKED_SHELL: &str =
     "That terminal keeps its work. Once it has stopped, Retry starts a new shell in this pane.";
 const RETRY_BLOCKED_FRESH: &str = "That terminal keeps its work. Once it has stopped, Retry runs the saved command again from the beginning in this pane.";
 const RETRY_REFUSED_AFTER_CHECK: &str = "Retry didn't start anything. If its process is still running, stop it and press Retry again, or open a new terminal.";
 const RETRY_PENDING: &str = "Retry to reconnect or start it again.";
-pub(super) const NATIVE_OWNER: &str = "Open the existing conversation in the chat view.";
+pub(super) const NATIVE_OWNER: &str = "Open the existing chat in the chat view.";
 const OUTPUT_GOES_WITH_RETRY: &str = "Retry replaces this terminal. Its saved output is deleted the next time Cagents starts, so copy it from the transcript folder first if you need it.";
 const OUTPUT_MAY_GO_WITH_RETRY: &str = "If Retry replaces this terminal, its saved output is deleted the next time Cagents starts, so copy it from the transcript folder first if you need it.";
 const RETRY_FRESH: &str = "Retry runs the saved command again from the beginning in this pane.";
-const RETRY_RESUME: &str = "Retry resumes the saved conversation in this pane.";
+const RETRY_RESUME: &str = "Retry resumes the saved chat in this pane.";
 /// Retry opens the provider's picker, as recovery does for an agent whose
 /// exact conversation cagents couldn't confirm.
 fn retry_picker(provider: &str) -> String {
     format!(
-        "Retry opens {provider}'s conversation picker. cagents couldn't confirm which conversation this terminal was last in, so it can't resume it directly."
+        "Retry opens {provider}'s chat picker. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
 fn retry_after_restoring_picker(provider: &str) -> String {
     format!(
-        "Once restoring has finished, Retry opens {provider}'s conversation picker in this pane. cagents couldn't confirm which conversation this terminal was last in, so it can't resume it directly."
+        "Once restoring has finished, Retry opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
 const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
@@ -316,10 +316,10 @@ fn replacement_consequence(session: &TerminalSession) -> Cow<'static, str> {
 fn after_check_consequence(session: &TerminalSession) -> &'static str {
     match recovered_terminal(session) {
         NewTerminal::Resume => {
-            "Retry checks that it has stopped, then resumes the saved conversation in this pane."
+            "Retry checks that it has stopped, then resumes the saved chat in this pane."
         }
         NewTerminal::Picker(_) => {
-            "Retry checks that it has stopped, then opens the agent's conversation picker in this pane."
+            "Retry checks that it has stopped, then opens the agent's chat picker in this pane."
         }
         NewTerminal::Shell => {
             "Retry checks that it has stopped, then starts a new shell in this pane."
@@ -410,7 +410,7 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
         "terminal_retired" => ("terminal_retired", "This terminal is no longer running."),
         "terminal_daemon_restarted" => (
             "terminal_daemon_restarted",
-            "This terminal's daemon restarted. Its process may still be running.",
+            "This terminal's background service restarted. Its process may still be running.",
         ),
         "terminal_moved" => ("terminal_moved", "This terminal needs to reconnect."),
         "terminals_restoring" => (

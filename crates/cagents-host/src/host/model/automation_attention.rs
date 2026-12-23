@@ -1022,6 +1022,18 @@ mod tests {
                         assert_eq!(agent.pop(), Some(rusqlite::types::Value::Integer(1)));
                     }
                 }
+                // Schema 69 adds whether a run was asked to stop, and the mode
+                // an agent had.
+                if table == "agent_policies" {
+                    for policy in &mut after {
+                        assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
+                    }
+                }
+                if table == "agent_runs" {
+                    for run in &mut after {
+                        assert_eq!(run.pop(), Some(rusqlite::types::Value::Integer(0)));
+                    }
+                }
                 // Schema 60 adds the built-in an automation is, which none of
                 // these is. Firings are read by their published columns.
                 if table == "automations" {

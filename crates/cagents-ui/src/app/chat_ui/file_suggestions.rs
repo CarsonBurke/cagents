@@ -92,9 +92,7 @@ impl Failure {
             Self::TooLarge => "This checkout has too many files to suggest from the device",
             Self::DeviceUnavailable => "Couldn't get the file list from the device",
             // Said with the computer's name; see `State::failure_message`.
-            Self::Elsewhere => {
-                "File suggestions aren't available yet in this window for this conversation"
-            }
+            Self::Elsewhere => "File suggestions aren't available yet in this window for this chat",
         }
     }
 }
@@ -421,7 +419,7 @@ impl State {
         }
         Some(match failure {
             Failure::Elsewhere => format!(
-                "File suggestions aren't available yet in this window for a conversation on {}",
+                "File suggestions aren't available yet in this window for a chat on {}",
                 self.elsewhere
             )
             .into(),

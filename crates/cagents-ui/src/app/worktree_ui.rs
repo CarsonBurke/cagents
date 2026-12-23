@@ -2345,7 +2345,7 @@ impl Cagents {
         }
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
-            "Choose an available worktree to start a session.",
+            "Choose an available worktree to start a chat.",
         ));
         true
     }

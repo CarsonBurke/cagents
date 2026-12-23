@@ -3076,6 +3076,45 @@ fn a_push_its_hook_refused_is_not_pushed() {
     }
 }
 
+#[test]
+fn a_push_refused_for_its_submodules_is_told_from_a_lost_connection() {
+    let refused = b"The following submodule paths contain changes that can\n\
+        not be found on any remote:\n  lib\n  vendor/other one\n\n\
+        Please try\n\n\tgit push --recurse-submodules=on-demand\n\n\
+        fatal: Aborting.\nfatal: the remote end hung up unexpectedly\n";
+    let refspec = "refs/heads/x:refs/heads/x";
+    assert_eq!(
+        push_refused_for_submodules(b"", refused, refspec),
+        Some(vec!["lib".into(), "vendor/other one".into()])
+    );
+    assert_eq!(
+        push_refused_for_submodules(b"Done\n", refused, refspec),
+        None
+    );
+    let lost = b"fatal: the remote end hung up unexpectedly\n";
+    assert_eq!(push_refused_for_submodules(b"", lost, refspec), None);
+}
+
+#[test]
+fn a_push_checks_submodules_where_the_last_setting_asks() {
+    for (config, check) in [
+        (b"".as_slice(), SubmoduleCheck::Off),
+        (b"push.recursesubmodules\ncheck\0", SubmoduleCheck::On),
+        (b"push.recursesubmodules\non-demand\0", SubmoduleCheck::On),
+        (b"submodule.recurse\0", SubmoduleCheck::On),
+        (
+            b"push.recursesubmodules\ncheck\0push.recursesubmodules\nno\0",
+            SubmoduleCheck::Off,
+        ),
+        (
+            b"submodule.recurse\nfalse\0push.recursesubmodules\ncheck\0",
+            SubmoduleCheck::On,
+        ),
+    ] {
+        assert_eq!(SubmoduleCheck::configured(config), check, "{config:?}");
+    }
+}
+
 /// One of a remote's push URLs may have taken an update that another
 /// refused, and then been pushed to by someone else.
 #[test]

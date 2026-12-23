@@ -324,9 +324,7 @@ fn delivery_lines(handed: &Handed) -> String {
             start,
             cagents::agent_execution::Start::Sent { resumed: true }
         ) {
-            lines.push(
-                "Its conversation had stopped, so cagents reopened it to take the message.".into(),
-            );
+            lines.push("Its chat had stopped, so cagents reopened it to take the message.".into());
         }
         lines.push(format!(
             "It runs as run {} of agent {}.",
@@ -354,7 +352,7 @@ fn delivery_lines(handed: &Handed) -> String {
             )
         } else {
             format!(
-                "It went to agent {} as run {}, which ended without proof of whether the agent received it: {}. Inspect that conversation before sending it again.",
+                "It went to agent {} as run {}, which ended without proof of whether the agent received it: {}. Inspect that chat before sending it again.",
                 short(*agent),
                 short(*run),
                 reason.trim_end_matches('.')
@@ -394,7 +392,7 @@ fn recipient_notice(delivery: &Delivery) -> Option<String> {
         let held = if limit.resets_at.is_some() {
             "so it holds the message until then"
         } else {
-            "so it holds the message until the limit resets or that conversation continues"
+            "so it holds the message until the limit resets or that chat continues"
         };
         return Some(format!(
             "{id} is stopped by a usage limit ({}), {held}; no reply can come before.",
@@ -939,7 +937,7 @@ mod tests {
         assert_eq!(
             notice,
             format!(
-                "But session {} is stopped by a usage limit (Claude weekly limit reached, resets 3pm), so it holds the message until the limit resets or that conversation continues; no reply can come before.",
+                "But session {} is stopped by a usage limit (Claude weekly limit reached, resets 3pm), so it holds the message until the limit resets or that chat continues; no reply can come before.",
                 short(id)
             )
         );
@@ -1116,7 +1114,7 @@ mod tests {
         })));
         assert_eq!(
             reopened.lines().nth(1),
-            Some("Its conversation had stopped, so cagents reopened it to take the message.")
+            Some("Its chat had stopped, so cagents reopened it to take the message.")
         );
 
         for queued in [
@@ -1176,7 +1174,7 @@ mod tests {
         assert_eq!(
             lines[1],
             format!(
-                "It went to agent {} as run {}, which ended without proof of whether the agent received it: The provider restarted during the turn. Inspect that conversation before sending it again.",
+                "It went to agent {} as run {}, which ended without proof of whether the agent received it: The provider restarted during the turn. Inspect that chat before sending it again.",
                 short(agent),
                 short(run)
             )

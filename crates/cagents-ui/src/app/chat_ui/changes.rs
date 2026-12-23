@@ -804,7 +804,7 @@ impl Runtime {
                 crate::ui_controls::FadeText::caption(
                     "Reported edits · line totals include repeated edits",
                 ),
-                "Changes reported in available conversation history. Line totals count reported edits, including repeated edits; they are not a net worktree diff.",
+                "Changes reported in available chat history. Line totals count reported edits, including repeated edits; they are not a net worktree diff.",
             ),
         ];
         let mut coverage = Vec::new();
@@ -816,9 +816,8 @@ impl Runtime {
         }
         if summary.coverage.has_imported_history {
             coverage.push("Includes earlier edits");
-            explanation.push(
-                "Includes earlier conversation history, which may predate this chat or a fork.",
-            );
+            explanation
+                .push("Includes earlier chat history, which may predate this chat or a fork.");
         }
         if summary.coverage.has_incomplete_delegated_history {
             coverage.push("Partial subagent history");
@@ -1129,7 +1128,7 @@ impl Runtime {
                                 design::caption(if patch.patch_too_large {
                                     "Patch too large to show."
                                 } else {
-                                    "The provider reported this edit without a text patch."
+                                    "The agent reported this edit without a text patch."
                                 })
                                 .into(),
                             );

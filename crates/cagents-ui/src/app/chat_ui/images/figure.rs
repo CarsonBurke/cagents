@@ -664,7 +664,7 @@ fn read(
         return Outcome::Failed {
             reason: Reason::Unavailable,
             detail: format!(
-                "Cannot preview {}: this conversation has no verified working directory. Ask for an absolute image path.",
+                "Cannot preview {}: this chat has no verified working directory. Ask for an absolute image path.",
                 clipped(url, TIP)
             ),
             stamp: None,
@@ -1318,7 +1318,7 @@ impl Cagents {
                     None => {
                         self.status = Some(TransientNotice::warning(
                             Raised::Asked,
-                            "This image's path is relative to a working directory this conversation doesn't have.",
+                            "This image's path is relative to a working directory this chat doesn't have.",
                         ));
                         Task::none()
                     }

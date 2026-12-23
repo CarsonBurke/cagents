@@ -208,12 +208,11 @@ fn captured_open_agent(
 }
 
 fn agent_owned_conversation() -> String {
-    "An agent runs this conversation, so it can't start a new one in its place. Close it instead."
-        .into()
+    "An agent runs this chat, so it can't start a new one in its place. Close it instead.".into()
 }
 
 fn captured_chat_changed() -> String {
-    "The hosted chat does not match the exact saved conversation".into()
+    "The hosted chat does not match the exact saved chat".into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -668,7 +667,7 @@ fn connect(socket: &std::path::Path) -> Result<Option<crate::control::ControlCli
 }
 
 fn cannot_close_sessions(error: &crate::control::ControlError) -> String {
-    format!("Cannot reach the daemon to close sessions: {error}")
+    format!("Cannot reach the background service to close its chats and terminals: {error}")
 }
 
 fn try_connect(
@@ -1460,7 +1459,7 @@ impl Cagents {
                     self.status = Some(
                         TransientNotice::error(
                             Raised::asked_if(requested_here),
-                            "The channel was removed, but closing its sessions failed",
+                            "The channel was removed, but closing its chats and terminals failed",
                         )
                         .with_workspace_error(error)
                         .with_key(NoticeKey::ChannelDelete(id)),
@@ -1471,7 +1470,7 @@ impl Cagents {
             let result = result
                 .and_then(|()| {
                     self.channel_close_targets_current(id, &attempt).then_some(()).ok_or_else(|| {
-                        "The channel's panes changed while sessions were closing; review them before deleting again".into()
+                        "The channel's panes changed while its chats and terminals were closing; review them before deleting again".into()
                     })
                 })
                 .and_then(|()| {
@@ -3160,7 +3159,7 @@ impl Cagents {
         let starting = self.channel_has_starting_session(&cards);
         if let Some(reason) = blocker.or_else(|| {
             (starting && now >= deadline).then_some(
-                "A session in this channel did not finish starting. Check its pane, then retry deletion.",
+                "A chat or terminal in this channel did not finish starting. Check its pane, then retry deletion.",
             )
         }) {
             self.channel_ui.deleting.remove(&id);
@@ -3566,7 +3565,7 @@ impl Cagents {
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,
-                "A channel was deleted in another window. Your unsaved work and running conversations stay in its worktree.",
+                "A channel was deleted in another window. Your unsaved work and running chats stay in its worktree.",
             ));
         }
         Some(if was_active {
@@ -4355,7 +4354,7 @@ fn wait_for_channel_start(id: ChannelId, deadline: Instant) -> Task<Message> {
 
 /// Where the app reopens a chat that isn't in a pane, as the commands that
 /// get there are labeled.
-pub(super) const REOPENING_CHATS: &str = "from Resume conversation in the new tab (+) menu";
+pub(super) const REOPENING_CHATS: &str = "from Resume chat in the new tab (+) menu";
 
 /// What deleting `channels` channels does to the `chats` and `terminals` in
 /// them: what closes, what can be opened again and where, and what is gone.

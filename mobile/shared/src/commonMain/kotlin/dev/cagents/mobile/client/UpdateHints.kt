@@ -15,8 +15,17 @@ fun imageHint(computer: String): String = "Images need a newer cagents on ${name
 /** For attaching a photo. */
 fun photoHint(computer: String): String = "Update cagents on ${named(computer)} to send photos."
 
+/** For attaching a file. */
+fun fileHint(computer: String): String = "Update cagents on ${named(computer)} to send files."
+
 /** Where the changes and pull requests in progress would be listed. */
 fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."
+
+/** Where the accounts and what each has left would be listed. */
+fun usageHint(computer: String): String = "Update cagents on ${named(computer)} to see your accounts' usage here."
+
+/** Where the usage would be listed, on a phone whose pairing doesn't show it the accounts. */
+fun pairAgainToSeeUsage(computer: String): String = "To see your accounts' usage on this phone, pair it again on ${named(computer)}."
 
 /** For an action the computer refused with `unknown_op`. */
 fun unknownOpHint(computer: String): String = "Update cagents on ${named(computer)} to do this."

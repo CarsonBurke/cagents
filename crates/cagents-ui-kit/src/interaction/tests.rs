@@ -1329,8 +1329,8 @@ fn a_disabled_icon_button_shows_its_reason_rather_than_its_name() {
 fn a_disabled_text_button_shows_its_reason() {
     use crate::ui_controls::button;
     let control = |enabled: bool, reason: bool| -> Element<'static, u8> {
-        let mut control = button::secondary("Add rule for this conversation")
-            .on_press_maybe(enabled.then_some(1));
+        let mut control =
+            button::secondary("Add rule for this chat").on_press_maybe(enabled.then_some(1));
         if reason {
             control = control.disabled_reason("Type a rule first");
         }

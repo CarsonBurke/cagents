@@ -420,7 +420,7 @@ fn a_listing_shows_the_newest_cards_of_each_column_and_how_to_see_the_rest() {
         .collect();
     let board = board(vec![project("repo")], items);
     let human = board_human(&board, &listing(DEFAULT_LIMIT, true), NOW);
-    assert!(human.contains("IN PROGRESS (10 of 12)\n"), "{human}");
+    assert!(human.contains("STARTED (10 of 12)\n"), "{human}");
     assert!(human.contains("\nwork-9 "), "{human}");
     assert!(!human.contains("work-10"), "{human}");
     assert!(human.contains("LANDED (1)\n"), "{human}");
@@ -452,7 +452,7 @@ fn a_listing_shows_the_newest_cards_of_each_column_and_how_to_see_the_rest() {
     );
 
     let all = board_human(&board, &listing(0, false), NOW);
-    assert!(all.contains("IN PROGRESS (12)\n"), "{all}");
+    assert!(all.contains("STARTED (12)\n"), "{all}");
     assert!(all.contains("work-11"), "{all}");
 
     let cards = listing(2, false).select(&board.items);
@@ -504,7 +504,7 @@ fn a_listing_keeps_the_card_of_the_current_worktree() {
         ..listing(DEFAULT_LIMIT, true)
     };
     let human = board_human(&board, &inside, NOW);
-    assert!(human.contains("IN PROGRESS (11 of 13)\n"), "{human}");
+    assert!(human.contains("STARTED (11 of 13)\n"), "{human}");
     assert!(human.contains("\nwork-11 "), "{human}");
     assert!(!human.contains("work-10 "), "{human}");
     let limited = Listing { limit: 3, ..inside }.select(&board.items);

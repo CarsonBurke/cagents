@@ -1975,7 +1975,7 @@ impl Application for Cagents {
             part!("agents", self.agents_subscription()),
             part!("device copies", self.device_copy_subscription()),
             part!(
-                "conversation pull request",
+                "chat pull request",
                 self.conversation_pull_request_subscription()
             ),
             part!("chat activity", self.chat_activity_subscription()),

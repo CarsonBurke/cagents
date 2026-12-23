@@ -47,7 +47,7 @@ person.
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
-| A device with projects and agent histories of its own, for Resume conversation in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
+| A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
 | A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
@@ -101,7 +101,7 @@ scripts/native-evidence env python3 "$PWD/tests/fixtures/claude-long-history.py"
 scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/home/project"
 ```
 
-Choose **Resume conversation** from the new-tab menu and open **History paging
+Choose **Resume chat** from the new-tab menu and open **History paging
 checkpoints**. Its 260 numbered exchanges include a 4 MiB Bash result every 32
 turns, numbered line by line. Each is one command row whose expanded output
 shows its first and last lines, with a line between them saying how much is
@@ -327,7 +327,7 @@ is invented, and their usage and reset times are in
 [`tests/fixtures/website-scene.py`](../tests/fixtures/website-scene.py). Its
 `board` step dates the other worktrees and seeds their pull requests on the
 [offline forge](#an-offline-github), so the Work board has cards in Active,
-In progress, In review and Stale.
+Started, In review and Stale.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
@@ -445,7 +445,7 @@ makes fourteen under the fixture's `projects/`, each with the remote
 `https://github.com/octo-org/NAME` and a worktree on a pushed branch, and
 turns the [forge](#an-offline-github) on with an open pull request, the
 viewer's, for every other one. It prints the projects' paths as JSON; open
-each, and the board fills its In progress and In review columns. Running it
+each, and the board fills its Started and In review columns. Running it
 again keeps the projects and rewrites their seeds, keeping any other
 repository's.
 
@@ -505,7 +505,7 @@ evidence seed-device fixture-device --profile website --seed 5
 ```
 
 The device's `home/` then holds the profile's projects and its Claude Code
-and Codex histories, so **Resume conversation** in a window on the device
+and Codex histories, so **Resume chat** in a window on the device
 lists them, read by the device's daemon, and none of this computer's. The
 command replaces only that device, keeps the rest of the fixture, and saves
 the seed, so both sides of a comparison start with the same histories. Use a
@@ -1632,7 +1632,7 @@ no credentials. It refuses an existing provider home and aliases of the real
 account's Claude home. Use a fresh evidence task when its provider home already
 exists. Save the stopped fixture with `native-evidence save-seed` so both sides
 restore the same transcript and physical provider-home identity, then open its
-project and choose **Resume conversation** in the app.
+project and choose **Resume chat** in the app.
 
 ### Saved Claude terminals after a reboot
 
@@ -2165,7 +2165,7 @@ With `FAKE_ACP_PRESENCE=1`, it locks a conversation while it has one open,
 where the real agent does under `$HOME`: Antigravity's
 `~/.gemini/antigravity-cli/presence/ID.lock`, which stays behind unlocked
 once it closes, and Muse's `.session.lock` in the conversation's dated
-directory under `~/.local/share/muse/sessions`. The Resume conversation
+directory under `~/.local/share/muse/sessions`. The Resume chat
 picker reads these locks to say a conversation is open elsewhere. Set it
 only for a `$HOME` that is the fixture's own; `fixture-acp.sh` sets it when
 that is so.
@@ -2305,7 +2305,7 @@ session with `session/new`, or write an entry into `acp/AGENT/index.json`
 empty file loads it with no history.
 
 `acp/AGENT/slow-list` delays each listing by 12 seconds. To exercise a
-refresh, open Resume conversation once to cache the results, close it, add
+refresh, open Resume chat once to cache the results, close it, add
 the marker, then reopen it more than 10 seconds after the first listing.
 
 A plain start installs neither, so Antigravity and Muse are not installed.
@@ -2349,7 +2349,7 @@ banner says it was undelivered, and the transcript contains the first turn.
 
 ## Saved Codex history
 
-For saved Codex turns in the Resume conversation picker, use
+For saved Codex turns in the Resume chat picker, use
 [`tests/fixtures/codex-resume-history.py`](../tests/fixtures/codex-resume-history.py).
 
 Create a fresh marked root before saving the seed:

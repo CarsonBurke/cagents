@@ -1844,7 +1844,7 @@ fn a_settings_change_says_what_the_agent_uses_and_when() {
                 busy: false,
             }
         ),
-        "Agent reviewer's provider took the change but hasn't confirmed it yet; it still reports its provider's default model. Its stopped conversation was reopened to take them"
+        "Agent reviewer's provider took the change but hasn't confirmed it yet; it still reports its provider's default model. Its stopped chat was reopened to take them"
     );
 }
 
@@ -2217,7 +2217,7 @@ fn a_run_names_what_to_run_next() {
     for state in [State::Failed, State::Cancelled, State::Interrupted] {
         assert_eq!(
             hint("cagents", Provider::Claude, state),
-            "hint: `cagents transcript 1a2b3c4d` reads its conversation"
+            "hint: `cagents transcript 1a2b3c4d` reads its chat"
         );
     }
     // An Omp conversation cannot be read back, so none is suggested.
@@ -2287,7 +2287,7 @@ fn several_runs_share_one_hint() {
     let handles = Handles::among(&summaries, &[]);
     assert_eq!(
         super::super::format::hint(&runs_steps("cagents", &statuses, handles)),
-        "hint: `cagents transcript AGENT` reads its conversation; \
+        "hint: `cagents transcript AGENT` reads its chat; \
              `cagents agent requests 9c0d1e2f` lists what it asks"
     );
     let status = statuses[0].lines(
@@ -2363,15 +2363,15 @@ fn a_new_agent_s_permission_mode_follows_the_receipt() {
     let codex = provider(cagents::agent::Provider::Codex);
     assert_eq!(
         human(&codex, Some("never/danger-full-access")),
-        "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: never/danger-full-access\nNext: wait"
+        "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermissions requested: never/danger-full-access\nNext: wait"
     );
     assert_eq!(
         human(&codex, Some("on-request/workspace-write")),
-        "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: on-request/workspace-write, which asks for approval beyond it\nNext: wait"
+        "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermissions requested: on-request/workspace-write, which asks for approval beyond it\nNext: wait"
     );
     assert_eq!(
         human(&codex, None),
-        "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermission mode requested: none, so Codex's configured default\nNext: wait"
+        "Accepted agent 1a2b3c4d run 5e6f7a8b\nPermissions requested: none, so Codex's configured default\nNext: wait"
     );
     let run = read_run(&human(&codex, Some("never/danger-full-access"))).unwrap();
     assert_eq!(run.agent, "1a2b3c4d");
@@ -2381,7 +2381,7 @@ fn a_new_agent_s_permission_mode_follows_the_receipt() {
     assert!(
         with_requested_settings(chosen)
             .human
-            .contains("\nModel requested: gpt-5.5\nPermission mode requested: never")
+            .contains("\nModel requested: gpt-5.5\nPermissions requested: never")
     );
 }
 

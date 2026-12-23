@@ -289,7 +289,7 @@ impl Thread {
             }
             Err(error) => {
                 if !self.quiet {
-                    tracing::info!(%error, "agents can't drive browser panes until the daemon is reachable");
+                    tracing::info!(%error, "agents can't drive browser panes until the background service is reachable");
                     self.quiet = true;
                 }
                 self.retry_at = Instant::now() + self.retry;
@@ -320,7 +320,9 @@ impl Thread {
                 (self.connected)(Vec::new());
             }
             match error {
-                Some(error) => tracing::info!(%error, "the daemon's DevTools relay ended"),
+                Some(error) => {
+                    tracing::info!(%error, "the background service's DevTools relay ended")
+                }
                 None => tracing::info!("the daemon's DevTools relay ended"),
             }
             self.retry_at = Instant::now() + RETRY_FIRST;
@@ -447,7 +449,7 @@ impl Thread {
                 Ok(Some((Kind::Notice, _, _))) => {
                     return self.disconnect(Some(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "the daemon sent a notice",
+                        "the background service sent a notice",
                     )));
                 }
                 Ok(Some((Kind::Report, body, length))) => {

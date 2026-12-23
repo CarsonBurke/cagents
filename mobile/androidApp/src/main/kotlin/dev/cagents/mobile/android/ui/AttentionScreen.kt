@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
@@ -67,6 +68,8 @@ import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionAside
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.ChannelPlace
+import dev.cagents.mobile.client.limitDetail
+import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlin.time.TimeSource
@@ -265,6 +268,9 @@ private fun AttentionCard(
 ) {
     val status = LocalStatusColors.current
     val session = entry.session
+    // A limit says until when, rather than only that something stopped it.
+    val clock = LocalContext.current.let { context -> remember(context, now) { localClock(context, now) } }
+    val limited = session?.takeIf { entry.ask == Ask.Problem || entry.ask == Ask.Failed }?.let { limitHeadline(it, clock) }
     val accent: Color = when {
         entry.ask.needsAnswer -> status.attention
         entry.ask == Ask.Finished -> status.success
@@ -302,7 +308,7 @@ private fun AttentionCard(
                 // What is asked, then of which agent: the name is what tells
                 // one card from another, so it gets the room.
                 Text(
-                    askHeadline(entry.ask),
+                    limited ?: askHeadline(entry.ask),
                     style = MaterialTheme.typography.labelLarge,
                     color = accent,
                 )
@@ -322,7 +328,7 @@ private fun AttentionCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                entry.detail?.let {
+                (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail)?.let {
                     // Answered from here, all of what is asked shows.
                     val lines = if (entry.answers.isEmpty()) 4 else Int.MAX_VALUE
                     Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)

@@ -1576,7 +1576,7 @@ impl State {
                 widget::container(widget::Space::new().width(space::S).height(space::S))
                     .class(dot(column_tone(column))),
             ),
-            design::heading(column.label()).into(),
+            crate::interaction::tooltip(design::heading(column.label()), lane_meaning(column)),
             // An empty lane says so beneath; a zero badge would only repeat it.
             if items.is_empty() {
                 widget::Space::new().into()
@@ -2437,6 +2437,17 @@ fn column_tone(column: Column) -> Toned {
 /// Landed work takes the tone merged pull requests have everywhere.
 fn merged_color(theme: &Theme) -> iced::Color {
     crate::sidebar::WorktreePullRequestState::Merged.color(theme)
+}
+
+/// When a card is in `column`, shown over the lane's name.
+fn lane_meaning(column: Column) -> &'static str {
+    match column {
+        Column::Active => "An agent works here, or something changed in the last three hours",
+        Column::InProgress => "Commits or changes, but no pull request ready for review",
+        Column::InReview => "An open pull request that isn't a draft",
+        Column::Landed => "Merged, with nothing left here beyond it",
+        Column::Stale => "Nothing has happened here for days",
+    }
 }
 
 fn empty_lane(column: Column) -> &'static str {

@@ -1228,7 +1228,7 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
         0 => iced::widget::Space::new().into(),
         count => design::caption(if linked {
             format!(
-                "{count} open {} this home. The daemon refuses to forget it while a hosted process uses it.",
+                "{count} open {} this home. The background service refuses to forget it while a hosted process uses it.",
                 if count == 1 { "card uses" } else { "cards use" }
             )
         } else {
@@ -1265,7 +1265,7 @@ pub(super) fn menu<'a>(
                     forget_noun(&account.account)
                 )
             } else {
-                "Managed accounts can't be removed yet. This one stays, with its login, conversations and files unchanged.".to_owned()
+                "Managed accounts can't be removed yet. This one stays, with its login, chats and files unchanged.".to_owned()
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
@@ -1417,12 +1417,18 @@ pub(super) fn menu<'a>(
                     if account.account.can_forget() {
                         String::new()
                     } else {
-                        "Managed accounts can't be removed yet; its login, conversations and files are kept".to_owned()
+                        "Managed accounts can't be removed yet; its login, chats and files are kept"
+                            .to_owned()
                     },
                     action(Action::Remove(id.clone())),
                 )
                 .id(forget_item_id(id))
-                .on_press_maybe(account.account.can_forget().then(|| action(Action::Remove(id.clone()))))
+                .on_press_maybe(
+                    account
+                        .account
+                        .can_forget()
+                        .then(|| action(Action::Remove(id.clone()))),
+                )
                 .into(),
             );
         }

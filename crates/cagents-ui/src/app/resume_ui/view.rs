@@ -217,12 +217,12 @@ impl Cagents {
             .map(|device| format!(" on {}", device.name))
             .unwrap_or_default();
         let progress = match (state.indexing, self.resume_asking()) {
-            (Some((_, 0)), _) => format!("Looking for conversations{place}…"),
+            (Some((_, 0)), _) => format!("Looking for chats{place}…"),
             (Some((read, total)), _) => format!("Reading {read} of {total} transcripts{place}…"),
             (None, Some(agents)) => format!("Asking {agents}{place}…"),
             (None, None) => match state.visible.len() {
-                1 => format!("1 conversation{place}"),
-                count => format!("{count} conversations{place}"),
+                1 => format!("1 chat{place}"),
+                count => format!("{count} chats{place}"),
             },
         };
         let chosen = state.selected_row();
@@ -242,9 +242,7 @@ impl Cagents {
         .combobox(listbox_id(), chosen.map(|row| row_id(row.card)));
         let mut header = widget::column::with_children(vec![
             widget::row::with_children(vec![
-                design::title("Resume conversation")
-                    .width(Length::Fill)
-                    .into(),
+                design::title("Resume chat").width(Length::Fill).into(),
                 design::caption(progress)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
@@ -589,27 +587,27 @@ impl Cagents {
         let mut lines = vec![if state.rows.is_empty()
             && (state.indexing.is_some() || !state.asking.is_empty())
         {
-            "Looking for conversations…".to_owned()
+            "Looking for chats…".to_owned()
         } else if state.rows.is_empty() && state.withdrawn.is_some() {
-            "No other conversations to resume.".to_owned()
+            "No other chats to resume.".to_owned()
         } else if state.rows.is_empty() && state.error.is_some() {
             // The footer says why; "none yet" would deny what it reports.
-            "No conversations could be listed.".to_owned()
+            "No chats could be listed.".to_owned()
         } else if state.rows.is_empty() {
-            "No conversations yet. Conversations with your agents appear here once they have started.".to_owned()
+            "No chats yet. Chats with your agents appear here once they have started.".to_owned()
         } else if !state.query.trim().is_empty() {
-            format!("No conversations match “{}”.", state.query.trim())
+            format!("No chats match “{}”.", state.query.trim())
         } else if let Some(here) = here {
-            format!("No conversations in {here} yet.")
+            format!("No chats in {here} yet.")
         } else {
-            "No conversations yet.".to_owned()
+            "No chats yet.".to_owned()
         }];
         if let Some((place, count, presses)) = elsewhere {
             lines.push(format!(
                 "{} in {place}. Press Tab{} to look there.",
                 match count {
-                    1 => "1 conversation".to_owned(),
-                    count => format!("{count} conversations"),
+                    1 => "1 chat".to_owned(),
+                    count => format!("{count} chats"),
                 },
                 if presses == 1 { "" } else { " twice" }
             ));
@@ -712,7 +710,7 @@ impl Cagents {
         let Some(summary) = row.summary.as_deref() else {
             return notice(if row.provider.speaks_acp() {
                 format!(
-                    "{} keeps this conversation's messages. Resuming loads them.",
+                    "{} keeps this chat's messages. Resuming loads them.",
                     row.provider.label()
                 )
             } else if state.indexing.is_some() {
@@ -793,7 +791,7 @@ impl Cagents {
                 .class(cosmic::theme::Text::Custom(design::destructive_text))
                 .into()
         } else if state.loading {
-            design::caption("Opening the conversation…").into()
+            design::caption("Opening the chat…").into()
         } else {
             // Only the keys that do something now: nothing listed is
             // nothing to choose or resume, and without places to look Tab
@@ -978,7 +976,7 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
                 )
-                .name(format!("Show conversations from {}", scope.label(reach)))
+                .name(format!("Show chats from {}", scope.label(reach)))
                 .selected(selected)
                 .padding([space::XXS + 1.0, space::S + space::XXS])
                 .class(crate::ui_controls::segment_button_style(selected))

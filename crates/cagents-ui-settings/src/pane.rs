@@ -152,7 +152,9 @@ fn monospace_font_setting<'a>(
             }
         })
         .collect();
-    settings_widgets::choice(field.label(), "", labels, selected, move |index| {
+    let detail =
+        "Fixed-width fonts on this computer. For any other, type its name in settings.toml.";
+    settings_widgets::choice(field.label(), detail, labels, selected, move |index| {
         Action::SettingsChanged {
             field,
             value: values[index].clone(),
@@ -369,7 +371,7 @@ fn hibernation_setting<'a>(value: &str) -> Setting<'a, Action> {
     let (values, names): (Vec<_>, Vec<_>) = options.into_iter().unzip();
     settings_widgets::choice(
         SettingsField::HibernationDelayMs.label(),
-        "Showing it again then takes a moment.",
+        "Showing it again then takes a moment. For any other time, set hibernation_delay_ms in settings.toml.",
         names,
         Some(selected),
         move |index| Action::SettingsChanged {
@@ -391,45 +393,6 @@ fn delay_name(milliseconds: u64) -> String {
         delay if delay.is_multiple_of(1_000) => count(delay / 1_000, "second"),
         delay => format!("{} seconds", delay as f64 / 1_000.0),
     }
-}
-
-/// The editor's font size: the terminal's, or one of its own.
-fn editor_font_size_setting<'a>(
-    value: &str,
-    invalid: &'a HashMap<SettingsField, String>,
-) -> Setting<'a, Action> {
-    let field = SettingsField::EditorFontSize;
-    let mut values = vec![String::new()];
-    values.extend(
-        (8..=24)
-            .chain([26, 28, 32, 36, 40])
-            .map(|size: u32| size.to_string()),
-    );
-    let selected = values
-        .iter()
-        .position(|size| size == value)
-        .unwrap_or_else(|| {
-            values.push(value.to_owned());
-            values.len() - 1
-        });
-    let names = values
-        .iter()
-        .map(|size| {
-            if size.is_empty() {
-                SAME_AS_TERMINAL.to_owned()
-            } else {
-                format!("{size} px")
-            }
-        })
-        .collect();
-    settings_widgets::choice(field.label(), "", names, Some(selected), move |index| {
-        Action::SettingsChanged {
-            field,
-            value: values[index].clone(),
-        }
-    })
-    .error(invalid.get(&field).map(String::as_str))
-    .keywords("editor font size editor_font_size zoom")
 }
 
 const SAME_AS_TERMINAL: &str = "Same as the terminal";
@@ -571,7 +534,7 @@ fn default_account_choice<'a>(
     let detail = if provider == Provider::Antigravity {
         "Automatic picks by what each account has left. An account you choose comes first, and others stand in only while it is out. Open chats keep their account."
     } else {
-        "Automatic picks by what each account has left. An account you choose comes first, and others stand in only while it is out. A project with its own account keeps to it."
+        "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project with its own account keeps to it."
     };
     let selected = Some(
         choices
@@ -883,7 +846,7 @@ fn settings_category_controls<'a>(
             vec![
                 settings_group(
                     "New chats use",
-                    "Automatic moves to another account when one runs out. A project can choose its own.",
+                    "A project can choose its own.",
                     settings,
                 )
                 .keywords("default accounts"),
@@ -1056,17 +1019,12 @@ fn settings_category_controls<'a>(
                 "Hidden panes",
                 "",
                 vec![
-                    setting_stepper(
+                    setting_amount(
                         "More of them show at once, and use more memory.",
                         &draft.max_hot_cards,
+                        "panes",
                         SettingsField::MaxHotCards,
-                        Steps {
-                            min: 1.0,
-                            max: 50.0,
-                            step: 1.0,
-                            default: 6.0,
-                        },
-                        step_value,
+                        invalid,
                     )
                     .keywords("maximum hot panes max_hot_cards"),
                     hibernation_setting(&draft.hibernation_delay_ms),
@@ -1221,7 +1179,14 @@ fn settings_category_controls<'a>(
                         invalid,
                     )
                     .keywords("editor_font_family"),
-                    editor_font_size_setting(&draft.editor_font_size, invalid),
+                    setting_amount(
+                        "From 8 to 40. Empty follows the terminal.",
+                        &draft.editor_font_size,
+                        "px",
+                        SettingsField::EditorFontSize,
+                        invalid,
+                    )
+                    .keywords("editor font size editor_font_size zoom same as the terminal"),
                 ],
             ),
             settings_group("Files and changes", "", {
@@ -2359,6 +2324,7 @@ fn keyboard_groups<'a>(
                         invalid,
                         warnings.get(&action).map(String::as_str),
                     )
+                    .keywords(former_shortcut_words(field))
                 })
             })
             .collect();
@@ -2411,6 +2377,15 @@ fn keyboard_groups<'a>(
 /// The Record button of a shortcut row.
 pub fn record_shortcut_button(field: SettingsField) -> widget::Id {
     widget::Id::new(format!("settings.shortcut.record.{field:?}"))
+}
+
+/// Words a shortcut's row was known by, which still find it.
+fn former_shortcut_words(field: SettingsField) -> &'static str {
+    match field {
+        SettingsField::ShortcutNewThread => "thread conversation",
+        SettingsField::ShortcutChatPermissions => "permission mode conversation",
+        _ => "",
+    }
 }
 
 fn shortcut_input<'a>(
@@ -2985,12 +2960,26 @@ mod keyboard_table_tests {
 
     #[test]
     fn antigravity_default_setting_says_open_chats_keep_their_account() {
+        let found = laid_out_group(settings_group(
+            "Default account",
+            "",
+            vec![default_account_choice(agent::Provider::Antigravity, &[])],
+        ));
+        assert!(found.1.iter().any(|(text, _)| text == "Antigravity"));
+        assert!(
+            found
+                .1
+                .iter()
+                .any(|(text, _)| text.contains("Open chats keep their account."))
+        );
+        assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
+    }
+
+    /// The focusable controls and the text runs of `group`.
+    fn laid_out_group(group: Group<'_, Action>) -> Focusables {
         use iced::advanced::{Layout, layout, widget::Tree};
 
-        let choice = default_account_choice(agent::Provider::Antigravity, &[]);
-        let mut element = settings_group("Default account", "", vec![choice])
-            .view("Accounts", "")
-            .unwrap();
+        let mut element = group.view("Accounts", "").unwrap();
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -3002,14 +2991,7 @@ mod keyboard_table_tests {
         element
             .as_widget_mut()
             .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
-        assert!(found.1.iter().any(|(text, _)| text == "Antigravity"));
-        assert!(
-            found
-                .1
-                .iter()
-                .any(|(text, _)| text.contains("Open chats keep their account."))
-        );
-        assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
+        found
     }
 
     /// The focusable controls and the text runs of a settings page laid out
@@ -3234,6 +3216,29 @@ mod keyboard_table_tests {
                 "candidates {enabled}: {keyboard:#?}"
             );
             assert!(keyboard.iter().any(|name| name.contains("Open worktrees")));
+        }
+    }
+
+    /// Someone who knows a row by its older name still finds it.
+    #[test]
+    fn shortcuts_are_found_by_their_older_names() {
+        for (query, label) in [
+            ("new thread", "New chat"),
+            ("permission mode", "Choose chat permissions"),
+        ] {
+            let controls = announced(
+                SettingsCategory::Keyboard,
+                query,
+                DictationSettings::default(),
+            );
+            assert!(
+                controls.iter().any(|control| control.name.contains(label)),
+                "{query:?}: {:?}",
+                controls
+                    .iter()
+                    .map(|control| &control.name)
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -3658,6 +3663,23 @@ mod keyboard_table_tests {
         }
     }
 
+    /// Only Antigravity's open chats stay where they are when an account runs
+    /// out, so only its row says so and only the others' say they move.
+    #[test]
+    fn automatic_says_what_it_does_for_each_agent() {
+        for provider in agent::Provider::ALL {
+            let found = laid_out_group(settings_group(
+                "",
+                "",
+                vec![default_account_choice(provider, &[])],
+            ));
+            let says = |words: &str| found.1.iter().any(|(text, _)| text.contains(words));
+            let stays = provider == agent::Provider::Antigravity;
+            assert_eq!(says("moves to another when one runs out"), !stays);
+            assert_eq!(says("Open chats keep their account"), stays);
+        }
+    }
+
     /// A saved value the menus and steppers don't offer is shown as it is.
     #[test]
     fn values_saved_by_an_earlier_version_are_shown_as_they_are() {
@@ -3677,7 +3699,7 @@ mod keyboard_table_tests {
                 SettingsCategory::Terminal,
                 vec!["Fira Code", "15.5 px", "140%", "5 px", "110%"],
             ),
-            (SettingsCategory::Editor, vec!["Iosevka", "13.5 px"]),
+            (SettingsCategory::Editor, vec!["Iosevka", "13.5"]),
             (SettingsCategory::Inspector, vec!["405 px"]),
         ] {
             let mut element = settings_layout(category, &draft, "", &context, 900.0);

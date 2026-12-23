@@ -75,7 +75,7 @@ impl widget::menu::Action for ContextCommand<'_> {
 
 pub(super) fn project_channel_command_label(worktree: Option<WorktreeId>) -> &'static str {
     if worktree.is_some() {
-        "New thread"
+        "New chat"
     } else {
         "New channel"
     }

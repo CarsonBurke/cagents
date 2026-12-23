@@ -1016,13 +1016,13 @@ fn a_blank_channel_rename_clears_only_a_given_name() {
         assert_eq!(placeholder, "Channel name");
         assert_eq!(
             caption,
-            "The channel stays unnamed until its conversation names it."
+            "The channel stays unnamed until its chat names it."
         );
         assert_eq!(submit, given.then_some("Use automatic name"));
         assert_eq!(
             app.channel_rename_copy(id, RenameDraft::Named).1,
             if given {
-                "Clear the name to use its conversation's name."
+                "Clear the name to use its chat's name."
             } else {
                 ""
             }
@@ -1078,7 +1078,7 @@ fn a_channel_an_agent_named_takes_the_persons_name_over_it() {
         app.channel_rename_copy(id, RenameDraft::Blank),
         (
             "Channel name".into(),
-            "The channel stays unnamed until its conversation names it. An agent can name it again.",
+            "The channel stays unnamed until its chat names it. An agent can name it again.",
             Some("Remove agent's name")
         )
     );
@@ -2984,9 +2984,7 @@ fn the_tabs_chat_switch_says_why_it_is_unavailable() {
             .iter()
             .chain(nodes.children())
             .map(|entry| entry.node())
-            .filter(|node| {
-                node.role() == Role::Button && node.label() == Some("Switch to native chat")
-            })
+            .filter(|node| node.role() == Role::Button && node.label() == Some("Switch to chat"))
             .map(|node| (!node.is_disabled(), node.description().map(str::to_owned)))
             .collect();
         assert_eq!(switches.len(), 1, "one chat switch in the focused tab");

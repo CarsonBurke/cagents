@@ -1414,7 +1414,7 @@ impl Cagents {
             }
             FailedPaneLead::NewTerminal => Some("Open a new terminal from its pane instead."),
             FailedPaneLead::Retry(_) if self.terminal_retry_opens_conversation(card) => {
-                Some("Press Retry in its pane to open its conversation.")
+                Some("Press Retry in its pane to open its chat.")
             }
             FailedPaneLead::Retry(_) => Some("Retry it from its pane."),
         }

@@ -225,7 +225,7 @@ fn existing_daemon_client(
             confirm_daemon_absent(socket)?;
             Err(AppError::new(
                 "daemon_not_running",
-                "The daemon is not running; omit --no-start to start it",
+                "The background service is not running; omit --no-start to start it",
             ))
         }
         Err(ControlError::Connect(error)) => Err(AppError::new("daemon_connection", error)),
@@ -250,11 +250,11 @@ fn daemon_connection_error(error: ControlError) -> AppError {
     };
     let message = if actual < PROTOCOL_VERSION {
         format!(
-            "The running cagents daemon is older than this cagents command (protocol {actual}; it needs {PROTOCOL_VERSION}). Restart cagents so the daemon updates, then run the command again"
+            "The running cagents background service is older than this cagents command (protocol {actual}; it needs {PROTOCOL_VERSION}). Restart cagents so the background service updates, then run the command again"
         )
     } else {
         format!(
-            "The running cagents daemon is newer than this cagents command (protocol {actual}; it speaks {PROTOCOL_VERSION}). Run the cagents that came with the daemon, or update this one"
+            "The running cagents background service is newer than this cagents command (protocol {actual}; it speaks {PROTOCOL_VERSION}). Run the cagents that came with the background service, or update this one"
         )
     };
     AppError {
@@ -298,7 +298,7 @@ fn confirm_daemon_absent(socket: &Path) -> Result<(), AppError> {
         Ok(false) => Ok(()),
         Ok(true) => Err(AppError::new(
             "daemon_busy",
-            "The daemon still owns its inventory lease but is not accepting connections; retry after startup or shutdown completes",
+            "The background service still owns its inventory lease but is not accepting connections; retry after startup or shutdown completes",
         )),
         Err(error) => Err(AppError::new("daemon_connection", error)),
     }
@@ -308,7 +308,7 @@ fn already_stopped() -> CommandOutput {
     CommandOutput {
         command: "daemon.stop",
         data: json!({"state": "already_stopped"}),
-        human: "Daemon already stopped".into(),
+        human: "Background service already stopped".into(),
     }
 }
 
@@ -333,7 +333,7 @@ fn remote_daemon_not_serving(daemon_present: bool) -> CommandOutput {
             "cli_version": cagents::version()
         }),
         human: format!(
-            "{} daemon on {} {state}; cli {}",
+            "{} background service on {} {state}; cli {}",
             instance::NAME,
             device.unwrap_or("the selected device"),
             cagents::version()
@@ -1014,7 +1014,7 @@ where
                         &AppError::new(
                             "device_cli_too_old",
                             format!(
-                                "{name} runs a cagents CLI too old to check daemon status over SSH. Run `cagents device update {name}` to update the device."
+                                "{name} runs a cagents CLI too old to check background service status over SSH. Run `cagents device update {name}` to update the device."
                             ),
                         ),
                     );
@@ -1238,9 +1238,9 @@ fn execute_with_model_context(
                 human: if publish_only {
                     "Installation published"
                 } else if selected {
-                    "Installed version selected; running windows and daemon preserved"
+                    "Installed version selected; running windows and background service preserved"
                 } else if stage_only {
-                    "Update staged; running windows and daemon preserved"
+                    "Update staged; running windows and background service preserved"
                 } else {
                     "Installer finished; saved windows reopened"
                 }
@@ -1280,7 +1280,7 @@ fn execute_with_model_context(
             Ok(CommandOutput {
                 command: "update.record_deferred_install",
                 data: json!({"deferred":true}),
-                human: "Daemon replacement deferred".into(),
+                human: "Background service replacement deferred".into(),
             })
         }
         TopCommand::SettleEditorInstall { previous, job } => {
@@ -1636,11 +1636,11 @@ fn describe_unattached(
     for (disposition, headline) in [
         (
             UnattachedDisposition::Retained,
-            "retained native conversation{s} could not be reattached after the daemon update. Nothing was restarted or resent for them and their providers were left as they were; open each in cagents to see why, then recover or close it.",
+            "retained chat{s} could not be reattached after the background service update. Nothing was restarted or resent for them and their providers were left as they were; open each in cagents to see why, then recover or close it.",
         ),
         (
             UnattachedDisposition::Stopped,
-            "native conversation{s} could not be restarted after the daemon update. Each restart was stopped and nothing was resent; open each in cagents to reopen it.",
+            "chat{s} could not be restarted after the background service update. Each restart was stopped and nothing was resent; open each in cagents to reopen it.",
         ),
     ] {
         let group = conversations
@@ -1666,7 +1666,7 @@ fn describe_unattached(
                     conversation
                         .conversation
                         .as_deref()
-                        .unwrap_or("(unconfirmed conversation)")
+                        .unwrap_or("(unconfirmed chat)")
                 ),
                 printable(&conversation.working_directory.to_string_lossy()),
                 printable(&conversation.reason),
@@ -1777,7 +1777,11 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             Ok(CommandOutput {
                 command: "daemon.start",
                 data,
-                human: format!("{} daemon running ({})", instance::NAME, socket.display()),
+                human: format!(
+                    "{} background service running ({})",
+                    instance::NAME,
+                    socket.display()
+                ),
             })
         }
         DaemonCommand::CaptureUpdateCensus {
@@ -1810,7 +1814,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 return Ok(CommandOutput {
                     command: "daemon.verify_update_census",
                     data: json!({"validated":true,"usable":false}),
-                    human: "Private census validated; daemon readiness has not been verified"
+                    human: "Private census validated; background service readiness has not been verified"
                         .into(),
                 });
             }
@@ -1839,7 +1843,8 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                     .map_err(|e| AppError::new("update_recovery", e))?,
                 human: match &receipt.outcome {
                     cagents::update::recovery::Outcome::NoSource => {
-                        "No source daemon was running; staging preserved that state".into()
+                        "No source background service was running; staging preserved that state"
+                            .into()
                     }
                     cagents::update::recovery::Outcome::Usable {
                         terminals,
@@ -1848,11 +1853,11 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                         paused_chats,
                         ..
                     } if !paused_terminals.is_empty() || !paused_chats.is_empty() => format!(
-                        "Daemon ready; {terminals} terminals and {chats} native chats serving; {} terminals and {} native chats retained as paused panes",
+                        "Background service ready; {terminals} terminals and {chats} chats serving; {} terminals and {} chats retained as paused panes",
                         paused_terminals.len(),
                         paused_chats.len()
                     ),
-                    _ => "Daemon ready; original terminal inventory verified".into(),
+                    _ => "Background service ready; original terminal inventory verified".into(),
                 },
             })
         }
@@ -1983,7 +1988,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             };
             let mut human = if let Some(device) = cagents::device::selected().filter(|_| running) {
                 format!(
-                    "{} daemon {} {phase} on {}; cli {}",
+                    "{} background service {} {phase} on {}; cli {}",
                     instance::NAME,
                     daemon_version.as_deref().unwrap_or("starting"),
                     device.name,
@@ -1991,7 +1996,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 )
             } else if running {
                 format!(
-                    "{} daemon {} {phase} ({}); cli {}",
+                    "{} background service {} {phase} ({}); cli {}",
                     instance::NAME,
                     daemon_version.as_deref().unwrap_or("starting"),
                     socket.display(),
@@ -1999,14 +2004,14 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 )
             } else if daemon_present {
                 format!(
-                    "{} daemon is starting or stopping ({}); cli {}",
+                    "{} background service is starting or stopping ({}); cli {}",
                     instance::NAME,
                     socket.display(),
                     cagents::version()
                 )
             } else {
                 format!(
-                    "{} daemon stopped; cli {}",
+                    "{} background service stopped; cli {}",
                     instance::NAME,
                     cagents::version()
                 )
@@ -2025,9 +2030,9 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             }
             if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
                 human.push_str(
-                    "\nThe daemon still holds the lock that keeps another daemon from starting. It could not confirm that all session processes have closed.\n\
+                    "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that all session processes have closed.\n\
                      On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`.\n\
-                     The daemon retries automatically. To retry now, run `cagents daemon stop`.\n\
+                     The background service retries automatically. To retry now, run `cagents daemon stop`.\n\
                      Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
                 );
             }
@@ -2053,7 +2058,9 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 Some(printed.parse::<u32>().map_err(|_| {
                     AppError::new(
                         "store",
-                        format!("the daemon printed an unreadable store schema: {printed}"),
+                        format!(
+                            "the background service printed an unreadable store schema: {printed}"
+                        ),
                     )
                 })?)
             };
@@ -2115,7 +2122,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             if !yes {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "full upgrade restarts the daemon: terminals are carried across where supported; other sessions resume in new processes, stopping their active turns and background subagents. Background work will not resume automatically; pass --yes to proceed",
+                    "full upgrade restarts the background service: terminals are carried across where supported; other sessions resume in new processes, stopping their active turns and background subagents. Background work will not resume automatically; pass --yes to proceed",
                 ));
             }
             let relaunch_agents = if relaunch_agents || no_relaunch_agents {
@@ -2144,7 +2151,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 command: "daemon.prepare_upgrade",
                 data: json!({ "terminals": terminals, "chats": chats }),
                 human: format!(
-                    "Checkpointed {terminals} terminals and {chats} chats; daemon shutdown requested for upgrade"
+                    "Checkpointed {terminals} terminals and {chats} chats; background service shutdown requested for upgrade"
                 ),
             })
         }
@@ -2152,20 +2159,20 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             if !yes {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "pass --yes to archive the interrupted checkpoint; its conversations will require explicit manual recovery",
+                    "pass --yes to archive the interrupted checkpoint; its chats will require explicit manual recovery",
                 ));
             }
             let abandoned = cagents::upgrade::abandon()
                 .map_err(|error| AppError::new("upgrade_recovery", error))?;
             let mut human = format!(
-                "Archived checkpoint at {}; no processes resumed. Recover exact conversations manually after checking their existing writers",
+                "Archived checkpoint at {}; no processes resumed. Recover exact chats manually after checking their existing writers",
                 abandoned.archive.display()
             );
             match &abandoned.checkpoint_only {
                 Some(identities) if identities.is_empty() => {}
                 Some(identities) => {
                     human.push_str(&format!(
-                        ".\nOnly the checkpoint records the provider conversation of {} chat(s). The next daemon start saves each to the agent and pane still showing it, and logs any it cannot:",
+                        ".\nOnly the checkpoint records the provider chat of {} chat(s). The next background service start saves each to the agent and pane still showing it, and logs any it cannot:",
                         identities.len()
                     ));
                     for identity in identities {
@@ -2179,7 +2186,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                     }
                 }
                 None => human.push_str(
-                    ".\nThe checkpoint could not be read, so conversations only it identified may not reconnect",
+                    ".\nThe checkpoint could not be read, so chats only it identified may not reconnect",
                 ),
             }
             Ok(CommandOutput {
@@ -2209,9 +2216,9 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 command: "daemon.stop_for_rebuild",
                 data: json!({ "instance": instance::NAME, "stopped": stopped }),
                 human: if stopped {
-                    format!("{} daemon stopped", instance::NAME)
+                    format!("{} background service stopped", instance::NAME)
                 } else {
-                    format!("{} daemon was not running", instance::NAME)
+                    format!("{} background service was not running", instance::NAME)
                 },
             })
         }
@@ -2333,7 +2340,7 @@ fn stop_daemon_at(
                 eprintln!("{commands}.");
             }
             eprint!(
-                "Stop daemon and terminate {} hosted terminal/chat sessions and all their background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
+                "Stop background service and terminate {} hosted terminal/chat sessions and all their background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
                 preflight.capability.live_terminals, preflight.capability.background_subagents
             );
             io::stderr()
@@ -2374,14 +2381,14 @@ fn finish_daemon_stop(
             Err(error) => {
                 output.data["stopped"] = Value::Null;
                 output.human = format!(
-                    "Shutdown accepted; could not identify the daemon process to wait for: {error}"
+                    "Shutdown accepted; could not identify the background service process to wait for: {error}"
                 );
                 return Ok(output);
             }
         };
         if io::stderr().is_terminal() {
             eprintln!(
-                "Shutdown accepted; waiting up to {} seconds for the daemon to exit…",
+                "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
                 timeout.as_secs()
             );
         }
@@ -2393,14 +2400,14 @@ fn finish_daemon_stop(
             return Err(AppError {
                 kind: "shutdown_timeout",
                 message: format!(
-                    "Shutdown was accepted, but the daemon did not exit within {} seconds; it may still be draining. Check `cagents daemon status` before restarting.",
+                    "Shutdown was accepted, but the background service did not exit within {} seconds; it may still be draining. Check `cagents daemon status` before restarting.",
                     timeout.as_secs()
                 ),
                 details: Some(output.data),
             });
         }
         output.human = format!(
-            "Daemon stopped: live_terminals_before={}, termination_requested={}",
+            "Background service stopped: live_terminals_before={}, termination_requested={}",
             output.data["live_terminals_before"], output.data["termination_requested"]
         );
     }
@@ -2484,7 +2491,8 @@ pub fn shutdown_outcome_message(outcome: &ShutdownOutcome) -> String {
                 .into()
         }
         ShutdownOutcome::DaemonRestarted => {
-            "Daemon restarted; refresh confirmation (termination_requested=false)".into()
+            "Background service restarted; refresh confirmation (termination_requested=false)"
+                .into()
         }
         ShutdownOutcome::InvalidCapability => {
             "Invalid shutdown confirmation; refresh confirmation (termination_requested=false)"
@@ -3023,7 +3031,7 @@ fn project_output(
             let project = model.project(&repository).cloned().ok_or_else(|| {
                 AppError::new(
                     "protocol",
-                    "the daemon accepted the project but did not report it",
+                    "the background service accepted the project but did not report it",
                 )
             })?;
             let human = project_line(&project);
@@ -3418,7 +3426,7 @@ fn channel_output(
             let channel = model.channel(id).cloned().ok_or_else(|| {
                 AppError::new(
                     "protocol",
-                    "the daemon accepted the channel but did not report it",
+                    "the background service accepted the channel but did not report it",
                 )
             })?;
             let human = channel_line(&channel);
