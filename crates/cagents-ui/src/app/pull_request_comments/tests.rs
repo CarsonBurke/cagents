@@ -1,4 +1,4 @@
-use super::super::candidate_page::going_through_the_list;
+use super::super::candidate_page::tests::going_through_the_list;
 use super::super::tests::{
     open_pull_request, pull_request_cards, pull_request_test_app, ready_app_messages,
 };

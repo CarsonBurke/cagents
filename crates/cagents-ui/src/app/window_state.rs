@@ -15,8 +15,8 @@ use crate::settings::{self, AppSettings};
 use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
-    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
-    pane_inspector, pull_request_ui, slots,
+    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, candidate_page,
+    context_sections, pane_inspector, pull_request_ui, slots,
 };
 
 /// Per-project GitHub availability with a monotonic revision counter so
