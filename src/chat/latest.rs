@@ -102,14 +102,7 @@ impl super::Snapshot {
                 {
                     return false;
                 }
-                Latest {
-                    asked: self.notification_preview.asked().to_owned(),
-                    // However the turn ended: why it failed is the failure's
-                    // to say.
-                    said: self.notification_preview.words(),
-                    started_at: latest.started_at,
-                    finished_at: self.finished_at,
-                }
+                self.finished_latest()
             }
             // Working, or waiting in the middle of it, for the person or for
             // what it left running.
@@ -131,6 +124,17 @@ impl super::Snapshot {
         };
         self.latest = std::sync::Arc::new(next);
         true
+    }
+
+    /// The exchange as its finish leaves it.
+    pub fn finished_latest(&self) -> Latest {
+        Latest {
+            asked: self.notification_preview.asked().to_owned(),
+            // However the turn ended: why it failed is the failure's to say.
+            said: self.notification_preview.words(),
+            started_at: self.latest.started_at,
+            finished_at: self.finished_at,
+        }
     }
 
     fn read_back(&self) -> Option<Latest> {

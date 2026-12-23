@@ -17,6 +17,8 @@ pub mod edit_preview;
 pub mod failure;
 pub mod find;
 pub mod fresh;
+#[cfg(feature = "host")]
+pub mod held_finish;
 pub mod keeps_going;
 pub mod latest;
 pub mod managed_permission;
@@ -1180,6 +1182,23 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub turn_awaits_outcome: bool,
+    /// The conversation finished and nobody is told yet; see
+    /// [`held_finish`]. Everything else here stays as it is: it takes a
+    /// prompt, and `finished_at` is when it finished.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub finish_held: bool,
+    /// See [`Snapshot::latest_turn`].
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub last_turn: Option<held_finish::LastTurn>,
+    /// Whether the person wrote since the last turn ended.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub person_spoke: bool,
     /// The provider accepted a reader Stop for this parent turn.
     #[cfg(feature = "host")]
     #[serde(skip)]
@@ -1902,6 +1921,17 @@ impl Snapshot {
         self.busy || self.subagents.iter().any(Subagent::is_live)
     }
     pub fn activity(&self) -> ActivityState {
+        let activity = self.settled_activity();
+        #[cfg(feature = "host")]
+        if self.finish_held && activity.at_rest() && !activity.is_unfinished() {
+            return ActivityState::Working;
+        }
+        activity
+    }
+
+    /// [`Self::activity`], with no finish held back: what the provider does,
+    /// for whoever closes or updates it.
+    pub fn settled_activity(&self) -> ActivityState {
         if self.exited {
             ActivityState::Unknown
         } else if let Some(request) = leading_request(&self.requests) {
