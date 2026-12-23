@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -407,6 +407,27 @@ pub enum Request {
     },
     Stop {
         pane: PaneId,
+    },
+    /// Finds `text` in the page and selects its first match, answered with
+    /// [`Event::Found`].
+    Find {
+        pane: PaneId,
+        text: String,
+        match_case: bool,
+        forward: bool,
+        /// Go to the match after the selected one, or before it, rather than
+        /// search anew.
+        next: bool,
+    },
+    /// Forgets what [`Request::Find`] found, leaving the match selected.
+    StopFinding {
+        pane: PaneId,
+    },
+    /// Shows the page one step larger (`1`) or smaller (`-1`), or at its own
+    /// size (`0`), answered with [`Event::Zoomed`].
+    Zoom {
+        pane: PaneId,
+        step: i8,
     },
     Resize {
         pane: PaneId,
@@ -935,6 +956,21 @@ pub enum Event {
         pane: PaneId,
         title: Option<String>,
     },
+    /// Match `current` of `total` is selected in the page, counted from one;
+    /// none has been until `current` is. Counts grow as a long page is
+    /// searched.
+    Found {
+        pane: PaneId,
+        current: u32,
+        total: u32,
+    },
+    /// The page now shows at `percent` of its own size. Chromium keeps a size
+    /// for each site, so zooming one pane says so for every pane on the site,
+    /// and a pane that goes to another site may change size.
+    Zoomed {
+        pane: PaneId,
+        percent: u32,
+    },
     Loading {
         pane: PaneId,
         loading: bool,
@@ -1223,6 +1259,7 @@ impl Request {
                 clip(key, MAX_KEY_NAME);
                 clip(code, MAX_KEY_NAME);
             }
+            Self::Find { text, .. } => clip(text, MAX_TEXT),
             Self::Ime {
                 ime: Ime::Preedit { text, .. } | Ime::Commit { text },
                 ..
@@ -1328,6 +1365,8 @@ impl Event {
             | Self::Frame { pane, .. }
             | Self::Address { pane, .. }
             | Self::Title { pane, .. }
+            | Self::Found { pane, .. }
+            | Self::Zoomed { pane, .. }
             | Self::Loading { pane, .. }
             | Self::Document { pane, .. }
             | Self::History { pane, .. }

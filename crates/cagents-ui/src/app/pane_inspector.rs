@@ -1237,9 +1237,9 @@ impl Cagents {
     /// Returns the inspector covering a narrow pane's content to what it
     /// was before it covered it: one expanded while deferred is deferred
     /// again, still open, so widening the pane docks it again; one opened
-    /// there from a closed pane closes again. Either way the toggle takes
-    /// the keyboard back once the panel has slid away. Escape never leaves
-    /// a closed inspector open.
+    /// there from a closed pane closes again. Either way the toggle, or the
+    /// page in a browser, takes the keyboard back once the panel has slid
+    /// away. Escape never leaves a closed inspector open.
     pub(super) fn close_pane_inspector_overlay(&mut self, card: CardId) -> Task<Message> {
         if !self.pane_inspectors.is_open(card)
             || self.pane_inspector_layout(card) != Some(InspectorLayout::Overlay)
@@ -1291,9 +1291,9 @@ impl Cagents {
 
     pub(super) fn advance_pane_inspector_transitions(&mut self, now: Instant) -> Task<Message> {
         // The pane's own toggle replaces the outgoing panel's once the slide
-        // ends. Focus it, unless the user has moved to another pane or
-        // opened a modal in the meantime. An overlay deferred again counts
-        // as closing: it is no longer shown either.
+        // ends. Focus it (the page, in a browser), unless the user has moved
+        // to another pane or opened a modal in the meantime. An overlay
+        // deferred again counts as closing: it is no longer shown either.
         let closing_overlay = self.workspace.focused().filter(|card| {
             !self.modal_is_open()
                 && !self.pane_inspectors.is_open(*card)
@@ -1309,6 +1309,16 @@ impl Cagents {
         {
             Some(card) if self.pane_inspectors.uncovered.take() == Some(card) => {
                 self.focus_pane_keyboard(card)
+            }
+            // That toggle is in a page's own toolbar, and the page hears no
+            // keys while a control there has them.
+            #[cfg(target_os = "linux")]
+            Some(card) if matches!(self.cards.get(&card), Some(CardRuntime::Browser(_))) => {
+                workspace_widget::focus_after_loading(
+                    self.pane_inspector_toggle_id(card),
+                    self.card_keyboard_focus(card),
+                )
+                .map(cosmic::Action::App)
             }
             Some(card) => workspace_widget::focus_if_unheld(self.pane_inspector_toggle_id(card))
                 .map(cosmic::Action::App),

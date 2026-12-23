@@ -153,7 +153,7 @@ determine which models and permission modes are available.
   program. Other shell keys reach the program unless you bind them to
   workspace actions.
   **Ctrl+F** finds in the focused terminal,
-  chat transcript or editor, and otherwise searches projects. The
+  chat transcript, editor or web page, in settings, and on a board. The
   review chords act in pull request and local diff panes.
   `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
   also belong to the workspace.
@@ -1330,6 +1330,13 @@ The address bar keeps the complete URL and accepts local addresses such as
 **Ctrl+L** focuses the address bar; **Ctrl+R** or **F5** reloads, and **Alt+Left**
 and **Alt+Right** navigate history. The loading indicator reserves its space,
 and Stop cancels navigation. Search input uses the configured search URL.
+
+**Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
+and previous match, and **Escape** closes the find bar with the match still
+selected. Reloading the page or opening another also closes the bar.
+**Ctrl++** and **Ctrl+-** zoom the page and **Ctrl+0** puts it back to its own
+size, as does the percentage the toolbar shows while a page is zoomed. Each
+site keeps its zoom.
 
 ## Native agent chat
 
