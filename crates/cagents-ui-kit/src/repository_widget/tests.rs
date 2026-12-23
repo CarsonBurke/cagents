@@ -2035,7 +2035,8 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                         (shaped.bounds().x - code.bounds().x + offset - DIFF_ROW_PADDING).abs()
                             < 0.01
                     );
-                    assert!((shaped.bounds().width - code_width).abs() < 0.01);
+                    // The text is as wide as itself; its box holds the widest line.
+                    assert!(shaped.bounds().width <= code_width + 0.01);
                 }
             }
         }

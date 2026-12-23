@@ -198,8 +198,6 @@ impl RepositoryRuntime {
             selection.map(|selection| Held::new(model, mode, selection));
     }
 
-    /// Puts the caret on the change the reader stepped to, for the keys that
-    /// follow, when the diff's text has the keyboard.
     /// The whole lines the selection takes, and the side it is on. A line
     /// whose first character isn't reached is left out.
     fn selected_diff_lines(&self) -> Option<(Lines<'_>, Side)> {
@@ -298,7 +296,7 @@ impl RepositoryRuntime {
                 );
                 let all = crate::text_selection::document::everything(self, side);
                 self.select(all);
-                return crate::ui_controls::focus_control(diff_focus_id(card));
+                return iced::widget::operation::focus(diff_focus_id(card));
             }
         };
         text.map_or_else(Task::none, iced::clipboard::write)
@@ -364,6 +362,8 @@ impl RepositoryRuntime {
         widget::menu::items(&keys, items)
     }
 
+    /// Puts the caret on the change the reader stepped to, for the keys that
+    /// follow, when the diff's text has the keyboard.
     pub(super) fn bring_diff_caret(&self, row: usize) {
         if !self.has_keyboard() {
             return;
