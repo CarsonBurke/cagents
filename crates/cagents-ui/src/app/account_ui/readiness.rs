@@ -114,8 +114,7 @@ impl State {
             // The interface's own `PATH` can lack what the person's shell
             // adds, so it only says an agent is absent once that is asked.
             Some(false) if !self.installed_provisional => return Readiness::Missing,
-            Some(false) if self.waited() => return Readiness::Missing,
-            None if self.waited() => return Readiness::Unknown,
+            Some(false) | None if self.waited() => return Readiness::Unknown,
             Some(false) | None => return Readiness::Checking,
         }
         if account::login::login_arguments(provider, false).is_none() {
@@ -365,6 +364,10 @@ mod tests {
         state.installed.insert(provider, false);
         state.installed_provisional = true;
         assert_eq!(state.readiness(provider), Readiness::Checking);
+        // Nor does a shell that is slow to answer make it absent.
+        state.now_ms = NOW + CHECK_WAIT;
+        assert_eq!(state.readiness(provider), Readiness::Unknown);
+        assert!(!state.readiness(provider).is_unusable());
         state.installed_provisional = false;
         assert_eq!(state.readiness(provider), Readiness::Missing);
 
