@@ -513,7 +513,7 @@ impl Cagents {
             return Task::none();
         }
         self.update_ui.put_aside = Some(job.clone());
-        Task::future(async move {
+        cosmic::Task::future(async move {
             let kept =
                 tokio::task::spawn_blocking(move || crate::update::put_failure_aside(&job)).await;
             match kept {
