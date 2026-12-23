@@ -680,10 +680,10 @@ impl Runtime {
     fn connection_failed_card(&self, stopped: Stopped) -> Element<'static, Message> {
         let mut said = self.connection_cause();
         if self.composer_has_draft() {
-            said.push_str(" Your message wasn't sent. It's kept below.");
+            said.push_str(" Nothing was sent. What you wrote is kept below.");
         }
         let again = stopped.primary.map(|(_, pressed, enabled)| {
-            crate::ui_controls::button::primary("Try again")
+            crate::ui_controls::button::primary("Reconnect")
                 .description("Connects this chat again")
                 .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                 .into()

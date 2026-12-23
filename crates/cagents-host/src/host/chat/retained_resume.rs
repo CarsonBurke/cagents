@@ -588,6 +588,10 @@ pub(super) fn unstarted_for_start(
         }
         // An idle process on the conversation can still write to it.
         if state.chats.values().any(|record| {
+            // One that only reads its saved history cannot.
+            if record.handle().is_read_only_history() {
+                return false;
+            }
             let mut launch = record.session().launch.clone();
             launch.session_id = record.handle().confirmed_session_id();
             super::same_conversation(&launch, &source.launch)

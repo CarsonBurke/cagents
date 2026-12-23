@@ -583,8 +583,8 @@ mod tests {
             1,
             "{said}"
         );
-        assert!(said.contains("Your message wasn't sent."), "{said}");
-        assert!(said.contains("Try again"), "{said}");
+        assert!(said.contains("Nothing was sent."), "{said}");
+        assert!(said.contains("Reconnect"), "{said}");
         assert!(!said.contains("isn't connected"), "{said}");
         assert!(!said.contains(REASON), "{said}");
     }

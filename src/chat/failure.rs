@@ -685,7 +685,7 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
         || says("isn't running this conversation any more")
     {
         return format!(
-            "{program} is no longer running for this chat, and opening it doesn't start it again."
+            "{program} stopped running for this chat. Send a message or press Reconnect to continue."
         )
         .into();
     }
@@ -694,7 +694,7 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
             .into();
     }
     if says("Cannot join existing Codex daemon") {
-        return "The Codex this chat was using can't be reached.".into();
+        return "Codex can't be reached for this chat.".into();
     }
     if let Some(failure) = Failure::parse(provider, message) {
         return format!("{}.", failure.summary).into();
@@ -1476,12 +1476,12 @@ mod tests {
             (
                 Provider::Claude,
                 "Saved Claude history could not be opened without starting a provider. Its exact conversation and draft are retained.",
-                "Claude Code is no longer running for this chat, and opening it doesn't start it again.",
+                "Claude Code stopped running for this chat. Send a message or press Reconnect to continue.",
             ),
             (
                 Provider::Codex,
                 "Cannot join existing Codex daemon at /run/example.socket: gone",
-                "The Codex this chat was using can't be reached.",
+                "Codex can't be reached for this chat.",
             ),
             (
                 Provider::Claude,

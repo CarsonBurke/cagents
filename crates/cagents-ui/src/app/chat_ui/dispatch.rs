@@ -1290,7 +1290,10 @@ impl Cagents {
                     && session.launch.provider == Provider::Claude
                     && session.launch.session_id.is_some()
                     && session.terminal.is_none()
-                    && !session.native_continuity.retains_provider();
+                    && !session.native_continuity.retains_provider()
+                    // It has to be prepared again, which is what refuses
+                    // while another process may still write to it.
+                    && !chat::is_unstarted_resume_successor(&session);
                 if runtime.disconnected {
                     runtime.connect.ask();
                 }

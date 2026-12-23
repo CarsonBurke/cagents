@@ -2865,17 +2865,21 @@ impl Cagents {
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
             }
-        } else if matches!(pending, IdleResumeAction::Submit { .. })
-            && self
+        } else if matches!(pending, IdleResumeAction::Submit { .. }) {
+            let connecting = self
                 .chat_ui
                 .deferred_pane_resumes
-                .contains_key(&target.card)
-            && let Some(runtime) = self.chat_runtime_mut(target)
-        {
-            // It connects once its pane is saved, without the message.
-            runtime.note_attempt(
-                "This chat is still connecting. Send again once it's back; your message is kept.",
-            );
+                .contains_key(&target.card);
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                if connecting {
+                    // It connects once its pane is saved, without the message.
+                    runtime.note_attempt(
+                        "This chat is still connecting. Send again once it's back; your message is kept.",
+                    );
+                } else if runtime.composer_note().is_none() {
+                    runtime.note_attempt(NOT_CONNECTED_NOT_SENT);
+                }
+            }
         }
         reconnect
     }
@@ -3237,6 +3241,10 @@ impl Cagents {
         run_chat_command(target, dispatch, handle)
     }
 }
+
+/// Said where a message was to go once its chat connected, and it didn't.
+pub(super) const NOT_CONNECTED_NOT_SENT: &str =
+    "This chat didn't connect, so your message wasn't sent. It's kept here.";
 
 /// Keeps held follow-ups in the queue with a standing composer note explaining
 /// why they cannot be sent until taken back and changed.

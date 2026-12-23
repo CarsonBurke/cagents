@@ -707,7 +707,11 @@ impl Cagents {
                         }
                     }
                     Some(CardRuntime::Chat(runtime)) => {
-                        runtime.idle_resume = None;
+                        if let Some((_, IdleResumeAction::Submit { .. })) =
+                            runtime.idle_resume.take()
+                        {
+                            runtime.note_attempt(super::super::draft_start::NOT_CONNECTED_NOT_SENT);
+                        }
                         None
                     }
                     _ => None,
