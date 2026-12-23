@@ -1127,7 +1127,7 @@ fn ranked_app() -> (Cagents, tempfile::TempDir) {
             crate::model::TerminalId::new(),
         )),
     );
-    app.account_ui.add_managed_fixture(Provider::Codex, 22);
+    app.account_ui.add_managed_fixture(crate::agent::Provider::Codex, 22);
     let project = app.sidebar_model.projects[0].id;
     let mut other = super::super::tests::terminal_card_state();
     other.title = "Terminal colours".into();
