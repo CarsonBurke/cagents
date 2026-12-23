@@ -437,6 +437,51 @@ fn tags_the_configuration_would_add_are_not_pushed() {
     assert_eq!(git(desk.remote.path(), &["tag", "--list"]), "");
 }
 
+/// Someone else couldn't check out what was pushed.
+#[test]
+fn a_push_is_refused_for_submodule_commits_nobody_else_has() {
+    for (key, value) in [
+        ("push.recurseSubmodules", "check"),
+        ("push.recurseSubmodules", "on-demand"),
+        ("submodule.recurse", "true"),
+    ] {
+        let mut desk = Desk::new();
+        let lib = desk.root().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        git(&lib, &["init", "--quiet"]);
+        git(&lib, &["config", "user.name", "Ada"]);
+        git(&lib, &["config", "user.email", "ada@example.invalid"]);
+        git(&lib, &["config", "commit.gpgsign", "false"]);
+        git(&lib, &["commit", "--quiet", "--allow-empty", "-m", "One"]);
+        git(&lib, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&lib, &["commit", "--quiet", "--allow-empty", "-m", "Two"]);
+        git(desk.root(), &["add", "lib"]);
+        git(desk.root(), &["commit", "--quiet", "-m", "Use lib"]);
+        git(desk.root(), &["config", key, value]);
+        let offer = desk.next().push.unwrap();
+
+        let refused = desk.push(&offer.seen).unwrap_err();
+
+        assert_eq!(refused.code, api::ErrorCode::BadRequest);
+        assert_eq!(
+            refused.message,
+            "Nothing was pushed: No remote has the commits these submodules are at: lib. \
+             Push them there first"
+        );
+        assert_eq!(
+            git(desk.remote.path(), &["branch", "--list", "feature"]),
+            ""
+        );
+
+        git(&lib, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        desk.push(&offer.seen).unwrap();
+        assert_eq!(
+            desk.on_remote("feature"),
+            git(desk.root(), &["rev-parse", "HEAD"])
+        );
+    }
+}
+
 #[test]
 fn a_branch_started_from_anothers_is_not_pushed_onto_it() {
     let mut desk = Desk::new();

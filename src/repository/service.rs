@@ -2488,7 +2488,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     pub(super) fn push_command_to(
         &self,
         request: &PushRequest,
-        commit: Option<&Oid>,
+        commit: Option<(&Oid, SubmoduleCheck)>,
         destination: &RemoteSideRef,
         remote: CheckedRemote<'_>,
     ) -> CommandSpec {
@@ -2497,10 +2497,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if request.target.sets_upstream() && commit.is_none() {
             arguments.push(OsString::from("--set-upstream"));
         }
-        if commit.is_some() {
-            // Whatever the configuration adds to a push was not shown.
+        if let Some((_, submodules)) = commit {
+            // Whatever the configuration adds to a push was not shown. What
+            // it refuses stays refused.
             arguments.push(OsString::from("--no-follow-tags"));
-            arguments.push(OsString::from("--recurse-submodules=no"));
+            arguments.push(OsString::from(match submodules {
+                SubmoduleCheck::Off => "--recurse-submodules=no",
+                SubmoduleCheck::On => "--recurse-submodules=check",
+            }));
         }
         arguments.push(OsString::from(remote.0));
         // An explicit refspec, never a push default: the remote-side ref this
@@ -2509,7 +2513,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // fully qualified `refs/heads/<branch>` here is also what makes the
         // tracking configuration land in the form Git expects to read back.
         // Force is never offered.
-        arguments.push(push_refspec(&request.branch, commit, destination).into());
+        let refspec = push_refspec(
+            &request.branch,
+            commit.map(|(commit, _)| commit),
+            destination,
+        );
+        arguments.push(refspec.into());
         self.running_hooks(self.git_mutation(&request.worktree, arguments))
     }
 
@@ -2535,6 +2544,33 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         self.push_from(request, Some(commit), cancellation)
     }
 
+    /// Whether the configuration has a push look for submodule commits that no
+    /// remote has. One that has it push them too is held to the look alone:
+    /// what goes to other repositories was not shown.
+    fn submodule_check(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<SubmoduleCheck, RepositoryError> {
+        let command = self.git_read(
+            worktree,
+            [
+                "config",
+                "-z",
+                "--get-regexp",
+                r"^(push\.recursesubmodules|submodule\.recurse)$",
+            ],
+        );
+        let output = self.run(&command, cancellation)?;
+        if output.success {
+            Ok(SubmoduleCheck::configured(&output.stdout))
+        } else if output.exit_code == Some(1) {
+            Ok(SubmoduleCheck::Off)
+        } else {
+            Err(git_failure(&command, output).into())
+        }
+    }
+
     fn push_from(
         &self,
         request: &PushRequest,
@@ -2550,7 +2586,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let destination = request.target.remote_side_ref()?;
         let remote =
             self.checked_remote(&request.worktree, request.target.remote(), cancellation)?;
-        let command = self.push_command_to(request, commit, &destination, remote);
+        let shown = match commit {
+            Some(commit) => Some((
+                commit,
+                self.submodule_check(&request.worktree, cancellation)?,
+            )),
+            None => None,
+        };
+        let command = self.push_command_to(request, shown, &destination, remote);
         if request.target.sets_upstream() {
             // The remote-side name is user text on a first publish, so Git
             // validates it before anything leaves the machine.
@@ -2636,6 +2679,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 });
             }
             Ok(output) => {
+                if let Some(submodules) =
+                    push_refused_for_submodules(&output.stdout, &output.stderr, &refspec)
+                {
+                    return Ok(rejected(format!(
+                        "No remote has the commits these submodules are at: {}. \
+                         Push them there first",
+                        submodules.join(", ")
+                    )));
+                }
                 unattempted = !push_may_have_sent(
                     &output.stdout,
                     &output.stderr,
