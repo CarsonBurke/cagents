@@ -1376,6 +1376,16 @@ It gives the most recently written logs priority. The failure record keeps
 the retry state and the last 4,000 characters of output. `wait` points to that
 record even after the full log expires.
 
+The sentinel checks the store hourly and opens **Main Rust build sentinel: no
+release bundles** when bundles have stopped coming: three commits' builds have
+failed since the newest bundle, or `main` has had commits to bundle for two days.
+Builds stopped by failing tests don't count. The two days run from when a commit
+passed its tests, whatever fails later; an untested commit counts only after the
+last one that failed. Commits of a version already released are left out. The
+issue closes once `main`'s newest compiled commit is bundled, or a
+bundle is less than two days behind it. `status` prints the same finding first,
+as `problem`.
+
 Install the service on fw16 beside the sentinel, in
 `~/.config/systemd/user/cagents-prebuild.service`:
 
@@ -1385,7 +1395,7 @@ Description=Prebuild cagents release bundles of main
 
 [Service]
 Type=oneshot
-ExecStart=/absolute/path/to/cagents/scripts/prebuild-release --repository /absolute/path/to/cagents
+ExecStart=/absolute/path/to/cagents/.worktrees/prebuild-release-bootstrap/scripts/prebuild-release --repository /absolute/path/to/cagents
 TimeoutStartSec=infinity
 ```
 
@@ -1393,7 +1403,11 @@ Then run `systemctl --user daemon-reload`; it needs no timer. Like the sentinel,
 `scripts/prebuild-release` keeps `.worktrees/prebuild-release-runner` at
 `origin/main` and hands each run over to the copy there so merged fixes take
 effect automatically (`CAGENTS_PREBUILD_HANDED_OVER=1` runs the checkout's own
-copy instead). The service also owns the detached `.worktrees/.prebuild`
+copy instead). The unit starts from `.worktrees/prebuild-release-bootstrap`, which
+nothing moves; create it once with
+`git worktree add --detach .worktrees/prebuild-release-bootstrap origin/main`. Don't
+start it from the main checkout: one older than the hand-over never updates
+itself. The service also owns the detached `.worktrees/.prebuild`
 checkout. Its offline regression is `python3 -I -B tests/prebuild_release.py -v`.
 
 ### Building on another host
