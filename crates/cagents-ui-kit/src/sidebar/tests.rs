@@ -18758,3 +18758,58 @@ fn attention_decisions_bar_shows_count_refresh_and_holds_height_under_hover() {
         names(&state)
     );
 }
+
+/// TEMPORARY: draws the sidebar at a few widths for a look.
+#[test]
+fn zz_render_narrow_sidebar() {
+    use cosmic::iced::advanced::mouse;
+    use cosmic::iced::advanced::renderer::{Headless, Style};
+    use cosmic::iced::{Color, Rectangle, Size};
+    let Some(out) = std::env::var_os("RUST_CI_OUT").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![display_project(), project()]);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let state = expanded_worktree_state();
+    for (mode, width) in [
+        (SidebarMode::Expanded, 180.0_f32),
+        (SidebarMode::Expanded, 220.0),
+        (SidebarMode::Expanded, 260.0),
+        (SidebarMode::Compact, COMPACT_WIDTH),
+    ] {
+        let mut renderer = headless_renderer();
+        let mut element = view_inner(
+            &model,
+            &state,
+            mode,
+            width,
+            false,
+            &shortcuts,
+            WindowCorner::default(),
+        );
+        let size = Size::new(300.0, 700.0);
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &cosmic::Theme::dark(),
+            &Style {
+                text_color: Color::WHITE,
+                ..Style::default()
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(size),
+        );
+        let pixels = renderer.screenshot(Size::new(600, 1400), 2.0, Color::BLACK);
+        image::RgbaImage::from_raw(600, 1400, pixels)
+            .unwrap()
+            .save(out.join(format!("sidebar-{width}.png")))
+            .unwrap();
+    }
+}

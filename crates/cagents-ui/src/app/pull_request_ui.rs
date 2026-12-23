@@ -1363,7 +1363,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::work::Relation;
 
@@ -1477,6 +1477,27 @@ mod tests {
                 worktrees,
             }),
             first,
+        })
+    }
+
+    /// GitHub's first answer about `conversation`: these pull requests.
+    pub(in crate::app) fn listed_rows(
+        conversation: TerminalId,
+        pull_requests: Vec<crate::work::ConversationPullRequest>,
+    ) -> Action {
+        Action::Conversation(conversation::Watch::Listed {
+            conversation,
+            revision: 1,
+            list: Arc::new(crate::work::ConversationPullRequests {
+                issues: Vec::new(),
+                generated_at_unix_ms: 0,
+                repository: pull_requests.first().map(|row| row.repository.clone()),
+                pull_requests,
+                transcript: crate::work::TranscriptCoverage::Complete,
+                forge_error: None,
+                worktrees: Vec::new(),
+            }),
+            first: true,
         })
     }
 

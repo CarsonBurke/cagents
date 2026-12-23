@@ -8021,6 +8021,233 @@ fn inspector_chat_fixture(width: f32) -> (Cagents, CardId) {
     (app, card)
 }
 
+/// A chat whose open inspector has something in every section: pull requests
+/// with long titles and checks, running and finished subagents, and a
+/// worktree with staged, unstaged, new and conflicted files.
+fn busy_inspector() -> (Cagents, CardId) {
+    use crate::work::{
+        Checks, ConversationPullRequest, DiffStat, PullRequest, PullRequestState, Relation,
+    };
+
+    let (mut app, card) = inspector_chat_fixture(1600.0);
+    app.sidebar_model = crate::sidebar::test_support::panel_model();
+    let CardKind::Chat(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("the fixture's pane is a chat")
+    };
+    session.launch.recipe.working_directory = "/repo/main".into();
+    let conversation = session.id;
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        unreachable!("the fixture's chat is mounted")
+    };
+    runtime.session.launch.recipe.working_directory = "/repo/main".into();
+    let subagent = |id: &str, kind: &str, status, waiting| chat::Subagent {
+        id: id.into(),
+        kind: kind.into(),
+        description: "A long task description told apart from its name".into(),
+        status,
+        waiting,
+        model: None,
+        detail: String::new(),
+        background: true,
+        items: Vec::new(),
+    };
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![
+        subagent(
+            "scout",
+            "Check the retry change against main",
+            chat::ToolStatus::Running,
+            false,
+        ),
+        subagent(
+            "tests",
+            "Run the interface tests",
+            chat::ToolStatus::Running,
+            true,
+        ),
+        subagent(
+            "reader",
+            "Read the earlier decisions",
+            chat::ToolStatus::Succeeded,
+            false,
+        ),
+    ];
+    runtime.child_ordinals.observe(&runtime.snapshot.subagents);
+
+    app.open_pane_inspector_now(card);
+    drop(app.rebind_source_control());
+    app.sync_pull_request_inspector();
+    let repository = crate::github::GitHubRepoKey::new("example.invalid", None, "o", "r").unwrap();
+    let row = |number: u64, title: &str, state, relation| ConversationPullRequest {
+        repository: repository.clone(),
+        number,
+        relation,
+        by_subagent: false,
+        current_branch: number == 4021,
+        pull_request: Some(PullRequest {
+            number,
+            title: title.into(),
+            url: format!("https://example.invalid/o/r/pull/{number}"),
+            state,
+            draft: false,
+            head_oid: String::new(),
+            contains_local_head: true,
+            checks: Some(Checks {
+                passed: 11,
+                failed: 1,
+                pending: 2,
+                cancelled: 0,
+                skipped: 0,
+            }),
+            review: None,
+            updated_at: String::new(),
+            read: Some(crate::work::Read::new("reader", 0)),
+            size: None,
+            created_at: None,
+            mergeable: None,
+        }),
+        observed_at_unix_ms: Some(1),
+        diff: Some(DiffStat {
+            additions: 1204,
+            deletions: 318,
+        }),
+        checks: Vec::new(),
+        changed_files: Some(14),
+    };
+    drop(
+        app.handle_pull_request_ui(crate::app::pull_request_ui::tests::listed_rows(
+            conversation,
+            vec![
+                row(
+                    4021,
+                    "Keep retries in order across a restart",
+                    PullRequestState::Open,
+                    Relation::Created,
+                ),
+                row(
+                    4007,
+                    "Cancel a stopped job's retry",
+                    PullRequestState::Open,
+                    Relation::Pushed,
+                ),
+                row(
+                    3990,
+                    "Say why a job was dropped",
+                    PullRequestState::Merged,
+                    Relation::Created,
+                ),
+            ],
+        )),
+    );
+    (app, card)
+}
+
+/// At the narrowest inspector, as at its default width, every control of its
+/// sections lies inside it and none lies over another.
+#[test]
+fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
+    use iced::advanced::widget::{Operation, operation::Focusable};
+
+    struct Controls(Vec<(Option<widget::Id>, iced::Rectangle)>);
+    impl Operation for Controls {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            self.0.push((id.cloned(), bounds));
+        }
+    }
+
+    let (mut app, card) = busy_inspector();
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(1600.0, 1100.0);
+    app.settings.inspector_fit.share = 1.0;
+    for files in [false, true] {
+        app.context_sections.changes_shown = files;
+        for width in [200.0, 240.0, 300.0, 380.0] {
+            app.settings.inspector_width = width;
+            assert_eq!(app.pane_inspector_width(card), width);
+            let mut element = app.card_view(card, true, false);
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, size),
+            );
+            zz_save(&element, &tree, &node, size, width, files);
+            let mut controls = Controls(Vec::new());
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut controls,
+            );
+            let left = size.width - width;
+            let inside: Vec<_> = controls
+                .0
+                .into_iter()
+                .filter(|(_, bounds)| bounds.center_x() > left && bounds.width > 0.0)
+                .collect();
+            assert!(inside.len() > 12, "{width}: {} controls", inside.len());
+            for (index, (id, bounds)) in inside.iter().enumerate() {
+                assert!(
+                    bounds.x >= left - 0.5 && bounds.x + bounds.width <= size.width + 0.5,
+                    "{width}, files {files}: {id:?} at {bounds:?} leaves the inspector"
+                );
+                for (other, over) in &inside[index + 1..] {
+                    let shared = bounds.intersection(over);
+                    let nested =
+                        |inner: &iced::Rectangle, outer: &iced::Rectangle| inner.is_within(outer);
+                    assert!(
+                        shared.is_none_or(|shared| shared.width <= 0.5 || shared.height <= 0.5)
+                            || nested(bounds, over)
+                            || nested(over, bounds),
+                        "{width}, files {files}: {id:?} at {bounds:?} lies over {other:?} at {over:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn zz_save(
+    element: &Element<'_, crate::app::Message>,
+    tree: &Tree,
+    node: &layout::Node,
+    size: iced::Size,
+    width: f32,
+    files: bool,
+) {
+    use iced::advanced::renderer::{Headless, Style};
+    let Some(out) = std::env::var_os("RUST_CI_OUT").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut renderer = crate::app::tests::headless_renderer();
+    element.as_widget().draw(
+        tree,
+        &mut renderer,
+        &cosmic::Theme::dark(),
+        &Style {
+            text_color: iced::Color::WHITE,
+            ..Style::default()
+        },
+        Layout::new(node),
+        iced::mouse::Cursor::Unavailable,
+        &iced::Rectangle::with_size(size),
+    );
+    let pixels = renderer.screenshot(iced::Size::new(3200, 2200), 2.0, iced::Color::BLACK);
+    let picture = image::RgbaImage::from_raw(3200, 2200, pixels).unwrap();
+    let left = 3200 - (width as u32 + 60) * 2;
+    image::imageops::crop_imm(&picture, left, 0, 3200 - left, 2200)
+        .to_image()
+        .save(out.join(format!("inspector-{width}-files-{files}.png")))
+        .unwrap();
+}
+
 #[test]
 fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
     use iced::advanced::widget::{Operation, operation::Focusable};
