@@ -36,7 +36,10 @@ use rows::{Counts, Figures, Filter, Line, Listing, Row, Standing};
 
 use crate::{
     agent::{ActivityState, Provider},
-    candidates::{Candidate, CandidateId, Revision, State as CandidateState},
+    candidates::{
+        Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision,
+        State as CandidateState,
+    },
     design,
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
@@ -894,7 +897,11 @@ impl State {
                 self.resume()
             }
             Action::Answer(visit, action) => {
-                if self.page_visit() == Some(visit) {
+                // Feedback sent from a page since left and opened again is
+                // still on its way there.
+                let awaited = matches!(&action, page::Action::Sent(id, _)
+                    if self.page.as_ref().is_some_and(|page| page.awaits(*id)));
+                if awaited || self.page_visit() == Some(visit) {
                     return self.update(Action::Page(action));
                 }
                 // The page that asked is gone. Only what the person asked to
@@ -911,11 +918,9 @@ impl State {
                         details: Some(design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
-                    page::Action::Sent(_, Err(error)) => vec![Effect::Notice {
-                        text: "Your feedback couldn’t be sent.".to_owned(),
-                        details: Some(design::failure_cause(&error).to_owned()),
-                        warning: true,
-                    }],
+                    page::Action::Sent(id, result) => {
+                        self.settle_unsent(id, result).into_iter().collect()
+                    }
                     _ => Vec::new(),
                 }
             }
@@ -958,6 +963,50 @@ impl State {
             self.unsent.insert(page.id(), unsent);
         }
         Some(page)
+    }
+
+    /// Takes the answer to feedback whose page was left. What was sent is no
+    /// longer kept as unsent; what wasn't stays, to be sent again from the
+    /// page, and the person hears that it didn't arrive.
+    fn settle_unsent(
+        &mut self,
+        id: uuid::Uuid,
+        result: Result<FeedbackReceipt, String>,
+    ) -> Option<Effect> {
+        let trouble = match &result {
+            Err(error) => Some((
+                "Your feedback couldn’t be sent. Open the candidate to try again.",
+                design::failure_cause(error).to_owned(),
+            )),
+            Ok(receipt) => match &receipt.delivery {
+                FeedbackDelivery::Failed(reason)
+                | FeedbackDelivery::FailedToStart { reason, .. } => {
+                    Some(("Your feedback was saved but not delivered.", reason.clone()))
+                }
+                _ => None,
+            },
+        };
+        let candidate = self
+            .unsent
+            .iter()
+            .find(|(_, unsent)| unsent.awaits(id))
+            .map(|(candidate, _)| *candidate);
+        if let Some(candidate) = candidate
+            && let Some(unsent) = self.unsent.remove(&candidate)
+        {
+            // The page settles it as it would have, had it stayed open.
+            let mut page = Page::new(candidate, None, Vec::new());
+            page.restore(unsent);
+            page.update(page::Action::Sent(id, result), false);
+            if let Some(unsent) = page.take_unsent() {
+                self.unsent.insert(candidate, unsent);
+            }
+        }
+        trouble.map(|(text, details)| Effect::Notice {
+            text: text.to_owned(),
+            details: Some(details),
+            warning: true,
+        })
     }
 
     /// The visit of the page shown, which its effects' answers name.

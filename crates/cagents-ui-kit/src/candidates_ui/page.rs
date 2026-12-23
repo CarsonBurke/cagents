@@ -100,12 +100,26 @@ pub(super) struct Unsent {
     composer: String,
     destination: Option<Destination>,
     drafts: Vec<Draft>,
+    /// Feedback on its way: what it says is still among the rest, until its
+    /// answer tells whether it arrived.
+    sending: Option<Outgoing>,
     failed: Option<(Outgoing, String)>,
 }
 
 impl Unsent {
     pub(super) fn has_drafts(&self) -> bool {
         !self.drafts.is_empty()
+    }
+
+    pub(super) fn is_sending(&self) -> bool {
+        self.sending.is_some()
+    }
+
+    /// Whether this is the feedback the answer to `id` is for.
+    pub(super) fn awaits(&self, id: Uuid) -> bool {
+        self.sending
+            .as_ref()
+            .is_some_and(|outgoing| outgoing.id == id)
     }
 }
 
@@ -1357,29 +1371,30 @@ impl Page {
         self.render_ticket = self.render_ticket.wrapping_add(1);
     }
 
+    /// Whether the answer to the feedback `id` is still to come.
+    pub(super) fn awaits(&self, id: Uuid) -> bool {
+        self.sending
+            .as_ref()
+            .is_some_and(|outgoing| outgoing.id == id)
+    }
+
     /// Takes what the person wrote and has not sent, as the page is left.
     /// A line comment being written is kept as a draft. Feedback on its way
-    /// is not kept: its answer may still record it, and keeping it would
-    /// send it twice.
+    /// is kept as such, so its answer still settles it.
     pub(super) fn take_unsent(&mut self) -> Option<Unsent> {
         self.keep_comment();
-        let mut composer = self.composer.text().trim().to_owned();
-        let mut drafts = std::mem::take(&mut self.drafts);
-        match self.sending.as_ref().map(|outgoing| &outgoing.feedback) {
-            Some(Feedback::Comment(_)) => composer.clear(),
-            Some(Feedback::Review(comments)) => {
-                drafts.retain(|draft| !comments.iter().any(|comment| sent_as(draft, comment)));
-            }
-            None => {}
-        }
         let unsent = Unsent {
-            composer,
+            composer: self.composer.text().trim().to_owned(),
             destination: self.destination,
-            drafts,
+            drafts: std::mem::take(&mut self.drafts),
+            sending: self.sending.take(),
             failed: self.failed.take(),
         };
-        (!unsent.composer.is_empty() || !unsent.drafts.is_empty() || unsent.failed.is_some())
-            .then_some(unsent)
+        (!unsent.composer.is_empty()
+            || !unsent.drafts.is_empty()
+            || unsent.sending.is_some()
+            || unsent.failed.is_some())
+        .then_some(unsent)
     }
 
     /// Restores what was written on this candidate's page before it was
@@ -1388,6 +1403,7 @@ impl Page {
         self.composer = text_editor::Content::with_text(&unsent.composer);
         self.destination = unsent.destination;
         self.drafts = unsent.drafts;
+        self.sending = unsent.sending;
         self.failed = unsent.failed;
         self.relines();
     }

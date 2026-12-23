@@ -977,7 +977,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Sent(uuid::Uuid::from_u128(9), Err("the author stopped".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text == "Your feedback couldn’t be sent." && details == "the author stopped"),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback couldn’t be sent.") && details == "the author stopped"),
         "{effects:?}"
     );
 }
@@ -1133,15 +1133,83 @@ fn feedback_written_and_not_sent_survives_leaving_the_page() {
         "Split this function"
     );
 
-    // What is on its way is not kept, so it is never sent twice.
+    // What is on its way is still on its way there, so it is never sent
+    // twice, and its answer settles it.
     let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
     assert_eq!(
         outgoing.feedback,
         Feedback::Comment("Split this function".into())
     );
+    let left = state.page_visit().expect("a page is open");
     state.update(Action::Back);
     state.open_page(first.id);
-    assert_eq!(state.page().unwrap().composer_text().trim(), "");
+    assert_eq!(state.page().unwrap().sending(), Some(&outgoing));
+    assert!(
+        state.update(Action::Page(page::Action::Send)).is_empty(),
+        "one send at a time"
+    );
+    state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Ok(receipt(&outgoing))),
+    ));
+    let page = state.page().unwrap();
+    assert_eq!(page.sending(), None);
+    assert_eq!(page.composer_text().trim(), "");
+}
+
+/// The daemon's word that it took `outgoing` and is delivering it.
+fn receipt(outgoing: &page::Outgoing) -> FeedbackReceipt {
+    FeedbackReceipt {
+        event: Event {
+            sequence: 5,
+            at_ms: 200,
+            kind: EventKind::Feedback {
+                id: outgoing.id,
+                feedback: outgoing.feedback.clone(),
+                destination: outgoing.destination.clone(),
+                delivery: FeedbackDelivery::Pending,
+            },
+        },
+        delivery: FeedbackDelivery::Pending,
+    }
+}
+
+#[test]
+fn feedback_that_fails_after_its_page_was_left_is_kept_to_send_again() {
+    let first = candidate(1, "First", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    write(&mut state, "Split this function");
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Err("the author stopped".into())),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Notice { details: Some(details), warning: true, .. }] if details == "the author stopped"),
+        "{effects:?}"
+    );
+    state.open_page(first.id);
+    assert_eq!(
+        state.page().unwrap().composer_text().trim(),
+        "Split this function"
+    );
+    let retried = sent(&state.update(Action::Page(page::Action::Retry)));
+    assert_eq!(
+        retried, outgoing,
+        "the same request, so it is recorded once"
+    );
+
+    // Once it does arrive, nothing is left to send.
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Sent(outgoing.id, Ok(receipt(&outgoing))),
+    ));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(state.unsent.is_empty());
 }
 
 #[test]
