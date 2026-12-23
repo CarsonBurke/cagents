@@ -77,10 +77,6 @@ const DETAILS: [Detail; 5] = {
 };
 
 impl Segment {
-    fn warns(&self) -> bool {
-        self.figures.iter().any(|figure| figure.tone.warns())
-    }
-
     /// The whole segment as one line.
     fn words(&self) -> String {
         self.agent
@@ -353,15 +349,6 @@ impl Cagents {
         BarAccounts { current, low }
     }
 
-    /// Whether the account at the front of the bar can't, or soon can't,
-    /// take work, so nothing passing may take its place.
-    pub(in crate::app) fn bar_account_warns(&self) -> bool {
-        let BarAccounts { current, low } = self.bar_accounts();
-        !low.is_empty()
-            || current
-                .is_some_and(|account| self.lead_chip(account, self.account_ui.now_ms).tone.warns())
-    }
-
     /// `account` by its tightest limit.
     fn lead_chip(&self, account: &AccountState, now: Millis) -> Chip {
         chip(
@@ -449,15 +436,12 @@ impl Cagents {
         let words;
         if segments.is_empty() {
             // With no agent in front and nothing running low, the bar says
-            // just that, provided the accounts' figures bear it out.
-            let tones: Vec<ChipTone> = self
-                .popup_accounts()
-                .map(|account| self.lead_chip(account, now))
-                .filter(|chip| chip.known)
-                .map(|chip| chip.tone)
-                .collect();
-            let any_left =
-                tones.contains(&ChipTone::Current) && !tones.iter().any(|tone| tone.warns());
+            // just that, provided every account's figures are known and
+            // bear it out.
+            let any_left = self.popup_accounts().all(|account| {
+                let chip = self.lead_chip(account, now);
+                chip.known && chip.tone == ChipTone::Current
+            });
             let all_well = "No account is running low";
             words = any_left.then(|| all_well.to_owned());
             let quiet = |text: &'static str| -> Element<'_, Message> {

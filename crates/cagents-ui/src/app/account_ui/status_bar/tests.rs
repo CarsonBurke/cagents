@@ -91,7 +91,6 @@ fn the_bar_names_the_account_of_the_chat_in_front_and_when_it_resets() {
     let id = account(&mut app, Provider::Claude, 1, 0.41);
     chat_on(&mut app, &id);
     assert_eq!(named(&app), (Some(id.clone()), Vec::new()));
-    assert!(!app.bar_account_warns());
     let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
     assert_eq!(segment.agent, Some(Provider::Claude.label()));
     assert_eq!(segment.figures.len(), 1);
@@ -145,7 +144,6 @@ fn another_account_is_named_only_while_it_is_in_use_and_nearly_out() {
     let _ = app.workspace.focus(front_card);
     app.note_agent_in_front();
     assert_eq!(named(&app), (Some(front.clone()), vec![other.clone()]));
-    assert!(app.bar_account_warns());
     // The one with the least left comes first, and one that is out before
     // any that is low.
     chat_on(&mut app, &idle);
@@ -207,7 +205,6 @@ fn an_account_with_no_figures_is_named_without_one() {
     chat_on(&mut app, &id);
     let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
     assert!(segment.figures.is_empty());
-    assert!(!segment.warns());
     let heard = spoken(&app, 900.0).unwrap();
     assert!(!heard.contains("Checking"), "{heard}");
 }
@@ -225,8 +222,9 @@ fn with_no_agent_in_front_the_bar_says_only_whether_an_account_is_low() {
     let idle = account(&mut app, Provider::Claude, 2, 0.97);
     assert_eq!(named(&app), (None, Vec::new()));
     assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+    // Nor is it made while one account's figures aren't known.
     app.account_ui.set_session_usage_fixture(&idle, None);
-    // Nothing is known yet, so nothing is claimed.
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
     app.account_ui.set_session_usage_fixture(&id, None);
     assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"),);
     // New chats start on it, so it matters though none is open.
