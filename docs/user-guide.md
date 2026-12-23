@@ -361,15 +361,18 @@ The Source control and Files views:
   commits you don't, the same choice appears under the error. Files both sides
   changed show as conflicts, with **Continue** and **Abort**. Pulling never
   stashes: Git won't rebase until your changes are committed, and won't merge
-  over a file you have changed. If you amended or rebased commits that were
-  already pushed, pulling would bring the old ones back, so it isn't offered.
+  over a file you have changed. Pull also stops before replacing a file Git
+  ignores here with one the remote has started tracking. If you amended or
+  rebased commits that were already pushed, pulling would bring the old ones
+  back, so it isn't offered.
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,
   wait their turn instead. **Cancel** stops a commit, push or fetch, though not
   yet in a worktree on another device. Cancelling a pull stops its fetch; once
   the commits have arrived, Git has ten seconds to finish joining them. After
-  that it is stopped, and a rebase or merge left half done is undone. If only a
+  that it is stopped, and a rebase or merge left half done is undone, unless
+  tracked files changed during a rebase, which undoing would reset. If only a
   hook that runs after a merge was left, the commits stay.
   `Ctrl+Enter` commits when either field is focused and staged changes are ready.
   With a changed file focused, `Space` stages or unstages it and `Delete` asks
