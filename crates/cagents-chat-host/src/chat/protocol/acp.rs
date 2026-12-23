@@ -28,7 +28,7 @@
 //!
 //! Antigravity's subagents are listed apart from the parent, with the steps
 //! of theirs that reach its session; see [`subagents`].
-use super::{Adapter, MetadataWake, ProcessSpec, QueuedInput, Step};
+use super::{Adapter, HeldPrompt, MetadataWake, ProcessSpec, QueuedInput, Step};
 use crate::agent::background::Tasks;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
@@ -522,6 +522,9 @@ struct Steered {
     /// The `session/prompt` that carried it.
     request: u64,
     message: Queued,
+    /// The agent's input took the whole prompt. Until then no response can
+    /// have read it.
+    written: bool,
     /// It was sent while a model response was being generated. That
     /// response had begun without it, so the one after it reads it.
     after_response: bool,
@@ -1720,6 +1723,7 @@ impl Acp {
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
+        step.held_prompt = Some(HeldPrompt::Steer(id));
         if let Some(turn) = &mut self.turn {
             turn.requests.push(id);
         }
@@ -1729,6 +1733,7 @@ impl Acp {
             Steered {
                 request: id,
                 message,
+                written: false,
                 after_response,
                 courier,
             }
@@ -1742,6 +1747,10 @@ impl Acp {
     /// A model response began after the messages steered into the turn
     /// before it: the agent has read them, and they join the transcript here.
     fn read_steered(&mut self, events: &mut Vec<Event>) {
+        // This response began without what was not yet written to the agent.
+        for steered in &mut self.steered {
+            steered.after_response |= !steered.written;
+        }
         if self.steered.iter().all(|steered| steered.after_response) {
             return;
         }
@@ -1907,7 +1916,7 @@ impl Acp {
         if count >= MAX_QUEUED || held + message.bytes > MAX_QUEUED_BYTES {
             self.next_queued -= 1;
             return Err(format!(
-                "{} has as many messages waiting as it can hold; wait for them to go, or remove one.",
+                "{} has as many messages waiting as it can hold. Send the queued ones first, or remove one.",
                 self.profile.label
             ));
         }
@@ -1977,19 +1986,26 @@ impl Acp {
         )
     }
 
-    /// Everything queued, as one prompt: each message's blocks in the order
-    /// they were written, and each message shown as it was written.
-    fn take_queued(&mut self, step: &mut Step) -> Option<(Vec<Value>, Vec<Item>)> {
-        if self.queued.is_empty() {
-            return None;
-        }
+    /// Begins a turn with `messages`, taken from the queue, as one prompt:
+    /// each message's blocks in the order they were written, and each message
+    /// shown as it was written. Their exact input stays recoverable until the
+    /// actor has written the prompt's full frame.
+    fn begin_held_turn(&mut self, messages: Vec<Queued>, step: &mut Step) {
         let (mut blocks, mut items) = (Vec::new(), Vec::new());
-        for queued in std::mem::take(&mut self.queued) {
-            blocks.extend(queued.blocks);
-            items.extend(queued.items);
+        let mut staged = StagedQueue {
+            inputs: Vec::with_capacity(messages.len()),
+            bytes: 0,
+        };
+        for message in messages {
+            blocks.extend(message.blocks);
+            items.extend(message.items);
+            staged.inputs.push(message.input);
+            staged.bytes += message.bytes;
         }
         self.queue_changed(step);
-        Some((blocks, items))
+        let request = self.begin_turn(blocks, items, step);
+        self.staged_queue.insert(request, staged);
+        step.held_prompt = Some(HeldPrompt::Turn(request));
     }
 
     /// The latest prompt the provider took up supplies the turn's outcome.
@@ -2149,7 +2165,9 @@ impl Acp {
         // A stop forgets it, and one that failed may never have reached
         // it: it waits for the next turn, held for the reader.
         let returned = if kind == Kind::Succeeded && !cancelling {
+            // Its answer proves that every prompt before it arrived.
             for steered in &mut self.steered {
+                steered.written = true;
                 steered.after_response = false;
             }
             self.read_steered(&mut step.events);

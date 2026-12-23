@@ -403,6 +403,19 @@ impl Cagents {
         self.save_settings_task(false)
     }
 
+    /// Saves what new chats start with, changed on purpose in Settings or
+    /// with "Make default": a failure to is said, unlike one to remember a
+    /// choice made in a chat.
+    pub(super) fn save_new_chat_choices(
+        &mut self,
+        choices: impl IntoIterator<Item = settings::ChatPreference>,
+    ) -> Task<Message> {
+        for choice in choices {
+            self.settings_persistence.record_chat_preference(choice);
+        }
+        self.save_settings_task(false)
+    }
+
     pub(super) fn save_settings_now(&mut self) -> Result<(), String> {
         let mut settings = self.capture_settings_save();
         // The final SQLite view does not need a writable settings file or

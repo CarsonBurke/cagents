@@ -43,6 +43,12 @@ pub(crate) struct Simple {
     /// Whether it runs in the background, as before `&`, alongside what
     /// follows it.
     pub(crate) background: bool,
+    /// Whether what follows it runs only if it succeeded, as after `&&`,
+    /// wherever its output goes.
+    pub(crate) required: bool,
+    /// Whether it is in a subshell, `(…)`, whose operators the line keeps no
+    /// record of.
+    pub(crate) grouped: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -320,6 +326,8 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
                 }
                 current.hides_output = redirects_stdout;
                 current.background = separator == "&";
+                current.required = separator == "&&";
+                current.grouped = !groups.is_empty();
                 finish(&mut current, &mut simples);
                 assignments = true;
                 has_command = false;

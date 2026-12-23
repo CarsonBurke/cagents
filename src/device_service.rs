@@ -2927,6 +2927,23 @@ pub struct AccountSnapshot {
         deserialize_with = "known_providers"
     )]
     pub signed_out: std::collections::BTreeSet<crate::agent::Provider>,
+    /// The harnesses turned off in this computer's Settings, which it starts
+    /// no new agent on.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeSet::is_empty",
+        deserialize_with = "known_providers"
+    )]
+    pub turned_off: std::collections::BTreeSet<crate::agent::Provider>,
+    /// The harnesses with an account last seen able to work, which a new
+    /// agent prefers where no harness was chosen
+    /// ([`crate::new_agents::Standing::Proven`]).
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeSet::is_empty",
+        deserialize_with = "known_providers"
+    )]
+    pub proven: std::collections::BTreeSet<crate::agent::Provider>,
 }
 #[cfg(any(feature = "ui", feature = "host"))]
 fn known_providers<'de, D: serde::Deserializer<'de>>(
@@ -2955,6 +2972,88 @@ fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
         unset_environment: Default::default(),
     };
     account.bind_home(&mut recipe).is_ok() && crate::chat::antigravity_configured_bypass(&recipe)
+}
+
+/// Whether `account`'s last reading shows it can work: signed in, whether or
+/// not it has usage left, or set up and answering without saying who is
+/// signed in, as Codex does on an API key.
+#[cfg(feature = "host")]
+fn proven(account: &crate::account::Account, entry: &crate::account::cache::Entry) -> bool {
+    use crate::account::UsageStatus;
+    match entry.snapshot.status {
+        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited => true,
+        UsageStatus::NeedsLogin => false,
+        UsageStatus::Unavailable => {
+            entry.identity.is_some() || account.resolved_home().is_some_and(|home| home.is_dir())
+        }
+    }
+}
+
+/// The harnesses among `accounts` that are signed out, and those shown able
+/// to work, by each account's last reading.
+#[cfg(feature = "host")]
+fn logins(
+    accounts: &[crate::account::Account],
+    cache_keys: &std::collections::BTreeMap<crate::account::AccountId, String>,
+    entries: &std::collections::BTreeMap<String, crate::account::cache::Entry>,
+) -> (
+    std::collections::BTreeSet<crate::agent::Provider>,
+    std::collections::BTreeSet<crate::agent::Provider>,
+) {
+    let read = || {
+        accounts.iter().map(move |account| {
+            let entry = cache_keys
+                .get(&account.id())
+                .and_then(|key| entries.get(key));
+            (account, entry)
+        })
+    };
+    let signed_out = crate::new_agents::signed_out(
+        read().map(|(account, entry)| (account.provider, entry.map(|entry| entry.snapshot.status))),
+    );
+    let proven = read()
+        .filter(|(account, entry)| entry.is_some_and(|entry| proven(account, entry)))
+        .map(|(account, _)| account.provider)
+        .collect();
+    (signed_out, proven)
+}
+
+/// Who can start an agent on this computer, as [`accounts`] tells the
+/// others, for the daemon's own new agents.
+#[cfg(feature = "host")]
+pub fn computer(settings: &crate::settings::AppSettings) -> crate::new_agents::Computer {
+    use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
+    let homes = Homes::installation();
+    // Accounts that can't be read rule nothing out.
+    let accounts = Store::installation()
+        .and_then(|store| store.load().ok())
+        .map(|registry| registry.accounts(homes.as_ref()))
+        .unwrap_or_default();
+    let cache_keys = accounts
+        .iter()
+        .filter_map(|account| account.cache_key().map(|key| (account.id(), key)))
+        .collect();
+    let entries = Cache::installation()
+        .map(|cache| cache.load(crate::chat::now_ms().unwrap_or_default()))
+        .unwrap_or_default();
+    let (signed_out, proven) = logins(&accounts, &cache_keys, &entries);
+    crate::new_agents::Computer {
+        installed: probe::provider_installations(probe::current_search_path().as_deref()),
+        turned_off: turned_off(settings),
+        signed_out,
+        proven,
+    }
+}
+
+/// The harnesses `settings` turn off.
+#[cfg(feature = "host")]
+fn turned_off(
+    settings: &crate::settings::AppSettings,
+) -> std::collections::BTreeSet<crate::agent::Provider> {
+    crate::agent::Provider::ALL
+        .into_iter()
+        .filter(|provider| !settings.uses_provider(*provider))
+        .collect()
 }
 
 /// Keep the interrupted-removal sweep under admission. Permission previews
@@ -3007,21 +3106,18 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
         supports_antigravity_resume_policy: true,
         new_agents: None,
         signed_out: Default::default(),
+        turned_off: Default::default(),
+        proven: Default::default(),
     };
-    snapshot.signed_out = crate::new_agents::signed_out(accounts.iter().map(|account| {
-        (
-            account.provider,
-            snapshot
-                .cache_keys
-                .get(&account.id())
-                .and_then(|key| snapshot.entries.get(key))
-                .map(|entry| entry.snapshot.status),
-        )
-    }));
+    (snapshot.signed_out, snapshot.proven) =
+        logins(&accounts, &snapshot.cache_keys, &snapshot.entries);
     release_admission();
-    snapshot.new_agents = crate::instance::settings_path()
-        .and_then(|path| crate::settings::load(path).ok())
-        .map(|settings| crate::new_agents::Defaults::of(&settings));
+    if let Some(settings) =
+        crate::instance::settings_path().and_then(|path| crate::settings::load(path).ok())
+    {
+        snapshot.turned_off = turned_off(&settings);
+        snapshot.new_agents = Some(crate::new_agents::Defaults::of(&settings));
+    }
     snapshot.antigravity_bypass_accounts = accounts
         .iter()
         .filter(|account| antigravity_draft_bypass(account))

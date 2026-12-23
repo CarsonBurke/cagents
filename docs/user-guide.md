@@ -808,10 +808,12 @@ Its `holder` is the [session that holds it](#who-holds-a-card): `id`, `provider`
 `state` is `working`, `waiting` for the user, `background` while something it
 started still runs, `scheduled` when it goes on by itself later, `idle`,
 `limited`, `exited` when only the agent is gone, `closed` when its tab is too,
-or `unknown`.
+or `unknown`. Its `sent_back` says what became of its pull request's
+[problems](#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
+when nothing more happens without you.
 `--fields` names the fields of each card to keep and prints only the cards,
 each with every field named, even one the row would leave out, and
-`data.omitted`; with `holder` among them, also `data.reading_holders` and
+`data.omitted`; with `holder` or `sent_back` among them, also `data.reading_holders` and
 `data.holders_unavailable` where some holders can't be known yet. It implies `--json`; an unknown field is refused with the list
 of valid ones.
 
@@ -911,6 +913,46 @@ the agents only `in_worktree`, with `relation` `me` on the caller's own.
 sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
+
+### Problems go back to the agent
+
+When a pull request you handed over conflicts with its base branch, fails a check
+or is refused by a reviewer, cagents tells its agent, which carries on. This uses
+your allowance. You handed a pull request over when you started a new agent with
+its task, with `cagents agent spawn` in a shell of yours or from your phone, and
+that agent or one it started opened the pull request or pushed its branch. A chat
+started in the window, a saved command and an automation are not work handed over.
+
+The message is marked as from cagents, never as yours, names the problem and the
+commit, and changes nothing the agent may do. It never repeats what a review
+says: it links to that review and tells the agent to act on no other, since
+anyone can comment on a public pull request. Nothing is sent about a draft. The
+message goes once the agent, and any agent that started it, has finished its
+turn:
+
+- For a conflict, once GitHub is sure of it. When one merge puts several
+  branches in conflict, their agents are told two minutes apart.
+- For a failed check, once every check has finished, and not when the check's
+  newest finished run on the base branch failed too. The row then says so, and the
+  agent is told if it still fails after the base passes again.
+- For a review that asks for changes, once for each review, and only from someone
+  who can push to the repository.
+
+An agent hears of a problem once at each commit. After two tries at the same
+problem, or six messages about one pull request within 24 hours, it needs you.
+A message of yours waiting for the agent goes first, and so does a question it
+asked you. An agent at its usage limit is told once the limit is over. One you
+closed is left as it is, and one that runs in a terminal is never told. One you
+stopped is left until it works again, as when you write to it, and so are the
+agents it started. A message cagents left it that it had not begun on when you
+stopped it is never given to it, and still counts as sent. When cagents
+can't tell for certain which agent a pull request belongs to, it tells nobody.
+Each computer counts its own messages, so two computers with agents on the same
+pull request can each send that many.
+
+`cagents work` says beside the pull request how it stands, such as "Sent back to
+its agent" or "Needs you: `test` still fails after two tries". To stop all of it,
+turn off **Settings → General → Pull requests → Send problems back to the agent**.
 
 ### How the board stays current
 

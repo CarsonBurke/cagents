@@ -15,7 +15,8 @@ pub use form::{
     settings_update,
 };
 pub use pane::{
-    Action, DefaultChoice, DictationSettings, SettingsContext, UpdateSummary, category_icon,
+    Action, DefaultChoice, DictationSettings, NewChats, NewChatsAction, NewChatsAgent,
+    NewChatsChoice, NewChatsScope, SettingsContext, UpdateSummary, category_icon,
     record_shortcut_button, settings_pane,
 };
 
