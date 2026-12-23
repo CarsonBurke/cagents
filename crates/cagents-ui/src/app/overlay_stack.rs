@@ -516,7 +516,7 @@ impl Cagents {
                 .map(|close| dirty_close_control_id(close.card, close.focused)),
             ModalLayer::AutomationDraft => Some(crate::automation_ui::draft_dialog_focus_id()),
             #[cfg(target_os = "linux")]
-            ModalLayer::BrowserImport => Some(widget::Id::new("dialog.browser-import.cancel")),
+            ModalLayer::BrowserImport => Some(self.browser_import.focus()),
             ModalLayer::ChatClose => Some(self.chat_close_focus()),
             ModalLayer::TerminalClose => self.terminal_close_focus(),
             ModalLayer::SettingsResetConfirm => {
