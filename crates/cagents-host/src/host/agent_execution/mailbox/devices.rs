@@ -1289,6 +1289,7 @@ mod tests {
             prove(
                 device_connection(&device, 63),
                 "elsewhere",
+                Purpose::Mail,
                 Instant::now() + REQUEST
             )
             .is_err()

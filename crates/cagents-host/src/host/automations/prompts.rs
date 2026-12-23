@@ -1712,7 +1712,7 @@ fn answer_session(
 mod tests {
     use super::{
         super::service::{Moved, Moves},
-        Answerer, PROGRESS_SAMPLE, STALLED_AFTER, TerminalId, Watch, Work, chat,
+        Answerer, Key, PROGRESS_SAMPLE, STALLED_AFTER, TerminalId, Watch, Work, chat,
     };
     use std::time::{Duration, Instant};
     use uuid::Uuid;

@@ -314,7 +314,7 @@ fn a_prompt_left_for_the_person_stays_theirs_when_it_reappears() {
     assert!(due_for(&ledger, A).is_empty());
     // Nor after the daemon restarts, from what the store kept.
     let mut restarted = Ledger::default();
-    restarted.restore([(key(session, "r1"), prompt.clone(), 1_000)]);
+    restarted.restore([(key.clone(), prompt.clone(), 1_000)]);
     restarted.observe(shown(), none(), 4_000);
     assert!(due_for(&restarted, A).is_empty());
 }
@@ -354,7 +354,7 @@ fn what_waits_when_the_automation_is_turned_on_stays_for_the_person() {
     );
     let due = due_for(&ledger, A);
     assert_eq!(due.len(), 1);
-    assert_eq!(due[0].0.1, "new");
+    assert_eq!(due[0].0.prompt, "new");
 }
 
 #[test]
