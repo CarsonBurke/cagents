@@ -367,7 +367,7 @@ export const UNPUBLISHED_DOCS = [
   "codex-cost-estimates.md", "development.md", "editable-accessibility.md", "experiments.md",
   "fixture-workspace.md", "fixtures.md", "mobile-api.md", "native-chat-capacity.md",
   "native-chat-parity.md", "performance.md", "persistence.md", "releasing.md",
-  "terminal-accessibility.md",
+  "terminal-accessibility.md", "words.md",
 ];
 
 export const docPages = Object.fromEntries(DOC_GROUPS.flatMap(({ name: group, pages }) =>

@@ -237,7 +237,7 @@ already be open when the chat opens, so they toggle it only when it is not:
 ```sh
 # List mentioned pull requests too; the setting is off by default.
 evidence drive key ctrl+comma >/dev/null
-evidence drive wait 'App theme' --timeout 15 >/dev/null
+evidence drive wait 'Interface size' --timeout 15 >/dev/null
 # OCR splits the search field's placeholder unpredictably; its icon sits at its left.
 search=$(evidence drive --json observe | python3 -c '
 import json, sys
@@ -380,7 +380,7 @@ WebP dimensions and update the origin if the pane moves.
 | Chat and terminal | Switch **Fix the token refresh race** from Claude Code chat to its terminal and keep the same pane width. |
 | Editor and review | Open the changed `src/api.rs` beside the feat-webhook-retries chat, first in the editor and then as a working-tree diff. |
 | Worktrees | Open the Worktrees pane beside that chat. Capture the Work board separately as described below. |
-| CLI | Run `tests/fixtures/website-scene.sh cli`, open a terminal in **Fix the token refresh race** with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window. The terminal starts your own login shell, whose prompt names you and the build host, so run `exec bash --norc --noprofile`, then `PS1='$ '`, then `clear; cagents ls; cagents account list`. Hide the inspectors, which name the build host too. |
+| CLI | Run `tests/fixtures/website-scene.sh cli`, open a terminal in **Fix the token refresh race** with <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and press <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window. The terminal starts your own login shell, whose prompt names you and the build host, so run `exec bash --norc --noprofile`, then `PS1='$ '`, then `clear; cagents ls; cagents account list`. |
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
 

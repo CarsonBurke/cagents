@@ -1128,8 +1128,21 @@ pub(super) struct Consent {
 }
 
 impl Consent {
-    pub(super) fn conversations(&self) -> usize {
-        self.conversations
+    /// The chats deleting stops and closes.
+    pub(super) fn chats(&self) -> usize {
+        self.showing(|source| matches!(source, PaneSource::Chat(_)))
+    }
+
+    /// The terminals deleting stops and closes.
+    pub(super) fn terminals(&self) -> usize {
+        self.showing(|source| matches!(source, PaneSource::Terminal(_)))
+    }
+
+    fn showing(&self, wanted: fn(&PaneSource) -> bool) -> usize {
+        self.panes
+            .iter()
+            .filter(|(_, source)| wanted(source))
+            .count()
     }
 
     /// The agents among its panes that `state` shows in the middle of what
@@ -1146,37 +1159,6 @@ impl Consent {
                     .is_some_and(|activity| activity.state.is_unfinished())
             })
             .collect()
-    }
-
-    /// The conversations and terminals deleting closes, as the confirmation
-    /// names them: "its conversation and 2 terminals".
-    fn closes(&self) -> Option<String> {
-        let count = |wanted: fn(&PaneSource) -> bool| {
-            self.panes
-                .iter()
-                .filter(|(_, source)| wanted(source))
-                .count()
-        };
-        let chats = count(|source| matches!(source, PaneSource::Chat(_)));
-        let terminals = count(|source| matches!(source, PaneSource::Terminal(_)));
-        let phrase = |count: usize, noun: &str| match count {
-            1 => noun.to_owned(),
-            count => format!("{count} {noun}s"),
-        };
-        match (chats, terminals) {
-            (0, 0) => None,
-            (chats, 0) => Some(format!("its {}", phrase(chats, "conversation"))),
-            (0, terminals) => Some(format!("its {}", phrase(terminals, "terminal"))),
-            (chats, 1) => Some(format!(
-                "its {} and a terminal",
-                phrase(chats, "conversation")
-            )),
-            (chats, terminals) => Some(format!(
-                "its {} and {}",
-                phrase(chats, "conversation"),
-                phrase(terminals, "terminal")
-            )),
-        }
     }
 
     /// Whether deleting the channel as it is now loses nothing beyond what
@@ -3741,11 +3723,12 @@ impl Cagents {
     pub(super) fn channel_dialog_view(&self) -> Option<Element<'_, Message>> {
         let dialog = self.channel_ui.dialog.as_ref()?;
         let mut rows: Vec<Element<'_, Message>> = vec![
-            design::title("Delete channel?").into(),
-            super::notice_body(match dialog.consent.closes() {
-                None => format!("Delete \"{}\" from this workspace?", dialog.title),
-                Some(closes) => format!("Delete \"{}\" and close {closes}?", dialog.title),
-            }),
+            design::title(format!("Delete \u{201c}{}\u{201d}?", dialog.title)).into(),
+            super::notice_body(closing_note(
+                1,
+                dialog.consent.chats(),
+                dialog.consent.terminals(),
+            )),
         ];
         let working = dialog.consent.working_agents(&self.sidebar_state);
         rows.extend(self.stopped_cards(&working).map(super::notice_warning));
@@ -3774,10 +3757,9 @@ impl Cagents {
         if let Some(reason) = self.workspace_write_hold_reason() {
             rows.push(design::caption(reason).into());
         }
-        if self.asks(CONFIRMATION) {
-            rows.push(self.dont_ask_again_control(CONFIRMATION, true));
-        }
-        let actions = super::dialog_ui::confirmation_actions(
+        let actions = super::dialog_ui::confirmation_actions_beside(
+            self.asks(CONFIRMATION)
+                .then(|| self.dont_ask_again_control(CONFIRMATION, true)),
             crate::ui_controls::button::secondary("Cancel")
                 .id(cancel_id())
                 .on_press(Message::ChannelUi(Action::Dismiss)),
@@ -4350,6 +4332,47 @@ fn wait_for_channel_start(id: ChannelId, deadline: Instant) -> Task<Message> {
         .await;
         Message::ChannelUi(Action::RetryDelete(id, deadline))
     })
+}
+
+/// Where the app reopens a chat that isn't in a pane, as the commands that
+/// get there are labeled.
+pub(super) const REOPENING_CHATS: &str = "from Resume conversation in the new tab (+) menu";
+
+/// What deleting `channels` channels does to the `chats` and `terminals` in
+/// them: what closes, what can be opened again and where, and what is gone.
+pub(super) fn closing_note(channels: usize, chats: usize, terminals: usize) -> String {
+    let some = |count: usize, noun: &str| match count {
+        1 => format!("a {noun}"),
+        count => format!("{count} {noun}s"),
+    };
+    let one_or_many =
+        |count: usize, one: &'static str, many: &'static str| if count == 1 { one } else { many };
+    let channel = one_or_many(channels, "The channel", "The channels");
+    let its = one_or_many(channels, "its", "their");
+    let terminal = one_or_many(terminals, "terminal", "terminals");
+    let again = format!(
+        "You can open the {} again {REOPENING_CHATS}.",
+        one_or_many(chats, "chat", "chats")
+    );
+    match (chats, terminals) {
+        (0, 0) => format!(
+            "No chats or terminals are open in {}.",
+            one_or_many(channels, "it", "them")
+        ),
+        (chats, 0) => format!(
+            "This stops and closes {}. {again} {channel} can't be brought back.",
+            some(chats, "chat")
+        ),
+        (0, terminals) => format!(
+            "This stops and closes {}. {channel} and {its} {terminal} can't be brought back.",
+            some(terminals, "terminal")
+        ),
+        (chats, terminals) => format!(
+            "This stops and closes {} and {}. {again} {channel} and {its} {terminal} can't be brought back.",
+            some(chats, "chat"),
+            some(terminals, "terminal")
+        ),
+    }
 }
 
 /// What the delete confirmation says about unsaved editors, naming each.

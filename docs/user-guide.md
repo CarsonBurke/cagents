@@ -123,7 +123,7 @@ are listed there too, if there are any.
 
 - Drag a project header to reorder projects; every window on the device, and a device window viewing it, shows the same order, and it survives restarts.
   Project headers stay visible while scrolling. The primary worktree stays
-  first; **Settings → General → Worktrees** orders the rest by newest, oldest,
+  first; **Settings → Projects** orders the rest by newest, oldest,
   or name.
 - Worktree labels prefer the matching pull request title and fall back to a
   readable branch basename; tooltips and search keep the full branch name.
@@ -264,12 +264,12 @@ determine which models and permission modes are available.
   viewport width, repeating while held, and on a wide window through
   **1/4, 1/5 and 1/6** too, as far as that many panes fit side by side.
   Widths stay relative to the viewport when the window is resized. New panes
-  default to half the viewport (Settings → Appearance → **New pane width**).
+  default to half the viewport (Settings → Appearance → **New panes take**).
 - **Alt+Shift+W** fits the panes to the window: it gives every pane the same
-  width, putting as many side by side as fit, up to **Panes side by side**.
+  width, putting as many side by side as fit, up to **Most panes side by side**.
   Panes beyond those keep the same width and are reached by scrolling, and
   the focused pane stays in view.
-- Settings → Appearance → **Panes side by side** (6 by default, 2–8) caps how
+- Settings → Appearance → **Most panes side by side** (6 by default, 2–8) caps how
   many panes **Fit panes to window** puts across the viewport, and the
   narrowest **Cycle pane width** preset: 1/7 and 1/8 appear only at 7 or 8,
   and 2 also drops 1/3. Fewer fit where a pane would be too narrow to read: a
@@ -280,13 +280,13 @@ determine which models and permission modes are available.
 
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
   the workspace strip.
-- **Focus follows mouse** is on by default: moving the pointer into a pane
+- **Pointing at a pane selects it** is on by default: moving the pointer into a pane
   focuses it at once, without scrolling, and puts the keyboard in its message
   input, terminal or editor. An open chat menu or picker, dialog or palette
   suppresses it. A pane the pointer only rests on keeps its alert; it is read
   when you click it, type in it, scroll it or go to it by tab, sidebar or
   palette.
-  Turn it off in **Settings > General > Workspace** to focus panes only by
+  Turn off **Pointing at a pane selects it** in **Settings → Appearance** to focus panes only by
   clicking them or with pane navigation.
 - Focusing a chat pane in any way, by clicking it, navigating to it, switching
   channel or opening a new or resumed chat, puts the keyboard in its message
@@ -521,7 +521,7 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   discussion counts; the viewed progress stays visible above the list.
 - One pane serves each repository, and a restored pane reopens its pull request,
   at the file you left it on, once GitHub has been read.
-- Settings → Links → **Open pull requests in** switches rows back to plain
+- Settings → Browser & links → **Open pull requests in** switches rows back to plain
   links.
 
 The header names the pull request and holds its whole-PR controls; the title,
@@ -715,8 +715,8 @@ be reached, rows keep their last known state and say when it was read.
 
 Pressing a row opens its work in a pane. A pull request opens in the
 [review pane](#pull-request-review), also once it has merged or closed, and the
-inspector stays as it was. It opens on GitHub instead when **Settings → Links →
-Open pull requests in** says so, when no project in the sidebar has its
+inspector stays as it was. It opens on GitHub instead when **Settings → Browser
+& links → Open pull requests in** says so, when no project in the sidebar has its
 repository, or while GitHub CLI isn't signed in. A worktree without a pull
 request opens at its first uncommitted change in the diff editor; when it has
 none, its source control comes into view. A row stays marked while a pane shows
@@ -741,7 +741,7 @@ work by title, branch, folder or number, folded rows included. **Escape**
 clears it.
 
 PRs the conversation only mentioned are left out unless **Settings →
-Appearance → Mentioned pull requests** is on. They then fold under
+Inspector → Mentioned pull requests** is on. They then fold under
 **Mentioned** at the foot of the list; choose one to open it.
 
 ## Work board
@@ -965,7 +965,7 @@ request in its worktree, or in a new channel of its project when it has none.
 Nothing starts until you send it, and as a chat started in the window, it is not
 told of later problems.
 
-To stop all of it, turn off **Settings → General → Pull requests → Send problems back to the agent**.
+To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 
 ### How the board stays current
 
@@ -1065,8 +1065,8 @@ Until it has a pull request, press the branches button to list it. A worktree
 or conversation whose work was filed links to that page. A selection of filed
 work can be dismissed together.
 
-Candidates are on by default. To remove them, turn off **Show candidates**
-under **Settings → General → Work**. The view, its button, links, palette
+Candidates are on by default. To remove them, turn off **Candidates**
+under **Settings → Projects → Work**. The view, its button, links, palette
 entry and shortcut then go away, and the window stops checking the daemon for
 candidates. Agents can still file work with the `cagents` CLI, and it is there
 when you turn the setting back on.
@@ -1208,14 +1208,18 @@ showing that session. Closing a window leaves its processes running.
 
 ## Scheduled automations
 
-Open **Automations** from the clock button in the sidebar footer. Choose an open
-project or worktree, provider, account, prompt, model, and permission mode. The
-account starts as the one a new conversation in that directory would use, and
-follows the provider and directory until you pick another. Pick an hourly,
-daily, weekday, weekly, or five-field cron schedule with an explicit IANA
-timezone: it starts as the system's, and typing a city or region searches the
-known zones. The editor shows when the schedule as entered runs next, in its
-timezone and, if that differs, in yours. New definitions are paused. **Enable…** and **Run now…** show the
+Open **Automations** from the clock button in the sidebar footer. Say what the
+agent should do, then when: every hour, day, weekday or week, or a cron
+expression. A time can be typed as `9`, `9:30`, `21:30` or `9:30 pm`. The
+timezone starts as the system's, and typing a city or region searches the known
+ones. The form shows when the schedule as entered runs next, in its timezone
+and, if that differs, in yours. Left empty, the name is made from how the
+instructions begin.
+
+Under **Where**, choose the project or worktree, the agent, its account, model
+and effort. The account starts as the one a new chat there would use, and
+follows the agent and project until you pick another. **Show more settings** has
+the permissions and a command to run first. New automations are paused. **Enable…** and **Run now…** show the
 exact saved launch settings before confirmation; changing those settings or the
 schedule pauses future runs until you confirm again. Renaming preserves the
 existing execution settings.
@@ -1248,7 +1252,8 @@ deadlines as skipped. Nonexistent local times during a clock change are skipped;
 repeated local minutes run once. Each automation has one active run, and an
 overlapping deadline is skipped rather than queued behind it.
 
-An optional shell precheck runs in the chosen directory with a bounded timeout.
+**Run a command first** runs a shell command, the precheck, in the chosen
+directory with a bounded timeout.
 Exit zero permits the prompt; another exit skips it. Cancellation and timeout
 terminate and reap the precheck's descendants before releasing capacity. An
 uncertain result after daemon loss is recorded as interrupted and never resent
@@ -1267,7 +1272,7 @@ run's history notes that it waited, unless it ends with an error of its own.
 ### Keep one conversation across runs
 
 A fresh conversation closes the automation's idle provider after its result is
-durable. **Continue in the same agent** keeps its own verified idle conversation
+durable. **Continue in the same chat** keeps its own verified idle conversation
 for the next occurrence. **Start over when idle for** limits how long: once that
 long has passed since its last run finished, cagents stops the idle conversation
 as it would a fresh one's, and the next run starts a new conversation, so earlier
@@ -1503,7 +1508,7 @@ turn it on, edit it, run it or remove it like any automation you wrote.
   worktree without losing uncommitted changes, commits the pull request doesn't
   have, or ignored files worth keeping, such as `.env`. It runs read-only on
   Codex and changes nothing; edit its prompt to do more after a merge. Unlike
-  the **Notify about merged worktrees** setting, it works with no window open.
+  the **Tell me when a merged worktree still has my files** setting, it works with no window open.
 
 A built-in you haven't edited follows improvements to its default in later
 versions of cagents, keeping your account, visibility and reuse time. Once you
@@ -1578,9 +1583,8 @@ title or any of its text.
 
 Open **Settings** from the gear in the lower-left corner. Valid changes save
 automatically; invalid drafts show an error without replacing the last valid
-value. Appearance covers application themes and interface scaling. Terminal
-settings cover font family and size, line spacing, padding, cursor shape
-(a beam by default), scrollback, and color themes. A thin draggable scrollbar
+value. **Search settings** finds a setting by what it is called now, by an
+earlier name, or by its key in the settings file. A thin draggable scrollbar
 appears on the focused terminal when it has scrollback. The file format and
 every key are documented in [Configuration](configuration.md).
 
@@ -1629,9 +1633,9 @@ account registries prevent this orphan cleanup.
 
 **Notifications** controls background agent completion, failure or cancellation,
 and requests for attention. Alerts are suppressed while their pane is focused,
-unless **Notify while focused** is enabled; a pane the pointer only rests on
+unless **Also for the chat I’m looking at** is enabled; a pane the pointer only rests on
 does not count as focused. By default, they name the provider and
-folder without copying prompts or output. **Show message previews** optionally
+folder without copying prompts or output. **Show what was said** optionally
 adds bounded message context. **Send test notification** reports
 whether the desktop portal accepted the request; desktop settings control its
 presentation and sound.
@@ -1838,8 +1842,8 @@ resumes from its pane in the app.
 
 ### Resume by itself after a restart
 
-To have this happen by itself, turn on **Resume sessions when this computer
-starts** under **Settings → Terminal → Restarts**
+To have this happen by itself, turn on **Reopen chats and agents**
+under **Settings → General → When this computer restarts**
 (`resume_sessions_after_reboot = true` in `settings.toml`). It applies to the
 computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
@@ -1858,7 +1862,7 @@ provider. A pane that a window has already opened is left to that window.
 One that cannot resume gets a **Did not resume when this computer started**
 notification naming the `cagents resume` command for it, and the ones it leaves
 untried, such as chats paired with their provider's terminal, share one
-notification. They follow your **Failure or cancellation** notification
+notification. They follow your **An agent fails or is stopped** notification
 setting. On a computer with no window, where no notification shows, run
 `cagents resume`: it lists everything still stopped, and counts the chats only
 the app can resume. Each can still be
@@ -2040,14 +2044,14 @@ memory while idle.
 - **Speech models:** models are downloaded only when you opt in and verified by
   SHA-256 against pinned upstream revisions. The default model is
   **Parakeet TDT 0.6B v3** (25 European languages); **Parakeet TDT 0.6B v2**
-  (English) is also selectable under **Settings → Native chat → Dictation**.
+  (English) is also selectable under **Settings → Chats → Dictation**.
   Models are stored in `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`
   and shared across production and development instances (override with
   `CAGENTS_DICTATION_MODELS`). You can also manage models from the command line
   with `cagents-dictate models`, `cagents-dictate install MODEL`, and
   `cagents-dictate remove MODEL`.
 - **Auto-send:** turn on **Send when dictation stops** under
-  **Settings → Native chat → Dictation** (`dictation_sends = true`) to send the
+  **Settings → Chats → Dictation** (`dictation_sends = true`) to send the
   message automatically when you stop with the microphone button or shortcut.
   **Done** and **Escape** always leave the text in the draft so you can review
   or edit it first.
@@ -2467,8 +2471,8 @@ preserving the original line wrapping and column coordinates.
   focused; Cancel or Escape keeps the pane. The close button and
   `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
-  asking. **Don't ask me again** turns confirmation off; Settings → **Confirm
-  closing active processes** turns it back on.
+  asking. **Don't ask again** turns confirmation off; Settings → General →
+  **Closing a terminal that is running something** turns it back on.
 - Every close, confirmed or not, first rechecks the terminal's identity with
   the daemon. A finished pane closes at once even when the daemon can't be
   reached; Cagents finishes releasing its terminal in the background, retrying

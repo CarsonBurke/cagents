@@ -420,25 +420,17 @@ impl Place {
 
 /// The name of the computer `card`'s pane works on, as its inspector's
 /// Environment section heads it: another device's by the name the window
-/// knows it by, a device window's device by its own, and this computer by
-/// its host name. Reads no file, so a view may ask.
+/// knows it by, a device window's device by its own, and this computer as the
+/// list of devices does. Reads no file, so a view may ask.
 pub(super) fn environment_computer(device: Option<DeviceKey>) -> Cow<'static, str> {
     match device.map(place) {
         Some(Place::Named(name)) => Cow::Owned(name),
         Some(Place::Unknown) => Cow::Borrowed("Another computer"),
         Some(Place::ThisComputer) | None => match crate::device::selected() {
             Some(device) => Cow::Borrowed(device.name.as_str()),
-            None => this_host_name(),
+            None => Cow::Borrowed("This computer"),
         },
     }
-}
-
-/// This computer's host name, read once: a view asks on every frame.
-fn this_host_name() -> Cow<'static, str> {
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    NAME.get_or_init(cagents::mobile::host_name)
-        .as_deref()
-        .map_or(Cow::Borrowed("This computer"), Cow::Borrowed)
 }
 
 /// Where `device` is: this computer, or its connected profile's name, or,

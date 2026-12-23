@@ -11,8 +11,6 @@ use cosmic::{
 };
 
 pub const SCRIM_ALPHA: f32 = 0.48;
-/// [`modal_scrim`]'s strength on a dark theme.
-const DARK_MODAL_SCRIM_ALPHA: f32 = 0.72;
 /// The attention frame's stroke, as a share of the attention tone: enough to
 /// find the pane at a glance, short of a hard line.
 pub const ATTENTION_BORDER_ALPHA: f32 = 0.6;
@@ -124,21 +122,14 @@ pub fn window_rule(theme: &Theme) -> Color {
 }
 
 /// The black laid over the window behind a modal surface, such as a dialog
-/// or the workspace switcher, so that the surface is what is read. A dark
-/// theme's surfaces are near black already, and black at [`SCRIM_ALPHA`]
-/// takes only half their text's brightness, leaving the transcript behind
-/// readable. A dark theme lays it on more heavily for the same recession.
-pub fn modal_scrim(theme: &Theme) -> Color {
-    Color::from_rgba(
-        0.0,
-        0.0,
-        0.0,
-        if theme.cosmic().is_dark {
-            DARK_MODAL_SCRIM_ALPHA
-        } else {
-            SCRIM_ALPHA
-        },
-    )
+/// or the workspace switcher. It sets the surface in front by halving the
+/// brightness of everything else, in either theme, and leaves what is behind
+/// readable: a question is often about something the window shows.
+pub fn modal_scrim(_: &Theme) -> Color {
+    Color {
+        a: SCRIM_ALPHA,
+        ..Color::BLACK
+    }
 }
 
 /// `rule` for an edge drawn on a component surface such as a popover.

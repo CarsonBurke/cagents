@@ -484,9 +484,8 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
     // The folder is gone, so the dialog says so rather than promising
     // that it stays on disk (#7465).
     assert_eq!(
-        app.project_removal_note(removal),
-        "Terminals and chats in this folder, including detached sessions, will close. \
-             Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
+        app.project_removal_kept(removal),
+        "Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
     );
 
     // The checkout loads while the dialog is open.
@@ -501,9 +500,8 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
         vec![],
     ));
     assert_eq!(
-        app.project_removal_note(app.project_ui.remove_dialog.as_ref().unwrap()),
-        "Terminals and chats in this folder, including detached sessions, will close. \
-             The folder and its files stay on disk.",
+        app.project_removal_kept(app.project_ui.remove_dialog.as_ref().unwrap()),
+        "The folder and its files stay on disk.",
         "a folder that loaded is kept again"
     );
     drop(app.handle_project_action(Action::ConfirmRemove));
