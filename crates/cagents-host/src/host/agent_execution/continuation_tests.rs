@@ -1804,7 +1804,7 @@ fn a_move_never_admitted_reopens_nothing() {
         reread: false,
         not_before: 0,
     };
-    let attempt = Attempt {
+    let mut attempt = Attempt {
         host: &chat.host,
         continuations: courier.continuations(),
         chat: id,
