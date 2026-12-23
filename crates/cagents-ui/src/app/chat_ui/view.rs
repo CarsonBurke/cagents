@@ -1534,7 +1534,7 @@ impl QueueTiming {
             ),
             Self::WithUsage => (
                 Some(Icon::Pending),
-                "Sent once this conversation's account has usage, or it moves to one that has",
+                "Sent once this chat's account has usage, or it moves to one that has",
             ),
             Self::Held => (
                 Some(Icon::AgentWaiting),

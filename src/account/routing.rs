@@ -1167,7 +1167,7 @@ pub const NO_ALTERNATE_LISTS_MODEL: &str = "Your other accounts with usage avail
 
 /// [`NO_ALTERNATE`] where the project's own account is the only other one the
 /// conversation can go to.
-pub const NO_PROJECT_ALTERNATE: &str = "The account chosen for this project has no confirmed usage available, and this conversation can't go to another. Your message is kept.";
+pub const NO_PROJECT_ALTERNATE: &str = "The account chosen for this project has no confirmed usage available, and this chat can't go to another. Your message is kept.";
 
 /// Whether an account other than `current` could take work, had its own list
 /// not left out `model`.
