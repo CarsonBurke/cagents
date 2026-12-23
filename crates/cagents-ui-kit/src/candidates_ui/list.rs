@@ -16,8 +16,8 @@ use cosmic::{
 };
 
 use super::{
-    Action, Cursor, FILTER_ID, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author, candidates, files,
-    old_id, row_id,
+    Action, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author, candidates,
+    files, old_id, row_id,
     rows::{self, Group, Line, Row},
 };
 use crate::{
@@ -25,15 +25,16 @@ use crate::{
     candidates::{Candidate, State as CandidateState},
     design::{self, space},
     interaction::{RichTip, tooltip},
+    model::TerminalId,
     settings::PullRequestFilter,
-    sidebar::{AttentionState, WorktreePullRequestState},
+    sidebar::{AttentionState, MARK_DONE_LABEL, WorktreePullRequestState},
     ui_controls::{
         self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
         MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
     },
-    work::{CheckState, Item, PullRequest, Size, WorkSession as _},
+    work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _},
     work_ui::{self, Layout, Toned, sized_glyph},
 };
 
@@ -594,7 +595,8 @@ impl<'a> View<'a> {
         let entry = self.entry(row);
         let selected = state.selection.contains(&row.card);
         let current = matches!(&state.cursor, Some(Cursor::Card(card)) if *card == row.card);
-        let words = self.words(&entry);
+        let halt = state.halt(row);
+        let words = self.words(&entry, halt.map(|(_, halt)| halt), calendar);
 
         let mut title = vec![
             // What the person hasn't opened as it is now stands out.
@@ -607,7 +609,7 @@ impl<'a> View<'a> {
             .into(),
         ];
         let touched = entry.touched(calendar);
-        let name = self.name(&entry, words.as_ref(), touched.as_ref());
+        let name = self.name(&entry, halt.is_some(), words.as_ref(), touched.as_ref());
         title.extend(touched.map(|touched| {
             tooltip(
                 design::caption(touched.short)
@@ -661,7 +663,7 @@ impl<'a> View<'a> {
             .width(Length::Fill)
             .into(),
             widget::Space::new().width(space::S).into(),
-            widget::container(self.agent(&entry))
+            widget::container(self.agent(&entry, halt))
                 .center_x(AGENT_WIDTH)
                 .center_y(Length::Fill)
                 .into(),
@@ -708,10 +710,15 @@ impl<'a> View<'a> {
     }
 
     /// The latest thing that matters about a row's work: an agent there that
-    /// waits for the person, what they left unsent, what stands in the way of
-    /// landing it, and otherwise what it is about. Work that shares its title
-    /// with other work says which it is first.
-    fn words(&self, entry: &Entry<'a>) -> Option<Words<'a>> {
+    /// waits for the person or can't go on, what stands in the way of landing
+    /// it, what they left unsent, and otherwise what it is about. Work that
+    /// shares its title with other work says which it is first.
+    fn words(
+        &self,
+        entry: &Entry<'a>,
+        halt: Option<&'a Halt>,
+        calendar: &Calendar,
+    ) -> Option<Words<'a>> {
         let state = self.state;
         let row = entry.row;
         let mut lead = Vec::new();
@@ -731,9 +738,21 @@ impl<'a> View<'a> {
         let unsent = entry
             .filed
             .and_then(|candidate| state.unsent.get(&candidate.id));
+        let trouble = entry.trouble().into_iter().next();
+        // The person can clear what blocks the work though its agent stopped.
+        let also = trouble
+            .clone()
+            .filter(|_| waiting.is_none() && halt.is_some());
         let (text, class): (Cow<'a, str>, TextClass) = if let Some(waiting) = waiting {
             (waiting.look().label.into(), design::warning_text)
-        } else if let Some(trouble) = entry.trouble().into_iter().next() {
+        } else if let Some(halt) = halt {
+            let class: TextClass = match halt {
+                // It goes on without the person once there is usage again.
+                Halt::OutOfUsage(_) => design::muted_text,
+                Halt::Stopped(_) => design::warning_text,
+            };
+            (halt_words(halt, also.is_none(), calendar).into(), class)
+        } else if let Some(trouble) = trouble {
             (trouble.into(), design::destructive_text)
         } else if let Some(unsent) = unsent {
             let words = if unsent.is_sending() {
@@ -762,6 +781,7 @@ impl<'a> View<'a> {
             lead: lead.join(" · "),
             text,
             class,
+            also,
         })
     }
 
@@ -815,8 +835,30 @@ impl<'a> View<'a> {
     }
 
     /// Who is on a row's work: turning while they are at it, asking for the
-    /// person when they wait, and faint when they are done.
-    fn agent(&self, entry: &Entry<'a>) -> Element<'a, Action> {
+    /// person when they wait, and faint when they are done. One that can't go
+    /// on opens its chat, where the person can help it.
+    fn agent(
+        &self,
+        entry: &Entry<'a>,
+        halt: Option<(TerminalId, &'a Halt)>,
+    ) -> Element<'a, Action> {
+        if let Some((chat, halt)) = halt {
+            let (state, more) = match halt {
+                Halt::OutOfUsage(_) => (AttentionState::Limited, None),
+                Halt::Stopped(fact) => (AttentionState::of_left(fact), fact.detail.as_deref()),
+            };
+            if let Some(icon) = state.glyph() {
+                let mut tip = RichTip::new("Open its chat");
+                if let Some(more) = more {
+                    tip = tip.note(more);
+                }
+                return icon_button(icon, tip)
+                    .compact()
+                    .tone(state.look().tone.color())
+                    .on_press_maybe(self.gated(Action::OpenChat(chat)))
+                    .into();
+            }
+        }
         let Some((item, session)) = entry.item.zip(entry.agent()) else {
             // Whoever filed it, while they are still around.
             return entry
@@ -849,6 +891,7 @@ impl<'a> View<'a> {
     fn name(
         &self,
         entry: &Entry<'a>,
+        halted: bool,
         words: Option<&Words<'a>>,
         touched: Option<&Touched>,
     ) -> String {
@@ -866,7 +909,9 @@ impl<'a> View<'a> {
             )),
             None => name.push("local".to_owned()),
         }
+        // What keeps the agent from going on is among the words.
         if row.worked_on
+            && !halted
             && let Some(state @ (AttentionState::Working | AttentionState::Background)) = entry
                 .agent()
                 .and_then(|session| AttentionState::of_activity(session.state))
@@ -876,14 +921,12 @@ impl<'a> View<'a> {
         if let Some(words) = words {
             name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));
             name.extend((!words.text.is_empty()).then(|| words.text.to_string()));
+            name.extend(words.also.clone());
         }
         // What its status mark says, but for what the line about it does.
-        name.extend(
-            entry
-                .said()
-                .into_iter()
-                .filter(|said| words.is_none_or(|words| words.text != *said)),
-        );
+        name.extend(entry.said().into_iter().filter(|said| {
+            words.is_none_or(|words| words.text != *said && words.also.as_ref() != Some(said))
+        }));
         name.extend(size_words(&row.size));
         name.extend(touched.map(|touched| touched.said.clone()));
         name.join(", ")
@@ -954,6 +997,20 @@ impl<'a> View<'a> {
                     },
                 )
                 .on_press_maybe(self.gated(Action::DismissSelected)),
+            );
+        }
+        let stopped = state.selected_stopped().len();
+        if stopped > 0 {
+            toolbar = toolbar.push(
+                icon_button(
+                    Icon::CompletedIssue,
+                    if stopped == listed {
+                        MARK_DONE_LABEL.to_owned()
+                    } else {
+                        format!("Mark the {stopped} that stopped as done")
+                    },
+                )
+                .on_press_maybe(self.gated(Action::SettleSelected)),
             );
         }
         let toolbar = toolbar
@@ -1027,6 +1084,15 @@ impl<'a> Entry<'a> {
             .checks
     }
 
+    /// What its reviewers decided, while GitHub's word on it holds.
+    fn review(&self) -> Option<Review> {
+        self.pull_request
+            .as_ref()
+            .filter(|known| known.confirmed)?
+            .pull_request
+            .review
+    }
+
     /// What keeps it from landing, but for its checks.
     fn blocked(&self) -> Vec<String> {
         let mut blocked = Vec::new();
@@ -1043,6 +1109,9 @@ impl<'a> Entry<'a> {
             .is_some_and(|known| known.confirmed && known.pull_request.mergeable == Some(false))
         {
             blocked.push("Has merge conflicts".to_owned());
+        }
+        if let Some(review @ Review::ChangesRequested) = self.review() {
+            blocked.push(ui_controls::review_label(review).to_owned());
         }
         if let Some(error) = self.item.and_then(|item| item.error.as_ref()) {
             blocked.push(format!("Its status could not be read: {error}"));
@@ -1073,11 +1142,31 @@ impl<'a> Entry<'a> {
             .filter(|paths| *paths > 0)
     }
 
-    /// All its status mark stands for: what keeps the work from landing, how
-    /// its checks went, and changes nobody committed.
+    /// Whether GitHub is still working out if it conflicts.
+    fn awaits_merge_answer(&self) -> bool {
+        self.pull_request
+            .as_ref()
+            .is_some_and(|known| known.confirmed && known.pull_request.awaits_merge_answer())
+    }
+
+    /// All its status mark stands for: what keeps the work from landing, or
+    /// may yet, how its checks went, and changes nobody committed.
     fn said(&self) -> Vec<String> {
         let mut said = self.blocked();
-        said.extend(self.checks_summary().map(|checks| checks.name()));
+        let awaited = self
+            .awaits_merge_answer()
+            .then(|| "Checking for merge conflicts".to_owned());
+        // In the order the mark goes by.
+        match self.checks_summary() {
+            Some(checks) if unsettled(checks.worst) => {
+                said.push(checks.name());
+                said.extend(awaited);
+            }
+            checks => {
+                said.extend(awaited);
+                said.extend(checks.map(|checks| checks.name()));
+            }
+        }
         said.extend(
             self.uncommitted()
                 .map(|paths| ui_controls::uncommitted_label(u64::from(paths), "")),
@@ -1087,22 +1176,22 @@ impl<'a> Entry<'a> {
 
     /// The one mark that most needs a look, saying all there is on hover:
     /// what keeps the work from landing, checks still running, changes nobody
-    /// committed, or that its checks passed.
+    /// committed, that GitHub is still checking for conflicts, or that its
+    /// checks passed.
     fn status(&self) -> Element<'a, Action> {
         let look = if !self.blocked().is_empty() {
             Some((Icon::Warning, design::destructive_color as Toned))
         } else {
-            let uncommitted = self.uncommitted();
-            match (&self.checks_summary(), uncommitted) {
-                (Some(checks), Some(_))
-                    if !matches!(checks.worst, CheckState::Failed | CheckState::Pending) =>
-                {
-                    None
+            match self.checks_summary().map(|checks| checks.worst) {
+                Some(worst) if unsettled(worst) => Some(ui_controls::check_state_look(worst)),
+                _ if self.uncommitted().is_some() => {
+                    Some((Icon::Changes, design::muted_icon_color as Toned))
                 }
-                (Some(checks), _) => Some(ui_controls::check_state_look(checks.worst)),
-                (None, _) => None,
+                _ if self.awaits_merge_answer() => {
+                    Some(ui_controls::check_state_look(CheckState::Pending))
+                }
+                worst => worst.map(ui_controls::check_state_look),
             }
-            .or(uncommitted.map(|_| (Icon::Changes, design::muted_icon_color as Toned)))
         };
         let slot = widget::container(match look {
             Some((icon, tone)) => tooltip(
@@ -1134,6 +1223,11 @@ impl<'a> Entry<'a> {
     }
 }
 
+/// Whether checks that come to `worst` fail or still run.
+const fn unsettled(worst: CheckState) -> bool {
+    matches!(worst, CheckState::Failed | CheckState::Pending)
+}
+
 /// Where a line is among those the keyboard stops on, and whether it is the
 /// one Tab reaches.
 #[derive(Clone, Copy)]
@@ -1150,6 +1244,33 @@ impl Place {
         selected: bool,
     ) -> Element<'a, Action> {
         walked_option_of(content, selected, self.stop, self.index, self.count)
+    }
+}
+
+/// What a row says of an agent that can't go on, when that was, and, with
+/// room for `advice`, what the person can do about it.
+fn halt_words(halt: &Halt, advice: bool, calendar: &Calendar) -> String {
+    match halt {
+        Halt::OutOfUsage(words) => words.clone(),
+        Halt::Stopped(fact) => {
+            let mut words = fact.words.chars();
+            let words: String = words
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(words)
+                .collect();
+            let when = fact
+                .at_ms
+                .and_then(ui_controls::recorded_ms)
+                .map(|at| format!(" {}", calendar.recent(at).in_sentence()))
+                .unwrap_or_default();
+            if advice {
+                format!("{words}{when}. Open its chat to carry on")
+            } else {
+                format!("{words}{when}")
+            }
+        }
     }
 }
 
@@ -1183,6 +1304,8 @@ struct Words<'a> {
     lead: String,
     text: Cow<'a, str>,
     class: TextClass,
+    /// What keeps the work from landing, beside an agent that can't go on.
+    also: Option<String>,
 }
 
 /// How a run of text is drawn, read from the drawing theme.
@@ -1192,12 +1315,29 @@ impl<'a> Words<'a> {
     fn line(self) -> Element<'a, Action> {
         let class = cosmic::theme::Text::Custom(self.class);
         let line = match (self.lead.as_str(), self.text) {
-            ("", text) => FadeText::caption(text).class(class),
+            ("", text) if self.also.is_none() => FadeText::caption(text).class(class),
             (lead, text) if text.is_empty() => FadeText::caption(lead.to_owned()),
             (lead, text) => {
-                let line = format!("{lead} · {text}");
-                let said = line.len() - text.len()..line.len();
-                FadeText::caption(line).tint(said, class)
+                let mut line = match lead {
+                    "" => String::new(),
+                    lead => format!("{lead} · "),
+                };
+                let start = line.len();
+                line.push_str(&text);
+                let said = start..line.len();
+                let also = self.also.map(|also| {
+                    line.push_str(" · ");
+                    let start = line.len();
+                    line.push_str(&also);
+                    start..line.len()
+                });
+                let line = FadeText::caption(line).tint(said, class);
+                match also {
+                    Some(also) => {
+                        line.tint(also, cosmic::theme::Text::Custom(design::destructive_text))
+                    }
+                    None => line,
+                }
             }
         };
         line.size(design::TEXT_DESCRIPTION)
@@ -1277,5 +1417,44 @@ fn row_style(current: bool, selected: bool) -> cosmic::theme::Button {
         (false, true) => class::<false, true>(),
         (true, false) => class::<true, false>(),
         (true, true) => class::<true, true>(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon's own words, when it was, and what to do about it.
+    #[test]
+    fn a_stopped_agent_is_said_with_when_it_stopped() {
+        const NOW: u64 = 1_800_000_000_000;
+        let calendar = Calendar::at_unix_ms(NOW);
+        let stopped = |words: &str, at_ms| {
+            halt_words(
+                &Halt::Stopped(crate::chat::unfinished::Fact {
+                    kind: words.into(),
+                    words: words.into(),
+                    unfinished: true,
+                    at_ms,
+                    detail: None,
+                    pull_request: None,
+                }),
+                true,
+                &calendar,
+            )
+        };
+        assert_eq!(
+            stopped("cut off", Some(NOW - 5 * 60_000)),
+            "Cut off 5 min ago. Open its chat to carry on"
+        );
+        assert_eq!(
+            stopped("crashed", None),
+            "Crashed. Open its chat to carry on"
+        );
+        let limited = Halt::OutOfUsage("Out of usage until 17:00".into());
+        assert_eq!(
+            halt_words(&limited, true, &calendar),
+            "Out of usage until 17:00"
+        );
     }
 }

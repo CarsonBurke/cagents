@@ -358,6 +358,7 @@ pub fn editor_options<'a, Message: Clone + 'static>(
                     .position(|theme| *theme == syntax),
                 move |index| on_syntax(EditorSyntaxTheme::ALL[index]),
             )
+            .name("Syntax theme")
             .into(),
         ),
     ]

@@ -27,9 +27,10 @@ pub(super) mod candidates;
 pub(super) mod usage;
 pub(super) use account_selection::selected_account;
 mod commands;
+pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{live_session, live_sessions, named, tally};
+pub(super) use directory::{Live, live_session, live_sessions, named, tally};
 pub(super) mod mailbox;
 pub(super) mod observations;
 mod ownership;
@@ -42,7 +43,7 @@ pub(in crate::host) mod settings;
 pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
 mod transcript;
-pub(super) use transcript::Rollouts;
+pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use ownership::claims_deferred_interaction;
@@ -672,9 +673,17 @@ fn accept_with_acknowledgment(
     }
     // One reading of the agent's usage limit both refuses the follow-up and
     // decides how the messages sent before it go.
+    //
+    // A run that may go on under another account takes the follow-up behind
+    // it, to be sent once it has.
+    let held = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_waits_at_limit(agent)?;
     let limit = usage_limit(host, &registry, agent)?;
-    refuse_limited(limit.as_ref())?;
-    // Earlier messages are held exactly when the follow-up is refused: a
+    refuse_limited(limit.as_ref().filter(|_| !held))?;
+    // Earlier messages wait out a limit known to end, whether or not a run
+    // does: made a run now, one would be used up if that run can't go on. A
     // limit of unknown end lets both through, in order, to test it.
     let limited = limit.is_some_and(|limit| limit.resets_at.is_some());
     // Messages sent to the agent earlier go first, so its runs keep the
@@ -864,7 +873,7 @@ fn start_with_interrupt(
     {
         announce(host, &registry);
     }
-    let (agent, run, queued, behind, dispatched_head, blocked) = {
+    let (agent, run, queued, behind, dispatched_head, blocked, held, goes_on_in, resumes) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
         let dispatched_head = match behind {
@@ -878,7 +887,16 @@ fn start_with_interrupt(
             behind,
             dispatched_head,
             store.agent_has_unverified_run(accepted.agent.id)?,
+            store.agent_run_is_held(id)?,
+            store.held_run_goes_on_in(id)?,
+            store.agent_run_resumes_after_update(id)?,
         )
+    };
+    let fail = |error: String| {
+        if finish_failure_registry(&registry, id, State::Failed, error.clone()) {
+            announce(host, &registry);
+        }
+        error
     };
     if !queued {
         // Another starter sent it, or it ended, while this one waited, or
@@ -912,14 +930,31 @@ fn start_with_interrupt(
     if agent.closed {
         return Err("The agent is closed".into());
     }
+    // It was sent, and a usage limit stopped it. The courier decides how it
+    // goes on, and its own prompt must not be sent twice.
+    if held {
+        return Ok((
+            Start::Sent {
+                resumed: host.execution().is_reopened_run(id),
+            },
+            None,
+        ));
+    }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
     if blocked {
-        let refusal = crate::host::model::UNVERIFIED_BEHIND.to_owned();
-        if finish_failure_registry(&registry, id, State::Failed, refusal.clone()) {
-            announce(host, &registry);
-        }
-        return Err(refusal);
+        return Err(fail(crate::host::model::UNVERIFIED_BEHIND.into()));
+    }
+    // One that goes on past a usage limit does so only where its conversation
+    // is known to have the settings it had. Another process, as after a
+    // restart, may run with permissions nobody chose for it.
+    if let Some(process) = goes_on_in
+        && agent
+            .session
+            .as_ref()
+            .is_none_or(|session| session.id() != process)
+    {
+        return Err(fail("its conversation was reopened first".into()));
     }
     // A confirmed update holds it, unsent and durable, for whichever daemon
     // serves after the update; that daemon's courier starts it in order. An
@@ -936,16 +971,23 @@ fn start_with_interrupt(
     match provider(host, &registry, &agent, interrupt)? {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
+            // One queued before the limit was reached is refused as one sent
+            // now is. What carries on a stopped turn finds out for itself, and
+            // so does an automation's, which its scheduler follows.
+            if goes_on_in.is_none()
+                && !resumes
+                && !matches!(agent.origin, Origin::Automation { .. })
+            {
+                refuse_limited(usage_limit(host, &registry, agent.id)?.as_ref()).map_err(&fail)?;
+            }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
         }
+        Some(Provider::Gone(_)) if goes_on_in.is_some() => {
+            Err(fail("its conversation's process has stopped".into()))
+        }
         Some(Provider::Gone(source)) => {
-            if let Err(error) = resume(host, &registry, &agent, &source) {
-                if finish_failure_registry(&registry, id, State::Failed, error.clone()) {
-                    announce(host, &registry);
-                }
-                return Err(error);
-            }
+            resume(host, &registry, &agent, &source).map_err(&fail)?;
             let agent = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1243,10 +1285,10 @@ fn interrupt_ahead(
 }
 
 /// Checks that the daemon still carries on, for `accepted`, the turn a
-/// confirmed update stopped. That needs the conversation that had it, and is
-/// the daemon's to do only while nobody else decides what the agent does: not
-/// once its owner interrupted it, a person took it over, or for an
-/// automation, whose scheduler decides.
+/// confirmed update or a usage limit stopped. That needs the conversation that
+/// had it, and is the daemon's to do only while nobody else decides what the
+/// agent does: not once its owner interrupted it, a person took it over, or
+/// for an automation, whose scheduler decides.
 fn continues_after_update(
     registry: &SharedRegistry,
     accepted: &Accepted,
@@ -1673,9 +1715,18 @@ fn dispatch(
         .unwrap_or_else(|p| p.into_inner())
         .agent_run_resumes_after_update(accepted.run.id)
         .map_err(before)?;
-    if resumes {
+    // What asks the conversation to carry on, where the run does.
+    let carry_on = if resumes {
         continues_after_update(&registry, accepted)?;
-    }
+        let past_limit = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held_run_prompt(accepted.run.id)
+            .map_err(before)?;
+        Some(past_limit.unwrap_or_else(|| CONTINUE_AFTER_UPDATE.into()))
+    } else {
+        None
+    };
     let directory =
         working_directory::for_dispatch(&registry, &accepted.agent, directory).map_err(before)?;
     let context = Arc::new(chat::protocol::ExecutionContext::new(
@@ -2027,14 +2078,14 @@ fn dispatch(
     super::client::ensure_control_open(host)
         .map_err(|error| (State::Interrupted, error.message))?;
     let run = accepted.run.id;
-    // A run carrying on the turn an update stopped asks its conversation to
-    // go on: the provider already has its prompt, or its message.
-    let submission = if resumes {
+    // A run carrying on a stopped turn asks its conversation to go on: the
+    // provider already has its prompt, or its message.
+    let submission = if let Some(text) = carry_on {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
                 Command::Prompt {
-                    text: CONTINUE_AFTER_UPDATE.into(),
+                    text,
                     attachments: Vec::new(),
                     mode: PromptMode::Send,
                 },
@@ -2315,6 +2366,7 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     super::automations::wake(host);
     // A run that ended may let the prompt waiting behind it start.
     mailbox::wake(host);
+    continuation::give_up_undecided(host);
 }
 
 pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), String> {
@@ -2473,6 +2525,12 @@ pub(super) fn begin_work(
     begin_work_locked(&mut state, chat, handle).unwrap_or_default()
 }
 
+/// How long new work waits for a conversation that is pausing or changing
+/// accounts.
+const SETTLING: Duration = Duration::from_secs(6);
+/// Why a conversation between two accounts takes no message yet.
+const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
+
 /// Admit new interactive work and exclude an idle close under the same
 /// host lock. A previously admitted delivery never goes through here again.
 pub(super) fn admit_chat_input(
@@ -2481,16 +2539,31 @@ pub(super) fn admit_chat_input(
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, chat::runtime::Rejection> {
     use chat::runtime::Rejection;
-    let until = Instant::now() + Duration::from_secs(6);
+    let until = Instant::now() + SETTLING;
+    let taken_back = continuation::wrote(host, chat);
     loop {
+        // Where a conversation goes on, it first gets back the settings it
+        // had, such as a narrower permission mode than it was launched with.
+        if continuation::arriving(host, chat) && !handle.is_completed() {
+            if Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            return Err(Rejection::Refused(CHANGING_ACCOUNTS.into()));
+        }
+        continuation::restored(host, chat, handle, until)?;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // Waiting for a conversation that changes accounts would only find it
-        // closed. Once it is, its original refuses input itself.
+        // closed. Once it is, its original refuses input itself. A move the
+        // daemon began by itself yields to the input instead.
         let moving = state.account_moves.contains_key(&chat);
         if moving && !handle.is_completed() {
-            return Err(Rejection::Refused(
-                "The conversation is changing accounts. Send again once it has.".into(),
-            ));
+            if taken_back && Instant::now() < until {
+                drop(state);
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            return Err(Rejection::Refused(CHANGING_ACCOUNTS.into()));
         }
         if !moving && let Some(completion) = state.retiring_providers.get(&chat).cloned() {
             drop(state);
@@ -2519,6 +2592,9 @@ pub(super) fn begin_courier_work(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Option<WorkAttempt> {
+    if continuation::owed_mode(host, chat, handle).is_some() {
+        return None;
+    }
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     if state.chat_availability(chat) == super::chat::Availability::Retiring {
         return None;
@@ -2547,6 +2623,9 @@ pub(super) fn submit_work(
     handle: &chat::runtime::Handle,
     submit: impl FnOnce() -> Result<(), chat::runtime::Rejection>,
 ) -> Result<(), chat::runtime::Rejection> {
+    if let Some(host) = host {
+        continuation::restored(host, chat, handle, Instant::now() + SETTLING)?;
+    }
     let work = host.map_or_else(WorkAttempt::default, |host| begin_work(host, chat, handle));
     let result = submit();
     work.finish(!matches!(result, Err(chat::runtime::Rejection::Refused(_))));
@@ -3119,9 +3198,16 @@ pub(super) fn close_owned(
             .account_moves
             .contains_key(&session.id)
     {
-        return Err(
-            "The agent's conversation is changing accounts. Close the agent once it has.".into(),
-        );
+        // It was to end here, so one that moves by itself isn't asked to go
+        // on under the next account, and ends once it is there.
+        let moves =
+            continuation::closed_wherever(host, session.id).map_err(|error| error.message)?;
+        return Err(if moves == continuation::Elsewhere::ClosesThere {
+            "The agent's conversation is changing accounts and closes once it has. If the agent is still open after that, close it again."
+        } else {
+            "The agent's conversation is changing accounts. Close the agent once it has."
+        }
+        .into());
     }
     if ended {
         super::chat::codex_reconnect::reconcile_startup(host, &registry, id)?;
@@ -3671,6 +3757,9 @@ fn control(
         Control::Interrupt {
             including_subagents,
         } => {
+            if let Some(HostedSession::Chat(session)) = &agent.session {
+                continuation::interrupted(host, session.id);
+            }
             // An interrupt stops all of the owner's work, so the prompts
             // they queued behind the current run are withdrawn unsent.
             // Messages others sent stay queued as runs, in order, and still
@@ -4126,6 +4215,7 @@ fn console(
         ConsoleCommand::Interrupt {
             including_subagents,
         } => {
+            continuation::interrupted(host, terminal.id);
             let gate = agent_gate(host, id);
             let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
             // The person's interrupt stands, even over a turn a confirmed
@@ -4170,7 +4260,19 @@ fn console(
                     .unwrap_or_else(|p| p.into_inner())
                     .claim_agent_interaction(id, None)?;
             }
+            let mode = match &command {
+                Command::SetPermissionMode { mode } => Some(mode.clone()),
+                _ => None,
+            };
+            if !matches!(command, Command::Answer { .. })
+                && continuation::arriving(host, terminal.id)
+            {
+                return Err(continuation::SETTINGS_ON_THE_WAY.into());
+            }
             handle.command(command)?;
+            if let Some(mode) = mode {
+                continuation::mode_chosen(host, terminal.id, &handle, mode);
+            }
             Ok(Reply::Console(None))
         }
         ConsoleCommand::Read {

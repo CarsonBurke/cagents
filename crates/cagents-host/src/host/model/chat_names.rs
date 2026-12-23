@@ -92,11 +92,15 @@ impl Registry {
                 }
             }
         }
+        // The task is what `agent_execution::Submit::subject` says.
         names.started_as = self
             .db
             .prepare_cached(
                 "SELECT json_extract(a.record, '$.name'),
-                        (SELECT substr(json_extract(r.request, '$.prompt'), 1, ?2)
+                        (SELECT substr(coalesce(
+                                    nullif(trim(json_extract(
+                                        r.request, '$.destination.Saved[1].title')), ''),
+                                    json_extract(r.request, '$.prompt')), 1, ?2)
                            FROM agent_runs r WHERE r.agent = a.id ORDER BY r.rowid LIMIT 1)
                    FROM live_agents a WHERE a.session_id = ?1",
             )

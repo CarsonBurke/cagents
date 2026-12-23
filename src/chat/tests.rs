@@ -76,6 +76,62 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
     assert_eq!(current, Some(OpeningTitle::Prompt("status?".into())));
 }
 
+/// The prompt that carries a conversation on under another account reads as
+/// the line it opens with. What it says of ended commands is for the agent.
+#[test]
+#[cfg(feature = "host")]
+fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
+    use super::{
+        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ON_ACCOUNT, DeliveryKind, Item, ItemContent,
+        Phase, Role, continue_on_account, internal_prompt,
+    };
+    let item = |text: &str| Item {
+        id: "prompt".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let notice = "Continued on Work. Personal is out until Tuesday.";
+    for ended in 0..3 {
+        let sent = continue_on_account(notice, ended);
+        assert_eq!(sent.contains("in the background"), ended > 0);
+        let Some(ItemContent::Delivery {
+            kind,
+            summary,
+            body,
+            ..
+        }) = internal_prompt(&item(&sent))
+        else {
+            panic!("{sent:?} reads as the person's message");
+        };
+        assert_eq!(kind, DeliveryKind::Notice);
+        assert_eq!(summary, notice);
+        assert!(body.starts_with(CONTINUE_ON_ACCOUNT));
+        assert_eq!(super::OpeningTitle::from_text(&sent), None);
+    }
+    for other in [
+        format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
+        format!("What does this mean?\n\n> {CONTINUE_ON_ACCOUNT}"),
+        CONTINUE_ON_ACCOUNT.to_owned(),
+    ] {
+        assert_eq!(internal_prompt(&item(&other)), None, "{other:?}");
+    }
+    // An encoded read is searched for one sentence before it is opened.
+    assert!(CONTINUE_AFTER_UPDATE.contains(CARRY_ON));
+    assert!(CONTINUE_ON_ACCOUNT.contains(CARRY_ON));
+    assert!(super::CONTINUE_PAST_LIMIT.contains(CARRY_ON));
+    assert!(matches!(
+        internal_prompt(&item(super::CONTINUE_PAST_LIMIT)),
+        Some(ItemContent::Delivery { summary, .. })
+            if summary == super::CONTINUED_PAST_LIMIT_NOTICE
+    ));
+}
+
 /// The prompt the daemon sends to carry on a turn an update stopped
 /// reads as cagents' note, its words on demand, and nothing else does.
 #[test]
