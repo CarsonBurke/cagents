@@ -1238,12 +1238,16 @@ How to go on with one depends on `session`:
 - **Nothing has it open.** `history.resume` starts a chat agent with
   `prompt` as the person's next message, in the folder and on the account
   the conversation was in. In a worktree it works in that worktree's channel;
-  in the main checkout it gets a channel of its own.
+  in the main checkout it gets a channel of its own. One that `unavailable`
+  explains can't go on from the phone: its folder is gone, for example, or it
+  is open in a project that is closed on the computer. `history.resume` is a
+  `bad_request` for it.
 
 `history.reopen` and `history.resume` need the phone to be paired to start
 work, and are `not_allowed` otherwise. `prompt`, `idempotency_key`, the
-answer, `outcome_unknown` and the limit of one change at a time are as for
-[`session.start`](#starting-work). The computer never opens a conversation
+answer and `outcome_unknown` are as for [`session.start`](#starting-work).
+One of the two is carried out at a time on a connection, beside whatever else
+is being started. The computer never opens a conversation
 twice: a `history.resume` for one that has been opened since is refused, and
 `history.search` then says which session has it.
 
