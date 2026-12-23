@@ -235,6 +235,7 @@ pub(super) fn start_agent<'gate>(
         request,
         authority,
         submit,
+        &[],
         spec,
         crate::host::agent_execution::Unnamed::Provider,
         stream,
@@ -258,12 +259,19 @@ pub(super) fn spawn_agent<'gate>(
     request: &ClientRequest,
     authority: &crate::agent_execution::Authority,
     submit: &crate::agent_execution::Submit,
+    attachments: &[crate::chat::Attachment],
     spec: &crate::agent_execution::Spec,
     unnamed: crate::host::agent_execution::Unnamed,
     stream: Option<&UnixStream>,
 ) -> Result<crate::host::agent_execution::Started, WireFailure> {
-    let started =
-        crate::host::agent_execution::spawn(host, authority, submit, spec, unnamed, |refresh| {
+    let started = crate::host::agent_execution::spawn(
+        host,
+        authority,
+        submit,
+        attachments,
+        spec,
+        unnamed,
+        |refresh| {
             drop(shared.take());
             refresh.run(host)?;
             *shared = Some(gate.shared());
@@ -272,7 +280,8 @@ pub(super) fn spawn_agent<'gate>(
             }
             admit_shared_request(host, client_id, request)?;
             Ok(())
-        })?;
+        },
+    )?;
     crate::host::agent_execution::handed_over(host, authority, submit, &started.accepted);
     Ok(started)
 }

@@ -575,7 +575,6 @@ class RemoteController(
      * [Feature.ResumeUploads]. The message itself goes once: when its answer
      * is lost, it isn't tried again here. [key] and [goes] are as in [send].
      */
-    @OptIn(ExperimentalUuidApi::class)
     suspend fun sendFiles(
         session: String,
         text: String,
@@ -586,58 +585,77 @@ class RemoteController(
         key: String? = null,
         goes: suspend (service: String?) -> Unit = {},
     ) {
-        val first = current
-        if (first == null || _state.value.welcome == null) {
-            throw ConnectionLost("Not connected to the computer.", unsent = true)
-        }
-        val computer = _state.value.computerChanges
-        if (!_state.value.supports(Feature.AttachFiles)) {
+        if (current != null && _state.value.lacks(Feature.AttachFiles)) {
             throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents takes no files. Update it to send them."))
         }
         if (images.size > MAX_UPLOAD_IMAGES || files.size > MAX_UPLOAD_FILES || files.sumOf { it.size } > MAX_STAGED_BYTES) {
             throw RequestFailed(RemoteError(ErrorCode.BadRequest, "That is more than goes with one message. Remove a photo or file."))
         }
-        val resumes = _state.value.supports(Feature.ResumeUploads)
-        // Fresh each time where the computer drops what an earlier try left.
-        val uploads = files.map { if (resumes) it.id else Uuid.random().toString() }
         holding(session) {
-            var bridge: BridgeSession = first
-            uploading.update { it + 1 }
-            try {
-                while (true) {
-                    val over = bridge
-                    try {
-                        stageFiles(files, uploads, timeSource, resumes, over::call, progress)
-                        break
-                    } catch (e: ConnectionLost) {
-                        if (!resumes) throw ConnectionLost(e.message.orEmpty(), unsent = true)
-                        bridge = reconnected(over, session, computer) ?: throw ConnectionLost(e.message.orEmpty(), unsent = true)
-                    }
-                }
-                progress(null)
+            withStaged(files, session, progress) { bridge, uploads ->
                 goes(bridge.service)
                 bridge.call(Call.SendFiles(session, text, mode, images, uploads, key.takeIf { bridge.service != null }))
-            } catch (e: Exception) {
-                val last = bridge
-                // Those the message took are no longer the computer's to drop,
-                // and those a lost connection left can still be carried on with.
-                if (e !is ConnectionLost) scope.launch { runCatching { last.call(Call.DiscardFiles(uploads)) } }
-                throw e
-            } finally {
-                uploading.update { it - 1 }
             }
         }
     }
 
     /**
-     * The next connection to the same [computer] after [lost] ended, once it
-     * follows [session], whose message needs that. Null when there won't be
-     * one without the person, or not for a long time.
+     * Has the computer hold [files] while [then] asks for what takes them,
+     * by the names it gets, on the connection they are on. [progress]
+     * follows them from 0 to 1, and is null once they are all there. Where
+     * uploads resume, they carry on over the next connection, once it
+     * follows [session], if any. What [then] doesn't take is dropped.
      */
-    private suspend fun reconnected(lost: BridgeSession, session: String, computer: Int): BridgeSession? =
+    @OptIn(ExperimentalUuidApi::class)
+    private suspend fun <T> withStaged(
+        files: List<OutgoingFile>,
+        session: String?,
+        progress: (Float?) -> Unit,
+        then: suspend (BridgeSession, uploads: List<String>) -> T,
+    ): T {
+        val first = current
+        if (first == null || _state.value.welcome == null) {
+            throw ConnectionLost("Not connected to the computer.", unsent = true)
+        }
+        val computer = _state.value.computerChanges
+        val resumes = _state.value.supports(Feature.ResumeUploads)
+        // Fresh each time where the computer drops what an earlier try left.
+        val uploads = files.map { if (resumes) it.id else Uuid.random().toString() }
+        var bridge: BridgeSession = first
+        uploading.update { it + 1 }
+        try {
+            while (true) {
+                val over = bridge
+                try {
+                    stageFiles(files, uploads, timeSource, resumes, over::call, progress)
+                    break
+                } catch (e: ConnectionLost) {
+                    if (!resumes) throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                    bridge = reconnected(over, session, computer) ?: throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                }
+            }
+            progress(null)
+            return then(bridge, uploads)
+        } catch (e: Exception) {
+            val last = bridge
+            // Those the message took are no longer the computer's to drop,
+            // and those a lost connection left can still be carried on with.
+            if (e !is ConnectionLost && e.cause !is ConnectionLost) scope.launch { runCatching { last.call(Call.DiscardFiles(uploads)) } }
+            throw e
+        } finally {
+            uploading.update { it - 1 }
+        }
+    }
+
+    /**
+     * The next connection to the same [computer] after [lost] ended, once it
+     * follows [session], if any, whose message needs that. Null when there
+     * won't be one without the person, or not for a long time.
+     */
+    private suspend fun reconnected(lost: BridgeSession, session: String?, computer: Int): BridgeSession? =
         withTimeoutOrNull(config.uploadGrace) { following(lost, session, computer) }
 
-    private suspend fun following(lost: BridgeSession, session: String, computer: Int): BridgeSession? {
+    private suspend fun following(lost: BridgeSession, session: String?, computer: Int): BridgeSession? {
         var last = lost
         while (true) {
             val state = _state.first { state ->
@@ -651,6 +669,7 @@ class RemoteController(
                 state.connection == ConnectionState.Connected && state.supports(Feature.ResumeUploads)
             if (!carriesOn) return null
             last = current ?: continue
+            if (session == null) return last
             val followed = CompletableDeferred<Unit>()
             syncs?.trySend(Sync(session, SyncKind.Settle, followed)) ?: continue
             try {
@@ -742,7 +761,18 @@ class RemoteController(
     override suspend fun createChannel(request: Call.CreateChannel): String =
         answer(request).channel ?: throw unexpected("the channel it made")
 
-    override suspend fun startSession(request: Call.StartSession): StartedAgent {
+    override suspend fun startSession(request: Call.StartSession): StartedAgent = startedBy(request)
+
+    override suspend fun startAttached(request: Call.StartAttached): StartedAgent = startedBy(request)
+
+    override suspend fun <T> staged(files: List<OutgoingFile>, progress: (Float?) -> Unit, then: suspend (uploads: List<String>) -> T): T {
+        if (current != null && _state.value.lacks(Feature.StartAttachments)) {
+            throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents starts no chat with files. Update it to do so."))
+        }
+        return withStaged(files, session = null, progress) { _, uploads -> then(uploads) }
+    }
+
+    private suspend fun startedBy(request: Call): StartedAgent {
         val ok = answer(request)
         // It answered ok: the agent started, though which isn't known.
         return StartedAgent(ok.agent ?: throw unexpected("the agent it started", ErrorCode.OutcomeUnknown), ok.session)

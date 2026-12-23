@@ -586,6 +586,33 @@ impl Operation for StartAgent {
     type Reply = StartAgentReply;
 }
 
+/// Starts a new agent as `Submit` does, whose first message carries
+/// `attachments`: images of this computer's store and files on it. They are
+/// accepted with the request, so the message never goes without them, and a
+/// repeat of the request finds its agent whatever it attaches. The person's
+/// alone to ask.
+///
+/// JSON both ways, so either side may be the older one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartAttached {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub request: crate::agent_execution::Submit,
+    #[serde(with = "automation_reply_json")]
+    pub attachments: Vec<crate::chat::Attachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartAttachedReply {
+    #[serde(with = "automation_reply_json")]
+    pub accepted: crate::agent_execution::Accepted,
+}
+
+impl Operation for StartAttached {
+    const CAPABILITY: Capability = Capability::StartAttached;
+    type Reply = StartAttachedReply;
+}
+
 /// A session listing, as `ls` or `ls --channel` reads it, that says how many
 /// sessions of automations that answer permission prompts it left out, and
 /// lists them too when `answerers` asks. Only `answerers` decides: a read of
@@ -2069,6 +2096,106 @@ mod tests {
         };
         let response = NamedEnvelope::new(322, 45, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<StartAgentReply>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn start_attached_frames_match_the_recording() {
+        use crate::{
+            agent::Provider,
+            agent_execution::{
+                Accepted, Agent, Authority, Destination, Origin, Placement, ResultSummary, Run,
+                Spec, State, Submit, Surface, Target,
+            },
+        };
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards, though its JSON may gain fields.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/agent.start_attached.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let spec = Spec {
+            provider: Provider::Codex,
+            account: None,
+            target: Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        };
+        let feature = StartAttached::CAPABILITY;
+        let request = StartAttached {
+            authority: Authority::default(),
+            request: Submit {
+                name: None,
+                destination: Destination::New(spec.clone()),
+                prompt: "Fix the totals.".into(),
+                idempotency_key: "key".into(),
+            },
+            attachments: vec![crate::chat::Attachment::file("/uploads/1/notes.pdf")],
+        };
+        let framed = NamedEnvelope::new(322, 45, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<StartAttached>().unwrap(), request);
+        let agent = crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1));
+        let reply = StartAttachedReply {
+            accepted: Accepted {
+                agent: Agent {
+                    name: None,
+                    id: agent,
+                    origin: Origin::User,
+                    spec: Spec {
+                        permission_mode: Some("read-only".into()),
+                        ..spec
+                    },
+                    placement: Placement::Channel(crate::model::ChannelId::from_uuid(
+                        uuid::Uuid::from_u128(2),
+                    )),
+                    session: None,
+                    console: None,
+                    created_ms: 1_000,
+                    closed: false,
+                },
+                run: Run {
+                    id: crate::model::RunId::from_uuid(uuid::Uuid::from_u128(3)),
+                    agent,
+                    state: State::Accepted,
+                    revision: 1,
+                    accepted_ms: 1_000,
+                    started_ms: None,
+                    finished_ms: None,
+                    provider_key: None,
+                    result: ResultSummary::default(),
+                },
+                created: true,
+            },
+        };
+        let response = NamedEnvelope::new(322, 45, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<StartAttachedReply>().unwrap(),
+            reply
+        );
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {

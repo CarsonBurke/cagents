@@ -450,6 +450,8 @@ struct Daemon {
     stages_files: bool,
     /// It says what became of a message whose answer was lost.
     tells_what_was_sent: bool,
+    /// It starts an agent whose first message carries files.
+    starts_attached: bool,
 }
 
 impl Daemon {
@@ -460,6 +462,7 @@ impl Daemon {
             limit_waits: control.tells_limit_waits(),
             stages_files: control.stages_files(),
             tells_what_was_sent: control.tells_what_was_sent(),
+            starts_attached: control.starts_attached(),
         }
     }
 }
@@ -468,8 +471,8 @@ impl Daemon {
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
 /// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
-/// [`api::Feature::ResumeUploads`] and [`api::Feature::MessageKeys`] only when
-/// the daemon serves them. What `scope` doesn't allow is withheld.
+/// [`api::Feature::ResumeUploads`], [`api::Feature::MessageKeys`] and
+/// [`api::Feature::StartAttachments`] only when the daemon serves them. What `scope` doesn't allow is withheld.
 fn welcome(
     api_version: u32,
     scope: Scope,
@@ -494,6 +497,9 @@ fn welcome(
     }
     if daemon.tells_what_was_sent {
         features.push(api::Feature::MessageKeys);
+    }
+    if daemon.starts_attached && daemon.stages_files && scope.start_work {
+        features.push(api::Feature::StartAttachments);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -1287,12 +1293,14 @@ impl Bridge {
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
             | api::Call::StartSession { .. }
+            | api::Call::StartAttached(_)
             | api::Call::ReopenConversation { .. }
             | api::Call::ResumeConversation { .. }
             | api::Call::SearchHistory { .. }) => {
-                let request = work::Request::of(call)
+                let mut request = work::Request::of(call)
                     .expect("a call about work to start or go on with")
                     .map_err(Failure::Refused)?;
+                request.take_files(&self.files);
                 if matches!(request, work::Request::SearchHistory(_)) {
                     self.search(id, request)
                 } else {

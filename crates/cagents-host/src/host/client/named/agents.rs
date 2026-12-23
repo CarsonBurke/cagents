@@ -66,10 +66,68 @@ pub(super) fn start(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let StartAgent {
-        mut authority,
+    let StartAgent { authority, request } = payload::<StartAgent>(frame)?;
+    let started = start_new(
+        host,
+        client_id,
+        stream,
+        authority,
+        &request,
+        &[],
+        Unnamed::Chosen,
+    )?;
+    reply::<StartAgent>(
+        frame,
+        proof,
+        StartAgentReply {
+            accepted: started.accepted,
+            replaced: started.replaced,
+        },
+        Vec::new(),
+    )
+}
+
+/// Starts a new agent whose first message carries images and files.
+pub(super) fn start_attached(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let StartAttached {
+        authority,
         request,
-    } = payload::<StartAgent>(frame)?;
+        attachments,
+    } = payload::<StartAttached>(frame)?;
+    let started = start_new(
+        host,
+        client_id,
+        stream,
+        authority,
+        &request,
+        &attachments,
+        Unnamed::Provider,
+    )?;
+    reply::<StartAttached>(
+        frame,
+        proof,
+        StartAttachedReply {
+            accepted: started.accepted,
+        },
+        Vec::new(),
+    )
+}
+
+fn start_new(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    mut authority: crate::agent_execution::Authority,
+    request: &crate::agent_execution::Submit,
+    attachments: &[crate::chat::Attachment],
+    unnamed: Unnamed,
+) -> Result<Started, ProtocolError> {
     // Tells the person typing in a shell from the agent whose terminal it
     // is, whose own mode bounds what it starts.
     if authority.presenter().is_none()
@@ -92,28 +150,20 @@ pub(super) fn start(
     let gate = control_gate(host);
     let mut shared = Some(gate.shared());
     admit_shared_request(host, client_id, &baseline)?;
-    let started = own_admission::spawn_agent(
+    own_admission::spawn_agent(
         host,
         client_id,
         &gate,
         &mut shared,
         &baseline,
         &authority,
-        &request,
+        request,
+        attachments,
         spec,
-        crate::host::agent_execution::Unnamed::Chosen,
+        unnamed,
         Some(stream),
     )
-    .map_err(WireFailure::reply)?;
-    reply::<StartAgent>(
-        frame,
-        proof,
-        StartAgentReply {
-            accepted: started.accepted,
-            replaced: started.replaced,
-        },
-        Vec::new(),
-    )
+    .map_err(WireFailure::reply)
 }
 
 pub(super) fn schedule(

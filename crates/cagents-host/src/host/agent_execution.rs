@@ -3,7 +3,7 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::Registry,
+    model::{Registry, Selection},
     state::{ClientId, HostState, SharedHost},
 };
 use crate::{
@@ -445,7 +445,7 @@ fn start_new(
     spec: &Spec,
     unnamed: Unnamed,
 ) -> Result<Started, AcceptanceError> {
-    spawn(host, authority, request, spec, unnamed, |refresh| {
+    spawn(host, authority, request, &[], spec, unnamed, |refresh| {
         refresh
             .run(host)
             .map_err(|error| AcceptanceError::from(error.message))
@@ -544,7 +544,10 @@ impl From<Accepted> for Started {
 /// Starts the agent `request` asks for. What a person's new chat leaves out
 /// is the default they set for new chats, if they set one: always its
 /// permission mode, and its model and effort where `unnamed` says so. An
-/// agent's own request keeps to its caller's mode instead.
+/// agent's own request keeps to its caller's mode instead. `attachments` go
+/// with its first message, which only the person may ask for: a repeated
+/// request finds its agent whatever they are, since a file sent again is kept
+/// at another path.
 ///
 /// The supplied callback can release control admission for the provider read.
 /// It must return with admission held again before the request can commit.
@@ -552,6 +555,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     host: &SharedHost,
     authority: &Authority,
     request: &Submit,
+    attachments: &[chat::Attachment],
     spec: &Spec,
     unnamed: Unnamed,
     refresh_usage: impl FnOnce(account_selection::RoutingRefresh) -> Result<(), E>,
@@ -563,6 +567,19 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         return Err(invalid(
             "Only the person can go on with a saved conversation".into(),
         ));
+    }
+    if !attachments.is_empty() {
+        crate::agent_execution::check_start_attachments(attachments).map_err(invalid)?;
+        if owner != Origin::User || !matches!(request.destination, Destination::New(_)) {
+            return Err(invalid(
+                "Only the person can attach files to a new agent's first message".into(),
+            ));
+        }
+        if spec.surface != crate::agent_execution::Surface::Chat {
+            return Err(invalid(
+                "Files can only be attached to an agent that starts as a chat".into(),
+            ));
+        }
     }
     ensure_spawn_open(host)?;
     let mut execution_registry = registry(host).map_err(invalid)?;
@@ -665,8 +682,11 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         .submit_agent_with_spec(
             &owner,
             request,
-            Some(&selected),
-            Some(recorded),
+            Selection {
+                spec: Some(&selected),
+                directory: Some(recorded),
+                attachments,
+            },
             None,
             now(),
         )?;
@@ -820,8 +840,7 @@ fn accept_with_acknowledgment(
             store.submit_agent_with_spec(
                 &origin,
                 &request,
-                None,
-                None,
+                Selection::default(),
                 acknowledge_interrupted,
                 now(),
             )
@@ -1863,11 +1882,14 @@ fn dispatch(
                 .into(),
         ));
     }
-    let request = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_request(accepted.run.id)
-        .map_err(before)?;
+    let (request, attachments) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let run = accepted.run.id;
+        (
+            store.agent_request(run).map_err(before)?,
+            store.agent_request_attachments(run).map_err(before)?,
+        )
+    };
     let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
         let ended = registry
             .lock()
@@ -2229,8 +2251,8 @@ fn dispatch(
             handle.command_for_run(
                 run,
                 Command::Prompt {
-                    text: request.prompt,
-                    attachments: Vec::new(),
+                    text: chat::naming_images(request.prompt, &attachments),
+                    attachments,
                     mode: PromptMode::Send,
                 },
             )

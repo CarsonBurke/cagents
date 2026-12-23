@@ -503,6 +503,18 @@ pub fn upload(
         .chain(files.iter().cloned())
         .collect();
     super::conversation::submission(snapshot, &text, &placeholders, mode)?;
+    let mut attachments = store_images(&images)?;
+    attachments.extend(files);
+    Ok(chat::Command::Prompt {
+        text: chat::naming_images(text, &attachments),
+        attachments,
+        mode,
+    })
+}
+
+/// Stores `images` on this computer, once every one is found to be a PNG it
+/// takes.
+pub fn store_images(images: &[api::ImageUpload]) -> Result<Vec<chat::Attachment>, api::Error> {
     let decoded = images
         .iter()
         .map(|image| decode_upload(&image.png_base64))
@@ -510,7 +522,7 @@ pub fn upload(
     // A store that fails part way leaves the images before it stored, as
     // a message the daemon refuses leaves its images: stored images are
     // removed only by the person, on the computer.
-    let mut attachments = images
+    images
         .iter()
         .zip(&decoded)
         .map(|(image, bytes)| {
@@ -522,32 +534,7 @@ pub fn upload(
             )
             .map_err(|message| error(api::ErrorCode::Unavailable, &message))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    attachments.extend(files);
-    Ok(chat::Command::Prompt {
-        text: attachments.iter().fold(text, with_reference),
-        attachments,
-        mode,
-    })
-}
-
-/// The daemon sends an image where the text names it, and refuses text that
-/// leaves an attached image unnamed. The phone cannot know the number the
-/// computer's image store assigns, so the bridge, which stages each image,
-/// names it: after the text, unless the text already does.
-fn with_reference(mut text: String, attachment: &chat::Attachment) -> String {
-    let Some(reference) = &attachment.reference else {
-        return text;
-    };
-    let token = reference.token();
-    if !text.contains(&token) {
-        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-            // On a line of its own, it cannot fall on a closing code fence.
-            text.push(if text.contains('\n') { '\n' } else { ' ' });
-        }
-        text.push_str(&token);
-    }
-    text
+        .collect()
 }
 
 fn decode_upload(encoded: &str) -> Result<Vec<u8>, api::Error> {
@@ -602,6 +589,12 @@ fn error(code: api::ErrorCode, message: &str) -> api::Error {
     }
 }
 
+/// A PNG as a phone sends one.
+#[cfg(test)]
+pub(super) fn fixture_image(name: &str) -> api::ImageUpload {
+    tests::photo(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,7 +612,7 @@ mod tests {
         bytes
     }
 
-    fn photo(name: &str) -> api::ImageUpload {
+    pub(super) fn photo(name: &str) -> api::ImageUpload {
         api::ImageUpload {
             name: name.into(),
             png_base64: STANDARD.encode(png(1, 1)),
@@ -879,7 +872,8 @@ mod tests {
     fn a_reference_follows_the_text_without_joining_its_last_line() {
         let attachment = chat::attachment_assets::with_test_image(|image| image);
         let token = attachment.reference.as_ref().unwrap().token();
-        let appended = |text: &str| with_reference(text.into(), &attachment);
+        let appended =
+            |text: &str| chat::naming_images(text.into(), std::slice::from_ref(&attachment));
         assert_eq!(appended("Look"), format!("Look {token}"));
         assert_eq!(appended("Look\n"), format!("Look\n{token}"));
         assert_eq!(
@@ -891,7 +885,10 @@ mod tests {
             format!("{token} first")
         );
         let file = chat::Attachment::file("/tmp/notes.txt");
-        assert_eq!(with_reference("Look".into(), &file), "Look");
+        assert_eq!(
+            chat::naming_images("Look".into(), std::slice::from_ref(&file)),
+            "Look"
+        );
     }
 
     #[test]

@@ -259,6 +259,7 @@ clock, so count how long until one from it: the phone's own may be off.
 | `attach_files` | `file.stage`, `file.discard` and `conversation.send_files`: up to 5 files that aren't images, such as a log or a PDF, with one message. See [Files](#files). |
 | `resume_uploads` | `file.resume`: a file whose connection dropped goes on from what the computer has. See [Files](#files). |
 | `message_keys` | The welcome's `service`, a message's `key`, and `message.outcome`: finding out what became of a message whose answer was lost. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
+| `start_attachments` | With `start_work`, `session.start_attached`: images and files with a new agent's first message. See [Files with a first message](#files-with-a-first-message). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `account_default` | `accounts.set_default`, for a phone paired to start work, with the accounts' `revision` and `id` and a provider's `shells`: choosing the account new agents start on. See [Accounts and usage limits](#accounts-and-usage-limits). |
@@ -372,6 +373,7 @@ Detail requests return one page in the request's `ok` reply.
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
 | `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `session.start_attached` | as `session.start` without `surface`, and `images`, `files` | Starts a chat agent whose first message carries up to 5 PNGs and 5 staged files, and answers as `session.start` does. Needs `start_attachments`. See [Files with a first message](#files-with-a-first-message). |
 | `work.watch` | | Sends `work` now and whenever what it lists changes. |
 | `work.unwatch` | | Stops those events. |
 | `work.pull_request` | `item` | Reads a listed item's pull request from GitHub, and answers with it in `pull_request`. See [Work in progress](#work-in-progress). |
@@ -1359,6 +1361,21 @@ U+200E, U+200F, U+202A–U+202E and U+2066–U+2069); a line or paragraph
 separator (U+2028, U+2029); or an invisible space (U+200B, U+2060, U+FEFF),
 any of which could make a name read otherwise than it is. Branch names take
 only ASCII letters, digits, `.`, `_`, `-` and `/`.
+
+#### Files with a first message
+
+On a computer with `start_attachments`, `session.start_attached` starts a chat
+agent whose first message carries `images`, up to 5 PNGs as in
+`conversation.send_images`, and `files`, up to 5 [staged](#files) on this
+connection, at least one of them in all. Its other parameters are those of
+`session.start`, without `surface`. `prompt` is at most 64 KiB and never blank:
+where the person wrote nothing, name what they attached.
+
+The computer accepts the start and its files together or not at all. Repeat a
+request whose answer was lost with the same `idempotency_key`, without staging
+its files again: one that had started answers with its agent, and one that
+hadn't is `not_found`, after which stage them and repeat it once more. A
+refused start leaves its files staged.
 
 ### Saved conversations
 

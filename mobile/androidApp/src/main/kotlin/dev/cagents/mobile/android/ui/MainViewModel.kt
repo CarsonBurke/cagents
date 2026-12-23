@@ -718,6 +718,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         NewWorkRun(
             sheet = target.sheet,
             keeper = DraftKeeper(drafts, settings.value.computer, target.draft, viewModelScope),
+            drafts = drafts,
             scope = viewModelScope,
             starter = WorkStarter(controller, { UUID.randomUUID().toString() }, kept?.memory ?: StartMemory()),
             restoredError = kept?.error,

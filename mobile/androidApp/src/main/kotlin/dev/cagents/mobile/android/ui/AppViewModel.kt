@@ -1,6 +1,8 @@
 package dev.cagents.mobile.android.ui
 
 import android.app.Application
+import android.net.Uri
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -16,6 +18,7 @@ import dev.cagents.mobile.android.data.cleaned
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
+import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -27,6 +30,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -172,8 +176,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val left = from?.newWork(target)
         val run = to.newWork(next)
         viewModelScope.launch {
-            val text = left?.prompt.orEmpty()
-            if (text.isNotBlank() && run.take(text)) left?.handedOver()
+            if (left != null) {
+                // A photo or file just chosen goes along.
+                snapshotFlow { left.attached.reading }.first { !it }
+                val written = left.prompt.isNotBlank() || !left.attached.isEmpty
+                if (written && run.take(left.prompt, left.attached)) left.handedOver()
+            }
             from?.closeNewWork(target.sheet)
         }
         return next
@@ -198,14 +206,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * A new chat on [computer] whose first message has the words of [shared];
+     * A new chat on [computer] whose first message has the words and files of [shared];
      * null when the last one's message is still on its way there, or the
      * computer is no longer on the phone.
      */
     internal suspend fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
         val vm = byId(computer) ?: return null
         val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
-        if (!vm.newWork(target).take(shared.text)) return null
+        val run = vm.newWork(target)
+        if (!run.take(shared.text)) return null
+        run.attached.addFiles(getApplication(), shared.files.map(Uri::parse), MAX_UPLOAD_IMAGES)
         graph.sharedIn.opens(target.sheet)
         graph.sharedIn.settled(shared)
         return target

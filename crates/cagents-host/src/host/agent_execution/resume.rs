@@ -22,6 +22,7 @@ use crate::{
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
     chat::{self, Session},
+    host::model::RESUMED_SIGN_IN_KEY,
     model::{AgentId, BootId, ChannelId, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
     upgrade::floor,
@@ -749,7 +750,7 @@ fn refused_initial_prompt(
             name: None,
             destination: Destination::Existing(agent.id),
             prompt: original.prompt,
-            idempotency_key: format!("resume-sign-in:{}", run.id),
+            idempotency_key: format!("{RESUMED_SIGN_IN_KEY}{}", run.id),
         },
     )))
 }

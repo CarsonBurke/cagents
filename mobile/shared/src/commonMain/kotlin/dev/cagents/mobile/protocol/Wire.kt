@@ -738,6 +738,41 @@ sealed class Call(val op: String) {
         // The first message is the person's own words; it stays out of logs.
         override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
     }
+
+    /**
+     * Starts a chat as [StartSession] does, whose first message carries
+     * [images] and then the [files] staged on this connection, under
+     * [Feature.StartAttachments]. [prompt] is never blank. A repeat with the
+     * same key needs its files staged only when none was started.
+     */
+    data class StartAttached(
+        val channel: String,
+        val provider: String,
+        val permissionMode: String?,
+        val prompt: String,
+        val idempotencyKey: String,
+        val images: List<ImageAttachment>,
+        val files: List<String>,
+        val model: String? = null,
+        val reasoning: String? = null,
+        val account: String? = null,
+    ) : Call("session.start_attached") {
+        override fun params() = buildJsonObject {
+            put("channel", channel)
+            put("provider", provider)
+            permissionMode?.let { put("permission_mode", it) }
+            model?.let { put("model", it) }
+            reasoning?.let { put("reasoning", it) }
+            account?.let { put("account", it) }
+            put("prompt", prompt)
+            put("idempotency_key", idempotencyKey)
+            if (images.isNotEmpty()) put("images", imageUploads(images))
+            if (files.isNotEmpty()) put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
+        }
+
+        // As a start without them, it stays out of logs, and so does what goes with it.
+        override fun toString() = "StartAttached($channel, $provider, $idempotencyKey)"
+    }
 }
 
 fun encodeRequest(id: Long, call: Call): String = buildJsonObject {

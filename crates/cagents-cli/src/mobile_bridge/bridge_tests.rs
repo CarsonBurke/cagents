@@ -14,6 +14,7 @@ const CURRENT: Daemon = Daemon {
     limit_waits: true,
     stages_files: true,
     tells_what_was_sent: true,
+    starts_attached: true,
 };
 
 fn hello(api_min: u32, api_max: u32) -> api::Hello {
@@ -88,6 +89,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "attach_files",
             "resume_uploads",
             "message_keys",
+            "start_attachments",
         ])
     );
 }
@@ -119,6 +121,15 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert!(!bare.features.contains(&api::Feature::AttachFiles));
     assert!(!bare.features.contains(&api::Feature::ResumeUploads));
     assert!(!bare.features.contains(&api::Feature::MessageKeys));
+    // Nor files with a first message to a phone that may start none.
+    assert!(!bare.features.contains(&api::Feature::StartAttachments));
+    let reader = Scope {
+        start_work: false,
+        ..ALL
+    };
+    let reading = super::welcome(api::API_VERSION, reader, None, CURRENT);
+    assert!(reading.features.contains(&api::Feature::AttachFiles));
+    assert!(!reading.features.contains(&api::Feature::StartAttachments));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();

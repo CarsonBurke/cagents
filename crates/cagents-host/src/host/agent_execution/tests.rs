@@ -3145,6 +3145,54 @@ fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
 }
 
 #[test]
+fn a_new_agents_first_message_goes_with_the_files_it_was_accepted_with() {
+    if isolated("a_new_agents_first_message_goes_with_the_files_it_was_accepted_with").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let file = root.join("attached-notes.txt");
+    std::fs::write(&file, "THE_ATTACHED_WORDS").unwrap();
+    let start = |request: &Submit, attachments: &[chat::Attachment]| {
+        spawn(
+            &host,
+            &Authority::default(),
+            request,
+            attachments,
+            request.destination.launch().unwrap(),
+            Unnamed::Provider,
+            |refresh| {
+                refresh
+                    .run(&host)
+                    .map_err(|error| crate::agent_execution::AcceptanceError::from(error.message))
+            },
+        )
+    };
+    // Only a chat takes them, and only by an absolute path.
+    let mut terminal = request.clone();
+    let Destination::New(spec) = &mut terminal.destination else {
+        unreachable!()
+    };
+    spec.surface = Surface::Terminal;
+    let attached = [chat::Attachment::file(&file)];
+    assert!(start(&terminal, &attached).is_err());
+    assert!(start(&request, &[chat::Attachment::file("notes.txt")]).is_err());
+
+    let Ok(started) = start(&request, &attached) else {
+        panic!("the start is accepted");
+    };
+    let result = settled(&host, started.accepted.run.id);
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    let frames = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    assert!(frames.contains("Read the owned fixture"), "{frames}");
+    assert!(
+        frames.contains("THE_ATTACHED_WORDS") || frames.contains("attached-notes.txt"),
+        "{frames}"
+    );
+}
+
+#[test]
 fn committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority() {
     if isolated("committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority")
         .is_some()

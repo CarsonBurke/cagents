@@ -182,7 +182,16 @@ fn own(host: &SharedHost, database: &Path, source: &Session) -> AgentId {
         idempotency_key: "owned".into(),
     };
     let accepted = model
-        .submit_agent_with_spec(&Origin::User, &request, Some(&chosen), None, None, 1)
+        .submit_agent_with_spec(
+            &Origin::User,
+            &request,
+            Selection {
+                spec: Some(&chosen),
+                ..Default::default()
+            },
+            None,
+            1,
+        )
         .unwrap();
     let session = HostedSession::Chat(source.clone());
     model

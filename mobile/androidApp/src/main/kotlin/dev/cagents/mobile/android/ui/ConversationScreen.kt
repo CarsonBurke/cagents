@@ -220,8 +220,8 @@ fun ConversationScreen(
         val context = LocalContext.current
         val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit
         LaunchedEffect(watch, given) { watch.addShared(context, room) }
-        val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
-        val chooseFiles = rememberFilePicker(watch, photoLimit, vm::tell)
+        val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell)
+        val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell)
         // The channel's bar asks for this tab's settings.
         inChannel?.chrome?.let { chrome ->
             LaunchedEffect(chrome.settingsFor) {
@@ -661,7 +661,7 @@ private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: Convers
     }
     val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
     val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
-    val holds by produceState(false, unconfirmed.message, watch.text, watch.images, watch.files) { value = watch.holds(unconfirmed.message) }
+    val holds by produceState(false, unconfirmed.message, watch.text, watch.attached.images, watch.attached.files) { value = watch.holds(unconfirmed.message) }
     if (!holds) return
     val asking = unconfirmed.askable && connected && vm.remote.value.supports(Feature.MessageKeys)
     // Read out by itself, as it alone says so.
