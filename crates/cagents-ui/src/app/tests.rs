@@ -1877,7 +1877,7 @@ pub(super) fn install_workspace(
 }
 
 /// Shows the sidebar's panel fixture and returns its active worktree.
-fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
+pub(super) fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
     app.sidebar_model = sidebar::test_support::panel_model();
     app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
     app.sidebar_state.active_worktree().unwrap().clone()
@@ -12892,6 +12892,47 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
 }
 
 #[test]
+fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let kinds = [
+        (
+            MutationKind::Push,
+            MutationOperation::Push,
+            NoticeKey::GitPush(key.clone()),
+        ),
+        (
+            MutationKind::Fetch,
+            MutationOperation::Fetch,
+            NoticeKey::GitFetch(key.clone()),
+        ),
+        (
+            MutationKind::Pull,
+            MutationOperation::Pull,
+            NoticeKey::GitPull(key.clone()),
+        ),
+    ];
+    for (kind, operation, _) in &kinds {
+        for _ in 0..2 {
+            let id = app.begin_mutation(&key, *kind, None).unwrap();
+            let report = MutationReport::worker_failed(*operation, "fixture refusal");
+            source_control_mutated(&mut app, &key, id, Some(report), false);
+        }
+    }
+    assert_eq!(app.notices.len(), 3, "a second refusal replaces the first");
+    for (position, (kind, _, notice)) in kinds.iter().enumerate() {
+        assert!(app.notices.has(notice.clone()));
+        let id = app.begin_mutation(&key, *kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert!(!app.notices.has(notice.clone()));
+        for (_, _, later) in &kinds[position + 1..] {
+            assert!(app.notices.has(later.clone()), "another action's stays");
+        }
+    }
+}
+
+#[test]
 fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     let mut app = context_inspector_test_app(false);
     let key = install_panel(&mut app);
@@ -13212,6 +13253,15 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
         Some("Push cancelled.")
     );
     assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
+
+    // One that Git had already finished says so.
+    let pull = app.begin_mutation(&key, MutationKind::Pull, None).unwrap();
+    cancel(&mut app, &key);
+    source_control_mutated(&mut app, &key, pull, None, false);
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some("The pull was too far along to cancel")
+    );
 }
 
 /// Cancel reaches the hook that is running, not only the panel's state.
@@ -13266,6 +13316,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
                 message: "second".into(),
             },
             amend: false,
+            amends: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );
@@ -18471,6 +18522,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             headline: "Couldn't commit.".into(),
             cause: "pre-commit hook failed: exit status 1".into(),
             output: None,
+            behind: false,
         })
     );
 

@@ -9,6 +9,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
 use cagents::process;
@@ -113,8 +114,18 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::Discard(request) => {
             RepositoryReply::Mutation(index.discard_in(&request, checkout, cancellation)?)
         }
-        RepositoryRequest::Commit { request, amend } => {
-            RepositoryReply::Commit(history.commit_with_amend(&request, amend, cancellation)?)
+        RepositoryRequest::Commit {
+            request,
+            amend,
+            amends,
+        } => RepositoryReply::Commit(history.commit_with_amend(
+            &request,
+            amend,
+            amends.as_ref(),
+            cancellation,
+        )?),
+        RepositoryRequest::CommitMessage { worktree, oid } => {
+            RepositoryReply::CommitMessage(history.message(&worktree, &oid, cancellation)?)
         }
         RepositoryRequest::Push(request) => {
             RepositoryReply::Push(service.push(&request, cancellation)?)
@@ -135,6 +146,22 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::Skip { worktree, kind } => {
             RepositoryReply::Mutation(history.skip_operation(&worktree, kind, cancellation)?)
         }
+        RepositoryRequest::Fetch { worktree, remote } => {
+            RepositoryReply::Mutation(upstream::fetch(service, &worktree, &remote, cancellation)?)
+        }
+        RepositoryRequest::Pull {
+            worktree,
+            remote,
+            branch,
+            how,
+        } => RepositoryReply::Mutation(upstream::pull(
+            service,
+            &worktree,
+            &remote,
+            &branch,
+            how,
+            cancellation,
+        )?),
         RepositoryRequest::GitHub {
             worktree,
             revalidate,

@@ -770,6 +770,30 @@ pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
     publish_branch_focus_id_for(PanelScope::Standalone, key)
 }
 
+/// The header's Pull or Fetch.
+pub fn pull_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.pull", key.worktree_id)
+}
+
+/// The control that takes the keyboard when the panel asks how to pull:
+/// Rebase, or Merge while uncommitted changes rule rebasing out.
+pub fn pull_choice_focus_id(scope: PanelScope, source: &SourceControlModel) -> Id {
+    let how = if source.has_tracked_changes() {
+        PullHow::Merge
+    } else {
+        PullHow::Rebase
+    };
+    pull_how_focus_id(scope, &source.key, how)
+}
+
+pub(super) fn pull_how_focus_id(scope: PanelScope, key: &ActiveWorktreeKey, how: PullHow) -> Id {
+    let name = match how {
+        PullHow::Merge => "panel.pull.merge",
+        PullHow::Rebase | PullHow::FastForward => "panel.pull.rebase",
+    };
+    scope.entity(name, key.worktree_id)
+}
+
 pub fn publish_branch_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.publish.branch", key.worktree_id)
 }

@@ -419,6 +419,8 @@ pub(super) struct HeaderParts<'a> {
     pub(super) tooltip: &'a str,
     /// Push or publish, which leads the controls where the header draws it.
     pub(super) upload: Option<Element<'a, SidebarAction>>,
+    /// Pull, or Fetch when nothing is known to pull.
+    pub(super) download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
     pub(super) copy_branch: Option<Element<'a, SidebarAction>>,
     pub(super) controls: Vec<Element<'a, SidebarAction>>,
@@ -492,10 +494,14 @@ fn source_control_header_parts_scoped<'a>(
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
     // requests have no place for the publish form it may open.
-    let upload = (matches!(view, PanelView::Git(_))
-        && matches!(source.data_state, SidebarDataState::Ready))
-    .then(|| upload_control_scoped(source, modal_open, dense, scope))
-    .flatten();
+    let remote =
+        matches!(view, PanelView::Git(_)) && matches!(source.data_state, SidebarDataState::Ready);
+    let upload = remote
+        .then(|| upload_control_scoped(source, modal_open, dense, scope))
+        .flatten();
+    let download = remote
+        .then(|| download_control(state, source, modal_open, dense, scope))
+        .flatten();
     let copy_branch = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
@@ -567,6 +573,7 @@ fn source_control_header_parts_scoped<'a>(
         title,
         tooltip,
         upload,
+        download,
         copy_branch,
         controls,
     }
@@ -623,8 +630,9 @@ pub(super) fn source_control_header<'a>(
     .into_iter()
     .flatten();
     for control in parts
-        .upload
+        .download
         .into_iter()
+        .chain(parts.upload)
         .chain(parts.copy_branch)
         .chain(creates)
         .chain(parts.controls)
@@ -699,12 +707,18 @@ fn source_control_notices<'a>(
     modal_open: bool,
     scope: PanelScope,
 ) -> cosmic::iced::widget::Column<'a, SidebarAction, cosmic::Theme, cosmic::Renderer> {
-    widget::column::with_capacity(3)
+    let refused = source.error.as_ref().is_some_and(|problem| problem.behind);
+    widget::column::with_capacity(4)
         .spacing(space::XS)
         .push(slot(running_mutation(source, modal_open, scope)))
         .push(slot(source.error.as_ref().map(|problem| {
             mutation_problem(state, source, problem, modal_open, scope)
         })))
+        .push(slot(
+            (refused || state.asks_how_to_pull(&source.key))
+                .then(|| pull_choice(source, refused, modal_open, scope))
+                .flatten(),
+        ))
 }
 
 /// The running mutation and its Cancel, once it has kept the user waiting.
@@ -737,6 +751,8 @@ fn running_mutation<'a>(
                     .name(match kind {
                         MutationKind::Push => "Cancel the push",
                         MutationKind::Commit => "Cancel the commit",
+                        MutationKind::Fetch => "Cancel the fetch",
+                        MutationKind::Pull => "Cancel the pull",
                         _ => "Cancel the Git operation",
                     })
                     .id(scope.entity("panel.mutation.cancel", key.worktree_id))
@@ -871,6 +887,7 @@ fn panel_parts<'a>(
     let key = &source.key;
     let mut notices = source_control_notices(state, source, modal_open, scope);
     let has_notices = source.error.is_some()
+        || state.asks_how_to_pull(&source.key)
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
         || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {
@@ -1040,6 +1057,8 @@ pub struct InspectorPanel<'a> {
     /// Push or publish, which leads the header's controls unless a summary
     /// beside them offers the branch's next step itself.
     pub upload: Option<Element<'a, SidebarAction>>,
+    /// Pull, or Fetch when nothing is known to pull, which comes before it.
+    pub download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
     pub copy_branch: Option<Element<'a, SidebarAction>>,
     /// The controls that arrange the body, which end the header's row: the
@@ -1184,6 +1203,7 @@ fn inspector_panel<'a>(
                 "Loading worktree…"
             }),
             upload: None,
+            download: None,
             copy_branch: None,
             controls: Vec::new(),
             notices: None,
@@ -1225,6 +1245,7 @@ fn inspector_panel<'a>(
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
         busy: header.activity,
         upload: header.upload,
+        download: header.download,
         copy_branch: header.copy_branch,
         controls: header.controls,
         notices,
@@ -2318,11 +2339,9 @@ fn changes_section<'a>(
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
         // upstream so that a plain push could no longer send it.
-        let pushed = source.upstream.is_some()
-            && matches!(source.tracking, TrackingState::Compared { ahead: 0, .. });
         if source.head_oid.is_some()
             && source.operation.is_none()
-            && !pushed
+            && !source.head_is_pushed()
             && !offers_commit(state, source)
         {
             column = column.push(
@@ -2657,41 +2676,47 @@ fn change_row_view<'a>(
     let mut status = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .spacing(space::XS);
-    status = status.push(
-        if row.entry.conflict.is_none()
-            && matches!(row.entry.kind, ChangeKind::Added | ChangeKind::Untracked)
-        {
-            status_icon(Icon::AddedFile, "Added file", tone)
-        } else {
-            semantic_caption(
-                if row.entry.conflict.is_some() {
-                    "U"
-                } else {
-                    &chrome.status
-                },
-                tone,
-            )
-        },
-    );
-    if let Some(split) = chrome.counts_split {
-        status = status
-            .push(semantic_caption(
-                &chrome.counts[..split],
-                BadgeTone::Success,
-            ))
-            .push(semantic_caption(
-                &chrome.counts[split + 1..],
-                BadgeTone::Danger,
-            ));
-    } else if !chrome.counts.is_empty() {
-        status = status.push(semantic_caption(
-            &*chrome.counts,
-            if chrome.counts.starts_with('+') {
-                BadgeTone::Success
+    if let Some(pending) = source.pending_index_change(area, &row.entry.path) {
+        // It stays where it is until Git has settled every click, so the
+        // next row to press doesn't move from under the pointer.
+        status = status.push(semantic_caption(pending, BadgeTone::Neutral));
+    } else {
+        status = status.push(
+            if row.entry.conflict.is_none()
+                && matches!(row.entry.kind, ChangeKind::Added | ChangeKind::Untracked)
+            {
+                status_icon(Icon::AddedFile, "Added file", tone)
             } else {
-                BadgeTone::Danger
+                semantic_caption(
+                    if row.entry.conflict.is_some() {
+                        "U"
+                    } else {
+                        &chrome.status
+                    },
+                    tone,
+                )
             },
-        ));
+        );
+        if let Some(split) = chrome.counts_split {
+            status = status
+                .push(semantic_caption(
+                    &chrome.counts[..split],
+                    BadgeTone::Success,
+                ))
+                .push(semantic_caption(
+                    &chrome.counts[split + 1..],
+                    BadgeTone::Danger,
+                ));
+        } else if !chrome.counts.is_empty() {
+            status = status.push(semantic_caption(
+                &*chrome.counts,
+                if chrome.counts.starts_with('+') {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Danger
+                },
+            ));
+        }
     }
     let identity = panel_row(
         &*chrome.accessible_name,
@@ -2840,7 +2865,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Unstage,
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.unstage_all_id, "panel.group.unstage", &suffix),
         });
@@ -2854,7 +2879,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Stage,
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.stage_all_id, "panel.group.stage", &suffix),
         });
@@ -2886,7 +2911,11 @@ pub fn resolve_group_command(
     let SidebarAction::ChangeGroup { key, area, command } = action else {
         return None;
     };
-    if key != &source.key || source.busy() {
+    let refused = match command {
+        ChangeGroupCommand::Discard => source.busy(),
+        _ => !source.accepts_index_changes(),
+    };
+    if key != &source.key || refused {
         return None;
     }
     let group = source.group(*area)?;
@@ -2894,15 +2923,29 @@ pub fn resolve_group_command(
         return None;
     }
     let selection = || group.rows().iter().map(ChangeRow::selection).collect();
+    // Git would refuse to stage or unstage some of those already clicked a
+    // second time, and the rest with them.
+    let unclicked = || {
+        let rows = group.rows().iter();
+        let selection: Vec<_> = rows
+            .filter(|row| {
+                source
+                    .pending_index_change(*area, &row.entry.path)
+                    .is_none()
+            })
+            .map(ChangeRow::selection)
+            .collect();
+        (!selection.is_empty()).then_some(selection)
+    };
     match command {
         ChangeGroupCommand::Stage if *area != ChangeArea::Staged => Some(SidebarAction::Stage {
             key: key.clone(),
-            selection: selection(),
+            selection: unclicked()?,
         }),
         ChangeGroupCommand::Unstage if *area == ChangeArea::Staged => {
             Some(SidebarAction::Unstage {
                 key: key.clone(),
-                selection: selection(),
+                selection: unclicked()?,
             })
         }
         ChangeGroupCommand::Discard
@@ -2943,6 +2986,9 @@ fn row_commands_scoped<'a>(
         area,
         row.entry.path.as_path().display()
     );
+    if source.pending_index_change(area, &row.entry.path).is_some() {
+        return Vec::new();
+    }
     let mut commands = Vec::with_capacity(2);
     if area == ChangeArea::Staged {
         commands.push(IconCommand {
@@ -2953,7 +2999,7 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.unstage_id, "panel.change.unstage", &suffix),
         });
@@ -2966,7 +3012,7 @@ fn row_commands_scoped<'a>(
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || source.busy(),
+                modal_open || !source.accepts_index_changes(),
             ),
             id: scope.id(&chrome.stage_id, "panel.change.stage", &suffix),
         });
@@ -3206,6 +3252,191 @@ fn upload_control_scoped<'a>(
     }
 }
 
+/// Pull when the last fetch found commits to pull, else Fetch, which finds
+/// them. Commits the branch replaced are not for pulling. `None` for a branch with no upstream to pull from.
+fn download_control<'a>(
+    state: &SidebarState,
+    source: &'a SourceControlModel,
+    modal_open: bool,
+    dense: bool,
+    scope: PanelScope,
+) -> Option<Element<'a, SidebarAction>> {
+    let key = &source.key;
+    let branch = source.branch.as_ref().filter(|_| !source.detached)?;
+    let target = source.upstream.as_ref()?;
+    let remote = || target.remote().to_owned();
+    let idle = !modal_open && !source.busy();
+    let (icon, label, action) = match source.tracking {
+        TrackingState::Compared { ahead, behind, .. }
+            if behind > 0 && source.upstream_replaced == 0 =>
+        {
+            let label = format!(
+                "Pull {} from {}",
+                digest::commits(behind),
+                digest::destination(target)
+            );
+            if ahead > 0 {
+                (
+                    Icon::Download,
+                    format!("{label}…"),
+                    SidebarAction::TogglePullChoice { key: key.clone() },
+                )
+            } else {
+                (
+                    Icon::Download,
+                    label,
+                    SidebarAction::Pull {
+                        key: key.clone(),
+                        branch: branch.clone(),
+                        remote: remote(),
+                        how: PullHow::FastForward,
+                    },
+                )
+            }
+        }
+        _ => (
+            Icon::Fetch,
+            format!("Fetch from {}", target.remote()),
+            SidebarAction::Fetch {
+                key: key.clone(),
+                remote: remote(),
+            },
+        ),
+    };
+    let pulls = icon == Icon::Download;
+    let mut control = crate::ui_controls::icon_button(icon, label)
+        .selected(pulls && state.asks_how_to_pull(key))
+        .id(pull_focus_id(scope, key));
+    if dense {
+        control = control.dense();
+    }
+    Some(
+        match source.operation.as_ref().filter(|_| pulls) {
+            Some(operation) => control.disabled_reason(format!(
+                "Finish or abort the {} first",
+                operation.kind.noun()
+            )),
+            None => control.on_press_maybe(idle.then_some(action)),
+        }
+        .into(),
+    )
+}
+
+/// How to join a branch and its upstream when each has commits the other
+/// doesn't. Beneath a push the remote `refused`, whose reason already says
+/// so, only the choice is drawn, and it goes with the reason. Where the branch
+/// replaced what the remote has, that is said instead: either choice would
+/// bring it back.
+fn pull_choice<'a>(
+    source: &'a SourceControlModel,
+    refused: bool,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Option<Element<'a, SidebarAction>> {
+    let key = &source.key;
+    let branch = source.branch.as_ref().filter(|_| !source.detached)?;
+    let target = source.upstream.as_ref()?;
+    if source.operation.is_some() {
+        return None;
+    }
+    let destination = digest::destination(target);
+    let caption =
+        |text: String| design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+    if source.upstream_replaced > 0 {
+        let new = match source.tracking {
+            TrackingState::Compared { behind, .. } => {
+                behind.saturating_sub(source.upstream_replaced)
+            }
+            _ => 0,
+        };
+        return refused.then(|| {
+            let advice = if new > 0 {
+                // Still counted once cherry-picked, as copies of them.
+                format!(
+                    "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then run “git push --force-with-lease”.",
+                    digest::commits(new),
+                    if new == 1 { "it" } else { "them" },
+                    branch.as_str()
+                )
+            } else {
+                // The lease alone is no protection once a fetch has read
+                // what someone else pushed.
+                "In a terminal, “git push --force-with-lease --force-if-includes” replaces them there too, unless someone else has pushed.".to_owned()
+            };
+            caption(format!(
+                "{} replaced commits that {destination} still has, as amending or rebasing does, and pulling would bring them back. {advice}",
+                branch.as_str()
+            ))
+            .into()
+        });
+    }
+    let standing = match source.tracking {
+        _ if refused => None,
+        TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0 => Some(format!(
+            "{} has {} that {destination} doesn’t, and is missing {}.",
+            branch.as_str(),
+            digest::commits(ahead),
+            digest::commits(behind),
+        )),
+        // It was answered some other way, as by an agent.
+        _ => return None,
+    };
+    let uncommitted = source.has_tracked_changes();
+    let choice = |label: &'static str, tip: String, how: PullHow| {
+        let button = crate::ui_controls::button::secondary(label)
+            .compact()
+            .name(tip.clone())
+            .id(pull_how_focus_id(scope, key, how));
+        if uncommitted && how == PullHow::Rebase {
+            return button
+                .disabled_reason("Commit your changes to rebase")
+                .into();
+        }
+        crate::interaction::tooltip(
+            button.on_press_maybe(gated(
+                SidebarAction::Pull {
+                    key: key.clone(),
+                    branch: branch.clone(),
+                    remote: target.remote().to_owned(),
+                    how,
+                },
+                modal_open || source.busy(),
+            )),
+            tip,
+        )
+    };
+    let choices = widget::row::with_capacity(4)
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .push(choice(
+            "Rebase",
+            format!("Rebase this branch’s commits onto {destination}"),
+            PullHow::Rebase,
+        ))
+        .push(choice(
+            "Merge",
+            format!("Merge {destination} into this branch"),
+            PullHow::Merge,
+        ))
+        .push_maybe((!refused).then(|| widget::Space::new().width(Length::Fill)))
+        .push_maybe((!refused).then(|| {
+            crate::ui_controls::button::quiet("Cancel")
+                .compact()
+                .on_press_maybe(gated(
+                    SidebarAction::TogglePullChoice { key: key.clone() },
+                    modal_open,
+                ))
+        }));
+    Some(
+        widget::column::with_capacity(3)
+            .spacing(space::XS)
+            .push_maybe(standing.map(caption))
+            .push_maybe(uncommitted.then(|| caption("Commit your changes to rebase.".to_owned())))
+            .push(choices)
+            .into(),
+    )
+}
+
 /// What the push control says it does, in the reader's terms: how many
 /// commits go where, as `origin/main` rather than a refspec.
 pub(super) fn push_label(branch: &str, target: &PushTarget, tracking: &TrackingState) -> String {
@@ -3263,6 +3494,7 @@ fn changes_footer<'a>(
     // Git refuses to amend in the middle of a merge, cherry-pick or rebase,
     // so a ticked Amend waits until the operation is over.
     let amending = draft.amend && source.operation.is_none();
+    let amends_another = amending && state.amends_another_commit(source);
     let continuing = source.commits_by_continuing();
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
@@ -3273,7 +3505,7 @@ fn changes_footer<'a>(
         && (if continuing {
             source.conflict_count() == 0 && !source.has_unstaged_changes()
         } else if amending {
-            source.head_oid.is_some() && source.conflict_count() == 0
+            source.head_oid.is_some() && source.conflict_count() == 0 && !amends_another
         } else {
             source.has_commit_content()
         });
@@ -3434,6 +3666,8 @@ fn changes_footer<'a>(
             Some(OperationKind::Revert) => "Commit to conclude the revert",
             _ => "Commit to conclude the merge",
         }
+    } else if amends_another {
+        "The last commit has changed"
     } else if !can_commit && amending && source.head_oid.is_none() {
         "No commit to amend"
     } else {
@@ -3463,6 +3697,23 @@ fn changes_footer<'a>(
 
     if has_subject {
         column = column.push(commit_input);
+    }
+    let warning = if amends_another {
+        Some(
+            "The last commit has changed since you began this message. To amend the new one, untick Amend and tick it again.",
+        )
+    } else {
+        (amending && source.head_is_pushed()).then_some(
+            "The last commit is already pushed. After amending it, a normal push will be refused.",
+        )
+    };
+    if let Some(warning) = warning {
+        column = column.push(
+            design::caption(warning)
+                .class(theme::Text::Custom(design::warning_text))
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill),
+        );
     }
     // Amending needs a commit; an unborn branch has none to offer, and Git
     // will not amend while an operation is stopped.

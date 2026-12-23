@@ -6150,6 +6150,7 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
         headline: "Commit could not be created.".into(),
         cause: "format failed".into(),
         output: Some("license passed\nformat failed".into()),
+        behind: false,
     }));
     let (_, actions) = shows(&source, &state);
     let toggle = actions
@@ -6169,6 +6170,458 @@ fn the_panel_offers_cancel_and_the_whole_of_gits_output() {
         names.iter().any(|name| name == "Hide Git output"),
         "{names:?}"
     );
+}
+
+/// The branch's pull: a fetch while nothing is known to pull, a fast-forward
+/// when the branch has nothing of its own, and otherwise a question.
+#[test]
+fn the_panel_fetches_pulls_or_asks_how_to() {
+    let renderer = headless_renderer();
+    let mut state = panel_state(&panel_model());
+    let standing = |ahead, behind| {
+        let mut snapshot = snapshot();
+        snapshot.status.entries.clear();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead,
+            behind,
+        };
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let shows = |source: &SourceControlModel, state: &SidebarState| {
+        let mut model = panel_model();
+        model.source_control = Some(source.clone());
+        (
+            accessible_names(&renderer, git_panel(&model, state, 380.0, false)),
+            frame_enter_presses(&renderer, git_panel(&model, state, 380.0, false)),
+        )
+    };
+    let pulls = |actions: &[SidebarAction]| {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                SidebarAction::Pull { how, remote, .. } => {
+                    assert_eq!(remote, "origin");
+                    Some(*how)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let says = |names: &[String], wanted: &str| names.iter().any(|name| name == wanted);
+
+    for (ahead, behind) in [(0, 0), (2, 0)] {
+        let (names, actions) = shows(&standing(ahead, behind), &state);
+        assert!(says(&names, "Fetch from origin"), "{names:?}");
+        assert!(actions.iter().any(
+            |action| matches!(action, SidebarAction::Fetch { remote, .. } if remote == "origin")
+        ));
+        assert_eq!(pulls(&actions), []);
+    }
+
+    let (names, actions) = shows(&standing(0, 3), &state);
+    assert!(says(&names, "Pull 3 commits from origin/main"), "{names:?}");
+    assert_eq!(pulls(&actions), [PullHow::FastForward]);
+
+    let diverged = standing(2, 1);
+    let (names, actions) = shows(&diverged, &state);
+    assert!(says(&names, "Pull 1 commit from origin/main…"), "{names:?}");
+    assert_eq!(pulls(&actions), [], "it asks first");
+    let ask = actions
+        .iter()
+        .find(|action| matches!(action, SidebarAction::TogglePullChoice { .. }))
+        .expect("the question is one press away");
+    state.apply(ask);
+    let (_, actions) = shows(&diverged, &state);
+    assert_eq!(pulls(&actions), [PullHow::Rebase, PullHow::Merge]);
+    let mut busy = diverged.clone();
+    busy.set_mutation(Some(MutationKind::Stage));
+    assert_eq!(pulls(&shows(&busy, &state).1), []);
+    // Git refuses to rebase over uncommitted changes, so it isn't offered.
+    let mut edited = snapshot();
+    edited.status.tracking = diverged.tracking.clone();
+    edited.status.entries = vec![changed(
+        repo_path("a.rs"),
+        ChangeArea::Unstaged,
+        ChangeKind::Modified,
+        None,
+    )];
+    let (names, uncommitted) = shows(&SourceControlModel::ready(main_key(), &edited), &state);
+    assert_eq!(pulls(&uncommitted), [PullHow::Merge]);
+    assert!(says(&names, "Commit your changes to rebase."), "{names:?}");
+    // Someone else joined them meanwhile, so nothing is left to ask.
+    assert_eq!(pulls(&shows(&standing(3, 0), &state).1), []);
+
+    let pull = actions
+        .iter()
+        .find(|action| matches!(action, SidebarAction::Pull { .. }))
+        .unwrap();
+    state.apply(pull);
+    assert!(!state.asks_how_to_pull(&diverged.key), "it was answered");
+}
+
+/// A refused push leaves the last fetch's counts as they were, so the ways
+/// on are offered beside the refusal rather than only once one is known.
+#[test]
+fn a_push_refused_for_missing_commits_offers_to_pull_them() {
+    let renderer = headless_renderer();
+    let state = panel_state(&panel_model());
+    let clean = |branch: &str, replaced| {
+        let mut snapshot = snapshot();
+        snapshot.status.entries.clear();
+        snapshot.upstream_replaced = replaced;
+        if let HeadState::Branch { name, .. } = &mut snapshot.status.head {
+            *name = branch.into();
+        }
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let refused = |mut source: SourceControlModel, behind| {
+        source.error = Some(MutationProblem {
+            headline: "Couldn't push.".into(),
+            cause: String::new(),
+            output: None,
+            behind,
+        });
+        source
+    };
+    let shows = |source: SourceControlModel| {
+        let mut model = panel_model();
+        model.source_control = Some(source);
+        let pulls = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
+            .into_iter()
+            .filter(|action| matches!(action, SidebarAction::Pull { .. }))
+            .count();
+        let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
+        (pulls, names.join("\n"))
+    };
+    assert_eq!(shows(refused(clean("main", 0), true)).0, 2);
+    assert_eq!(
+        shows(refused(clean("main", 0), false)).0,
+        0,
+        "a hook's refusal is not solved by it"
+    );
+    // Joining them would undo the amend that made the remote refuse.
+    let (pulls, names) = shows(refused(clean("main", 1), true));
+    assert_eq!(pulls, 0);
+    assert!(names.contains("would bring them back"), "{names}");
+    assert!(names.contains("--force-if-includes"), "{names}");
+    // Nor would replacing them be safe with someone else's on top, which the
+    // branch has to take up first.
+    let mut shared = clean("main", 1);
+    shared.tracking = TrackingState::Compared {
+        upstream: "refs/remotes/origin/main".into(),
+        ahead: 1,
+        behind: 2,
+    };
+    let (pulls, names) = shows(refused(shared, true));
+    assert_eq!(pulls, 0);
+    assert!(names.contains("1 commit from elsewhere"), "{names}");
+    assert!(names.contains("cherry-pick it onto main"), "{names}");
+    assert!(!names.contains("--force-if-includes"), "{names}");
+    // The refusal was another branch's.
+    let mut switched = clean("other", 0);
+    refused(clean("main", 0), true).carry_mutation_into(&mut switched);
+    assert!(switched.error.is_some_and(|problem| !problem.behind));
+}
+
+#[test]
+fn rows_take_clicks_behind_a_running_stage_and_show_the_ones_already_made() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .into_iter()
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                None,
+            )
+        })
+        .collect();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let enabled = |source: &SourceControlModel, row: usize| {
+        let group = source.group(ChangeArea::Unstaged).unwrap();
+        row_commands(source, ChangeArea::Unstaged, &group.rows()[row], false)
+            .into_iter()
+            .map(|command| command.action.is_some())
+            .collect::<Vec<_>>()
+    };
+    source.set_mutation(Some(MutationKind::Stage));
+    assert_eq!(
+        enabled(&source, 1),
+        [false, false],
+        "an owner that queues nothing would lose the click"
+    );
+
+    let mut clicks = IndexClicks::default();
+    clicks.extend(false, [repo_path("a.rs")]);
+    source.set_index_clicks(Some(Arc::new(clicks)));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    assert_eq!(
+        enabled(&source, 1),
+        [true, false],
+        "a discard still waits for the index"
+    );
+    source.set_mutation(Some(MutationKind::Commit));
+    assert_eq!(enabled(&source, 1), [false, false]);
+
+    // Settled, the click stays marked until a read shows what it did, which
+    // the next one on another row must not end.
+    source.set_mutation(None);
+    source.settle_index_clicks();
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(Some(MutationKind::Stage));
+    source.set_index_clicks(Some(Arc::default()));
+    assert_eq!(enabled(&source, 0), Vec::<bool>::new());
+    source.set_mutation(None);
+    let mut read = SourceControlModel::ready(main_key(), &snapshot);
+    source.carry_mutation_into(&mut read);
+    assert_eq!(enabled(&read, 0), [true, true]);
+    source.set_reloading(false);
+    source.set_reloading(true);
+    assert_eq!(enabled(&source, 0), [true, true]);
+}
+
+#[test]
+fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
+    let key = main_key();
+    let model = panel_model();
+    let source = |head: &str| {
+        let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+        source.head_oid = Some(head.into());
+        source
+    };
+    let amend = |amend| SidebarAction::AmendChanged {
+        key: main_key(),
+        amend,
+    };
+    let read = |head: &str, message: &str| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: head.into(),
+        message: Some(message.into()),
+    };
+    let first = source("1111111111111111111111111111111111111111");
+    let second = source("2222222222222222222222222222222222222222");
+    let first_head = first.head_oid.as_deref().unwrap();
+    let second_head = second.head_oid.as_deref().unwrap();
+
+    let mut state = panel_state(&model);
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(true));
+    assert_eq!(
+        state.wants_amended_message(&first).as_deref(),
+        Some(first_head)
+    );
+    assert_eq!(state.wants_amended_message(&first), None, "asked once");
+    state.apply(&read(first_head, "Subject\n\nBody\n\nmore"));
+    assert_eq!(state.commit_message(), "Subject\n\nBody\n\nmore");
+    assert_eq!(state.commit_draft_for(&key).subject, "Subject");
+
+    // A new last commit brings its own message; the old one would be
+    // written over it.
+    assert_eq!(
+        state.wants_amended_message(&second).as_deref(),
+        Some(second_head)
+    );
+    assert_eq!(state.commit_message(), "");
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "", "a late answer is dropped");
+    state.apply(&read(second_head, "Second"));
+    assert_eq!(state.commit_message(), "Second");
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "", "unticking takes it back");
+
+    // An edited message is the user's.
+    state.apply(&amend(true));
+    state.wants_amended_message(&second).unwrap();
+    state.apply(&read(second_head, "Second"));
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: "Second, better".into(),
+    });
+    assert_eq!(state.wants_amended_message(&first), None);
+    state.apply(&amend(false));
+    assert_eq!(state.commit_message(), "Second, better");
+
+    // So is one typed before Amend was ticked, or while the read ran.
+    state.apply(&amend(true));
+    assert_eq!(state.wants_amended_message(&first), None);
+    assert_eq!(state.commit_message(), "Second, better");
+    let mut state = panel_state(&model);
+    state.apply(&amend(true));
+    state.wants_amended_message(&first).unwrap();
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key,
+        message: "mine".into(),
+    });
+    state.apply(&read(first_head, "Subject"));
+    assert_eq!(state.commit_message(), "mine");
+}
+
+#[test]
+fn a_message_read_to_amend_never_reaches_another_commit() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    source.head_oid = Some("1111111111111111111111111111111111111111".into());
+    let read = |message: Option<&str>| SidebarAction::AmendedMessageRead {
+        key: main_key(),
+        head: "1111111111111111111111111111111111111111".into(),
+        message: message.map(Into::into),
+    };
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert!(state.wants_amended_message(&source).is_some());
+    state.apply(&read(None));
+    assert!(
+        state.wants_amended_message(&source).is_some(),
+        "one that couldn't be read is asked for again"
+    );
+    state.apply(&read(Some("Last commit")));
+
+    // Words of the user's own stay with the commit they were written for.
+    let mut other = source.clone();
+    other.head_oid = Some("3333333333333333333333333333333333333333".into());
+    let mut written = state.clone();
+    written.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: "Last commit, better".into(),
+    });
+    assert_eq!(written.wants_amended_message(&other), None);
+    assert_eq!(written.amended_commit(&key), source.head_oid.as_deref());
+    assert!(written.amends_another_commit(&other));
+    assert!(!written.amends_another_commit(&source));
+    for amend in [false, true] {
+        written.apply(&SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend,
+        });
+    }
+    assert_eq!(written.wants_amended_message(&other), None);
+    assert_eq!(written.commit_message(), "Last commit, better");
+    assert!(!written.amends_another_commit(&other), "ticked again");
+    written.apply(&SidebarAction::CommitMessageChanged {
+        key: key.clone(),
+        message: String::new(),
+    });
+    assert_eq!(written.wants_amended_message(&other), None, "left empty");
+
+    // The commit itself moves HEAD before it settles the draft.
+    let mut committing = source.clone();
+    committing.set_mutation(Some(MutationKind::Commit));
+    committing.head_oid = Some("2222222222222222222222222222222222222222".into());
+    assert_eq!(state.wants_amended_message(&committing), None);
+    assert_eq!(state.commit_message(), "Last commit");
+
+    let mut merging = source.clone();
+    merging.operation = Some(merge_in_progress(Some("Merge branch 'feature'")));
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message(), "Merge branch 'feature'");
+}
+
+#[test]
+fn a_group_command_leaves_out_the_rows_already_clicked() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = ["a.rs", "b.rs"]
+        .map(|path| {
+            changed(
+                repo_path(path),
+                ChangeArea::Unstaged,
+                ChangeKind::Deleted,
+                None,
+            )
+        })
+        .to_vec();
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let stage_all = |source: &SourceControlModel| {
+        let action = SidebarAction::ChangeGroup {
+            key: main_key(),
+            area: ChangeArea::Unstaged,
+            command: ChangeGroupCommand::Stage,
+        };
+        match resolve_group_command(source, &action) {
+            Some(SidebarAction::Stage { selection, .. }) => selection
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let clicked = |paths: &[&str]| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(false, paths.iter().map(|path| repo_path(path)));
+        Some(Arc::new(clicks))
+    };
+    source.set_mutation(Some(MutationKind::Push));
+    source.set_index_clicks(clicked(&["a.rs"]));
+    assert_eq!(stage_all(&source), [repo_path("b.rs")]);
+    assert_eq!(
+        source.pending_index_change(ChangeArea::Unstaged, &repo_path("a.rs")),
+        Some("Waiting…"),
+        "nothing is staged until the push ends"
+    );
+    source.set_index_clicks(clicked(&["a.rs", "b.rs"]));
+    assert_eq!(stage_all(&source), []);
+}
+
+#[test]
+fn reports_of_different_operations_each_say_which_they_are() {
+    use crate::repository::{MutationFailure, MutationOutcome, PushOutcome};
+    let rejected = || MutationFailure::Rejected {
+        reason: "gone.rs: no such path".into(),
+    };
+    let stage = mutation_report(
+        MutationOperation::Stage,
+        Ok(MutationOutcome::NotApplied {
+            failure: rejected(),
+        }),
+    )
+    .unwrap();
+    assert!(stage.refused);
+    let unknown = push_report(Ok(PushOutcome::OutcomeUnknown {
+        failure: rejected(),
+    }))
+    .unwrap();
+    let both = unknown.and(stage.clone()).problem();
+    assert_eq!(both.headline, "Couldn't stage changes.");
+    assert!(
+        both.cause
+            .contains("may or may not have reached the remote"),
+        "{both:?}"
+    );
+    let twice = stage.clone().and(stage.clone());
+    assert_eq!(twice.problem(), stage.problem());
+}
+
+#[test]
+fn amending_a_pushed_commit_says_so() {
+    let renderer = headless_renderer();
+    let warning = |ahead, amend| {
+        let mut snapshot = snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead,
+            behind: 0,
+        };
+        let mut model = panel_model();
+        model.source_control = Some(SourceControlModel::ready(main_key(), &snapshot));
+        let mut state = panel_state(&model);
+        state.changes_tab = ChangesTab::Changes;
+        state.apply(&SidebarAction::AmendChanged {
+            key: main_key(),
+            amend,
+        });
+        accessible_names(&renderer, git_panel(&model, &state, 380.0, false))
+            .iter()
+            .any(|name| name.contains("already pushed"))
+    };
+    assert!(warning(0, true));
+    assert!(!warning(0, false));
+    assert!(!warning(1, true));
 }
 
 #[test]
@@ -14386,6 +14839,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
+            upstream_replaced: 0,
         },
     );
     assert!(!source.has_changes());
@@ -16691,6 +17145,40 @@ fn panel_texts(model: &SidebarModel, state: &SidebarState) -> Vec<String> {
     .collect()
 }
 
+/// Someone who wrote a message to amend one commit must see that another came
+/// after it, and can't put the message on that one by pressing the button.
+#[test]
+fn an_amend_stops_when_the_last_commit_changes() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries.clear();
+    let (mut model, mut state) = operation_panel(&snapshot);
+    let warned = |model: &SidebarModel, state: &SidebarState| {
+        panel_texts(model, state)
+            .iter()
+            .any(|text| text.starts_with("The last commit has changed"))
+    };
+    let amends = |model: &SidebarModel, state: &SidebarState| {
+        frame_enter_presses(&headless_renderer(), git_panel(model, state, 380.0, false))
+            .iter()
+            .any(|action| matches!(action, SidebarAction::Commit { amend: true, .. }))
+    };
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: "Better words".into(),
+    });
+    state.apply(&SidebarAction::AmendChanged {
+        key: main_key(),
+        amend: true,
+    });
+    for (head, changed) in [("1".repeat(40), false), ("2".repeat(40), true)] {
+        model.source_control.as_mut().unwrap().head_oid = Some(head.into());
+        let source = model.source_control.as_ref().unwrap();
+        assert_eq!(state.wants_amended_message(source), None);
+        assert_eq!(warned(&model, &state), changed);
+        assert_eq!(amends(&model, &state), !changed);
+    }
+}
+
 /// A cherry-pick or revert whose changes are already present has nothing to
 /// commit, and Git refuses to commit it empty, so the panel offers Skip and
 /// keeps Commit disabled; only a merge concludes with nothing staged.
@@ -17518,6 +18006,7 @@ fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
         headline: "Push was rejected".into(),
         cause: String::new(),
         output: None,
+        behind: false,
     });
     let state = panel_state(&model);
     let names = |panel: InspectorPanel<'_>| {

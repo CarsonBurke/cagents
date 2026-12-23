@@ -1032,6 +1032,25 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let remotes = remote_records(&remotes_command, remotes)?;
         let parsed = parse_refs(&refs.stdout);
         let refs = invalid_output(parsed, refs)?;
+        let diverged = matches!(
+            status.tracking,
+            TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0
+        );
+        let branch = status
+            .branch()
+            .filter(|_| diverged)
+            .and_then(|name| ValidatedBranchName::parse(name).ok());
+        let upstream_replaced = match branch {
+            Some(branch) => match self.upstream_replaced(worktree, &branch, cancellation) {
+                Ok(replaced) => replaced,
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "could not tell whether the branch replaced its upstream");
+                    0
+                }
+            },
+            None => 0,
+        };
 
         Ok(RepositorySnapshot {
             status,
@@ -1041,7 +1060,47 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote_refs: refs.remote,
             remote_heads: refs.remote_heads,
             operation,
+            upstream_replaced,
         })
+    }
+
+    /// How many commits `branch`'s upstream has that `branch`, the one checked
+    /// out, had and no longer has, by the branch's reflog. Any others its
+    /// upstream has are someone else's.
+    pub fn upstream_replaced(
+        &self,
+        worktree: &Path,
+        branch: &ValidatedBranchName,
+        cancellation: &CancellationToken,
+    ) -> Result<u64, RepositoryError> {
+        /// How far back in the reflog to look.
+        const MOVES: &str = "--max-count=1000";
+        let lines = |arguments: &[&str]| {
+            self.run_checked(
+                &self.git_read(worktree, arguments.iter().copied()),
+                cancellation,
+            )
+        };
+        let theirs = lines(&["rev-list", MOVES, "HEAD..@{upstream}"])?.stdout;
+        let theirs: HashSet<_> = theirs.split(|byte| *byte == b'\n').collect();
+        let was_at = lines(&["rev-list", "--walk-reflogs", MOVES, &branch.full_ref()])?.stdout;
+        let replaced = was_at
+            .split(|byte| *byte == b'\n')
+            .filter(|oid| !oid.is_empty() && theirs.contains(oid))
+            .filter_map(|oid| std::str::from_utf8(oid).ok())
+            .collect::<HashSet<_>>();
+        if replaced.is_empty() {
+            return Ok(0);
+        }
+        // The branch was only ever at the last of the commits a pull or a
+        // rebase brought, so those beneath it count too.
+        let mut arguments = vec!["rev-list", "--count", "^HEAD"];
+        arguments.extend(replaced);
+        let count = lines(&arguments)?.stdout;
+        Ok(std::str::from_utf8(&count)
+            .ok()
+            .and_then(|count| count.trim().parse().ok())
+            .unwrap_or(1))
     }
 
     /// The remotes configured for one worktree.
@@ -1370,7 +1429,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if prune {
             command = command.arg("--prune");
         }
-        let command = command.args(["--", remote]);
+        // How long it takes is the network's to say, as with a push.
+        let command = self.running_hooks(command.args(["--", remote]));
         execute(&command)?.require_success(&command.program)?;
         Ok(())
     }

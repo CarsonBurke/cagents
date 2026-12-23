@@ -147,6 +147,9 @@ pub enum NextStep {
     Push {
         ahead: u64,
         behind: u64,
+        /// How many of those it is behind by the branch replaced, as amending
+        /// does.
+        replaces: u64,
         destination: String,
     },
     /// The branch has no upstream yet.
@@ -259,8 +262,15 @@ impl ChangesDigest {
             NextStep::Push {
                 ahead,
                 behind,
+                replaces,
                 destination,
-            } => Some(if *behind > 0 {
+            } => Some(if *replaces > 0 {
+                format!(
+                    "{} to push · {}",
+                    commits(*ahead),
+                    replaced(*replaces, *behind, destination)
+                )
+            } else if *behind > 0 {
                 format!(
                     "{} to push · {} to pull from {destination}",
                     commits(*ahead),
@@ -284,9 +294,12 @@ impl ChangesDigest {
         match &self.branch {
             NextStep::Push {
                 behind,
+                replaces,
                 destination,
                 ..
-            } if beside_push => Some(if *behind > 0 {
+            } if beside_push => Some(if *replaces > 0 {
+                replaced(*replaces, *behind, destination)
+            } else if *behind > 0 {
                 format!("{} to pull from {destination}", commits(*behind))
             } else {
                 format!("Not on {destination} yet")
@@ -296,7 +309,16 @@ impl ChangesDigest {
     }
 }
 
-fn commits(count: u64) -> String {
+/// What `destination` has that the branch replaced, and beside it what is
+/// someone else's.
+fn replaced(count: u64, behind: u64, destination: &str) -> String {
+    match behind.saturating_sub(count) {
+        0 => format!("{} replaced on {destination}", commits(count)),
+        new => format!("{} replaced and {new} new on {destination}", commits(count)),
+    }
+}
+
+pub(super) fn commits(count: u64) -> String {
     match count {
         1 => "1 commit".to_owned(),
         count => format!("{} commits", grouped_count(count)),
@@ -429,6 +451,7 @@ fn branch_step(source: &SourceControlModel) -> NextStep {
                 NextStep::Push {
                     ahead: *ahead,
                     behind: *behind,
+                    replaces: source.upstream_replaced,
                     destination,
                 }
             } else {
@@ -601,6 +624,7 @@ mod tests {
         digest.branch = NextStep::Push {
             ahead: 5,
             behind: 401,
+            replaces: 0,
             destination: "origin/fix/very-long-branch-name".into(),
         };
         for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
@@ -849,6 +873,38 @@ mod tests {
                 .and_then(|digest| digest.branch_state())
                 .as_deref(),
             Some("Up to date with origin/main")
+        );
+    }
+
+    #[test]
+    fn a_branch_that_replaced_its_upstreams_commits_has_none_to_pull() {
+        let mut snapshot = snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead: 1,
+            behind: 1,
+        };
+        snapshot.upstream_replaced = 1;
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        let digest = digest_of(&source, None).unwrap();
+        assert_eq!(
+            digest.branch_state().as_deref(),
+            Some("1 commit to push · 1 commit replaced on origin/main")
+        );
+        assert_eq!(
+            digest.branch_caption(true).as_deref(),
+            Some("1 commit replaced on origin/main")
+        );
+        // Someone has pushed on top of it since.
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead: 1,
+            behind: 3,
+        };
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        assert_eq!(
+            digest_of(&source, None).unwrap().branch_state().as_deref(),
+            Some("1 commit to push · 1 commit replaced and 2 new on origin/main")
         );
     }
 

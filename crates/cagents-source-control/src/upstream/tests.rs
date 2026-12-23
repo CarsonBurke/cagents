@@ -1,0 +1,480 @@
+use super::*;
+use cagents::repository::{
+    TrackingState,
+    test_fixture::git::{git, git_output, service},
+};
+use std::path::PathBuf;
+
+/// A clone of a bare remote, whose `main` has `line` in `file` and then a
+/// commit this clone hasn't seen.
+struct Fixture {
+    _directory: tempfile::TempDir,
+    source: PathBuf,
+    work: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "--bare", "-b", "main", "remote.git"]);
+        git(root, &["clone", "remote.git", "source"]);
+        git(root, &["clone", "remote.git", "work"]);
+        let (source, work) = (root.join("source"), root.join("work"));
+        git(&source, &["checkout", "-B", "main"]);
+        commit(&source, "file", "one\n");
+        git(&source, &["push", "--set-upstream", "origin", "main"]);
+        git(&work, &["pull", "origin", "main"]);
+        git(&work, &["branch", "--set-upstream-to=origin/main", "main"]);
+        Self {
+            _directory: directory,
+            source,
+            work,
+        }
+    }
+
+    /// Someone else's commit, on the remote.
+    fn advance(&self, file: &str, content: &str) {
+        commit(&self.source, file, content);
+        git(&self.source, &["push"]);
+    }
+
+    fn tracking(&self) -> (u64, u64) {
+        match service()
+            .status(&self.work, &CancellationToken::new())
+            .unwrap()
+            .tracking
+        {
+            TrackingState::Compared { ahead, behind, .. } => (ahead, behind),
+            other => panic!("not compared: {other:?}"),
+        }
+    }
+
+    fn pull(&self, how: PullHow) -> MutationOutcome {
+        pull(
+            &service(),
+            &self.work,
+            "origin",
+            &ValidatedBranchName::parse("main").unwrap(),
+            how,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+    }
+
+    fn subjects(&self) -> String {
+        String::from_utf8(git_output(
+            &self.work,
+            &["log", "--first-parent", "--format=%s"],
+        ))
+        .unwrap()
+    }
+
+    fn operation(&self) -> Option<cagents::repository::OperationKind> {
+        service()
+            .operation_kind(&self.work, &CancellationToken::new())
+            .unwrap()
+    }
+}
+
+fn commit(worktree: &Path, file: &str, content: &str) {
+    std::fs::write(worktree.join(file), content).unwrap();
+    git(worktree, &["add", file]);
+    git(worktree, &["commit", "-m", file]);
+}
+
+#[test]
+fn a_fetch_finds_the_remote_s_commits_and_changes_nothing_checked_out() {
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    assert_eq!(fixture.tracking(), (0, 0), "nothing has asked the remote");
+    let outcome = fetch(
+        &service(),
+        &fixture.work,
+        "origin",
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, MutationOutcome::Applied { .. }));
+    assert_eq!(fixture.tracking(), (0, 1));
+    assert!(!fixture.work.join("theirs").exists());
+}
+
+#[test]
+fn a_pull_fast_forwards_a_branch_with_nothing_of_its_own() {
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    let outcome = fixture.pull(PullHow::FastForward);
+    assert!(
+        matches!(outcome, MutationOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.tracking(), (0, 0));
+    assert_eq!(fixture.subjects(), "theirs\nfile\n");
+}
+
+/// The branch moved on after the panel read it, so the fast-forward it
+/// offered is no longer possible, and nothing is joined another way.
+#[test]
+fn a_fast_forward_refuses_a_branch_that_has_diverged() {
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    commit(&fixture.work, "ours", "ours\n");
+    let outcome = fixture.pull(PullHow::FastForward);
+    let MutationOutcome::NotApplied {
+        failure: MutationFailure::Process(failure),
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        String::from_utf8_lossy(&failure.stderr).contains("fast-forward"),
+        "Git says why: {failure}"
+    );
+    assert_eq!(fixture.tracking(), (1, 1));
+}
+
+#[test]
+fn a_diverged_branch_can_be_rebased_or_merged() {
+    for (how, subjects) in [
+        (PullHow::Rebase, "ours\ntheirs\nfile\n"),
+        (
+            PullHow::Merge,
+            "Merge remote-tracking branch 'origin/main'\nours\nfile\n",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        // Neither of the user's settings for a bare `git pull` or `git
+        // merge` overrules what they just chose.
+        git(&fixture.work, &["config", "pull.ff", "only"]);
+        git(&fixture.work, &["config", "merge.ff", "only"]);
+        fixture.advance("theirs", "theirs\n");
+        commit(&fixture.work, "ours", "ours\n");
+        let outcome = fixture.pull(how);
+        assert!(
+            matches!(outcome, MutationOutcome::Applied { .. }),
+            "{how:?}: {outcome:?}"
+        );
+        assert_eq!(fixture.subjects(), subjects, "{how:?}");
+        assert_eq!(fixture.tracking().1, 0, "{how:?} has the remote's commit");
+        assert_eq!(fixture.operation(), None);
+    }
+}
+
+/// The worktree is left in the operation, for its banner to finish or abort.
+#[test]
+fn a_pull_that_conflicts_stops_there_without_failing() {
+    use cagents::repository::OperationKind;
+    for (how, operation) in [
+        (PullHow::Rebase, OperationKind::Rebase),
+        (PullHow::Merge, OperationKind::Merge),
+    ] {
+        let fixture = Fixture::new();
+        fixture.advance("file", "theirs\n");
+        commit(&fixture.work, "file", "ours\n");
+        let outcome = fixture.pull(how);
+        assert!(
+            matches!(outcome, MutationOutcome::Applied { .. }),
+            "{how:?}: {outcome:?}"
+        );
+        assert_eq!(fixture.operation(), Some(operation));
+        // And another pull waits until it is over.
+        assert!(
+            matches!(
+                fixture.pull(how),
+                MutationOutcome::NotApplied {
+                    failure: MutationFailure::Rejected { .. }
+                }
+            ),
+            "{how:?}"
+        );
+    }
+}
+
+/// Uncommitted work the pull would overwrite stays as it was.
+#[test]
+fn a_pull_leaves_uncommitted_work_alone() {
+    for how in [PullHow::FastForward, PullHow::Rebase, PullHow::Merge] {
+        let fixture = Fixture::new();
+        fixture.advance("file", "theirs\n");
+        std::fs::write(fixture.work.join("file"), "unsaved\n").unwrap();
+        let outcome = fixture.pull(how);
+        assert!(
+            matches!(outcome, MutationOutcome::NotApplied { .. }),
+            "{how:?}: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.work.join("file")).unwrap(),
+            "unsaved\n"
+        );
+        assert_eq!(fixture.tracking(), (0, 1), "the fetch still counted");
+    }
+}
+
+#[test]
+fn a_pull_refuses_a_branch_no_longer_checked_out() {
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    git(&fixture.work, &["checkout", "-b", "other"]);
+    let outcome = fixture.pull(PullHow::FastForward);
+    assert!(matches!(
+        outcome,
+        MutationOutcome::NotApplied {
+            failure: MutationFailure::Rejected { .. }
+        }
+    ));
+}
+
+/// Whatever the user has set for Git in a terminal: a stash popped afterwards
+/// could leave conflict markers in that work with nothing to abort.
+#[test]
+fn a_pull_never_stashes_uncommitted_work() {
+    for how in [PullHow::Rebase, PullHow::Merge] {
+        let fixture = Fixture::new();
+        git(&fixture.work, &["config", "rebase.autoStash", "true"]);
+        git(&fixture.work, &["config", "merge.autoStash", "true"]);
+        fixture.advance("file", "theirs\n");
+        commit(&fixture.work, "ours", "ours\n");
+        std::fs::write(fixture.work.join("file"), "unsaved\n").unwrap();
+        let outcome = fixture.pull(how);
+        assert!(
+            matches!(outcome, MutationOutcome::NotApplied { .. }),
+            "{how:?}: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.work.join("file")).unwrap(),
+            "unsaved\n"
+        );
+        assert_eq!(fixture.operation(), None);
+    }
+}
+
+/// A branch whose pushed commit was amended has one commit more and one
+/// fewer than its upstream, like any that diverged, but joining the two would
+/// bring back what the amend replaced.
+#[test]
+fn a_pull_does_not_bring_back_a_commit_the_branch_replaced() {
+    let replaced = |fixture: &Fixture| {
+        service()
+            .snapshot(&fixture.work, &CancellationToken::new())
+            .unwrap()
+            .upstream_replaced
+    };
+    for how in [PullHow::Rebase, PullHow::Merge] {
+        let fixture = Fixture::new();
+        commit(&fixture.work, "secret", "secret\n");
+        git(&fixture.work, &["push", "origin", "main"]);
+        git(&fixture.work, &["rm", "--cached", "secret"]);
+        commit(&fixture.work, "ours", "ours\n");
+        assert_eq!(replaced(&fixture), 0, "it still has what it pushed");
+        git(&fixture.work, &["reset", "--soft", "HEAD~2"]);
+        git(&fixture.work, &["commit", "-m", "amended"]);
+        assert_eq!(fixture.tracking(), (1, 1));
+        assert_eq!(replaced(&fixture), 1);
+        let outcome = fixture.pull(how);
+        let MutationOutcome::NotApplied {
+            failure: MutationFailure::Rejected { reason },
+        } = outcome
+        else {
+            panic!("{how:?}: {outcome:?}");
+        };
+        assert!(reason.contains("would bring them back"), "{reason}");
+        assert_eq!(fixture.subjects(), "amended\nfile\n");
+    }
+
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    commit(&fixture.work, "ours", "ours\n");
+    git(&fixture.work, &["fetch"]);
+    assert_eq!(fixture.tracking(), (1, 1));
+    assert_eq!(replaced(&fixture), 0, "it never had what it is missing");
+    // Its own two commits, replaced by one once someone had pushed another.
+    git(&fixture.work, &["pull", "--rebase"]);
+    commit(&fixture.work, "more", "more\n");
+    git(&fixture.work, &["push", "origin", "main"]);
+    git(&fixture.source, &["pull"]);
+    fixture.advance("later", "later\n");
+    git(&fixture.work, &["reset", "--soft", "HEAD~2"]);
+    git(&fixture.work, &["commit", "-m", "squashed"]);
+    git(&fixture.work, &["fetch"]);
+    assert_eq!(fixture.tracking(), (1, 3));
+    assert_eq!(replaced(&fixture), 2, "the third is someone else's");
+}
+
+/// Someone took the user's pushed commit back off the remote. Rebasing keeps
+/// it: only the user decides what the branch loses.
+#[test]
+fn a_rebase_keeps_a_commit_the_remote_dropped() {
+    let fixture = Fixture::new();
+    commit(&fixture.work, "ours", "ours\n");
+    git(&fixture.work, &["push", "origin", "main"]);
+    commit(&fixture.source, "theirs", "theirs\n");
+    git(&fixture.source, &["push", "--force"]);
+    let outcome = fixture.pull(PullHow::Rebase);
+    assert!(
+        matches!(outcome, MutationOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.subjects(), "ours\ntheirs\nfile\n");
+}
+
+/// Pulls with a hook that says when it is reached and then doesn't end, and
+/// cancels once it has.
+#[cfg(unix)]
+fn pull_cancelled_in_hook(fixture: &Fixture, how: PullHow, hook: &str) -> MutationOutcome {
+    use std::os::unix::fs::PermissionsExt as _;
+    let hooks = fixture.work.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let script = hooks.join(hook);
+    let reached = fixture.work.join(".git/reached");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\n: > '{}'\nexec sleep 60\n", reached.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cancellation = CancellationToken::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !reached.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            cancellation.cancel();
+        });
+        let outcome = pull_with_grace(
+            &service(),
+            &fixture.work,
+            "origin",
+            &ValidatedBranchName::parse("main").unwrap(),
+            how,
+            Duration::from_millis(200),
+            &cancellation,
+        )
+        .unwrap();
+        // Lets the waiter go when the hook was never reached.
+        std::fs::write(&reached, "").unwrap();
+        outcome
+    })
+}
+
+/// Continuing a rebase that was stopped inside a commit skips the commit, so
+/// one that a hook holds up is undone rather than left to be continued.
+#[cfg(unix)]
+#[test]
+fn a_join_cut_off_in_a_hook_is_undone() {
+    for (how, hook) in [
+        (PullHow::Rebase, "post-commit"),
+        // The first thing a rebase runs, with HEAD already detached.
+        (PullHow::Rebase, "post-checkout"),
+        (PullHow::Merge, "commit-msg"),
+    ] {
+        let fixture = Fixture::new();
+        // The user's own setting, with which Git has nothing to abort yet
+        // when that hook runs.
+        git_output(&fixture.work, &["config", "rebase.backend", "apply"]);
+        fixture.advance("theirs", "theirs\n");
+        commit(&fixture.work, "ours", "ours\n");
+        commit(&fixture.work, "more", "more\n");
+        let outcome = pull_cancelled_in_hook(&fixture, how, hook);
+        assert!(
+            matches!(outcome, MutationOutcome::NotApplied { .. }),
+            "{how:?}: {outcome:?}"
+        );
+        assert_eq!(fixture.operation(), None, "{how:?}");
+        assert_eq!(fixture.subjects(), "more\nours\nfile\n", "{how:?}");
+        assert!(!fixture.work.join("theirs").exists(), "{how:?}");
+        assert!(
+            git_output(&fixture.work, &["status", "--porcelain"]).is_empty(),
+            "{how:?}"
+        );
+    }
+}
+
+/// By the time Git runs this hook the branch has its new commits, which
+/// `git merge --abort` leaves in place, so they are not said to be missing.
+#[cfg(unix)]
+#[test]
+fn a_join_cut_off_in_the_hook_after_it_is_not_reported_as_undone() {
+    for (how, ours) in [(PullHow::Merge, true), (PullHow::FastForward, false)] {
+        let fixture = Fixture::new();
+        fixture.advance("theirs", "theirs\n");
+        if ours {
+            commit(&fixture.work, "ours", "ours\n");
+        }
+        let outcome = pull_cancelled_in_hook(&fixture, how, "post-merge");
+        assert!(
+            matches!(outcome, MutationOutcome::PartiallyApplied { .. }),
+            "{how:?}: {outcome:?}"
+        );
+        assert_eq!(fixture.operation(), None, "{how:?}");
+        assert_eq!(fixture.tracking().1, 0, "{how:?}");
+        assert!(
+            git_output(&fixture.work, &["status", "--porcelain"]).is_empty(),
+            "{how:?}"
+        );
+    }
+}
+
+/// Cancelling while Git joins the branches lets it finish.
+#[test]
+fn cancelling_does_not_interrupt_a_join() {
+    let fixture = Fixture::new();
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let command = service().git_mutation(&fixture.work, ["commit", "--allow-empty", "-m", "join"]);
+    let outcome = join(&service(), &command, JOIN_GRACE, &cancellation);
+    assert!(
+        matches!(outcome, MutationOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.subjects(), "join\nfile\n");
+}
+
+/// Another worktree of the repository is fetching, from a remote that may
+/// never answer.
+#[test]
+fn a_fetch_waiting_for_another_can_be_cancelled() {
+    let fixture = Fixture::new();
+    let common_dir = service()
+        .common_dir(&fixture.work, &CancellationToken::new())
+        .unwrap();
+    let other = FETCHES.lock(&common_dir);
+    let cancellation = CancellationToken::new();
+    let outcome = std::thread::scope(|scope| {
+        let waiting =
+            scope.spawn(|| fetch(&service(), &fixture.work, "origin", &cancellation).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished());
+        cancellation.cancel();
+        waiting.join().unwrap()
+    });
+    assert!(
+        matches!(outcome, MutationOutcome::NotApplied { .. }),
+        "{outcome:?}"
+    );
+    drop(other);
+    assert!(matches!(
+        fetch(
+            &service(),
+            &fixture.work,
+            "origin",
+            &CancellationToken::new()
+        )
+        .unwrap(),
+        MutationOutcome::Applied { .. }
+    ));
+}
+
+#[test]
+fn a_cancelled_fetch_changes_nothing() {
+    let fixture = Fixture::new();
+    fixture.advance("theirs", "theirs\n");
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let outcome = fetch(&service(), &fixture.work, "origin", &cancellation).unwrap();
+    assert!(
+        matches!(outcome, MutationOutcome::NotApplied { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.tracking(), (0, 0));
+}

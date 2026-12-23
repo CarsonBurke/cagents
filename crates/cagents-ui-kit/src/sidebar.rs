@@ -32,8 +32,8 @@ use crate::{
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, HISTORY_PAGE_SIZE, HeadState,
-        InProgressOperation, Oid, OperationKind, PathSelection, PushTarget, RemoteRecord, RepoPath,
-        RepositoryId, RepositoryInfo, RepositorySnapshot, SnapshotDigest, StatusSnapshot,
+        InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget, RemoteRecord,
+        RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SnapshotDigest, StatusSnapshot,
         TrackingState, ValidatedBranchName, ValidatedRefName, WorktreeRecord, build_file_tree,
         build_file_tree_with_directories,
     },
@@ -67,7 +67,7 @@ mod project_list;
 mod rail;
 mod source_control;
 pub use source_control::{
-    MutationOperation, MutationReport, MutationReportOutcome, commit_report,
+    IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
     join_mutation_failures, mutation_report, push_report,
 };
 mod state;
@@ -101,9 +101,9 @@ pub use project_list::{
     device_menu_commands, effective_width, files_block_id, files_block_id_for,
     files_filter_focus_id, files_filter_focus_id_for, files_scroll_id, files_scroll_id_for,
     focused_row, in_progress_focus_id, in_progress_holds_focus, is_primary_worktree,
-    opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
+    opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id,
+    pull_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
@@ -2678,6 +2678,10 @@ pub enum MutationKind {
     Discard,
     Commit,
     Push,
+    /// Reading what the remote holds, without changing the branch.
+    Fetch,
+    /// Fetching, then joining the branch with its upstream.
+    Pull,
     /// Abandoning a merge, rebase, cherry-pick or revert.
     Abort,
     /// Resuming a rebase, cherry-pick or revert sequence.
@@ -2694,6 +2698,8 @@ impl MutationKind {
             Self::Discard => "Discarding…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
+            Self::Fetch => "Fetching…",
+            Self::Pull => "Pulling…",
             Self::Abort => "Aborting…",
             Self::Continue => "Continuing…",
             Self::Skip => "Skipping…",
@@ -2702,12 +2708,18 @@ impl MutationKind {
 }
 
 impl MutationKind {
+    /// Whether stage and unstage clicks can wait behind it: it leaves the
+    /// rows they were made on as they are.
+    pub fn queues_index_changes(self) -> bool {
+        matches!(self, Self::Stage | Self::Unstage | Self::Push | Self::Fetch)
+    }
+
     /// Whether it runs the repository's hooks or waits on a remote, so that
     /// it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
         matches!(
             self,
-            Self::Commit | Self::Push | Self::Continue | Self::Skip
+            Self::Commit | Self::Push | Self::Fetch | Self::Pull | Self::Continue | Self::Skip
         )
     }
 }
@@ -2734,6 +2746,9 @@ pub struct MutationProblem {
     pub cause: String,
     /// Everything Git printed, when `cause` leaves some out.
     pub output: Option<String>,
+    /// The remote refused a push because it has commits the branch doesn't,
+    /// so pulling them in is the way on.
+    pub behind: bool,
 }
 
 /// A Git command in the Changes panel the user has been asked to confirm.
@@ -3001,6 +3016,21 @@ struct CommitDraft {
     /// draft adopted it, with the revision it was adopted at. A draft still
     /// at that revision is Git's text rather than the user's.
     adopted: Option<(String, u64)>,
+    /// What this draft amends, while Amend is ticked.
+    amended: Option<AmendedCommit>,
+}
+
+/// The commit an amending draft replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AmendedCommit {
+    /// The last commit when the draft was begun for it. A message written for
+    /// this one must not end up on another.
+    head: String,
+    /// The revision the draft took this commit's own message at: a draft
+    /// still there holds Git's text rather than the user's.
+    revision: Option<u64>,
+    /// Its message couldn't be read, and is worth asking for again.
+    unread: bool,
 }
 
 /// The exact ordered roots the projection owns, borrowed on a cache hit.
@@ -3678,6 +3708,8 @@ pub struct SidebarState {
     change_pages: BTreeMap<ChangeTreeScope, usize>,
     files_page: usize,
     publish: Option<PublishDraft>,
+    /// The worktree whose panel asks how to pull.
+    pull_choice: Option<ActiveWorktreeKey>,
     discard: Option<DiscardConfirmation>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
@@ -4062,6 +4094,14 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         action: cosmic::iced::widget::text_editor::Action,
     },
+    /// The message of `head`, the last commit, read for a draft that amends
+    /// it.
+    AmendedMessageRead {
+        key: ActiveWorktreeKey,
+        head: String,
+        /// `None` when it couldn't be read.
+        message: Option<String>,
+    },
     AmendChanged {
         key: ActiveWorktreeKey,
         amend: bool,
@@ -4076,7 +4116,23 @@ pub enum SidebarAction {
         branch: ValidatedBranchName,
         target: PushTarget,
     },
-    /// Stops the commit, push or continued operation running in `key`.
+    /// Reads what the branch's remote holds now.
+    Fetch {
+        key: ActiveWorktreeKey,
+        remote: String,
+    },
+    /// Asks how to join a branch and an upstream that have both moved on, or
+    /// puts the question away.
+    TogglePullChoice {
+        key: ActiveWorktreeKey,
+    },
+    Pull {
+        key: ActiveWorktreeKey,
+        branch: ValidatedBranchName,
+        remote: String,
+        how: PullHow,
+    },
+    /// Stops the commit, push, pull or continued operation running in `key`.
     CancelMutation {
         key: ActiveWorktreeKey,
     },
@@ -4122,6 +4178,13 @@ pub enum SidebarAction {
 }
 
 impl SidebarAction {
+    /// Whether this reports something rather than asks for it, so that it is
+    /// taken whatever dialog or menu is open: the pointer's coming and going,
+    /// which must not leave a hold behind, and a message read for a draft.
+    pub fn is_report(&self) -> bool {
+        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+    }
+
     /// Whether this action answers one of the sidebar's own confirmation
     /// dialogs (discard or destructive Git confirmation).
     ///

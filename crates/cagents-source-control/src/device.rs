@@ -261,6 +261,9 @@ pub(crate) fn confined(command: &cagents::process::CommandSpec) -> cagents::proc
     command
 }
 
+/// What a pull keeps back to undo joining the branches when that is cut off.
+const UNDO_JOIN: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl DeadlineExecutor {
     /// The limits for `request`, when it waits on the network. Each fits
     /// within the window's two-minute wait for the device's answer.
@@ -278,6 +281,9 @@ impl DeadlineExecutor {
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
+            RepositoryRequest::Fetch { .. } => (Duration::from_secs(110), Duration::from_secs(105)),
+            // The fetch's share; joining gets what is left of the budget.
+            RepositoryRequest::Pull { .. } => (Duration::from_secs(110), Duration::from_secs(60)),
             // A review's operation may page through several reads.
             RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
             _ => return None,
@@ -300,7 +306,10 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
         let remaining = self
             .deadline
             .saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
+        // A join that is cut off has to be undone, so it doesn't start without
+        // time for that.
+        let join = crate::upstream::is_join(command);
+        if remaining.is_zero() || (join && remaining < 2 * UNDO_JOIN) {
             return Err(process_failure(
                 command,
                 ProcessFailureKind::TimedOut,
@@ -308,7 +317,11 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
                 false,
             ));
         }
-        let limit = remaining.min(self.per_command);
+        let limit = if join {
+            remaining - UNDO_JOIN
+        } else {
+            remaining.min(self.per_command)
+        };
         let mut command = command
             .clone()
             .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));
