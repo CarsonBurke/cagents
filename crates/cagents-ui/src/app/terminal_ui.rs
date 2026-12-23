@@ -551,7 +551,10 @@ mod tests {
             workspace_widget::FocusedPane::TerminalFind { shell_first: true }
         );
         drop(app.update(find(Modifiers::CTRL | Modifiers::SHIFT)));
-        assert!(!app.sidebar_state.search_focused());
+        assert!(
+            !app.sidebar_state.controls_expanded(),
+            "and never searches projects"
+        );
         drop(app.handle_terminal_find(Action::Close(card)));
 
         app.settings.terminal_takes_shell_shortcuts = false;
@@ -578,6 +581,13 @@ mod tests {
                 TerminalId::new(),
             )),
         );
+        app.sidebar_model
+            .projects
+            .push(super::super::tests::restored_sidebar_project(
+                ProjectId::new(),
+                "Fixture",
+                Path::new("/fixture"),
+            ));
         let terminal = FocusedPane::Terminal { shell_first: true };
         assert_eq!(app.focused_pane(), terminal);
 
@@ -590,8 +600,34 @@ mod tests {
             FocusedPane::Other,
             "typing in the sidebar"
         );
+        // A collapsed sidebar draws no field, so none reports losing the
+        // keyboard.
+        app.chrome_ui.projects_collapsed = true;
+        assert_eq!(app.focused_pane(), terminal, "the sidebar collapsed");
+        app.chrome_ui.projects_collapsed = false;
         drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
         assert_eq!(app.focused_pane(), terminal, "the search has gone");
+
+        drop(app.workspace.resize_viewport(1200.0));
+        app.open_pane_inspector_now(card);
+        assert!(
+            !app.pane_content_inputs_blocked(card),
+            "docked, not over it"
+        );
+        assert_eq!(app.focused_pane(), terminal, "beside its inspector");
+        let focused = |focused| Message::PaneInspectorFocused { card, focused };
+        drop(app.update(focused(true)));
+        assert_eq!(
+            app.focused_pane(),
+            FocusedPane::Other,
+            "typing in the inspector"
+        );
+        drop(app.update(focused(false)));
+        assert_eq!(app.focused_pane(), terminal);
+        drop(app.update(focused(true)));
+        drop(app.set_pane_inspector_open(card, false));
+        app.settle_pane_inspectors();
+        assert_eq!(app.focused_pane(), terminal, "the inspector has gone");
 
         drop(
             app.run_workspace_command(GlobalShortcut::CommandPalette, keyboard::Modifiers::empty()),

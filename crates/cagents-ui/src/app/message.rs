@@ -661,6 +661,11 @@ pub enum Message {
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
+    /// The inspector docked beside this terminal took the keyboard, or lost it.
+    PaneInspectorFocused {
+        card: CardId,
+        focused: bool,
+    },
     ContextSection(context_sections::Action),
     ContextInspector(InspectorAction),
     /// A quick action from the top of a pane's inspector.

@@ -2676,6 +2676,10 @@ impl Cagents {
             }
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
+            Message::PaneInspectorFocused { card, focused } => {
+                self.note_inspector_focus(card, focused);
+                Task::none()
+            }
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
             Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),

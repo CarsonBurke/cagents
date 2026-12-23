@@ -9282,7 +9282,11 @@ fn sidebar_refresh_targets_every_existing_project_without_opening_cards() {
 
 /// A row for each project, as session restoration builds them before any
 /// repository has been read.
-fn restored_sidebar_project(id: ProjectId, name: &str, repository: &Path) -> SidebarProject {
+pub(super) fn restored_sidebar_project(
+    id: ProjectId,
+    name: &str,
+    repository: &Path,
+) -> SidebarProject {
     SidebarProject::new(
         id,
         RepositoryId::new(),

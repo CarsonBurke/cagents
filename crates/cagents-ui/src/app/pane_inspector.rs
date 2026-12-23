@@ -155,6 +155,9 @@ pub(super) struct PaneInspectors {
     legacy_open: bool,
     /// The pane whose inspector draws the window's source control and files.
     source_control: Option<CardId>,
+    /// The terminal pane whose docked inspector last reported having the
+    /// keyboard; see [`Cagents::inspector_has_keyboard`].
+    keyboard: Option<CardId>,
     /// Every pane that may be narrowed, hidden or opened narrow: at least
     /// each one with any of those set. Only these, the strip's panes and the
     /// panes whose kind is an exception can change those flags, so an
@@ -948,7 +951,7 @@ pub(super) fn with_closed_pane_inspector_view(
     let toggle =
         pane_inspector_toggle_view(card, props.id.clone(), false, toggle_shortcut, modal_open);
     let toggle = floating_toggle(toggle, f32::from_bits(props.trailing_gap_bits));
-    let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into());
+    let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into(), None);
     let front = crate::interaction::layer(spanning_space(), toggle);
     crate::interaction::layer(row, front)
 }
@@ -1021,6 +1024,22 @@ impl Cagents {
                 InspectorLayout::Docked
             },
         )
+    }
+
+    /// Whether what is typed in terminal `card` goes to the inspector docked
+    /// beside it. One no longer docked there had no chance to report losing
+    /// the keyboard.
+    pub(super) fn inspector_has_keyboard(&self, card: CardId) -> bool {
+        self.pane_inspectors.keyboard == Some(card)
+            && self.pane_inspector_layout(card) == Some(InspectorLayout::Docked)
+    }
+
+    pub(super) fn note_inspector_focus(&mut self, card: CardId, focused: bool) {
+        if focused {
+            self.pane_inspectors.keyboard = Some(card);
+        } else if self.pane_inspectors.keyboard == Some(card) {
+            self.pane_inspectors.keyboard = None;
+        }
     }
 
     pub(super) fn pane_inspector_progress(&self, card: CardId) -> f32 {
@@ -1488,7 +1507,20 @@ impl Cagents {
         };
         // The card floats on the pane's surface, which `card_view` paints
         // under this row as a whole.
-        let row = crate::interaction::with_inspector(content, docked);
+        // Only a terminal's shortcuts depend on where in its pane the
+        // keyboard is.
+        let focus = (layout == Some(InspectorLayout::Docked)
+            && self.workspace.focused() == Some(card)
+            && matches!(self.cards.get(&card), Some(CardRuntime::Terminal(_))))
+        .then(|| {
+            let known = self.pane_inspectors.keyboard == Some(card);
+            let message = Message::PaneInspectorFocused {
+                card,
+                focused: !known,
+            };
+            (known, message)
+        });
+        let row = crate::interaction::with_inspector(content, docked, focus);
         let front = crate::interaction::layer(splitter, front);
         if layout == Some(InspectorLayout::Overlay) {
             crate::interaction::covering_layer(row, front)

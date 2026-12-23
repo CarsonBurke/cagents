@@ -172,6 +172,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::SetFilter(_)
         | A::HideReadAttention
         | A::ListHover(_)
+        | A::SearchFocused(_)
         | A::ToggleInProgress
         | A::ToggleControls
         | A::CloseControls

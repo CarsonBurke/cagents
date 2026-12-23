@@ -19,18 +19,24 @@ pub fn footed<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Pair {
         arrangement: Arrangement::Footer,
+        on_focus_change: None,
         children: [body.into(), footer.into()],
     })
 }
 
 /// Dock an inspector to the right of a pane. A pane can read raw keys
 /// whenever its card is active, even while a field beside it has focus.
+///
+/// `focus` is whether the application knows something in the inspector to have
+/// the keyboard, and the message that tells it otherwise.
 pub fn with_inspector<'a, Message: 'a>(
     content: Element<'a, Message>,
     inspector: Element<'a, Message>,
+    focus: Option<(bool, Message)>,
 ) -> Element<'a, Message> {
     Element::new(Pair {
         arrangement: Arrangement::Inspector,
+        on_focus_change: focus,
         children: [content, inspector],
     })
 }
@@ -42,6 +48,9 @@ enum Arrangement {
 
 struct Pair<'a, Message> {
     arrangement: Arrangement,
+    /// Whether the inspector is known to have the keyboard, and the message to
+    /// publish once that is wrong.
+    on_focus_change: Option<(bool, Message)>,
     /// The body, then the footer or inspector: the order people read, tab and hear them.
     children: [Element<'a, Message>; 2],
 }
@@ -186,6 +195,19 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
                     let mut focus = super::ChildFocus::default();
                     operate(&mut focus);
                     inspector_only = focus.0;
+                }
+                // Tab and focus operations move focus between events, and ask
+                // for a frame when they do.
+                Event::Window(cosmic::iced::window::Event::RedrawRequested(_)) => {
+                    if let Some((known, message)) = self.on_focus_change.take() {
+                        let mut focus = super::ChildFocus::default();
+                        operate(&mut focus);
+                        if focus.0 == known {
+                            self.on_focus_change = Some((known, message));
+                        } else {
+                            shell.publish(message);
+                        }
+                    }
                 }
                 // A terminal captures its press before the inspector sees
                 // the outside click that would normally blur its field.
@@ -337,6 +359,62 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
                 child_layout.with_virtual_offset(layout.virtual_offset()),
                 renderer,
                 destinations,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::advanced::{clipboard, widget::Id, widget::operation::focusable};
+    use cosmic::iced::{time::Instant, window};
+
+    /// However focus reaches a docked inspector, the application hears of it
+    /// by the next frame, and only when it does not know.
+    #[test]
+    fn an_inspector_reports_taking_and_losing_the_keyboard() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(300.0, 40.0));
+        let filter = Id::new("test.filter");
+        for (focused, known) in [(false, false), (true, false), (true, true), (false, true)] {
+            let mut element = with_inspector(
+                cosmic::iced::widget::Space::new().into(),
+                cosmic::widget::text_input("Filter files", "")
+                    .on_input(|_| ())
+                    .id(filter.clone())
+                    .into(),
+                Some((known, ())),
+            );
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            if focused {
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut focusable::focus::<()>(filter.clone()),
+                );
+            }
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(Instant::now())),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert_eq!(
+                messages.len(),
+                usize::from(focused != known),
+                "focused {focused}, known {known}"
             );
         }
     }

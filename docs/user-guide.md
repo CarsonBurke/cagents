@@ -151,8 +151,8 @@ determine which models and permission modes are available.
   **Ctrl+T**, **F2**, and those with **Alt**, such as **Alt+1** and
   **Alt+R**. Shortcuts with **Ctrl+Shift** still work there, as do
   **Ctrl+PageUp** and **Ctrl+PageDown**: **Ctrl+Shift+W** closes the pane and
-  **Ctrl+Shift+F** finds in the terminal. A shortcut you set yourself always
-  works. To have cagents take all of its shortcuts first, turn off **Send shell
+  **Ctrl+Shift+F** finds in the terminal. A shortcut you choose in place of a
+  default works there too. To have cagents take all of its shortcuts first, turn off **Send shell
   shortcuts to the terminal** in **Settings → Keyboard**.
 - Elsewhere, **Ctrl+F** finds in the focused chat transcript or editor, and
   in a pane with nothing to find in searches projects. The review chords act

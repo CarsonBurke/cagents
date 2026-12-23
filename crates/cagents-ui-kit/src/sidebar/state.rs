@@ -1516,9 +1516,17 @@ impl SidebarState {
         self.nav.controls_expanded
     }
 
-    /// Whether what is typed goes into the search field.
-    pub fn search_focused(&self) -> bool {
-        self.nav.controls_expanded && self.search_focused
+    /// Whether what is typed goes into the search field. One the sidebar no
+    /// longer draws had no chance to report losing the keyboard.
+    pub fn search_focused(&self, model: &SidebarModel, mode: SidebarMode) -> bool {
+        self.search_focused && self.draws_search(model, mode)
+    }
+
+    /// Whether the sidebar shows its search field.
+    pub(super) fn draws_search(&self, model: &SidebarModel, mode: SidebarMode) -> bool {
+        mode == SidebarMode::Expanded
+            && self.nav.controls_expanded
+            && search_is_reachable(model, mode)
     }
 
     pub fn in_progress_collapsed(&self) -> bool {

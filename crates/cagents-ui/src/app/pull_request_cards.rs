@@ -238,15 +238,17 @@ impl Cagents {
     /// scopes apply. A terminal counts as one exactly when its own widget
     /// forwards keys, so a chord its scope leaves to the terminal always
     /// reaches one: not while the palette, a dialog or the pane's inspector
-    /// covers it, nor while the sidebar's search has the keyboard.
+    /// covers it, nor while the inspector beside it or the sidebar's search has
+    /// the keyboard.
     pub(super) fn focused_pane(&self) -> workspace_widget::FocusedPane {
         let pane = self.pane_in_use();
         let elsewhere = matches!(pane, workspace_widget::FocusedPane::Terminal { .. })
-            && (self.sidebar_state.search_focused()
-                || self
-                    .workspace
-                    .focused()
-                    .is_some_and(|card| self.pane_content_inputs_blocked(card)));
+            && (self
+                .sidebar_state
+                .search_focused(&self.sidebar_model, self.projects_sidebar_mode())
+                || self.workspace.focused().is_some_and(|card| {
+                    self.pane_content_inputs_blocked(card) || self.inspector_has_keyboard(card)
+                }));
         if elsewhere {
             workspace_widget::FocusedPane::Other
         } else {

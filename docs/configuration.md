@@ -250,8 +250,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   `PageDown`, punctuation, or `F1`–`F12`. Use `Comma` and `Plus` for separator
   keys, for example `Ctrl+Comma`.
 - No chord can appear twice, even under different actions.
-- A chord you bind here is not passed to the program running in a pane,
-  even one its shell uses. For that reason, bare `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+S`, and `Ctrl+Q`
+- A chord you bind here in place of a default is not passed to the program
+  running in a pane, even one its shell uses. For that reason, bare `Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `Ctrl+S`, and `Ctrl+Q`
   cannot be bound. Versions with more modifiers, such as `Ctrl+Shift+C`, can
   be bound. Other keys a shell uses, such as `Ctrl+R`, and `Alt` with a
   letter or arrow, can be bound but then no longer reach a terminal.
@@ -273,7 +273,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   terminal scrollback, and searches projects in a pane with nothing to find in.
   `search_projects` (**Ctrl+Shift+F**) searches projects. In a focused
   terminal, whose shell gets **Ctrl+F**, **Ctrl+Shift+F** finds in the terminal
-  unless you gave `find_in_pane` a chord of its own.
+  unless you gave `find_in_pane` a chord of its own or none, or gave
+  **Ctrl+Shift+F** to another action.
   File and hunk navigation also works in local diff panes. Viewed-file commands
   act only in a pull request pane. The chords reach terminals outside that scope.
 - `chat_account`, `chat_model`, and `chat_permissions` apply only to the

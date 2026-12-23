@@ -287,7 +287,7 @@ pub(super) fn view_inner<'a>(
             .padding([0.0, space::XS]),
         );
 
-    if !compact && state.nav.controls_expanded && search_is_reachable(model, mode) {
+    if state.draws_search(model, mode) {
         content = content.push(
             widget::container(search(state, modal_open))
                 .class(theme::Container::Primary)
