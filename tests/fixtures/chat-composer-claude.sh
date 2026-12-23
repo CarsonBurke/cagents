@@ -565,6 +565,8 @@ plan_answered() {
 # same way until the file fixture-release.NAME exists in the config directory,
 # so a scene can shoot one state before letting the turn go on to the next;
 # after five minutes the replay goes on regardless. A line
+# {"_answered": true} waits the same way, for as long as it takes, for the
+# answer to a request the frames sent before it. A line
 # {"_end": true} ends the turn there: the frames supply its closing result,
 # such as a failed one, and the fixture adds no answer of its own. An
 # assistant frame with "_streamed": true has its text sent first in the deltas
@@ -681,6 +683,18 @@ frames_turn() {
                     return
                 fi
             done
+            continue
+        fi
+        # Waits, however long, for the answer to a request sent before it.
+        if [ "$(printf '%s' "$spec" | jq -r '._answered // false')" = true ]; then
+            while [ -z "$control_answer" ]; do
+                if ! wait_stream_input 250000 cancel; then
+                    frames_ended=1
+                    return
+                fi
+            done
+            control_answer=
+            log_turn answered
             continue
         fi
         if [ "$(printf '%s' "$spec" | jq -r '._end // false')" = true ]; then
