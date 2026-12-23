@@ -1,7 +1,7 @@
 package dev.cagents.mobile.android.ssh
 
 import dev.cagents.mobile.android.data.ConnectionSettings
-import dev.cagents.mobile.android.data.SettingsStore
+import dev.cagents.mobile.android.data.Computers
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.pairing.PairOutcome
 import dev.cagents.mobile.pairing.PairingCode
@@ -21,7 +21,8 @@ import java.io.IOException
 class Pairing(
     private val phoneKey: () -> PhoneKey,
     private val deviceName: () -> String,
-    private val settings: SettingsStore,
+    /** Changes the saved computers. */
+    private val update: ((Computers) -> Computers) -> Unit,
     private val hostKeys: HostKeyStore,
 ) {
     /**
@@ -71,8 +72,8 @@ class Pairing(
         return outcome
     }
 
-    /** Saves the computer as the one to connect to, its host key pinned for every address. */
-    private fun adopt(code: PairingCode) = settings.update { computers ->
+    /** Saves the computer, and shows it, its host key pinned for every address. */
+    private fun adopt(code: PairingCode) = update { computers ->
         val paired = ConnectionSettings(
             hosts = code.hosts,
             port = code.port,
@@ -80,8 +81,8 @@ class Pairing(
             name = code.name,
             hostKeys = mapOf(HostKeyStore.ED25519 to code.hostKey),
         )
-        // The phone follows one computer: another takes its place.
-        computers.saving(paired, computers.all.firstOrNull(code::names)).onlyCurrent().also {
+        // One the phone has is brought up to date; any other is added beside the rest.
+        computers.saving(paired, computers.all.firstOrNull(code::names)).also {
             // Before anything can connect to it.
             hostKeys.pin(it.current!!.hostKeyIds, code.hostKey, HostKeyStore.ED25519)
         }

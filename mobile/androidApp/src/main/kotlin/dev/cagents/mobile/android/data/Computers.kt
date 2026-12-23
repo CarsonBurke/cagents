@@ -13,6 +13,23 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
     /** The computer Projects and Work show; null before any is set up. */
     val current: ConnectionSettings? get() = all.firstOrNull { it.key == chosen } ?: all.firstOrNull()
 
+    /**
+     * What to call each, by its [ConnectionSettings.computerId]. Those with
+     * the same name say where they are too, or as whom.
+     */
+    val names: Map<String, String> by lazy {
+        fun told(by: (ConnectionSettings) -> String) = all.groupBy(by).filterValues { it.size == 1 }.keys
+        val named = told { it.label }
+        val placed = told { "${it.label}\u0000${it.host}" }
+        all.associate { one ->
+            one.computerId to when {
+                one.label in named -> one.label
+                "${one.label}\u0000${one.host}" in placed -> "${one.label} (${one.host})"
+                else -> "${one.label} (${one.user}@${one.host}, ${one.hostKeys.values.firstOrNull()?.removePrefix("SHA256:")?.take(4) ?: one.port})"
+            }
+        }
+    }
+
     fun byId(computerId: String): ConnectionSettings? = all.firstOrNull { it.computerId == computerId }
 
     /** Shows the computer called [key], if it is one of these. */
