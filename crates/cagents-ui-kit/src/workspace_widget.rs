@@ -763,11 +763,11 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
 /// Such a terminal keeps the default chords its shell uses. When that leaves
 /// its own Find none of them, `Ctrl+Shift+F` finds in the terminal, as it
 /// does in other terminal emulators, rather than searching projects.
-pub fn chords_in<'a>(
+pub fn chords_in(
     action: GlobalShortcut,
-    shortcuts: &'a KeyboardShortcuts,
+    shortcuts: &KeyboardShortcuts,
     focused: FocusedPane,
-) -> impl Iterator<Item = (&'a str, ShortcutBinding)> {
+) -> impl Iterator<Item = (&str, ShortcutBinding)> {
     let shell_first = focused == (FocusedPane::Terminal { shell_first: true });
     let lends_find = (shell_first || focused == (FocusedPane::TerminalFind { shell_first: true }))
         && matches!(
