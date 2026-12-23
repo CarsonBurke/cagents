@@ -1032,6 +1032,7 @@ mod tests {
         drop(app.update(Message::DiscardFeedbackAndClose(asked)));
         assert_eq!(app.dialogs.transient_work_close, None);
         assert_eq!(app.draft_blocker(), None);
+        assert_eq!(app.window_update_blocker(), None);
     }
 
     /// The list opens on pull requests. Another choice stays when the pane is

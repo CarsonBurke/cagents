@@ -940,7 +940,7 @@ impl Page {
                 );
             }
             row.push(
-                icon_button(Icon::Close, "Dismiss")
+                icon_button(Icon::Close, "Dismiss this error")
                     .compact()
                     .on_press_maybe(self.gated(context, Action::DismissFailure))
                     .into(),
@@ -1171,9 +1171,12 @@ impl Page {
         if !context.local {
             return remote_note();
         }
-        let comparison = match &self.comparison {
-            Load::Idle | Load::Loading => return loading("Reading changes…"),
-            Load::Failed(error) => {
+        // Comments not sent list whether or not there are changes to show:
+        // they can still be sent, changed or removed.
+        let bare = self.lines.is_empty();
+        match &self.comparison {
+            Load::Idle | Load::Loading if bare => return loading("Reading changes…"),
+            Load::Failed(error) if bare => {
                 return placeholder("The changes couldn’t be read")
                     .icon(Icon::Warning.handle())
                     .detail(error.as_str())
@@ -1183,37 +1186,64 @@ impl Page {
                     )
                     .into();
             }
-            Load::Ready(comparison) => comparison,
-        };
-        if comparison.files.is_empty() {
-            return placeholder("No changes yet")
-                .icon(Icon::Diff.handle())
-                .detail("The branch changes no files against its base.")
-                .into();
+            Load::Ready(comparison) if comparison.files.is_empty() && bare => {
+                return placeholder("No changes yet")
+                    .icon(Icon::Diff.handle())
+                    .detail("The branch changes no files against its base.")
+                    .into();
+            }
+            _ => {}
         }
-        let (added, removed) = comparison
-            .files
-            .iter()
-            .fold((0, 0), |(added, removed), file| {
-                (
-                    added + file.added_lines.unwrap_or_default(),
-                    removed + file.removed_lines.unwrap_or_default(),
-                )
-            });
-        let mut summary: Vec<Element<'a, Action>> = vec![
-            design::caption(crate::candidates_ui::files(
-                (comparison.files.len() + comparison.omitted) as u64,
-            ))
-            .into(),
-            crate::ui_controls::change_counts(&format!("+{added} −{removed}")),
-            muted(if self.changes_wait() {
-                "Newer changes show once you finish this comment"
-            } else {
-                "Select a line to comment on it"
-            })
-            .into(),
-            widget::Space::new().width(Length::Fill).into(),
-        ];
+        let mut summary: Vec<Element<'a, Action>> = match &self.comparison {
+            Load::Idle | Load::Loading => vec![muted("Reading changes…").into()],
+            Load::Failed(error) => vec![
+                design::caption(format!(
+                    "The changes couldn’t be read: {}",
+                    design::failure_cause(error)
+                ))
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .into(),
+                crate::ui_controls::button::secondary("Try again")
+                    .on_press_maybe(self.gated(context, Action::RetryRead))
+                    .into(),
+            ],
+            Load::Ready(comparison) if comparison.files.is_empty() => {
+                vec![
+                    muted(if self.changes_wait() {
+                        "Newer changes show once you finish this comment"
+                    } else {
+                        "No changes yet"
+                    })
+                    .into(),
+                ]
+            }
+            Load::Ready(comparison) => {
+                let (added, removed) =
+                    comparison
+                        .files
+                        .iter()
+                        .fold((0, 0), |(added, removed), file| {
+                            (
+                                added + file.added_lines.unwrap_or_default(),
+                                removed + file.removed_lines.unwrap_or_default(),
+                            )
+                        });
+                vec![
+                    design::caption(crate::candidates_ui::files(
+                        (comparison.files.len() + comparison.omitted) as u64,
+                    ))
+                    .into(),
+                    crate::ui_controls::change_counts(&format!("+{added} −{removed}")),
+                    muted(if self.changes_wait() {
+                        "Newer changes show once you finish this comment"
+                    } else {
+                        "Select a line to comment on it"
+                    })
+                    .into(),
+                ]
+            }
+        };
+        summary.push(widget::Space::new().width(Length::Fill).into());
         if self.rendering {
             summary.push(crate::ui_controls::activity_spinner(
                 12.0,
@@ -1248,12 +1278,14 @@ impl Page {
         let lines = &self.lines;
         let editing_key = self.editing.as_ref().map(|_| Line::Editor.key());
         let list = crate::ui_controls::culled_column(keys, move |index| {
-            self.line(comparison, lines[index], &palette, context)
+            self.line(lines[index], &palette, context)
         })
         .estimate(DIFF_LINE)
         .keep_built(editing_key);
         let mut body = widget::column::with_children(vec![list.into()]);
-        if comparison.omitted > 0 {
+        if let Some(comparison) = self.comparison.ready()
+            && comparison.omitted > 0
+        {
             body = body.push(
                 widget::container(muted(format!(
                     "{} more not shown.",
@@ -1285,7 +1317,6 @@ impl Page {
 
     fn line<'a>(
         &'a self,
-        comparison: &'a Arc<git::Comparison>,
         line: Line,
         palette: &DiffPalette,
         context: Context<'a>,
@@ -1293,7 +1324,11 @@ impl Page {
         let skipped = || widget::Space::new().height(0).into();
         match line {
             Line::File(file) => {
-                let Some(entry) = comparison.files.get(file) else {
+                let Some(entry) = self
+                    .comparison
+                    .ready()
+                    .and_then(|comparison| comparison.files.get(file))
+                else {
                     return skipped();
                 };
                 let collapsed = self.collapsed.contains(&file);
@@ -1458,6 +1493,7 @@ impl Page {
                 .on_action(Action::Draft);
                 widget::container(
                     widget::column::with_children(vec![
+                        muted(format!("{}:{}", editing.file.display(), editing.line)).into(),
                         editor.into(),
                         widget::row::with_children(vec![
                             muted("Comments are sent together as one review.")

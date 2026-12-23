@@ -783,9 +783,11 @@ impl Page {
                     return self.update(Action::FocusComposer, local);
                 }
                 let mut effects = self.update(Action::Tab(PageTab::Files), local);
-                if self.editing.is_some() {
-                    effects.push(Effect::Focus(widget::Id::new(DRAFT_ID)));
-                }
+                effects.push(Effect::Focus(widget::Id::new(if self.editing.is_some() {
+                    DRAFT_ID
+                } else {
+                    BACK_ID
+                })));
                 effects
             }
             Action::DestinationMenu(open) => {
@@ -840,7 +842,7 @@ impl Page {
             },
             Action::DismissFailure => {
                 self.failed = None;
-                Vec::new()
+                vec![Effect::Focus(widget::Id::new(COMPOSER_ID))]
             }
             Action::RetryRead => {
                 let mut effects = if self.candidate.is_none() || self.read.error().is_some() {
@@ -1023,6 +1025,7 @@ impl Page {
             Action::RemoveDraft(index) => {
                 if index < self.drafts.len() {
                     self.remove_draft(index);
+                    self.settle_failed_review();
                     self.relines();
                 }
                 Vec::new()
@@ -1119,6 +1122,19 @@ impl Page {
         }
     }
 
+    /// A review that failed goes with the last of its comments: once none
+    /// is as it was sent, there is nothing of it left to send again.
+    fn settle_failed_review(&mut self) {
+        let drafts = &self.drafts;
+        self.failed
+            .take_if(|(outgoing, _)| match &outgoing.feedback {
+                Feedback::Review(comments) => !comments
+                    .iter()
+                    .any(|comment| drafts.iter().any(|draft| sent_as(draft, comment))),
+                Feedback::Comment(_) => false,
+            });
+    }
+
     /// Closes the comment being written, keeping what it says as a draft: as
     /// Save does, and as turning to another line does. One cleared of its
     /// text takes its draft with it, whose place is returned.
@@ -1128,10 +1144,12 @@ impl Page {
         match (editing.replaces, text.is_empty()) {
             (Some(index), true) if index < self.drafts.len() => {
                 self.drafts.remove(index);
+                self.settle_failed_review();
                 return Some(index);
             }
             (Some(index), false) if index < self.drafts.len() => {
                 self.drafts[index].text = text;
+                self.settle_failed_review();
             }
             (_, true) => {}
             // The draft it edited was sent meanwhile: this is a new one.
@@ -1476,9 +1494,6 @@ impl Page {
 
     fn lines_now(&self) -> Vec<Line> {
         let mut lines = Vec::new();
-        let Some(comparison) = self.comparison.ready() else {
-            return lines;
-        };
         let mut drafts: HashMap<(&std::path::Path, u32), Vec<usize>> = HashMap::new();
         for (index, draft) in self.drafts.iter().enumerate() {
             drafts
@@ -1496,7 +1511,12 @@ impl Page {
             placed: HashSet::new(),
             editor_placed: false,
         };
-        for (file, entry) in comparison.files.iter().enumerate() {
+        // With no changes to show, the comments still list.
+        let files = self
+            .comparison
+            .ready()
+            .map_or(&[][..], |comparison| comparison.files.as_slice());
+        for (file, entry) in files.iter().enumerate() {
             rows.lines.push(Line::File(file));
             if self.collapsed.contains(&file) {
                 continue;

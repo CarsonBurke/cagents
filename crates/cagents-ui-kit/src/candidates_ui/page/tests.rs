@@ -193,6 +193,72 @@ fn a_comment_on_a_line_no_longer_shown_can_still_be_edited() {
 }
 
 #[test]
+fn unsent_comments_are_shown_where_they_were_written() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    let focused = |page: &mut Page| {
+        page.update(Action::Tab(PageTab::Conversation), true);
+        let effects = page.update(Action::FocusUnsent, true);
+        effects.into_iter().find_map(|effect| match effect {
+            Effect::Focus(id) => Some(id),
+            _ => None,
+        })
+    };
+    assert_eq!(focused(&mut page), Some(widget::Id::new(DRAFT_ID)));
+    assert_eq!(page.tab, PageTab::Files);
+    page.update(Action::SaveDraft, true);
+    assert_eq!(focused(&mut page), Some(widget::Id::new(BACK_ID)));
+    assert_eq!(page.tab, PageTab::Files);
+}
+
+/// Removing every comment of a review that failed leaves nothing unsent.
+#[test]
+fn a_failed_review_goes_with_its_last_comment() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    for line in [1, 2] {
+        page.update(Action::Comment(0, line), true);
+        write(&mut page, "Rename this");
+    }
+    page.update(Action::SaveDraft, true);
+    page.update(Action::SendReview, true);
+    let id = page.sending().expect("the review is on its way").id;
+    page.update(Action::Sent(id, Err("the author stopped".into())), true);
+    page.update(Action::RemoveDraft(0), true);
+    assert!(page.failed.is_some());
+    // Clearing the text of the last one removes it too.
+    page.update(Action::EditDraft(0), true);
+    page.update(Action::Draft(text_editor::Action::SelectAll), true);
+    page.update(
+        Action::Draft(text_editor::Action::Edit(text_editor::Edit::Delete)),
+        true,
+    );
+    page.update(Action::SaveDraft, true);
+    assert!(!page.has_unsent());
+}
+
+/// Pending comments can be sent, changed or removed whatever became of the
+/// changes they are on.
+#[test]
+fn comments_still_list_when_there_are_no_changes_to_show() {
+    for changes in [Ok(compared("b", &[])), Err("the branch is gone".to_owned())] {
+        let mut page = page_showing(&["src/lib.rs"]);
+        page.update(Action::Comment(0, 2), true);
+        write(&mut page, "Rename this");
+        page.update(Action::SaveDraft, true);
+        page.update(Action::Compared(changes), true);
+        assert_eq!(page.lines, [Line::Draft(0)]);
+        page.update(Action::EditDraft(0), true);
+        assert_eq!(page.lines, [Line::Editor]);
+        page.update(Action::SaveDraft, true);
+        assert_eq!(drafts(&page), [("src/lib.rs", 2, "Rename this")]);
+        page.update(Action::RemoveDraft(0), true);
+        assert!(page.lines.is_empty());
+        assert!(!page.has_unsent());
+    }
+}
+
+#[test]
 fn a_collapsed_file_stays_collapsed_when_another_is_listed_before_it() {
     let mut page = page_showing(&["src/lib.rs", "src/main.rs"]);
     page.update(Action::ToggleFile(0), true);
