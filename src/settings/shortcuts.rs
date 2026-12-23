@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use super::*;
 
 /// The chords bound to each action.
@@ -10,12 +12,13 @@ use super::*;
 /// process inside a card, except where the action's scope leaves it to a
 /// focused terminal (see `workspace_widget::ShortcutScope`).
 ///
-/// Workspace defaults include `Ctrl+W` to close a pane and `Alt+Q`/`Alt+R`
-/// to focus the previous/next pane, including while a terminal has focus. These chords belong to
-/// the workspace rather than the program inside it. A default that changes
-/// bumps [`SHORTCUT_DEFAULTS_REVISION`] and records the chords it
-/// replaces in [`RETIRED_SHORTCUT_DEFAULTS`], so a file still holding them
-/// moves to the new ones.
+/// Defaults such as `Ctrl+W` and the `Alt` letters are keys shells and
+/// terminal programs use too ([`ShortcutBinding::shells_use`]). While
+/// [`AppSettings::terminal_takes_shell_shortcuts`] is on, a focused terminal
+/// receives those; a chord the person bound themselves stays the
+/// workspace's. A default that changes bumps [`SHORTCUT_DEFAULTS_REVISION`]
+/// and records the chords it replaces in [`RETIRED_SHORTCUT_DEFAULTS`], so a
+/// file still holding them moves to the new ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeyboardShortcuts {
@@ -139,7 +142,8 @@ impl KeyboardShortcuts {
                 new_terminal: chords(&["Ctrl+Shift+T"]),
                 new_channel: chords(&["Ctrl+Shift+G"]),
                 clone_pane: chords(&["Ctrl+Shift+D"]),
-                close_focused_column: chords(&["Ctrl+W"]),
+                // A focused terminal takes `Ctrl+W`, its shell's delete-word.
+                close_focused_column: chords(&["Ctrl+W", "Ctrl+Shift+W"]),
                 search_projects: chords(&["Ctrl+Shift+F"]),
                 find_in_pane: chords(&["Ctrl+F"]),
                 previous_column: chords(&["Alt+Q", "Ctrl+PageUp"]),
@@ -417,6 +421,10 @@ impl ModifierNames {
             .filter_map(|(held, name)| held.then_some(name))
     }
 }
+
+/// The built-in table of the platform this build runs on.
+pub static BUILT_IN_SHORTCUTS: LazyLock<KeyboardShortcuts> =
+    LazyLock::new(KeyboardShortcuts::default);
 
 /// Separates chords in the one-line form the settings pane edits.
 pub const CHORD_SEPARATOR: &str = ", ";
@@ -986,6 +994,40 @@ pub struct ShortcutBinding {
     pub shift: bool,
     pub logo: bool,
     pub key: ShortcutKey,
+}
+
+impl ShortcutBinding {
+    /// Whether shells and terminal programs commonly use the chord, so that
+    /// taking it from a focused terminal costs its program a key.
+    ///
+    /// Those are the chords a terminal has always been able to encode:
+    /// Control with a letter or a key that makes a control character, Alt
+    /// with anything, a function key, or an arrow. Control and Shift with a
+    /// letter encodes as Control alone, so terminals keep that family for
+    /// themselves, as they do Ctrl+PageUp and Ctrl+PageDown for their tabs;
+    /// and the desktop usually keeps Alt+Tab. Super, Command on macOS, is
+    /// never a program's.
+    pub fn shells_use(self) -> bool {
+        if self.logo {
+            return false;
+        }
+        match self.key {
+            ShortcutKey::Character(character) if self.control => {
+                !self.shift
+                    && (character.is_ascii_alphabetic()
+                        || matches!(character, '[' | '\\' | ']' | '/'))
+            }
+            ShortcutKey::Space => !self.control || !self.shift,
+            ShortcutKey::Character(_) => self.alt,
+            ShortcutKey::Function(_)
+            | ShortcutKey::ArrowLeft
+            | ShortcutKey::ArrowRight
+            | ShortcutKey::ArrowUp
+            | ShortcutKey::ArrowDown => true,
+            ShortcutKey::PageUp | ShortcutKey::PageDown => self.alt && !self.control,
+            ShortcutKey::Tab => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

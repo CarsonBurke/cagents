@@ -1092,6 +1092,7 @@ fn toml_round_trip_preserves_every_value() {
         terminal_padding: 12.0,
         terminal_scroll_size: 4,
         terminal_scroll_speed: 1.75,
+        terminal_takes_shell_shortcuts: false,
         terminal_cursor_style: TerminalCursorStyle::Beam,
         terminal_theme: crate::terminal::TerminalTheme::Light,
         terminal_font_size: 16.5,
@@ -1123,10 +1124,12 @@ fn settings_without_interaction_preferences_keep_defaults_and_custom_width() {
     let table = old.as_table_mut().unwrap();
     table.remove("confirm_terminal_close");
     table.remove("focus_follows_mouse");
+    table.remove("terminal_takes_shell_shortcuts");
     table.remove("relaunch_agents_on_upgrade");
     let decoded: AppSettings = old.try_into().unwrap();
     assert!(decoded.confirm_terminal_close);
     assert!(decoded.focus_follows_mouse);
+    assert!(decoded.terminal_takes_shell_shortcuts);
     assert!(decoded.relaunch_agents_on_upgrade);
     assert_eq!(decoded.default_column_fraction, 0.65);
 }
@@ -2276,7 +2279,7 @@ fn shortcuts_on_retired_defaults_move_to_the_current_ones() {
     );
     assert_eq!(
         file["keyboard_shortcuts"]["close_focused_column"],
-        vec!["Ctrl+W"].into()
+        vec!["Ctrl+W", "Ctrl+Shift+W"].into()
     );
     assert_eq!(load(&path).unwrap(), desired);
 }
@@ -2341,7 +2344,7 @@ fn pane_shortcuts_restore_revision_two_and_three_defaults_without_losing_choices
             fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
             let loaded = load(&path).unwrap();
             let expected_close = if matches!(revision, 2 | 3) && close == ["Ctrl+Shift+W"] {
-                vec!["Ctrl+W"]
+                vec!["Ctrl+W", "Ctrl+Shift+W"]
             } else {
                 close
             };
@@ -2365,6 +2368,83 @@ fn pane_shortcuts_restore_revision_two_and_three_defaults_without_losing_choices
             save(&path, &loaded).unwrap();
             assert_eq!(load(&path).unwrap(), loaded);
         }
+    }
+}
+
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn closing_a_pane_gains_ctrl_shift_w_only_where_ctrl_w_was_left_as_it_was() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    for (close, channel, expected) in [
+        (
+            vec!["Ctrl+W"],
+            "Ctrl+Shift+G",
+            vec!["Ctrl+W", "Ctrl+Shift+W"],
+        ),
+        (vec!["Ctrl+W", "F4"], "Ctrl+Shift+G", vec!["Ctrl+W", "F4"]),
+        (vec!["Ctrl+Shift+W"], "Ctrl+Shift+G", vec!["Ctrl+Shift+W"]),
+        (vec!["Alt+F4"], "Ctrl+Shift+G", vec!["Alt+F4"]),
+        // The new chord is another action's already.
+        (vec!["Ctrl+W"], "Ctrl+Shift+W", vec!["Ctrl+W"]),
+    ] {
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 10.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("close_focused_column".into(), close.clone().into());
+        shortcuts.insert("new_channel".into(), vec![channel].into());
+        // A chosen chord a shell uses too is as much a choice as any other.
+        shortcuts.insert("rename_pane".into(), vec!["Alt+N"].into());
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.close_focused_column, expected, "{close:?}");
+        assert_eq!(shortcuts.new_channel, [channel]);
+        assert_eq!(shortcuts.rename_pane, ["Alt+N"]);
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+    }
+}
+
+#[test]
+fn the_chords_shells_use_are_told_from_the_terminals_own() {
+    let shells = [
+        "Ctrl+W",
+        "Ctrl+F",
+        "Ctrl+T",
+        "Ctrl+Space",
+        "Ctrl+Alt+E",
+        "Alt+1",
+        "Alt+R",
+        "Alt+Shift+W",
+        "Alt+Shift+Left",
+        "Alt+Space",
+        "Ctrl+Left",
+        "F2",
+        "Shift+F5",
+    ];
+    for chord in shells {
+        assert!(parse_shortcut(chord).unwrap().shells_use(), "{chord}");
+    }
+    let terminals = [
+        "Ctrl+Shift+W",
+        "Ctrl+Shift+F",
+        "Ctrl+Shift+Space",
+        "Ctrl+Comma",
+        "Ctrl+PageUp",
+        "Ctrl+PageDown",
+        "Ctrl+Alt+PageUp",
+        "Alt+Tab",
+        "Alt+Shift+Tab",
+        "Super+W",
+        "Super+Alt+1",
+    ];
+    for chord in terminals {
+        assert!(!parse_shortcut(chord).unwrap().shells_use(), "{chord}");
     }
 }
 
@@ -2482,7 +2562,7 @@ fn a_shortcut_the_user_chose_survives_the_move_to_new_defaults() {
     assert_eq!(shortcuts.next_column, ["Alt+W"]);
     assert!(shortcuts.cycle_pane_width.is_empty());
     assert_eq!(shortcuts.previous_column, ["Alt+Q", "Ctrl+PageUp"]);
-    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W", "Ctrl+Shift+W"]);
 
     // Once upgraded, an old default chosen again is a choice too.
     let mut desired = loaded.clone();
@@ -2502,7 +2582,7 @@ fn a_new_default_another_action_already_binds_is_not_taken() {
     let loaded = load(&path).unwrap();
     let shortcuts = &loaded.keyboard_shortcuts;
     assert_eq!(shortcuts.clone_pane, ["Ctrl+Shift+D"]);
-    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W", "Ctrl+Shift+W"]);
     assert_eq!(shortcuts.review_toggle_viewed, ["Ctrl+PageDown"]);
     // Only the chord still free of the new default moves in.
     assert_eq!(shortcuts.next_column, ["Alt+R"]);
@@ -2538,7 +2618,7 @@ new_thread = "Alt+Shift+G"
     .unwrap();
     let shortcuts = load(&path).unwrap().keyboard_shortcuts;
     assert_eq!(shortcuts.new_terminal, ["Ctrl+Shift+T"]);
-    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W"]);
+    assert_eq!(shortcuts.close_focused_column, ["Ctrl+W", "Ctrl+Shift+W"]);
     assert_eq!(shortcuts.search_projects, ["Ctrl+Shift+F"]);
     // A single string predates chord lists, when Alt+Q alone was the
     // default; a list holding it alone was a choice, since lists shipped

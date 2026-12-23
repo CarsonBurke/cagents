@@ -240,16 +240,23 @@ impl Cagents {
     /// always reaches one.
     ///
     /// A terminal that has ended, or is closing, is read-only and forwards
-    /// nothing, so it counts as any other pane.
+    /// nothing, and one whose Find field holds the keyboard forwards nothing
+    /// either, so each counts as any other pane.
     pub(super) fn focused_pane(&self) -> workspace_widget::FocusedPane {
         let Some(card) = self.workspace.focused() else {
             return workspace_widget::FocusedPane::None;
         };
         match self.cards.get(&card) {
             Some(CardRuntime::Terminal(_))
-                if self.ended_terminal(card).is_none() && !self.terminal_close_pending(card) =>
+                if self.ended_terminal(card).is_none()
+                    && !self.terminal_close_pending(card)
+                    && !self
+                        .terminal_ui
+                        .find
+                        .get(&card)
+                        .is_some_and(|find| find.open && find.focused) =>
             {
-                workspace_widget::FocusedPane::Terminal
+                self.live_terminal_pane()
             }
             Some(CardRuntime::Chat(_)) => workspace_widget::FocusedPane::Chat,
             Some(CardRuntime::PullRequests(_)) => workspace_widget::FocusedPane::Review,
@@ -266,6 +273,23 @@ impl Cagents {
             _ if !self.pane_has_inspector(card) => workspace_widget::FocusedPane::NoInspector,
             _ => workspace_widget::FocusedPane::Other,
         }
+    }
+
+    /// A live terminal, as shortcut scopes see one with the focus.
+    pub(super) fn live_terminal_pane(&self) -> workspace_widget::FocusedPane {
+        workspace_widget::FocusedPane::Terminal {
+            shell_first: self.settings.terminal_takes_shell_shortcuts,
+        }
+    }
+
+    /// The first chord that runs `action` with the pane focused now, for a
+    /// control's tooltip.
+    pub(super) fn shortcut_here(&self, action: workspace_widget::GlobalShortcut) -> Option<String> {
+        workspace_widget::primary_shortcut_in(
+            action,
+            &self.settings.keyboard_shortcuts,
+            self.focused_pane(),
+        )
     }
 
     /// [`Self::handle_pull_request_review`] without the modal gate, for

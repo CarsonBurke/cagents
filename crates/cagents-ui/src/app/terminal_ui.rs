@@ -514,6 +514,48 @@ mod tests {
         assert!(!app.terminal_ui.find[&card].open);
     }
 
+    /// The shell gets Ctrl+F and the other keys it uses; the terminal's own
+    /// find answers Ctrl+Shift+F. The preference puts cagents first again.
+    #[cfg(target_os = "linux")] // the Linux shortcut defaults
+    #[test]
+    fn a_focused_terminal_keeps_the_shells_keys_and_finds_with_ctrl_shift_f() {
+        use super::super::tests::KeyPress;
+        use keyboard::{Modifiers, key::Code};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        app.cards.insert(
+            card,
+            CardRuntime::Terminal(super::super::tests::unconnected_surface(
+                directory.path(),
+                TerminalId::new(),
+            )),
+        );
+        let find = |modifiers| {
+            KeyPress::character("f")
+                .code(Code::KeyF)
+                .modifiers(modifiers)
+                .message(true)
+        };
+        let opened = |app: &Cagents| app.terminal_ui.find.get(&card).is_some_and(|f| f.open);
+
+        drop(app.update(find(Modifiers::CTRL)));
+        assert!(!opened(&app), "Ctrl+F is the shell's");
+        drop(app.update(find(Modifiers::CTRL | Modifiers::SHIFT)));
+        assert!(opened(&app), "Ctrl+Shift+F finds in the terminal");
+        // The field has the keyboard now, so nothing is left to the shell.
+        assert_eq!(app.focused_pane(), workspace_widget::FocusedPane::Other);
+        drop(app.handle_terminal_find(Action::Close(card)));
+
+        app.settings.terminal_takes_shell_shortcuts = false;
+        drop(app.update(find(Modifiers::CTRL)));
+        assert!(
+            opened(&app),
+            "Ctrl+F is cagents' once the shell comes second"
+        );
+    }
+
     #[test]
     fn focused_terminal_find_closes_on_its_first_escape_before_native_blur() {
         use cosmic::iced::{

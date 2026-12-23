@@ -2168,6 +2168,7 @@ impl Cagents {
         if let Some(pick) = self.palette.slot_pick {
             return self.slot_pick_palette_entries(pick, live_status);
         }
+        let focused_pane = self.focused_pane();
         let mut entries: Vec<_> = workspace_widget::GLOBAL_SHORTCUT_DESCRIPTORS
             .iter()
             // The palette is open already, and lists the saved commands
@@ -2178,7 +2179,7 @@ impl Cagents {
                     Command::CommandPalette | Command::RunSavedCommand
                 )
             })
-            .filter(|descriptor| descriptor.scope.applies_to(self.focused_pane()))
+            .filter(|descriptor| descriptor.scope.applies_to(focused_pane))
             // Offered only where some pane has an inspector, and named for
             // what it would do now.
             .filter_map(|descriptor| {
@@ -2208,10 +2209,15 @@ impl Cagents {
             .map(|(descriptor, label)| {
                 (
                     label.to_owned(),
-                    Detail::shortcut(workspace_widget::shortcut_keys(
-                        descriptor.action,
-                        &self.settings.keyboard_shortcuts,
-                    )),
+                    Detail::shortcut(
+                        &workspace_widget::chords_in(
+                            descriptor.action,
+                            &self.settings.keyboard_shortcuts,
+                            focused_pane,
+                        )
+                        .map(|(chord, _)| chord.to_owned())
+                        .collect::<Vec<_>>(),
+                    ),
                     Message::RunCommand(descriptor.action),
                 )
             })
@@ -3076,7 +3082,8 @@ impl Cagents {
                         {
                             return self.handle_terminal_find(terminal_ui::Action::Open(card));
                         }
-                        Task::none()
+                        // A pane with nothing of its own to find in.
+                        self.dispatch(Message::FocusProjectSearch)
                     }
                 }
             }

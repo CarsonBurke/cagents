@@ -1336,7 +1336,7 @@ impl Cagents {
                 ]
                 .into_iter()
                 .filter_map(|(label, action)| {
-                    workspace_widget::primary_shortcut(action, &self.settings.keyboard_shortcuts)
+                    self.shortcut_here(action)
                         .map(|chord| crate::interaction::TipRow::shortcut(label, chord))
                 }),
             ),
@@ -1532,10 +1532,13 @@ impl Cagents {
                 NewTab::Editor => Icon::TextFile.handle(),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
-                NewTab::Thread => workspace_widget::shortcut_tooltip(
-                    workspace_widget::GlobalShortcut::NewThread,
-                    &self.settings.keyboard_shortcuts,
+                NewTab::Thread => crate::interaction::RichTip::new(
+                    workspace_widget::shortcut_descriptor(
+                        workspace_widget::GlobalShortcut::NewThread,
+                    )
+                    .label,
                 )
+                .shortcut_maybe(self.shortcut_here(workspace_widget::GlobalShortcut::NewThread))
                 .into(),
                 NewTab::Terminal => workspace_widget::shortcut_tooltip(
                     workspace_widget::GlobalShortcut::NewTerminal,
@@ -3149,12 +3152,13 @@ impl Cagents {
                         )
                     };
                     if focused {
-                        workspace_widget::shortcut_tooltip_named(
-                            workspace_widget::GlobalShortcut::CloseFocusedCard,
-                            &self.settings.keyboard_shortcuts,
-                            label.into_owned(),
-                        )
-                        .into()
+                        crate::interaction::RichTip::new(label.into_owned())
+                            .shortcut_maybe(
+                                self.shortcut_here(
+                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
+                                ),
+                            )
+                            .into()
                     } else {
                         crate::interaction::TipBody::from(label)
                     }

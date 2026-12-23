@@ -9358,6 +9358,26 @@ fn project_search_shortcut_does_not_redirect_to_focused_settings_find() {
 }
 
 #[test]
+fn find_in_a_pane_with_nothing_to_find_in_searches_projects() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(card, CardRuntime::Accounts);
+    app.card_state_mut(card).unwrap().kind = CardKind::Accounts;
+    app.sidebar_model.projects.push(restored_sidebar_project(
+        ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    ));
+    assert!(!app.sidebar_state.controls_expanded());
+    drop(app.run_workspace_command(
+        workspace_widget::GlobalShortcut::FindInPane,
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(app.sidebar_state.controls_expanded());
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
+#[test]
 fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();

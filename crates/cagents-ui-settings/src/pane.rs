@@ -2122,6 +2122,21 @@ fn keyboard_groups<'a>(
             .into(),
         ));
     }
+    // About every default at once rather than one key or its conflicts.
+    if pressed_key.is_none() && !conflicts_only {
+        controls.push(
+            settings_widgets::toggle(
+                "Send shell shortcuts to the terminal",
+                SHELL_SHORTCUTS_DESCRIPTION,
+                draft.terminal_takes_shell_shortcuts,
+                |enabled| Action::SettingsChanged {
+                    field: SettingsField::TerminalTakesShellShortcuts,
+                    value: enabled.to_string(),
+                },
+            )
+            .keywords("terminal_takes_shell_shortcuts shell vim tmux readline focus"),
+        );
+    }
     let mut groups = vec![settings_group(
         "Keyboard shortcuts",
         "Leave blank to unbind optional actions. Required actions need at least one chord. Fixed chords belong to native surfaces.",
@@ -2198,6 +2213,14 @@ fn keyboard_groups<'a>(
     }
     groups
 }
+
+/// What a focused terminal gets, by the keys this platform's defaults share
+/// with shells.
+const SHELL_SHORTCUTS_DESCRIPTION: &str = if cfg!(target_os = "macos") {
+    "When on, a focused terminal gets default shortcuts its programs may use, such as F2. Shortcuts with Cmd and ones you set yourself still work there. When off, cagents takes them first."
+} else {
+    "When on, a focused terminal gets default shortcuts its programs may use, such as Ctrl+W, Ctrl+F, F2 and those with Alt. There, Ctrl+Shift+W closes the pane, Ctrl+Shift+F finds, and Ctrl+PageUp and Ctrl+PageDown change pane. Shortcuts you set yourself always work. When off, cagents takes them first."
+};
 
 /// The Record button of a shortcut row.
 pub fn record_shortcut_button(field: SettingsField) -> widget::Id {

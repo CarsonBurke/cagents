@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use shortcuts::*;
 pub use shortcuts::{
-    CHORD_SEPARATOR, FIXED_SHORTCUTS, FixedShortcut, KeyboardShortcuts, ModifierNames,
-    ShortcutBinding, ShortcutFault, ShortcutKey, ShortcutPlatform, ShownChord, ShownKey,
-    format_chords, normalize_shortcut_character, offers_shortcut_action, parse_chords,
+    BUILT_IN_SHORTCUTS, CHORD_SEPARATOR, FIXED_SHORTCUTS, FixedShortcut, KeyboardShortcuts,
+    ModifierNames, ShortcutBinding, ShortcutFault, ShortcutKey, ShortcutPlatform, ShownChord,
+    ShownKey, format_chords, normalize_shortcut_character, offers_shortcut_action, parse_chords,
     parse_shortcut, primary_alone, shortcut_chord_refusal, shortcut_required,
     shortcut_search_keywords,
 };
@@ -306,6 +306,10 @@ fn default_managed_worktree_directory() -> String {
 }
 
 const fn default_focus_follows_mouse() -> bool {
+    true
+}
+
+const fn default_terminal_takes_shell_shortcuts() -> bool {
     true
 }
 
@@ -1009,6 +1013,11 @@ pub struct AppSettings {
     pub terminal_padding: f32,
     #[serde(default = "default_terminal_scroll_size")]
     pub terminal_scroll_size: usize,
+    /// Whether a focused terminal receives the default shortcuts that shells
+    /// and terminal programs use too, such as Ctrl+W, rather than cagents.
+    /// A shortcut the person bound themselves is always cagents'.
+    #[serde(default = "default_terminal_takes_shell_shortcuts")]
+    pub terminal_takes_shell_shortcuts: bool,
     #[serde(default)]
     pub terminal_cursor_style: TerminalCursorStyle,
     #[serde(default)]
@@ -1365,6 +1374,7 @@ impl Default for AppSettings {
             terminal_line_height: default_terminal_line_height(),
             terminal_padding: default_terminal_padding(),
             terminal_scroll_size: default_terminal_scroll_size(),
+            terminal_takes_shell_shortcuts: default_terminal_takes_shell_shortcuts(),
             terminal_cursor_style: TerminalCursorStyle::default(),
             terminal_theme: crate::terminal::TerminalTheme::default(),
             terminal_minimum_contrast: crate::terminal::TerminalMinimumContrast::default(),
@@ -1624,7 +1634,7 @@ struct V2TomlSettings {
 /// `shortcut_defaults_revision`; one without it predates the first change of
 /// defaults and is at revision 1. Loading a file at an older revision moves
 /// every action still bound to that revision's default onto this build's.
-pub const SHORTCUT_DEFAULTS_REVISION: u32 = 10;
+pub const SHORTCUT_DEFAULTS_REVISION: u32 = 11;
 
 /// The first revision, and the one a file without a recorded revision is at.
 const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
@@ -1712,6 +1722,8 @@ struct RetiredShortcutDefault {
 /// leaves to a focused text field or editor first.
 /// Revision 10 moves the account picker to `Ctrl+E`, returning `Ctrl+A` to
 /// Select All everywhere.
+/// Revision 11 closes a pane with `Ctrl+Shift+W` beside `Ctrl+W`, which a
+/// focused terminal now receives.
 const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "new_terminal",
@@ -1817,6 +1829,11 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         action: "chat_account",
         retired_in: 10,
         chords: &["Ctrl+A"],
+    },
+    RetiredShortcutDefault {
+        action: "close_focused_column",
+        retired_in: 11,
+        chords: &["Ctrl+W"],
     },
 ];
 

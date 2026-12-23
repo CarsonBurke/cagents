@@ -24,7 +24,10 @@ use crate::{
     input_trace::InputTrace,
     interaction::latin_key,
     model::CardId,
-    settings::{KeyboardShortcuts, ShortcutBinding, ShortcutKey, format_chords, parse_shortcut},
+    settings::{
+        BUILT_IN_SHORTCUTS, KeyboardShortcuts, ShortcutBinding, ShortcutKey, format_chords,
+        parse_shortcut,
+    },
     workspace::{
         FocusDirection, FocusHandoff, FocusTarget, ViewportProjection, VisibilityClass, Workspace,
     },
@@ -148,7 +151,8 @@ pub enum GlobalShortcut {
 ///
 /// This is the workspace's answer to VS Code's "commands to skip shell": a
 /// focused terminal receives every chord except those of the actions whose
-/// scope reaches over it.
+/// scope reaches over it, and of those, the default chords a shell uses too
+/// ([`FocusedPane::Terminal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutScope {
     /// Anywhere in the workspace, a focused terminal included.
@@ -177,7 +181,7 @@ impl ShortcutScope {
     pub fn applies_to(self, focused: FocusedPane) -> bool {
         match self {
             Self::Workspace => true,
-            Self::OutsideTerminal => focused != FocusedPane::Terminal,
+            Self::OutsideTerminal => !matches!(focused, FocusedPane::Terminal { .. }),
             Self::Review => focused == FocusedPane::Review,
             Self::Chat => focused == FocusedPane::Chat,
             Self::Editor => matches!(focused, FocusedPane::Editor { .. } | FocusedPane::Review),
@@ -209,8 +213,11 @@ impl ShortcutScope {
 /// The kind of the focused pane, as far as shortcut scopes care.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FocusedPane {
-    /// A terminal, which forwards the keys it is given to its process.
-    Terminal,
+    /// A terminal, which forwards the keys it is given to its process;
+    /// `shell_first` is whether those include the default chords that shells
+    /// and terminal programs use too, as
+    /// `AppSettings::terminal_takes_shell_shortcuts` has it.
+    Terminal { shell_first: bool },
     /// A pull request review pane.
     Review,
     /// A native chat composer and transcript.
@@ -746,6 +753,55 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
     }
 }
 
+/// The chords that run `action` while `focused` has focus, as they are
+/// written and as they parse. Everywhere but a terminal that comes first they
+/// are the chords bound to it, whichever panes the action's scope covers.
+///
+/// Such a terminal keeps the default chords its shell uses. Its own Find
+/// would then have none left, so there `Ctrl+Shift+F` finds in the terminal,
+/// as it does in other terminal emulators, rather than searching projects.
+pub fn chords_in<'a>(
+    action: GlobalShortcut,
+    shortcuts: &'a KeyboardShortcuts,
+    focused: FocusedPane,
+) -> impl Iterator<Item = (&'a str, ShortcutBinding)> {
+    let shell_first = focused == (FocusedPane::Terminal { shell_first: true });
+    let bound = move |action| {
+        shortcut_keys(action, shortcuts)
+            .iter()
+            .filter_map(|chord| Some((chord.as_str(), parse_shortcut(chord).ok()?)))
+            .filter(move |(_, binding)| {
+                !(shell_first && binding.shells_use() && is_built_in(action, *binding))
+            })
+    };
+    // The project search chord Find takes over, while it has none of its own.
+    let lends_search = shell_first
+        && matches!(
+            action,
+            GlobalShortcut::FindInPane | GlobalShortcut::FocusProjectSearch
+        )
+        && bound(GlobalShortcut::FindInPane).next().is_none();
+    let lent = move |binding: ShortcutBinding| {
+        lends_search && is_built_in(GlobalShortcut::FocusProjectSearch, binding)
+    };
+    let borrowed = (lends_search && action == GlobalShortcut::FindInPane)
+        .then(|| bound(GlobalShortcut::FocusProjectSearch))
+        .into_iter()
+        .flatten()
+        .filter(move |(_, binding)| lent(*binding));
+    bound(action)
+        .filter(move |(_, binding)| action != GlobalShortcut::FocusProjectSearch || !lent(*binding))
+        .chain(borrowed)
+}
+
+/// Whether `binding` is one of `action`'s built-in chords, rather than one
+/// the person bound.
+fn is_built_in(action: GlobalShortcut, binding: ShortcutBinding) -> bool {
+    shortcut_keys(action, &BUILT_IN_SHORTCUTS)
+        .iter()
+        .any(|chord| parse_shortcut(chord) == Ok(binding))
+}
+
 /// Convert the existing validated dispatch grammar to a native menu hint.
 pub fn menu_keybind(raw: &str) -> Option<cosmic::widget::menu::KeyBind> {
     use cosmic::widget::menu::{KeyBind, key_bind::Modifier};
@@ -817,6 +873,18 @@ pub fn shortcut_tooltip_named(
 /// The chord a tooltip shows for `action`: the first one bound to it.
 pub fn primary_shortcut(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> Option<String> {
     shortcut_keys(action, shortcuts).first().cloned()
+}
+
+/// [`primary_shortcut`] while `focused` has focus: the first chord that runs
+/// `action` there.
+pub fn primary_shortcut_in(
+    action: GlobalShortcut,
+    shortcuts: &KeyboardShortcuts,
+    focused: FocusedPane,
+) -> Option<String> {
+    chords_in(action, shortcuts, focused)
+        .next()
+        .map(|(chord, _)| chord.to_owned())
 }
 
 #[derive(Debug, Default)]
@@ -1336,13 +1404,8 @@ fn global_shortcut_descriptor(
 ) -> Option<&'static ShortcutDescriptor> {
     GLOBAL_SHORTCUT_DESCRIPTORS.iter().find(|descriptor| {
         descriptor.scope.applies_to(focused)
-            && shortcut_keys(descriptor.action, shortcuts)
-                .iter()
-                .any(|chord| {
-                    parse_shortcut(chord).is_ok_and(|binding| {
-                        shortcut_matches(binding, key, physical_key, modifiers)
-                    })
-                })
+            && chords_in(descriptor.action, shortcuts, focused)
+                .any(|(_, binding)| shortcut_matches(binding, key, physical_key, modifiers))
     })
 }
 
@@ -1452,7 +1515,7 @@ pub(crate) fn defers_to_focused_editor(
 ) -> bool {
     !matches!(
         focused,
-        FocusedPane::Terminal | FocusedPane::Browser { .. } | FocusedPane::None
+        FocusedPane::Terminal { .. } | FocusedPane::Browser { .. } | FocusedPane::None
     ) && crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
         && match latin_key(key, physical_key) {
             Some('z') => true,

@@ -138,6 +138,7 @@ pub enum SettingsField {
     /// Whether an experiment is on, as `AppSettings::experiment` reads it.
     Experiment(settings::Experiment),
     FocusFollowsMouse,
+    TerminalTakesShellShortcuts,
     LinkOpenGesture,
     PullRequestOpenTarget,
     ShortcutNewTerminal,
@@ -413,6 +414,7 @@ impl SettingsField {
             Self::UseProvider(provider) => provider.label(),
             Self::Experiment(experiment) => experiment.title(),
             Self::FocusFollowsMouse => "Pane focus",
+            Self::TerminalTakesShellShortcuts => "Send shell shortcuts to the terminal",
             Self::LinkOpenGesture => "System default gesture",
             Self::PullRequestOpenTarget => "Open pull requests in",
             Self::ShortcutNewTerminal => "New terminal",
@@ -558,7 +560,8 @@ impl SettingsField {
             | Self::ShortcutReviewPreviousFile
             | Self::ShortcutReviewNextUnviewed
             | Self::ShortcutReviewNextChange
-            | Self::ShortcutReviewPreviousChange => SettingsCategory::Keyboard,
+            | Self::ShortcutReviewPreviousChange
+            | Self::TerminalTakesShellShortcuts => SettingsCategory::Keyboard,
         }
     }
 }
@@ -770,6 +773,7 @@ pub struct SettingsDraft {
     pub(crate) check_for_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) focus_follows_mouse: bool,
+    pub(crate) terminal_takes_shell_shortcuts: bool,
     pub(crate) link_open_destination: LinkOpenDestination,
     pub(crate) link_open_gesture: LinkOpenGesture,
     pub(crate) pull_request_open_target: PullRequestOpenTarget,
@@ -925,6 +929,7 @@ impl SettingsDraft {
             candidates_enabled: settings.candidates_enabled,
             editor_syntax_theme: settings.editor_syntax_theme,
             focus_follows_mouse: settings.focus_follows_mouse,
+            terminal_takes_shell_shortcuts: settings.terminal_takes_shell_shortcuts,
             link_open_destination: settings.link_open_destination,
             link_open_gesture: settings.link_open_gesture,
             pull_request_open_target: settings.pull_request_open_target,
@@ -1042,6 +1047,9 @@ impl SettingsDraft {
                 }
             }
             SettingsField::FocusFollowsMouse => self.focus_follows_mouse = value == "true",
+            SettingsField::TerminalTakesShellShortcuts => {
+                self.terminal_takes_shell_shortcuts = value == "true";
+            }
             SettingsField::LinkOpenDestination => {
                 self.link_open_destination = if value == LinkOpenDestination::SystemDefault.as_str()
                 {
@@ -1369,6 +1377,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.focus_follows_mouse = enabled)
             .map_err(|_| "Choose whether hovering activates panes.".to_owned()),
+        SettingsField::TerminalTakesShellShortcuts => value
+            .parse::<bool>()
+            .map(|enabled| next.terminal_takes_shell_shortcuts = enabled)
+            .map_err(|_| "Choose whether a terminal gets shell shortcuts.".to_owned()),
         SettingsField::Confirm(kind) => value
             .parse::<bool>()
             .map(|ask| next.set_asks(kind, ask))

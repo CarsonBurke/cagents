@@ -3,6 +3,10 @@ use crate::settings::parse_chords;
 use crate::workspace::{CardWidth, WorkspaceCard};
 use std::collections::HashSet;
 
+/// A focused terminal whose program comes second to the default chords, as
+/// it does once the person turns the shell's off.
+const APP_FIRST: FocusedPane = FocusedPane::Terminal { shell_first: false };
+
 /// Matching compares exact chords on every platform; these tests spell
 /// theirs from the Linux table.
 fn linux_shortcuts() -> KeyboardShortcuts {
@@ -1530,7 +1534,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
             global_shortcut(
                 &key_press(character, code, modifiers, false),
                 &shortcuts,
-                FocusedPane::Terminal,
+                APP_FIRST,
             ),
             Some(action)
         );
@@ -1538,7 +1542,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
             global_shortcut(
                 &key_press(character, code, modifiers, true),
                 &shortcuts,
-                FocusedPane::Terminal,
+                APP_FIRST,
             ),
             None,
             "holding a creation or close shortcut must not repeat it"
@@ -1548,7 +1552,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
             keyboard::key::Physical::Code(code),
             modifiers,
             &shortcuts,
-            FocusedPane::Terminal,
+            APP_FIRST,
         ));
     }
     assert_eq!(
@@ -1596,7 +1600,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
                 global_shortcut(
                     &key_press(character, code, keyboard::Modifiers::ALT, repeat),
                     &shortcuts,
-                    FocusedPane::Terminal,
+                    APP_FIRST,
                 ),
                 Some(GlobalShortcut::FocusAdjacent(direction)),
                 "Alt+{character} must navigate on initial and repeated presses"
@@ -1606,7 +1610,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
                 keyboard::key::Physical::Code(code),
                 keyboard::Modifiers::ALT,
                 &shortcuts,
-                FocusedPane::Terminal,
+                APP_FIRST,
             ));
         }
     }
@@ -1625,7 +1629,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
         for repeat in [false, true] {
             let event = named_key_press(named, code, keyboard::Modifiers::CTRL, repeat);
             assert_eq!(
-                global_shortcut(&event, &shortcuts, FocusedPane::Terminal),
+                global_shortcut(&event, &shortcuts, APP_FIRST),
                 Some(GlobalShortcut::FocusAdjacent(direction)),
                 "Ctrl+Page must navigate on initial and repeated presses"
             );
@@ -1634,7 +1638,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
                 keyboard::key::Physical::Code(code),
                 keyboard::Modifiers::CTRL,
                 &shortcuts,
-                FocusedPane::Terminal,
+                APP_FIRST,
             ));
         }
         // The unmodified and shifted paging keys stay the terminal's.
@@ -1644,7 +1648,7 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
                 keyboard::key::Physical::Code(code),
                 modifiers,
                 &shortcuts,
-                FocusedPane::Terminal,
+                APP_FIRST,
             ));
         }
     }
@@ -1676,11 +1680,7 @@ fn new_tab_chord_is_reserved_in_every_pane_and_does_not_repeat() {
     use keyboard::key::Code;
 
     let shortcuts = linux_shortcuts();
-    for focused in [
-        FocusedPane::Other,
-        FocusedPane::Terminal,
-        FocusedPane::Review,
-    ] {
+    for focused in [FocusedPane::Other, APP_FIRST, FocusedPane::Review] {
         assert!(is_global_shortcut_chord(
             &keyboard::Key::Character("t".into()),
             keyboard::key::Physical::Code(Code::KeyT),
@@ -1698,6 +1698,205 @@ fn new_tab_chord_is_reserved_in_every_pane_and_does_not_repeat() {
                 (!repeat).then_some(GlobalShortcut::NewThread),
             );
         }
+    }
+}
+
+/// A focused terminal whose program gets the default chords shells use, as it
+/// does unless the person says otherwise.
+#[cfg(target_os = "linux")] // `linux_shortcuts` are the built-in ones here
+const SHELL_FIRST: FocusedPane = FocusedPane::Terminal { shell_first: true };
+
+/// The default chords a shell, vim or an agent's own interface also binds are
+/// the program's while its terminal has focus, on press and repeat.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_focused_terminal_receives_the_default_chords_shells_use() {
+    use keyboard::{Modifiers, key::Code, key::Named};
+
+    let shortcuts = linux_shortcuts();
+    let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+    let mut presses = vec![
+        ("w", Code::KeyW, Modifiers::CTRL),
+        ("f", Code::KeyF, Modifiers::CTRL),
+        ("t", Code::KeyT, Modifiers::CTRL),
+        ("p", Code::KeyP, Modifiers::CTRL),
+        ("q", Code::KeyQ, Modifiers::ALT),
+        ("r", Code::KeyR, Modifiers::ALT),
+        ("w", Code::KeyW, Modifiers::ALT),
+        ("i", Code::KeyI, Modifiers::ALT),
+        ("a", Code::KeyA, Modifiers::ALT),
+        ("w", Code::KeyW, alt_shift),
+        ("i", Code::KeyI, alt_shift),
+        ("s", Code::KeyS, alt_shift),
+    ];
+    let digits = [
+        ("1", Code::Digit1),
+        ("2", Code::Digit2),
+        ("3", Code::Digit3),
+        ("4", Code::Digit4),
+        ("5", Code::Digit5),
+        ("6", Code::Digit6),
+        ("7", Code::Digit7),
+        ("8", Code::Digit8),
+        ("9", Code::Digit9),
+    ];
+    for (digit, code) in digits {
+        presses.push((digit, code, Modifiers::ALT));
+        presses.push((digit, code, alt_shift));
+    }
+    let mut events: Vec<_> = presses
+        .iter()
+        .flat_map(|&(key, code, modifiers)| {
+            [false, true].map(|repeat| key_press(key, code, modifiers, repeat))
+        })
+        .collect();
+    for (key, code, modifiers) in [
+        (Named::F2, Code::F2, Modifiers::empty()),
+        (Named::ArrowLeft, Code::ArrowLeft, alt_shift),
+        (Named::ArrowRight, Code::ArrowRight, alt_shift),
+    ] {
+        events.push(named_key_press(key, code, modifiers, false));
+    }
+    for event in &events {
+        assert!(
+            !is_global_shortcut_press(event, &shortcuts, SHELL_FIRST),
+            "{event:?} was withheld from the terminal"
+        );
+        assert_eq!(global_shortcut(event, &shortcuts, SHELL_FIRST), None);
+        assert!(
+            is_global_shortcut_press(event, &shortcuts, FocusedPane::Other),
+            "{event:?} is a default elsewhere"
+        );
+    }
+}
+
+/// What a terminal emulator keeps for itself still works over one: closing,
+/// finding, opening and moving between panes need no pointer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_focused_terminal_leaves_the_terminals_own_chords_to_the_app() {
+    use keyboard::{Modifiers, key::Code, key::Named};
+
+    let shortcuts = linux_shortcuts();
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+    for (key, code, action) in [
+        ("w", Code::KeyW, GlobalShortcut::CloseFocusedCard),
+        ("f", Code::KeyF, GlobalShortcut::FindInPane),
+        ("t", Code::KeyT, GlobalShortcut::NewTerminal),
+        ("n", Code::KeyN, GlobalShortcut::NewThread),
+        ("p", Code::KeyP, GlobalShortcut::CommandPalette),
+    ] {
+        assert_eq!(
+            global_shortcut(
+                &key_press(key, code, ctrl_shift, false),
+                &shortcuts,
+                SHELL_FIRST
+            ),
+            Some(action)
+        );
+    }
+    for (key, code, modifiers, action) in [
+        (
+            Named::PageUp,
+            Code::PageUp,
+            Modifiers::CTRL,
+            GlobalShortcut::FocusAdjacent(FocusDirection::Left),
+        ),
+        (
+            Named::PageDown,
+            Code::PageDown,
+            Modifiers::CTRL,
+            GlobalShortcut::FocusAdjacent(FocusDirection::Right),
+        ),
+        (
+            Named::Tab,
+            Code::Tab,
+            Modifiers::ALT,
+            GlobalShortcut::CycleWorkspace(FocusDirection::Right),
+        ),
+    ] {
+        assert_eq!(
+            global_shortcut(
+                &named_key_press(key, code, modifiers, false),
+                &shortcuts,
+                SHELL_FIRST
+            ),
+            Some(action)
+        );
+    }
+}
+
+/// A chord someone bound themselves is theirs over a terminal too, even one a
+/// shell uses, and even one that is another action's default.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chosen_chord_works_over_a_terminal_whatever_the_shell_does_with_it() {
+    use keyboard::{Modifiers, key::Code};
+
+    let shortcuts = KeyboardShortcuts {
+        rename_pane: vec!["Alt+R".into()],
+        next_column: vec!["Ctrl+PageDown".into()],
+        close_focused_column: vec!["Ctrl+W".into(), "Alt+X".into()],
+        find_in_pane: vec!["Alt+F".into()],
+        ..linux_shortcuts()
+    };
+    let pressed = |key, code, modifiers| {
+        global_shortcut(
+            &key_press(key, code, modifiers, false),
+            &shortcuts,
+            SHELL_FIRST,
+        )
+    };
+    assert_eq!(
+        pressed("r", Code::KeyR, Modifiers::ALT),
+        Some(GlobalShortcut::RenamePane)
+    );
+    assert_eq!(
+        pressed("x", Code::KeyX, Modifiers::ALT),
+        Some(GlobalShortcut::CloseFocusedCard)
+    );
+    assert_eq!(
+        pressed("w", Code::KeyW, Modifiers::CTRL),
+        None,
+        "the default beside a chosen chord is still a default"
+    );
+    // Find has a chord of its own here, so project search keeps its.
+    assert_eq!(
+        pressed("f", Code::KeyF, Modifiers::ALT),
+        Some(GlobalShortcut::FindInPane)
+    );
+    assert_eq!(
+        pressed("f", Code::KeyF, Modifiers::CTRL | Modifiers::SHIFT),
+        Some(GlobalShortcut::FocusProjectSearch)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hints_over_a_terminal_name_a_chord_that_works_there() {
+    let shortcuts = linux_shortcuts();
+    let hint = |action, focused| primary_shortcut_in(action, &shortcuts, focused);
+    for (action, elsewhere, terminal) in [
+        (
+            GlobalShortcut::CloseFocusedCard,
+            Some("Ctrl+W"),
+            Some("Ctrl+Shift+W"),
+        ),
+        (
+            GlobalShortcut::FindInPane,
+            Some("Ctrl+F"),
+            Some("Ctrl+Shift+F"),
+        ),
+        (
+            GlobalShortcut::FocusProjectSearch,
+            Some("Ctrl+Shift+F"),
+            None,
+        ),
+        (GlobalShortcut::RenamePane, Some("F2"), None),
+    ] {
+        assert_eq!(hint(action, FocusedPane::Other).as_deref(), elsewhere);
+        assert_eq!(hint(action, APP_FIRST).as_deref(), elsewhere);
+        assert_eq!(hint(action, SHELL_FIRST).as_deref(), terminal);
     }
 }
 
@@ -1741,7 +1940,7 @@ fn default_shortcuts_leave_shell_keys_to_a_focused_terminal() {
         named(Named::ArrowDown, Code::ArrowDown, alt),
     ] {
         assert!(
-            !is_global_shortcut_chord(&key, physical, modifiers, &shortcuts, FocusedPane::Terminal),
+            !is_global_shortcut_chord(&key, physical, modifiers, &shortcuts, APP_FIRST),
             "{modifiers:?}+{key:?} was withheld from a focused terminal"
         );
         let press = keyboard::Event::KeyPressed {
@@ -1754,7 +1953,7 @@ fn default_shortcuts_leave_shell_keys_to_a_focused_terminal() {
             repeat: false,
         };
         assert_eq!(
-            global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
+            global_shortcut(&press, &shortcuts, APP_FIRST),
             None,
             "{modifiers:?}+{key:?} acted over a focused terminal"
         );
@@ -1768,7 +1967,7 @@ fn project_search_and_pane_find_have_distinct_workspace_chords() {
 
     let shortcuts = linux_shortcuts();
     for focused in [
-        FocusedPane::Terminal,
+        APP_FIRST,
         FocusedPane::Other,
         FocusedPane::Review,
         FocusedPane::Chat,
@@ -1806,7 +2005,7 @@ fn project_search_and_pane_find_have_distinct_workspace_chords() {
                 false
             ),
             &customized,
-            FocusedPane::Terminal,
+            APP_FIRST,
         ),
         Some(GlobalShortcut::CloseFocusedCard)
     );
@@ -1814,7 +2013,7 @@ fn project_search_and_pane_find_have_distinct_workspace_chords() {
         global_shortcut(
             &key_press("w", Code::KeyW, keyboard::Modifiers::CTRL, false),
             &customized,
-            FocusedPane::Terminal
+            APP_FIRST
         ),
         None
     );
@@ -1824,11 +2023,7 @@ fn project_search_and_pane_find_have_distinct_workspace_chords() {
 fn pane_close_and_width_defaults_apply_even_over_a_terminal() {
     use keyboard::key::Code;
     let shortcuts = linux_shortcuts();
-    for focused in [
-        FocusedPane::Terminal,
-        FocusedPane::Review,
-        FocusedPane::Other,
-    ] {
+    for focused in [APP_FIRST, FocusedPane::Review, FocusedPane::Other] {
         for (character, code, modifiers, action) in [
             (
                 "w",
@@ -1912,14 +2107,14 @@ fn customized_creation_shortcuts_release_defaults_and_reserve_only_bound_chords(
             keyboard::key::Physical::Code(code),
             modifiers,
             &shortcuts,
-            FocusedPane::Terminal,
+            APP_FIRST,
         ));
         assert!(!is_global_shortcut_chord(
             &keyboard::Key::Character(default_character.into()),
             keyboard::key::Physical::Code(default_code),
             ctrl_shift,
             &shortcuts,
-            FocusedPane::Terminal,
+            APP_FIRST,
         ));
     }
 
@@ -1938,7 +2133,7 @@ fn customized_creation_shortcuts_release_defaults_and_reserve_only_bound_chords(
             keyboard::key::Physical::Code(code),
             modifiers,
             &shortcuts,
-            FocusedPane::Terminal,
+            APP_FIRST,
         ));
     }
 }
@@ -1983,7 +2178,7 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
     };
     // ChatModel appears earlier in the registry, but its new fallback must
     // not displace an action that already matched the physical digit.
-    for focused in [FocusedPane::Chat, FocusedPane::Other, FocusedPane::Terminal] {
+    for focused in [FocusedPane::Chat, FocusedPane::Other, APP_FIRST] {
         assert_eq!(
             global_shortcut(&press, &shortcuts, focused),
             Some(GlobalShortcut::RenamePane)
@@ -1997,7 +2192,7 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
     };
     for (focused, action) in [
         (FocusedPane::Other, GlobalShortcut::RenamePane),
-        (FocusedPane::Terminal, GlobalShortcut::RenamePane),
+        (APP_FIRST, GlobalShortcut::RenamePane),
         (FocusedPane::Chat, GlobalShortcut::ChatModel),
     ] {
         assert_eq!(
@@ -2061,7 +2256,7 @@ fn shifted_native_symbols_preserve_primary_dispatch_and_card_input() {
                 vec![(press.clone(), false), (release("!", modifiers), false)],
             ),
             (
-                FocusedPane::Terminal,
+                APP_FIRST,
                 vec![(press.clone(), false), (release("!", modifiers), false)],
             ),
         ] {
@@ -2162,7 +2357,7 @@ fn azerty_number_row_matches_base_symbol_and_physical_digit_in_scope_order() {
         Some(GlobalShortcut::ChatModel)
     );
     assert_eq!(
-        global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
+        global_shortcut(&press, &shortcuts, APP_FIRST),
         Some(GlobalShortcut::RenamePane)
     );
 }
@@ -3604,7 +3799,7 @@ fn review_chords_are_reserved_only_while_a_review_pane_has_focus() {
         (keyboard::key::Named::ArrowUp, Code::ArrowUp),
         (keyboard::key::Named::ArrowDown, Code::ArrowDown),
     ] {
-        for focused in [FocusedPane::Terminal, FocusedPane::Other] {
+        for focused in [APP_FIRST, FocusedPane::Other] {
             assert!(
                 !reserved(named, code, keyboard::Modifiers::ALT, focused),
                 "{named:?} reached no {focused:?} pane"
@@ -3616,11 +3811,7 @@ fn review_chords_are_reserved_only_while_a_review_pane_has_focus() {
         );
     }
     // Workspace chords stay reserved either way.
-    for focused in [
-        FocusedPane::Terminal,
-        FocusedPane::Review,
-        FocusedPane::Other,
-    ] {
+    for focused in [APP_FIRST, FocusedPane::Review, FocusedPane::Other] {
         assert!(reserved(
             keyboard::key::Named::PageUp,
             Code::PageUp,
@@ -3640,7 +3831,7 @@ fn review_chords_are_reserved_only_while_a_review_pane_has_focus() {
         "stepping files repeats while held"
     );
     assert_eq!(
-        global_shortcut(&step, &shortcuts, FocusedPane::Terminal),
+        global_shortcut(&step, &shortcuts, APP_FIRST),
         None,
         "a review chord acts on no other pane"
     );
@@ -3673,7 +3864,7 @@ fn held_page_navigation_crosses_four_cards_and_stops_at_edges() {
                 repeat,
             ),
             &shortcuts,
-            FocusedPane::Terminal,
+            APP_FIRST,
         );
         let Some(GlobalShortcut::FocusAdjacent(direction)) = shortcut else {
             panic!("Ctrl+PageDown must remain a navigation shortcut on repeated key presses");
@@ -3691,7 +3882,7 @@ fn held_page_navigation_crosses_four_cards_and_stops_at_edges() {
                 repeat,
             ),
             &shortcuts,
-            FocusedPane::Terminal,
+            APP_FIRST,
         );
         let Some(GlobalShortcut::FocusAdjacent(direction)) = shortcut else {
             panic!("Ctrl+PageUp must remain a navigation shortcut on repeated key presses");
@@ -3710,7 +3901,7 @@ fn the_inspector_shortcut_acts_only_where_there_is_an_inspector() {
     let shortcuts = linux_shortcuts();
     let modifiers = keyboard::Modifiers::ALT;
     for (focused, acts) in [
-        (FocusedPane::Terminal, true),
+        (APP_FIRST, true),
         (FocusedPane::Review, true),
         (FocusedPane::Chat, true),
         (FocusedPane::Other, true),
@@ -3752,7 +3943,7 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
         (" ", Code::Space, ctrl_shift, GlobalShortcut::Dictate),
     ] {
         for focused in [
-            FocusedPane::Terminal,
+            APP_FIRST,
             FocusedPane::Review,
             FocusedPane::Other,
             FocusedPane::Chat,
@@ -4195,7 +4386,7 @@ fn a_panes_editor_takes_undo_and_redo_before_the_workspace_reopens_a_pane() {
         (FocusedPane::Other, true),
         // A terminal or a browser page would take every key, so the
         // workspace keeps it.
-        (FocusedPane::Terminal, false),
+        (APP_FIRST, false),
         (FocusedPane::Browser { inspector: true }, false),
     ] {
         let mut element: Element<'_, Option<CardId>> = WorkspaceSurface::new(
@@ -4233,7 +4424,7 @@ fn a_panes_editor_takes_undo_and_redo_before_the_workspace_reopens_a_pane() {
     assert!(deferred_shortcut_taken(&redo, true, FocusedPane::Chat));
     assert!(!deferred_shortcut_taken(&redo, false, FocusedPane::Chat));
     assert!(deferred_shortcut_taken(&redo, true, FocusedPane::Other));
-    assert!(!deferred_shortcut_taken(&redo, true, FocusedPane::Terminal));
+    assert!(!deferred_shortcut_taken(&redo, true, APP_FIRST));
     assert!(!deferred_shortcut_taken(
         &redo,
         true,
@@ -4329,14 +4520,11 @@ fn the_workspace_switcher_chord_never_reaches_a_focused_terminal() {
         ))
         .unwrap();
     let shortcuts = linux_shortcuts();
-    let mut element: Element<'_, Option<keyboard::Event>> = WorkspaceSurface::new(
-        Element::new(Terminal),
-        &shortcuts,
-        FocusedPane::Terminal,
-        400.0,
-        |_| None,
-    )
-    .into();
+    let mut element: Element<'_, Option<keyboard::Event>> =
+        WorkspaceSurface::new(Element::new(Terminal), &shortcuts, APP_FIRST, 400.0, |_| {
+            None
+        })
+        .into();
     let mut tree = Tree::new(&element);
     let viewport = Rectangle::with_size(Size::new(400.0, 300.0));
     let node = element.as_widget_mut().layout(
@@ -4415,16 +4603,13 @@ fn run_command_takes_ctrl_p_outside_a_terminal() {
             "{focused:?}"
         );
     }
-    assert_eq!(
-        global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
-        None
-    );
+    assert_eq!(global_shortcut(&press, &shortcuts, APP_FIRST), None);
     assert!(!is_global_shortcut_chord(
         &keyboard::Key::Character("p".into()),
         keyboard::key::Physical::Code(Code::KeyP),
         keyboard::Modifiers::CTRL,
         &shortcuts,
-        FocusedPane::Terminal,
+        APP_FIRST,
     ));
     // The palette keeps Ctrl+Shift+P.
     let shifted = key_press(
@@ -4450,10 +4635,7 @@ fn run_command_is_cmd_p_on_macos() {
         global_shortcut(&press, &shortcuts, FocusedPane::Other),
         Some(GlobalShortcut::RunSavedCommand)
     );
-    assert_eq!(
-        global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
-        None
-    );
+    assert_eq!(global_shortcut(&press, &shortcuts, APP_FIRST), None);
 }
 
 #[test]

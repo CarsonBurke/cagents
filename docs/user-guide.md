@@ -122,8 +122,8 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Focus pane 1–9 | `Alt+1` through `Alt+9` |
 | New channel | `Ctrl+Shift+G` |
 | Clone focused pane | `Ctrl+Shift+D` |
-| Close focused pane | `Ctrl+W` |
-| Find in the focused pane / search projects | `Ctrl+F` / `Ctrl+Shift+F` |
+| Close focused pane | `Ctrl+W`, or `Ctrl+Shift+W` |
+| Find in the focused pane / search projects | `Ctrl+F` (`Ctrl+Shift+F` in a terminal) / `Ctrl+Shift+F` |
 | Previous / next pane | `Alt+Q` / `Alt+R`, or `Ctrl+PageUp` / `Ctrl+PageDown` |
 | Cycle pane width | `Alt+W` |
 | Fit panes to window | `Alt+Shift+W` |
@@ -146,17 +146,17 @@ first result. Account
 selection is available before starting a conversation; provider capabilities
 determine which models and permission modes are available.
 
-- Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
-  its pane, **Alt+Q** and **Alt+R** move to the previous and next pane,
-  **Alt+W** cycles its width, **Alt+I** toggles its inspector, and **Ctrl+T**
-  creates a native thread tab. These chords are withheld from the terminal
-  program. Other shell keys reach the program unless you bind them to
-  workspace actions.
-  **Ctrl+F** finds in the focused terminal,
-  chat transcript or editor, and otherwise searches projects. The
-  review chords act in pull request and local diff panes.
-  `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
-  also belong to the workspace.
+- While a terminal has focus, its program gets the default shortcuts that
+  shells, vim, tmux and agent CLIs use too: **Ctrl+W**, **Ctrl+F**,
+  **Ctrl+T**, **F2**, and those with **Alt**, such as **Alt+1** and
+  **Alt+R**. Shortcuts with **Ctrl+Shift** still work there, as do
+  **Ctrl+PageUp** and **Ctrl+PageDown**: **Ctrl+Shift+W** closes the pane and
+  **Ctrl+Shift+F** finds in the terminal. A shortcut you set yourself always
+  works. To have cagents take all of its shortcuts first, turn off **Send shell
+  shortcuts to the terminal** in **Settings → Keyboard**.
+- Elsewhere, **Ctrl+F** finds in the focused chat transcript or editor, and
+  in a pane with nothing to find in searches projects. The review chords act
+  in pull request and local diff panes.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -1168,7 +1168,7 @@ settings cover font family and size, line spacing, padding, cursor shape
 appears on the focused terminal when it has scrollback. The file format and
 every key are documented in [Configuration](configuration.md).
 
-Press Ctrl+F in a terminal to search its output, including scrollback. Completed
+Press Ctrl+Shift+F in a terminal to search its output, including scrollback. Completed
 terminals keep read-only search, scrolling, selection and copying without keeping
 their process alive. Completed history is bounded to 8 MiB per terminal, including
 text, cell coordinates, colors and links. If older rows exceed this limit, a
@@ -1902,7 +1902,7 @@ it, and provider session storage remains the source for resumed history.
 
 ## Terminals and agent status
 
-- **Ctrl+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
+- **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
@@ -1934,7 +1934,7 @@ it, and provider session storage remains the source for resumed history.
 - Closing an idle shell needs no confirmation. A running agent, foreground
   child, background job, or uncertain process state asks first, with Close
   focused; Cancel or Escape keeps the pane. The close button and
-  `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
+  `Ctrl+Shift+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
   asking. **Don't ask me again** turns confirmation off; Settings → **Confirm
   closing active processes** turns it back on.

@@ -484,9 +484,10 @@ impl Cagents {
             modal_open: self.modal_is_open(),
             slots_shown: self.slots_shown(),
             has_multiple_panes,
-            toggle_inspector_shortcut: workspace_widget::primary_shortcut(
+            toggle_inspector_shortcut: workspace_widget::primary_shortcut_in(
                 workspace_widget::GlobalShortcut::ToggleInspector,
                 &self.settings.keyboard_shortcuts,
+                self.live_terminal_pane(),
             ),
             review_input: ReviewBarrierProp(self.terminal_ui.review_input.clone()),
             any_terminal_in_review: self.terminal_ui.review_card.is_some(),

@@ -1390,9 +1390,13 @@ impl Cagents {
         card: CardId,
         open: bool,
     ) -> Element<'static, Message> {
-        let shortcut = workspace_widget::primary_shortcut(
+        let shortcut = workspace_widget::primary_shortcut_in(
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
+            match self.cards.get(&card) {
+                Some(CardRuntime::Terminal(_)) => self.live_terminal_pane(),
+                _ => workspace_widget::FocusedPane::Other,
+            },
         );
         pane_inspector_toggle_view(
             card,
