@@ -168,7 +168,16 @@ impl Cagents {
             )),
             _ => None,
         };
+        // What was picked for a draft, or its permissions having been read,
+        // settles what stands in for the choices for new chats.
+        let settled = match &action {
+            Action::DraftPermissionResolved(target, ..) => Some(target.card),
+            action => action.settings_choice().map(|target| target.card),
+        };
         let task = Task::batch([failed_start_cleanup, self.handle_chat_ui_inner(action)]);
+        if settled.is_some() {
+            self.note_draft_stand_ins(settled);
+        }
         let task = if let Some(target) = recovery_target
             && self.chat_runtime_mut(target).is_some()
             && self.checkpoint_card_recovered_prompts(target.card)
@@ -1847,6 +1856,9 @@ impl Cagents {
                     runtime.permissions_form.page = page;
                 }
             }
+            Action::MakeDefault(target, part) => return self.make_default(target, part),
+            Action::UndoDefault(target) => return self.undo_default(target),
+            Action::OpenNewChatsSettings => return self.open_new_chats_settings(),
             Action::PermissionRuleText(target, text) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.permissions_form.rule = text;
@@ -4129,6 +4141,7 @@ impl Cagents {
                         Some(mode.clone()),
                     );
                     Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.clone());
+                    runtime.draft_mode_chosen = true;
                     let session = runtime.session.clone();
                     self.replace_chat_conversation(target.card, session);
                     let remember = if chosen {

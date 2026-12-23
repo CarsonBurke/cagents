@@ -3321,6 +3321,7 @@ mod tests {
                 true,
                 None,
                 vec![],
+                None,
                 resets,
                 true,
                 None,

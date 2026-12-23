@@ -3,7 +3,7 @@
 use super::*;
 
 /// Keep the provider's alias as a choice while naming the model it resolves to.
-pub(super) fn model_choice_label(model: &chat::Model) -> Cow<'_, str> {
+pub(in crate::app::chat_ui) fn model_choice_label(model: &chat::Model) -> Cow<'_, str> {
     if model.id == "default" {
         default_choice_label(Some(&model.label), "Default model")
     } else {
@@ -32,7 +32,7 @@ pub(super) fn default_choice_label<'a>(
 /// name it lists it under: Codex marks one model of its list, and an ACP
 /// agent reports the model it is configured with. `models` is what the
 /// conversation itself lists; the catalog's own list stands in for it.
-pub(super) fn advertised_default<'a>(
+pub(in crate::app::chat_ui) fn advertised_default<'a>(
     models: &'a [chat::Model],
     catalog: Option<&'a crate::account::cache::Catalog>,
 ) -> Option<&'a chat::Model> {
@@ -45,7 +45,7 @@ pub(super) fn advertised_default<'a>(
 }
 
 /// Provider identifiers stay in the protocol; people see these names everywhere.
-pub(super) fn effort_label(effort: &str) -> Cow<'_, str> {
+pub(in crate::app::chat_ui) fn effort_label(effort: &str) -> Cow<'_, str> {
     match effort {
         "low" => "Low".into(),
         "medium" => "Medium".into(),
@@ -326,7 +326,7 @@ pub(super) fn redundant_model_id(title: &str, id: &str) -> bool {
 /// Splits `"Default (Opus 5.5)"` into `("Opus 5.5", Some("Default"))` so the
 /// default model renders cleanly with a subtle inline `Default` tag instead of
 /// repeating `Default (Opus 5.5)` above `Opus 5.5`.
-pub(super) fn default_display_parts(title: &str) -> Option<&str> {
+pub(in crate::app::chat_ui) fn default_display_parts(title: &str) -> Option<&str> {
     title
         .strip_prefix("Default (")
         .and_then(|rest| rest.strip_suffix(')'))

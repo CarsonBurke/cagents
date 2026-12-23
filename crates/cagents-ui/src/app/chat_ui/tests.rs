@@ -7923,14 +7923,14 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             let allowed = linked("allowed", "{}");
             let restricted = linked(
                 "restricted",
-                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
             );
             let (initial, alternate) = match mode {
                 "acceptEdits" => (restricted, allowed),
                 "manual" => (
                     linked(
                         "manual",
-                        r#"{"permissions":{"defaultMode":"default","disableBypassPermissionsMode":"disable"}}"#,
+                        r#"{"permissions":{"defaultMode":"default","disableBypassPermissionsMode":"disable"},"disableAutoMode":"disable"}"#,
                     ),
                     restricted,
                 ),
@@ -7945,8 +7945,16 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                 account::UsageStatus::NeedsLogin,
             );
             observe_usage(&mut app, &initial.id(), account::UsageStatus::Ok);
-            app.settings
-                .set_chat_permission_mode(provider, "bypassPermissions");
+            // Where policy forbids skipping approvals, the nearest stricter
+            // mode stands in for it.
+            app.settings.set_chat_permission_mode(
+                provider,
+                if mode == "manual" {
+                    mode
+                } else {
+                    "bypassPermissions"
+                },
+            );
             (initial.id(), alternate.id())
         } else {
             (
@@ -12209,7 +12217,7 @@ fn permission_navigation_messages(
     let task = app.chat_picker_key(event).unwrap();
     let card = app.workspace.focused().unwrap();
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None);
+    let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None, None);
     let mut tree = Tree::new(element.as_widget());
     let viewport = Rectangle::with_size(Size::new(520.0, 1600.0));
     let node = element.as_widget_mut().layout(
@@ -12290,7 +12298,7 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 view::RequestSurface::Transcript,
                 None,
             ),
-            runtime.permissions_view(true, 520.0, None),
+            runtime.permissions_view(true, 520.0, None, None),
         ])
         .into()
     };
@@ -12336,7 +12344,7 @@ fn permission_settings_add_buttons_say_why_they_are_disabled() {
     Arc::make_mut(&mut runtime.snapshot).permissions = Some(chat::PermissionSettings::default());
     let described = |app: &Cagents, enabled: bool, name: &str| {
         let renderer = crate::app::tests::headless_renderer();
-        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None);
+        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None, None);
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -12603,7 +12611,7 @@ fn permission_picker_keyboard_navigation_selects_a_mode_on_enter() {
         .clone();
     let mut messages = Vec::new();
     {
-        let mut element = runtime.permissions_view(true, 320.0, None);
+        let mut element = runtime.permissions_view(true, 320.0, None, None);
         let mut tree = Tree::new(element.as_widget());
         let viewport = Rectangle::with_size(Size::new(320.0, 600.0));
         let node = element.as_widget_mut().layout(

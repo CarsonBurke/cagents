@@ -4,6 +4,7 @@ mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
@@ -424,12 +425,47 @@ done
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// A candidate no session wrote, in a channel of `project`.
+fn candidate_in_a_channel(
+    host: &SharedHost,
+    project: &Path,
+) -> (crate::candidates::Candidate, crate::model::ChannelId) {
+    let channel = crate::model::ChannelId::new();
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.to_owned(),
+            title: "Candidate".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let candidate = crate::candidates::Candidate {
+        id: uuid::Uuid::new_v4(),
+        title: "Candidate".into(),
+        description: "Candidate description".into(),
+        project: project.to_owned(),
+        worktree: project.to_owned(),
+        branch: "topic".into(),
+        base_branch: "main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: crate::candidates::State::Open,
+        channel: Some(channel),
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    (candidate, channel)
+}
+
 #[test]
 fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text() {
-    use crate::{
-        candidates::{Candidate, FeedbackDelivery, State as CandidateState},
-        model::ChannelId,
-    };
+    use crate::candidates::FeedbackDelivery;
 
     if isolated("candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text")
         .is_some()
@@ -440,36 +476,8 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
     let root = path.parent().unwrap();
     std::fs::write(root.join("capture-user-frames"), "").unwrap();
     let project = root.join("project");
-    let channel = ChannelId::new();
     let registry = registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .apply(&ModelEdit::CreateChannel {
-            id: channel,
-            repository: project.clone(),
-            title: "Candidate".into(),
-            title_source: Default::default(),
-            checkout: None,
-        })
-        .unwrap();
-    let candidate = Candidate {
-        id: uuid::Uuid::new_v4(),
-        title: "Candidate".into(),
-        description: "Candidate description".into(),
-        project: project.clone(),
-        worktree: project.clone(),
-        branch: "topic".into(),
-        base_branch: "main".into(),
-        author: None,
-        created_ms: 1,
-        updated_ms: 1,
-        state: CandidateState::Open,
-        channel: Some(channel),
-        last_viewed_ms: None,
-        worktree_gone: false,
-        session_ended: false,
-    };
+    let (candidate, channel) = candidate_in_a_channel(&host, &project);
     let feedback_id = uuid::Uuid::new_v4();
     let text = format!(
         "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
@@ -4903,6 +4911,13 @@ fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
     }
     let (host, request, path) = fixture();
     let root = path.parent().unwrap().to_path_buf();
+    // It is no new chat, so the defaults set for those don't reach it.
+    let settings_path = crate::instance::settings_path().unwrap();
+    let mut settings = crate::settings::AppSettings::default();
+    settings.new_agents.start_with = crate::settings::StartWith::Fixed;
+    settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    crate::settings::save(&settings_path, &settings).unwrap();
     let conversation = "f0e49307-af96-4edd-b23f-60b185fe4fea";
     let Destination::New(spec) = &request.destination else {
         unreachable!()
@@ -4940,6 +4955,7 @@ fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
     std::fs::write(&transcript, "").unwrap();
 
     let accepted = submit(&host, &Authority::default(), saved("resume")).unwrap();
+    assert_eq!(accepted.agent.spec.permission_mode, None);
     let run = settled(&host, accepted.run.id);
     assert_eq!(run.state, State::Succeeded, "{run:?}");
     let arguments = std::fs::read_to_string(root.join("claude-arguments")).unwrap();

@@ -470,6 +470,35 @@ impl Operation for AgentSettings {
     type Reply = crate::agent_execution::AppliedSettings;
 }
 
+/// Starts a new agent as `Submit` does, on the defaults the person set for
+/// new chats ([`crate::new_agents::Defaults::are_set`]) wherever `request`
+/// names no model, reasoning effort or permission mode, and says what stood
+/// in for one that is gone. Where they set none, those are the provider's
+/// own. To `Submit`, a missing model is always the provider's own, which a
+/// phone offers as a choice. An agent's own request is served as `Submit` is.
+///
+/// JSON both ways, so either side may be the older one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartAgent {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub request: crate::agent_execution::Submit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartAgentReply {
+    #[serde(with = "automation_reply_json")]
+    pub accepted: crate::agent_execution::Accepted,
+    /// What the agent started with in place of a choice, as sentences for
+    /// the person. Empty where a repeated request found its agent.
+    pub replaced: Vec<String>,
+}
+
+impl Operation for StartAgent {
+    const CAPABILITY: Capability = Capability::StartAgent;
+    type Reply = StartAgentReply;
+}
+
 /// A session listing, as `ls` or `ls --channel` reads it, that says how many
 /// sessions of automations that answer permission prompts it left out, and
 /// lists them too when `answerers` asks. Only `answerers` decides: a read of
@@ -1678,6 +1707,103 @@ mod tests {
         };
         let response = NamedEnvelope::new(311, 41, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AppliedSettings>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn start_agent_frames_match_the_recording() {
+        use crate::{
+            agent::Provider,
+            agent_execution::{
+                Accepted, Agent, Authority, Destination, Origin, Placement, ResultSummary, Run,
+                Spec, State, Submit, Surface, Target,
+            },
+        };
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards, though its JSON may gain fields.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/agent.start.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let spec = Spec {
+            provider: Provider::Codex,
+            account: None,
+            target: Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        };
+        let feature = StartAgent::CAPABILITY;
+        let request = StartAgent {
+            authority: Authority::default(),
+            request: Submit {
+                name: None,
+                destination: Destination::New(spec.clone()),
+                prompt: "Fix the totals.".into(),
+                idempotency_key: "key".into(),
+            },
+        };
+        let framed = NamedEnvelope::new(322, 45, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<StartAgent>().unwrap(), request);
+        let agent = crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1));
+        let reply = StartAgentReply {
+            accepted: Accepted {
+                agent: Agent {
+                    name: None,
+                    id: agent,
+                    origin: Origin::User,
+                    spec: Spec {
+                        permission_mode: Some("read-only".into()),
+                        ..spec
+                    },
+                    placement: Placement::Channel(crate::model::ChannelId::from_uuid(
+                        uuid::Uuid::from_u128(2),
+                    )),
+                    session: None,
+                    console: None,
+                    created_ms: 1_000,
+                    closed: false,
+                },
+                run: Run {
+                    id: crate::model::RunId::from_uuid(uuid::Uuid::from_u128(3)),
+                    agent,
+                    state: State::Accepted,
+                    revision: 1,
+                    accepted_ms: 1_000,
+                    started_ms: None,
+                    finished_ms: None,
+                    provider_key: None,
+                    result: ResultSummary::default(),
+                },
+                created: true,
+            },
+            replaced: vec!["Codex no longer offers gpt-5.2.".into()],
+        };
+        let response = NamedEnvelope::new(322, 45, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<StartAgentReply>().unwrap(), reply);
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {

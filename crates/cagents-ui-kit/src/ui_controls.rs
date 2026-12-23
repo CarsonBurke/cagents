@@ -8,7 +8,7 @@ pub mod button;
 mod checkbox;
 pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
-pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
+pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio, radio_mark};
 mod culled_column;
 mod decorative;
 pub use culled_column::{CulledColumn, culled_column, keep_in_place};

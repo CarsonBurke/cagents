@@ -363,6 +363,61 @@ pub fn asks(provider: Provider, mode: &str) -> Option<bool> {
     Mode::parse(provider, mode).map(Mode::asks)
 }
 
+/// Whether an agent of `provider` in `mode`, as its drafts name it, applies
+/// edits or runs commands that nobody approved, when cagents can rank it.
+pub fn acts_unasked(provider: Provider, mode: &str) -> Option<bool> {
+    let mode = crate::chat::permission_mode::spec_mode(provider, mode);
+    Mode::parse(provider, mode).map(|mode| mode.tier() > Tier::Ask)
+}
+
+/// Whether `mode` lets an agent of `provider` do no more than `chosen` does,
+/// both as its drafts name them. A mode cagents can't rank is only ever
+/// within itself.
+pub fn allows_no_more(provider: Provider, chosen: &str, mode: &str) -> bool {
+    let parse = |mode: &str| {
+        Mode::parse(
+            provider,
+            crate::chat::permission_mode::spec_mode(provider, mode),
+        )
+    };
+    mode == chosen
+        || parse(mode)
+            .zip(parse(chosen))
+            .is_some_and(|(mode, chosen)| mode.within(chosen))
+}
+
+/// The draft mode among `offered` that allows the most without allowing more
+/// than `chosen`, a draft mode of `provider` that a new agent can't start in.
+/// Planning is a stance for one task and a mode that denies what it would ask
+/// about stops the work, so neither stands in for it. `None` when nothing
+/// stricter is left, or cagents can't rank `chosen`.
+pub fn nearest_stricter<'a>(
+    provider: Provider,
+    chosen: &str,
+    offered: &'a [String],
+) -> Option<&'a str> {
+    let parse = |mode: &str| {
+        Mode::parse(
+            provider,
+            crate::chat::permission_mode::spec_mode(provider, mode),
+        )
+    };
+    let ceiling = parse(chosen)?;
+    offered
+        .iter()
+        .filter(|mode| *mode != crate::chat::permission_mode::PLAN)
+        .filter_map(|mode| Some((mode.as_str(), parse(mode)?)))
+        .filter(|(_, mode)| mode.asks() && mode.within(ceiling))
+        .reduce(|nearest, next| {
+            if nearest.1.within(next.1) {
+                next
+            } else {
+                nearest
+            }
+        })
+        .map(|(mode, _)| mode)
+}
+
 /// The most a spawning agent session may give the agents it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ceiling {
