@@ -1006,15 +1006,22 @@ impl Runtime {
             && (snapshot.unknown_turn_stopped_by_reader
                 || chat::turn_outcome::TurnOutcome::of(snapshot)
                     == chat::turn_outcome::TurnOutcome::Stopped)
-            && self.followups_go != Some(snapshot.turn_generation)
+            && !self.followups_go_after(snapshot)
             && !self.update_holds
-            && !self
-                .followups
-                .iter()
-                .any(|followup| followup.restored.is_some() || followup.resumes_work)
         {
             self.followups_stopped = true;
         }
+    }
+
+    /// Whether what this window holds goes once `snapshot`'s turn has ended,
+    /// even if it was stopped: it was written since the stop, or it takes up
+    /// work that was cut short.
+    pub(super) fn followups_go_after(&self, snapshot: &Snapshot) -> bool {
+        self.followups_go == Some(snapshot.turn_generation)
+            || self
+                .followups
+                .iter()
+                .any(|followup| followup.restored.is_some() || followup.resumes_work)
     }
 
     /// Lets what this window holds go once `turn` has ended, however it does.
@@ -1867,6 +1874,7 @@ impl Runtime {
             update_holds: false,
             followups_stopped: false,
             followups_go: None,
+            stop_named: None,
             routed_chat: None,
             restored_wait: None,
             resume_guards: Vec::new(),

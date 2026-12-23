@@ -20357,6 +20357,41 @@ fn the_link_setting_keeps_pull_requests_in_the_browser() {
     );
 }
 
+/// "Open pull request" in a worktree's menu goes where its pull request
+/// opens from anywhere else.
+#[test]
+fn a_worktrees_menu_opens_its_pull_request_for_review() {
+    for (opens_in, reviewed) in [
+        (PullRequestOpenTarget::Review, Some(7)),
+        (PullRequestOpenTarget::Link, None),
+    ] {
+        let (mut app, project) = pull_request_test_app(&[7, 8]);
+        app.settings.pull_request_open_target = opens_in;
+        let availability = &app.repository_load.github_availability[&project];
+        let GitHubAvailability::Ready { pull_requests, .. } = availability else {
+            unreachable!()
+        };
+        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0, &[]);
+        let worktree = &mut app.sidebar_model.projects[0].worktrees[0];
+        worktree.set_pull_request(row);
+        let worktree_id = Some(worktree.id);
+
+        drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id,
+            command: sidebar::ProjectCommand::PullRequest,
+        })));
+
+        assert_eq!(
+            pull_request_cards(&app)
+                .into_iter()
+                .map(|(_, number)| number)
+                .collect::<Vec<_>>(),
+            reviewed.map(Some).into_iter().collect::<Vec<_>>(),
+        );
+    }
+}
+
 #[test]
 fn pull_request_panes_stay_in_the_worktree_where_the_user_opened_them() {
     let (mut app, project) = pull_request_test_app(&[7]);

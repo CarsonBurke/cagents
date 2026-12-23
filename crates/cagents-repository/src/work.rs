@@ -417,6 +417,7 @@ impl<S: Clone> Board<S> {
             .filter_map(|item| item.pull_request.as_mut()?.read.as_mut());
         for read in reads {
             read.at_unix_ms = 0;
+            read.checks_at_unix_ms = 0;
         }
         board
     }
@@ -733,6 +734,14 @@ pub struct Read {
     /// Whose credentials it was read with. Reads with other credentials may
     /// see other things, so they never stand in for each other.
     pub reader: u64,
+    /// When its checks were last read. GitHub can confirm that a list hasn't
+    /// changed, which makes `at_unix_ms` later, but a check that is run again
+    /// doesn't change the list. Zero from a daemon that doesn't say.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::peer_encoding::before_check_reads"
+    )]
+    pub checks_at_unix_ms: u64,
 }
 
 impl Read {
@@ -746,6 +755,7 @@ impl Read {
         Self {
             at_unix_ms,
             reader: u64::from_le_bytes(*prefix),
+            checks_at_unix_ms: at_unix_ms,
         }
     }
 }

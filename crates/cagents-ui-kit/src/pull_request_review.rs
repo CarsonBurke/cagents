@@ -2281,6 +2281,7 @@ impl State {
         let read = reader.map(|reader| crate::work::Read {
             at_unix_ms: read_at,
             reader,
+            checks_at_unix_ms: read_at,
         });
         let incoming: Vec<Arc<PullRequest>> =
             page.pull_requests.into_iter().map(Arc::new).collect();
@@ -2344,6 +2345,7 @@ impl State {
         let read = reader.map(|reader| crate::work::Read {
             at_unix_ms: read_at,
             reader,
+            checks_at_unix_ms: read_at,
         });
         let incoming: Vec<Arc<PullRequest>> =
             page.pull_requests.into_iter().map(Arc::new).collect();

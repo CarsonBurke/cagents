@@ -2397,11 +2397,11 @@ impl Actor {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
                     self.resident_dirty = true;
-                    let generation = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .turn_generation;
+                    let generation = {
+                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        state.turn_confirmed = true;
+                        state.turn_generation
+                    };
                     (self.notify)(Update::TurnStarted { generation });
                 }
                 continue;
@@ -2773,6 +2773,11 @@ impl Actor {
                 self.pending_scheduled_turn = false;
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.parent_turn_active = false;
+                // An outcome can come late, for a turn before this one, so
+                // only the turn settling says that it ended.
+                if matches!(event, Event::TurnSettled) {
+                    end_confirmed_turn(&mut state);
+                }
                 if let Event::TurnFinished { outcome, .. } = &event
                     && record_turn_outcome(&mut state, *outcome)
                 {

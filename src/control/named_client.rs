@@ -88,6 +88,16 @@ impl ControlClient {
         self.request_named(target)
     }
 
+    /// The channel every window puts the panes it holds outside any channel
+    /// into; see [`crate::terminal_ipc::named::CheckoutChannel`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn checkout_channel(
+        &mut self,
+        request: crate::terminal_ipc::named::CheckoutChannel,
+    ) -> Result<Option<crate::terminal_ipc::named::CheckoutChannelReply>, ControlError> {
+        self.request_named(request)
+    }
+
     /// Reads what stopped agents left unfinished, or settles it as the
     /// person; see [`crate::chat::unfinished`]. `Ok(None)` from a daemon that
     /// predates it.
