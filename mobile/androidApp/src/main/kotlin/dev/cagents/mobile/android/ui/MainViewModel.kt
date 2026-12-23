@@ -579,10 +579,10 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             done(Sending.Failed)
             when {
                 maybe && !looking -> {}
-                maybe -> _messages.send("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again.")
+                maybe -> _messages.send(ShortMessage("Your message may have been sent: the computer didn’t confirm it. Check the chat before sending it again."))
                 draft.files.isNotEmpty() && e is RequestFailed && wentTo(session) != null ->
-                    _messages.send("The chat moved while your files were on their way, so your message wasn’t sent. Send it again.")
-                else -> _messages.send(explain(e))
+                    _messages.send(ShortMessage("The chat moved while your files were on their way, so your message wasn’t sent. Send it again."))
+                else -> _messages.send(ShortMessage(explain(e)))
             }
             return@launch
         }

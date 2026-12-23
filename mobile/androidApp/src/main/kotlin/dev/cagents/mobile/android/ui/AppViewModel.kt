@@ -184,7 +184,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Shared before there is a computer, it waits for one. */
     fun sharedTooEarly() {
-        _messages.trySend("Pair with a computer first. Then choose which chat this goes to.")
+        _messages.trySend(ShortMessage("Pair with a computer first. Then choose which chat this goes to."))
     }
 
     /** The person wants [shared] nowhere. */
@@ -202,7 +202,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
         val run = vm.newWork(target)
         viewModelScope.launch {
-            if (run.take(shared.text)) graph.sharedIn.settled(shared) else _messages.send("The last new chat is still starting. Share this again once it has.")
+            if (run.take(shared.text)) graph.sharedIn.settled(shared) else _messages.send(ShortMessage("The last new chat is still starting. Share this again once it has."))
         }
         return target
     }
