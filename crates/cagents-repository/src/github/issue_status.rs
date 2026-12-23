@@ -85,7 +85,8 @@ pub struct PullRequestReference {
     pub url: Url,
     /// The branch it is, or was, to be merged into.
     pub base: String,
-    /// Whether that is its repository's default branch, as far as GitHub says.
+    /// Whether that is its repository's default branch. False also when GitHub
+    /// doesn't say which branch is.
     pub base_is_default: bool,
 }
 
@@ -98,7 +99,9 @@ pub struct Answer {
     pub kind: Option<Kind>,
     pub title: Option<String>,
     pub url: Option<Url>,
-    /// For an issue, the open pull requests that would close it by merging.
+    /// For an issue, the open pull requests linked to it. Merging one closes it
+    /// only where [`PullRequestReference::base_is_default`]: a merge into another
+    /// branch closes nothing.
     pub open_pull_requests: Vec<PullRequestReference>,
     /// For an issue, the merged pull requests linked to it. GitHub doesn't say
     /// that they closed it; only [`Status::Finished`] does.

@@ -1021,7 +1021,9 @@ stands:
   the change may not have reached the default branch yet. The last closing
   counts, so an issue that was reopened and then closed with no change named
   isn't finished.
-- **open**, with the open pull requests that would close it.
+- **open**, with the open pull requests that would close it. One into another
+  branch than the default closes nothing when it is merged, so the line only says
+  that it is linked, as in `linked to it: pull request #42 into release`.
 - **closed**, where GitHub names no merged change that closed it. The work may
   have landed all the same, so check the issue before doing it again. The line
   names the merged pull requests linked to the issue, which may be what finished
@@ -1036,7 +1038,8 @@ the same issues share one answer for two minutes. In `--json`, `data.items` has
 each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
 `finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
 `age_seconds`. Each pull request in them has its `base` branch, and
-`base_is_default` says whether that is the default one. A `last_read` beside an
+`base_is_default` says whether that is the default one; it is false too when
+GitHub doesn't say which branch is the default. A `last_read` beside an
 `unknown` state is out of date; ask again after `data.retry_at`. If
 `open_pull_requests_complete` is false, more pull requests are linked to the
 issue than were read. The exit status is 0 when every number was answered,

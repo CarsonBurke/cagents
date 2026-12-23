@@ -148,13 +148,6 @@ fn standing(answer: &Answer, home: &GitHubRepoKey) -> String {
         };
         format!("pull request {repository}#{}{base}", change.number)
     };
-    let changes = |changes: &[PullRequestReference], separator: &str| {
-        changes
-            .iter()
-            .map(change)
-            .collect::<Vec<_>>()
-            .join(separator)
-    };
     let more = if answer.open_pull_requests_complete {
         ""
     } else {
@@ -172,12 +165,22 @@ fn standing(answer: &Answer, home: &GitHubRepoKey) -> String {
             "pull request, closed without merging".into()
         }
         (Status::Open, _) => {
-            let closing = changes(&answer.open_pull_requests, " or ");
-            if closing.is_empty() {
-                format!("open{more}")
-            } else {
-                format!("open, {closing} would close it{more}")
+            // Merging into any but the default branch closes nothing.
+            let (closing, linked): (Vec<_>, Vec<_>) = answer
+                .open_pull_requests
+                .iter()
+                .partition(|change| change.base_is_default);
+            let mut text = String::from("open");
+            if !closing.is_empty() {
+                let closing = closing.into_iter().map(change).collect::<Vec<_>>();
+                text.push_str(&format!(", {} would close it", closing.join(" or ")));
             }
+            if !linked.is_empty() {
+                let linked = linked.into_iter().map(change).collect::<Vec<_>>();
+                text.push_str(&format!("; linked to it: {}", linked.join(" and ")));
+            }
+            text.push_str(more);
+            text
         }
         (Status::Finished { finished_by }, _) => match finished_by {
             FinishedBy::PullRequest(merged) => format!("finished by {}", change(merged)),
@@ -198,11 +201,18 @@ fn standing(answer: &Answer, home: &GitHubRepoKey) -> String {
                 // The work may have landed all the same.
                 _ => "closed, but GitHub names no merged change that closed it; check the issue",
             };
-            let linked = changes(&answer.linked_merged_pull_requests, " and ");
+            let linked = answer
+                .linked_merged_pull_requests
+                .iter()
+                .map(change)
+                .collect::<Vec<_>>();
             if linked.is_empty() {
                 format!("{closed}{more}")
             } else {
-                format!("{closed}; linked to it and merged: {linked}{more}")
+                format!(
+                    "{closed}; linked to it and merged: {}{more}",
+                    linked.join(" and ")
+                )
             }
         }
         (Status::NotFound, _) => "not found".into(),
@@ -579,6 +589,36 @@ mod tests {
         assert_eq!(output(&report).exit_code(), ExitCode::from(4));
         report.outcome = "succeeded";
         assert_eq!(output(&report).exit_code(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn only_a_pull_request_into_the_default_branch_would_close_an_open_issue() {
+        let home = repository_key("Owner/Repo", "github.com").unwrap();
+        let into_release = |number| {
+            let mut change = change("Owner/Repo", number);
+            change["base"] = "release".into();
+            change["base_is_default"] = false.into();
+            change
+        };
+        for (open, expected) in [
+            (
+                vec![into_release(42)],
+                "open; linked to it: pull request #42 into release: Bug",
+            ),
+            (
+                vec![into_release(42), change("Owner/Repo", 43), into_release(44)],
+                "open, pull request #43 would close it; linked to it: pull request #42 into \
+                 release and pull request #44 into release: Bug",
+            ),
+        ] {
+            let answer: Answer = serde_json::from_value(serde_json::json!({
+                "state": "open", "kind": "issue", "title": "Bug",
+                "url": "https://github.com/Owner/Repo/issues/1",
+                "open_pull_requests": open, "linked_merged_pull_requests": [],
+                "open_pull_requests_complete": true}))
+            .unwrap();
+            assert_eq!(standing(&answer, &home), expected);
+        }
     }
 
     #[test]
