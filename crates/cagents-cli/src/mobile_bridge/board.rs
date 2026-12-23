@@ -21,6 +21,7 @@ use cagents_work_client::{
 use sha2::{Digest, Sha256};
 
 use cagents::{
+    agent::ActivityState,
     control::{ControlClient, ControlError},
     device_service::{Operation, Reply as DeviceReply},
     digest::hex,
@@ -35,11 +36,15 @@ use cagents::{
     unified_diff::unified,
     work::{
         Board, CheckState, Checks, Column, Forge, Item, Project, PullRequestState,
-        Request as WorkRequest, Response, Review, Scope, holders::SentBack,
+        Request as WorkRequest, Response, Review, Scope,
+        holders::Holders,
+        next_step::{Going, Need, NextStep, next_step},
     },
 };
 
-use super::{Failure, bad_request, daemon_lost, not_found, not_given, overview, translate};
+use super::{
+    Failure, bad_request, daemon_lost, not_found, not_given, now_unix_ms, overview, translate,
+};
 
 /// The most files one answer lists, committed and uncommitted together.
 pub(super) const MAX_FILES: usize = 1_000;
@@ -60,15 +65,15 @@ pub struct Topic {
     board: Option<Board>,
 }
 
-/// What became of the problems of the board's pull requests. A daemon that
-/// predates sending them back, or refuses to say, takes only this from the
-/// list.
-fn sent_back(control: &mut ControlClient) -> Result<Vec<SentBack>, ControlError> {
-    match control.work_sent_back(Scope::All) {
-        Ok(sent_back) => Ok(sent_back.unwrap_or_default()),
+/// Who holds the board's items and what became of the problems of its pull
+/// requests. The daemon sends the board again when either changes. One that
+/// predates them, or refuses to say, takes only this from the list.
+fn holders(control: &mut ControlClient) -> Result<Holders, ControlError> {
+    match control.work_holders(Scope::All) {
+        Ok(holders) => Ok(holders.unwrap_or_default()),
         Err(error @ ControlError::Remote { .. }) => {
-            tracing::debug!(%error, "what became of pull requests' problems can't be read");
-            Ok(Vec::new())
+            tracing::debug!(%error, "who holds the work can't be read");
+            Ok(Holders::default())
         }
         Err(error) => Err(error),
     }
@@ -90,8 +95,8 @@ impl overview::Topic for Topic {
     fn open(&mut self, control: &mut ControlClient) -> Result<api::Event, Failure> {
         let (revision, board) = watch_work(control).map_err(daemon_lost)?;
         self.revision = revision;
-        let sent_back = sent_back(control).map_err(daemon_lost)?;
-        Ok(api::Event::Work(list(&board, &sent_back)))
+        let holders = holders(control).map_err(daemon_lost)?;
+        Ok(api::Event::Work(list(&board, &holders, now_unix_ms())))
     }
 
     fn changed(&mut self, control: &mut ControlClient) -> Result<(), ControlError> {
@@ -103,14 +108,13 @@ impl overview::Topic for Topic {
 
     fn read(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError> {
         let board = self.board.take().expect("read follows a change");
-        // The daemon sends the board again when this changes.
-        let sent_back = sent_back(control)?;
-        Ok(api::Event::Work(list(&board, &sent_back)))
+        let holders = holders(control)?;
+        Ok(api::Event::Work(list(&board, &holders, now_unix_ms())))
     }
 }
 
 /// The candidates of `board`, last touched first.
-fn list(board: &Board, sent_back: &[SentBack]) -> api::Work {
+fn list(board: &Board, holders: &Holders, now_unix_ms: u64) -> api::Work {
     let mut items: Vec<_> = board
         .items
         .iter()
@@ -122,7 +126,8 @@ fn list(board: &Board, sent_back: &[SentBack]) -> api::Work {
                 .is_some_and(|project| item.is_candidate(project))
         })
         .map(|item| api::WorkItem {
-            sent_back: problems(item, sent_back),
+            sent_back: problems(item, holders),
+            next_step: next(item, holders, now_unix_ms),
             ..work_item(item)
         })
         .collect();
@@ -184,18 +189,59 @@ pub(super) fn unreachable_github(reason: &str) -> Option<String> {
 }
 
 /// What became of the problems of the item's pull request, while it is open.
-fn problems(item: &Item, sent_back: &[SentBack]) -> Option<api::SentBack> {
+fn problems(item: &Item, holders: &Holders) -> Option<api::SentBack> {
     let pull_request = item
         .pull_request
         .as_ref()
         .filter(|pull_request| pull_request.state == PullRequestState::Open)?;
-    let sent = sent_back
-        .iter()
-        .find(|sent| sent.number == pull_request.number && sent.project == item.project)?;
+    let sent = holders.sent_back(&item.project, pull_request.number)?;
     Some(api::SentBack {
-        text: sent.state.label()?,
-        needs_you: sent.state.needs_you(),
+        text: sent.label()?,
+        needs_you: sent.needs_you(),
     })
+}
+
+/// What comes next for the item, by the rule every view shares.
+fn next(item: &Item, holders: &Holders, now_unix_ms: u64) -> Option<api::NextStep> {
+    let sent_back = item
+        .pull_request
+        .as_ref()
+        .and_then(|pull_request| holders.sent_back(&item.project, pull_request.number));
+    let holder = holders.of(&item.project, &item.key);
+    let step = next_step(item, holder, sent_back, now_unix_ms)?;
+    Some(api::NextStep {
+        group: match step {
+            NextStep::NeedsYou(_) => api::NextStepGroup::NeedsYou,
+            NextStep::ReadyToMerge(_) => api::NextStepGroup::ReadyToMerge,
+            NextStep::UnderWay(_) => api::NextStepGroup::UnderWay,
+        },
+        reason: (!says(item, &step)).then(|| step.reason()),
+    })
+}
+
+/// Whether what the phone is told of the item says by itself why it stands
+/// at `step`.
+fn says(item: &Item, step: &NextStep) -> bool {
+    let agent = |on: fn(ActivityState) -> bool| {
+        item.sessions
+            .iter()
+            .any(|session| session.provider.is_some() && on(session.state))
+    };
+    match step {
+        // Its agent can work elsewhere than in its checkout.
+        NextStep::NeedsYou(Need::Answer) => agent(ActivityState::waits_on_user),
+        NextStep::UnderWay(Going::AtWork) => agent(ActivityState::goes_on),
+        NextStep::NeedsYou(
+            Need::ChangesRequested
+            | Need::Conflicts
+            | Need::ChecksFailed(_)
+            | Need::ChecksCancelled,
+        )
+        | NextStep::ReadyToMerge(_)
+        | NextStep::UnderWay(Going::ChecksRunning(_)) => true,
+        NextStep::NeedsYou(Need::Unpushed) => unpushed(item),
+        NextStep::NeedsYou(Need::Problem(_)) | NextStep::UnderWay(_) => false,
+    }
 }
 
 fn work_item(item: &Item) -> api::WorkItem {
@@ -239,6 +285,7 @@ fn work_item(item: &Item) -> api::WorkItem {
             .map(|session| session.id.to_string())
             .collect(),
         sent_back: None,
+        next_step: None,
     }
 }
 

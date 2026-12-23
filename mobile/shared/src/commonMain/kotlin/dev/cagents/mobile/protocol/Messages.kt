@@ -470,7 +470,31 @@ data class WorkItem(
     val sessions: List<String> = emptyList(),
     /** What became of its open pull request's problems, once the computer has dealt with them. */
     @SerialName("sent_back") val sentBack: SentBack? = null,
+    /**
+     * What comes next for it, by the rule every view of the computer shares.
+     * Null when nothing is under way and nothing waits; a computer that
+     * predates it says it of no item.
+     */
+    @SerialName("next_step") val nextStep: NextStep? = null,
 )
+
+@Serializable
+data class NextStep(
+    val group: NextStepGroup = NextStepGroup.Unknown,
+    /** Why it stands there; null when the item's other fields say so. */
+    val reason: String? = null,
+)
+
+/** What a next step takes, in the order a list shows them. */
+@Serializable(with = NextStepGroup.Serializer::class)
+enum class NextStepGroup(override val wire: String) : WireEnum {
+    NeedsYou("needs_you"),
+    ReadyToMerge("ready_to_merge"),
+    UnderWay("under_way"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<NextStepGroup>("NextStepGroup", entries, Unknown)
+}
 
 /** Whether a pull request's problems went back to its agent, or why they wait for the person. */
 @Serializable

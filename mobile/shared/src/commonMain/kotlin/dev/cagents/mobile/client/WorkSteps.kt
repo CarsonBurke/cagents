@@ -1,12 +1,10 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
-import dev.cagents.mobile.protocol.PullRequestState
-import dev.cagents.mobile.protocol.ReviewState
+import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.WorkDone
 import dev.cagents.mobile.protocol.WorkItem
 import dev.cagents.mobile.protocol.WorkNext
-import dev.cagents.mobile.protocol.WorkPullRequest
 import kotlinx.coroutines.CancellationException
 
 /** A step that finishes a branch, in the order they are taken. */
@@ -69,37 +67,10 @@ suspend fun takeStep(
     return done
 }
 
-/** Whether nothing is left to do with an open pull request but merge it, as far as the list says. */
-val WorkPullRequest.ready: Boolean
-    get() = state == PullRequestState.Open && !draft && !conflicts &&
-        checks.let { it == null || it.failed == 0 && it.pending == 0 && it.cancelled == 0 } &&
-        (review == null || review == ReviewState.Approved)
-
-/** Whether an open pull request can't go on until someone changes it, as far as the list says. */
-private val WorkPullRequest.stopped: Boolean
-    get() = !draft && (conflicts || review == ReviewState.ChangesRequested || checks.let { it != null && it.failed > 0 })
-
-/** Who a pull request waits on, in the order a list shows them. */
-enum class WaitsOn { You, Agent, Others }
-
 /**
- * Who the item's open pull request waits on. [agent] is the most pressing
- * state of the agents at work in its checkout.
- *
- * The person: when its agent asks them something, when its problems came back
- * to them or nobody has them, or when nothing is left to do but merge it. Its
- * agent: while it works on it or has its problems. Others: checks and
- * reviewers, or it is still a draft.
+ * Work by what comes next for it, in the order a list shows it, as the
+ * computer says it: what it says of none, or in a word this version doesn't
+ * know, comes last.
  */
-fun waitsOn(item: WorkItem, agent: RowState?): WaitsOn {
-    val pullRequest = item.pullRequest
-    if (pullRequest == null || pullRequest.state != PullRequestState.Open) return WaitsOn.Others
-    return when {
-        agent != null && agent != RowState.Working -> WaitsOn.You
-        agent == RowState.Working -> WaitsOn.Agent
-        item.sentBack?.needsYou == true -> WaitsOn.You
-        item.sentBack != null -> WaitsOn.Agent
-        pullRequest.ready || pullRequest.stopped -> WaitsOn.You
-        else -> WaitsOn.Others
-    }
-}
+fun byNextStep(items: List<WorkItem>): Map<NextStepGroup, List<WorkItem>> =
+    items.groupBy { it.nextStep?.group ?: NextStepGroup.Unknown }.toList().sortedBy { it.first }.toMap()
