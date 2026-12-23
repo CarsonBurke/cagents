@@ -907,17 +907,19 @@ impl Runtime {
                             "Antigravity keeps this conversation on its original account. Start a new chat to use another account."
                         } else if !accounts.choosable {
                             "The only account signed in for this agent."
-                        } else if self
-                            .session
-                            .launch
-                            .recipe
-                            .environment
-                            .get(account::routing::AUTOMATIC_MARKER)
-                            .is_some_and(|value| value == "1")
-                        {
-                            "Automatic can switch accounts between turns."
                         } else {
-                            "Pinned to this conversation. Start a new one to use another account."
+                            match accounts.held {
+                                None => "If this account runs out, your next message moves to one with usage left.",
+                                Some(HeldBy::Conversation) => {
+                                    "Pinned to this conversation. Start a new one to use another account."
+                                }
+                                Some(HeldBy::Project) => {
+                                    "Chosen for this project, so this conversation stays on it. To use another account, start a new one and pick it there."
+                                }
+                                Some(HeldBy::ProjectElsewhere) => {
+                                    "This conversation stays on its account, because its project has one chosen for it. A new one starts on the project's account."
+                                }
+                            }
                         },
                     ),
                 ),
@@ -969,6 +971,10 @@ impl Runtime {
                 "Account",
                 accounts.current.to_owned(),
             ))
+        };
+        let tip = match accounts.stands_in.filter(|_| self.is_draft()) {
+            Some(why) => tip.note(why),
+            None => tip,
         };
         let anchor = crate::interaction::tooltip_above(anchor, usage(tip));
         let choices = open.then(|| {

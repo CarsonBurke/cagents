@@ -215,16 +215,22 @@ on the eligible account with the most reported allowance left.
 Selecting an account in a chat pins that conversation, even if it was already
 using that account. Selecting an account for a project keeps the project's work
 on it. A provider's default is where new work starts first. While it is
-exhausted or signed out, agents, commands and chats started from the phone
-start on another account, and on the default again once it has usage. New chats
-and terminals in the window stay on it, and an automation is saved with it.
-Choose **Automatic** in Settings → Accounts to have cagents compare every
-account for each new conversation; clear a project choice to inherit the
-provider's. Existing saved conversations retain their previous account.
+exhausted or signed out, conversations, agents, commands and shell terminals
+start on another account, and on the default again once it has usage. The
+Accounts pane and the status bar show which account they start on meanwhile. An
+automation is saved with the default. Choose **Automatic** in Settings →
+Accounts to have cagents compare every account for each new conversation; clear
+a project choice to inherit the provider's. Existing saved conversations retain
+their previous account.
 
-For an automatic Claude or Codex chat, the next unsent message can switch
-accounts between turns. An agent's chat is automatic unless its launch or its
-project named an account; one started before cagents recorded this stays put.
+While the account of a Claude or Codex chat is exhausted or signed out, its
+next message moves it to another, unless that account was chosen for the chat
+or its project. The composer's footer names the account in use. An agent's
+conversation is a chat too, and naming an account at its launch chooses it. A
+chat saved before cagents recorded that choice may move if Automatic chose its
+account or it is on the provider's default. An agent's conversation that old
+stays put when you write in it.
+
 The daemon fences the exact idle actor, transfers only that conversation's
 transcript to the alternate home, and requires the provider to confirm the same
 conversation before saving the change and sending the untouched message. Busy
@@ -385,9 +391,9 @@ secrets under `~/.config/antigravity` by default, is shared across its homes.
 A project account choice applies to new Antigravity chats. To set the device's
 default, run `cagents account default agy agy/ACCOUNT-ID`. Saved chats retain
 the home they started with. A saved launch without an account home uses the
-system sign-in. When Automatic finds another available account for a saved
-chat, Send keeps the unsent message in place and offers to copy it into a
-new chat on that account.
+system sign-in. While a saved chat's account is exhausted or signed out, unless
+the chat or its project is pinned to it, Send keeps the unsent message in place
+and offers to copy it into a new chat on another available account.
 
 Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked or managed
 Antigravity account and keep its files. To resume the saved chat, relink the

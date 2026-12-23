@@ -271,8 +271,8 @@ impl Cagents {
         let id = runtime.session.id;
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let account = self.default_account_for_directory(provider, &directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &directory);
-        let mut session = match fresh_chat_session(provider, id, directory, &account, automatic) {
+        let movable = self.project_leaves_account(provider, &directory);
+        let mut session = match fresh_chat_session(provider, id, directory, &account, movable) {
             Ok(session) => session,
             Err(error) => {
                 tracing::debug!(%card, %error, "kept a draft on a missing provider");
@@ -1054,13 +1054,13 @@ impl Cagents {
         working_directory: PathBuf,
     ) -> Result<chat::Session, String> {
         let account = self.default_account_for_directory(provider, &working_directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
+        let movable = self.project_leaves_account(provider, &working_directory);
         let mut session = fresh_chat_session(
             provider,
             TerminalId::new(),
             working_directory,
             &account,
-            automatic,
+            movable,
         )?;
         self.start_in_remembered_permission_mode(&mut session);
         Ok(session)

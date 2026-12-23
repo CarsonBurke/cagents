@@ -6594,7 +6594,11 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
     let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     let card = draft_chat(&mut app);
     let target = chat_runtime(&app, card).target;
-    assert!(chat_runtime(&app, card).automatic_account_enabled());
+    assert_eq!(
+        account::routing::Hold::recorded(&chat_runtime(&app, card).session.launch.recipe),
+        Some(account::routing::Hold::Preferred),
+        "nobody picked the account a new draft shows"
+    );
     let routed = |account: &AccountId| {
         CapacityRouteOutcome::Routed(ChatAccountRouteReply {
             account: account.clone(),
@@ -6864,8 +6868,22 @@ fn route_draft_reply(account: &AccountId) -> CapacityRouteOutcome {
     })
 }
 
+/// Lists a project whose folder is [`FIXTURE_DIRECTORY`].
+fn add_fixture_project(app: &mut Cagents) {
+    app.sidebar_model
+        .projects
+        .push(crate::sidebar::SidebarProject::new(
+            crate::model::ProjectId::new(),
+            crate::repository::RepositoryId::new(),
+            "project".into(),
+            FIXTURE_DIRECTORY.into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+}
+
 /// Refused / unavailable daemon routes never launch on an exhausted account,
-/// disabling Automatic during routing refuses instead of silently falling back,
+/// an account chosen for the project during routing refuses the other one,
 /// and relinking an account's home during permission verification is rejected.
 #[test]
 fn daemon_draft_routing_refuses_blocked_fallbacks_and_mid_flight_account_changes() {
@@ -6916,23 +6934,31 @@ fn daemon_draft_routing_refuses_blocked_fallbacks_and_mid_flight_account_changes
     drop(app.handle_chat_ui(Action::CancelAutomaticSend(card)));
     assert!(cancel.is_cancelled());
 
-    // 4. Turning Automatic off while the daemon chooses refuses switching to
-    // the alternate instead of silently falling back to the blocked account.
+    // 4. An account chosen for the draft's project while the daemon chooses
+    // refuses the other one instead of silently starting there, or on the
+    // blocked account.
+    add_fixture_project(&mut app);
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
-    app.set_provider_automatic_for_test(Provider::Codex, false);
+    let project = Path::new(FIXTURE_DIRECTORY);
+    app.choose_accounts_for_test(|registry| {
+        registry.set_project_default(project, &Account::system(Provider::Codex))
+    });
     drop(app.handle_chat_ui(Action::CapacityRouted(
         target,
         receipt,
         route_draft_reply(&alternate),
     )));
     assert!(!app.chat_start_pending(card));
-    assert!(
-        chat_runtime(&app, card)
-            .composer_note()
-            .is_some_and(|note| note.contains("Automatic account routing changed"))
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            "The account settings changed while choosing its account. Review them and send again."
+        )
     );
-    app.set_provider_automatic_for_test(Provider::Codex, true);
+    app.choose_accounts_for_test(|registry| {
+        registry.clear_project_default(project, Provider::Codex)
+    });
 
     // 5. `can_start_routed_draft_on` checks full Account equality (including
     // home path), rejecting a stale Account if the home was relinked.
@@ -7957,6 +7983,151 @@ fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
     (card, target)
 }
 
+/// A conversation's next message takes it to another account while its own is
+/// out, unless someone picked that account for it or for its project. The
+/// composer says which.
+#[test]
+fn only_a_picked_account_keeps_a_conversation_while_it_is_out() {
+    use account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target) = limited_automatic_chat(&mut app, "Carry on");
+    add_fixture_project(&mut app);
+    let system = Account::system(Provider::Codex);
+    let state = |app: &Cagents| {
+        let launch = &app.chat_runtime(target).unwrap().session.launch;
+        (
+            app.automatic_chat_account(target, PromptMode::Send)
+                .is_some(),
+            app.chat_accounts(launch.provider, &launch.recipe)
+                .expect("two accounts to choose from")
+                .held,
+        )
+    };
+    let record = |app: &mut Cagents, hold: Option<Hold>| {
+        let recipe = &mut app.chat_runtime_mut(target).unwrap().session.launch.recipe;
+        recipe
+            .environment
+            .remove(account::routing::AUTOMATIC_MARKER);
+        if let Some(hold) = hold {
+            hold.record(recipe);
+        }
+    };
+    let moves = (true, None);
+    let picked = (false, Some(HeldBy::Conversation));
+    assert_eq!(state(&app), moves);
+    record(&mut app, Some(Hold::Pinned));
+    assert_eq!(state(&app), picked);
+    // Conversations older than the record of who chose their account count
+    // as picked, unless they are on the reader's default.
+    record(&mut app, None);
+    assert_eq!(state(&app), picked);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+    assert_eq!(state(&app), moves);
+
+    // A project's own account holds its conversations, whoever chose theirs.
+    // That choice is read anew each time, so its new ones don't record it.
+    let project = Path::new(FIXTURE_DIRECTORY);
+    let new_draft = |app: &Cagents| {
+        let draft = app.new_draft_session(Provider::Codex, project.into());
+        Hold::recorded(&draft.unwrap().launch.recipe)
+    };
+    record(&mut app, Some(Hold::Preferred));
+    assert_eq!(new_draft(&app), Some(Hold::Preferred));
+    app.choose_accounts_for_test(|registry| registry.set_project_default(project, &system));
+    assert_eq!(state(&app), (false, Some(HeldBy::Project)));
+    assert_eq!(new_draft(&app), None);
+    // It keeps cagents from moving one on another account too, whose account
+    // is then not the project's.
+    let other = app
+        .automation_account_choices()
+        .into_iter()
+        .find(|choice| choice.provider == Provider::Codex && choice.id != system.id())
+        .and_then(|choice| app.known_account(&choice.id))
+        .expect("the other account");
+    app.choose_accounts_for_test(|registry| registry.set_project_default(project, &other));
+    assert_eq!(state(&app), (false, Some(HeldBy::ProjectElsewhere)));
+    record(&mut app, Some(Hold::Pinned));
+    assert_eq!(state(&app), picked);
+    record(&mut app, Some(Hold::Preferred));
+    app.choose_accounts_for_test(|registry| {
+        registry.clear_project_default(project, Provider::Codex)
+    });
+    assert_eq!(state(&app), moves);
+}
+
+/// A conversation from before cagents recorded who chose its account could
+/// move because it was on the default. After it has, it is not, and must not
+/// read as one whose account somebody picked.
+#[test]
+fn an_older_conversation_that_moved_off_the_default_can_move_again() {
+    use account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Carry on");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .session
+        .launch
+        .recipe
+        .environment
+        .remove(account::routing::AUTOMATIC_MARKER);
+    let session = chat_runtime(&app, card).session.clone();
+    app.replace_chat_conversation(card, session);
+    let system = Account::system(Provider::Codex);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let attempt = app.chat_ui.attempt(card).expect("the conversation moves");
+    assert_eq!(
+        Hold::recorded(&attempt.session.launch.recipe),
+        Some(Hold::Preferred)
+    );
+}
+
+/// With no other account to go to, a message goes to the provider, whose own
+/// answer says what is wrong.
+#[test]
+fn a_sole_account_that_is_out_still_sends() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let system = Account::system(Provider::Codex);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    report_codex_quota(&mut app, &system.id(), false);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    account::routing::Hold::Preferred.record(&mut runtime.session.launch.recipe);
+    runtime.replace_draft(text_editor::Content::with_text("Hello"));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert_eq!(runtime.composer.text().trim(), "");
+}
+
+/// The provider's own sign-in isn't another account until someone uses it.
+#[test]
+fn a_new_chat_on_the_only_account_someone_uses_is_sent() {
+    let (mut app, card, target) = draft_app();
+    let only = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let account = app.known_account(&only).unwrap();
+    drop(
+        app.select_chat_draft_account(target, &account, true)
+            .unwrap(),
+    );
+    report_codex_quota(&mut app, &only, false);
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("Hello"));
+    for default in [None, Some(&account)] {
+        app.choose_accounts_for_test(|registry| match default {
+            Some(default) => registry.set_default(default),
+            None => registry.set_automatic(Provider::Codex),
+        });
+        assert!(!app.draft_routes_through_daemon(target), "{default:?}");
+    }
+    // Used too, it is.
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+    assert!(app.draft_routes_through_daemon(target));
+}
+
 #[test]
 fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -8630,6 +8801,53 @@ fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_setti
                 .is_some_and(|note| note.starts_with(notice))
         );
     }
+}
+
+/// The message that asked for the move goes to the conversation on its new
+/// account, once, without the person sending it again.
+#[test]
+fn a_message_goes_once_to_the_conversation_on_its_new_account() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    app.persist();
+    flush_session(&app);
+    let original = chat_runtime(&app, card).session.clone();
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle(), "nothing goes to the original");
+    assert_eq!(runtime.composer.text().trim(), "Keep this message");
+    let switch = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
+    let moved = handle.session();
+    assert_ne!(moved.id, original.id);
+    let task = app.update(Message::ChatUi(Action::Ready(
+        switch,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle.clone()))))),
+    )));
+    drop(app.update(account_commit_reply(task)));
+
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, moved);
+    assert!(Arc::ptr_eq(runtime.handle().unwrap(), &handle));
+    let sent = runtime.commands.in_flight().expect("the message is sent");
+    assert_eq!(
+        sent.sent.as_deref().map(str::trim),
+        Some("Keep this message")
+    );
+    let id = sent.id;
+    assert_eq!(runtime.commands.waiting(), 0);
+    assert!(runtime.composer.text().trim().is_empty());
+
+    let target = runtime.target;
+    drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.in_flight().is_none(), "it went once");
+    assert_eq!(runtime.commands.waiting(), 0);
+    assert!(runtime.queued.is_none());
+    assert!(runtime.composer.text().trim().is_empty());
 }
 
 /// The cancel of the send waiting at `card` for its automatic account
@@ -28564,6 +28782,7 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             .recipe
             .environment
             .insert("CODEX_HOME".into(), "/removed-account".into());
+        account::routing::Hold::Preferred.record(&mut source.launch.recipe);
         app.install_chat_session(card, source.clone());
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
@@ -28655,6 +28874,13 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         let target = chat_runtime_attempt(&app, card);
         assert_ne!(app.chat_ui.attempt(card).unwrap().session.id, source.id);
         assert_eq!(
+            account::routing::Hold::recorded(
+                &app.chat_ui.attempt(card).unwrap().session.launch.recipe
+            ),
+            Some(account::routing::Hold::Pinned),
+            "it stays on the account the person moved it to"
+        );
+        assert_eq!(
             app.card_state(card).unwrap().kind,
             CardKind::Chat(source.clone())
         );
@@ -28704,6 +28930,8 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         let mut competing = handle.session();
         competing.reset_owned_codex_listener();
         competing.id = TerminalId::new();
+        // One that nobody chose the account for, so it can move again below.
+        account::routing::Hold::Preferred.record(&mut competing.launch.recipe);
         // A different durable owner wins before this candidate can commit.
         let store = app.session.as_ref().unwrap().operation_store();
         store
