@@ -307,15 +307,16 @@ remembers the order and which sections are expanded.
   folder, open in your editor, show in the file manager, and the inspector
   toggle. Expand it for the project, its folder and the branch with its
   upstream.
-- **Work** lists what the focused conversation worked on (see
-  [A conversation's work](#a-conversations-work)). It appears once there is
-  something to list.
 - **Source control** and **Files** share one section, titled for the view shown,
   behind a switch in its header. In a chat it shows a worktree of the chat's work
-  and names its branch, and folding it folds it in every chat in the window. In a
+  and names its branch, after the number of the pull request in **Work** it
+  belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no conversation, it opens by default, and
   folding it there folds it in that pane until cagents restarts. A folder that is
   not a Git worktree has only **Files**.
+- **Work** lists what the focused conversation worked on (see
+  [A conversation's work](#a-conversations-work)). It appears once there is
+  something to list.
 - With an editor focused, **Problems** lists its language server's
   diagnostics, and a references or definitions request lists its results.
   Neither appears while there is nothing to show. When the server can't be

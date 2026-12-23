@@ -632,11 +632,21 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         state.discussion.composer.as_ref().unwrap().content.text(),
         "Unsaved text"
     );
-    assert!(state.restart_blocker().is_some());
-    assert!(state.cache_save_error);
+    // Waiting wouldn't save it, and neither would another try here, so the
+    // reason stays in view and a refused press points at it.
+    let blocked = state.restart_blocker().unwrap();
+    assert!(blocked.contains("The reason is above"), "{blocked}");
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(state.refused(2), Some(blocked));
+    assert_eq!(
+        state.unsaved_draft_reason(),
+        Some("Draft changed in another window")
+    );
     drop(state.update_inner(super::super::Action::RetryCacheSave));
+    let blocked = state.restart_blocker().unwrap();
+    assert!(blocked.contains("still being saved"), "{blocked}");
     assert!(state.cache_dirty);
-    assert!(!state.cache_save_error);
+    assert_eq!(state.unsaved_draft_reason(), None);
     assert!(!state.discussion.drafts_saved);
 }
 
@@ -790,17 +800,102 @@ fn resolve_and_reply_controls_remain_usable_during_background_refresh() {
     assert!(!state.refreshing);
 }
 
-/// A review with a write under way isn't left, and says why.
+/// Each write is named for what it is while something else waits for it.
+#[test]
+fn a_write_under_way_is_named_for_what_it_is() {
+    let reply = |add_to_review| Mutation::Reply {
+        thread: "thread".into(),
+        body: "Yes".into(),
+        add_to_review,
+    };
+    let comment = |single| Mutation::Comment {
+        anchor: anchor(),
+        body: "Why?".into(),
+        single,
+    };
+    for (mutation, named) in [
+        (comment(true), "Your comment is still being sent."),
+        (
+            comment(false),
+            "Your comment is still being added to your review.",
+        ),
+        (
+            Mutation::FileComment {
+                path: "file.rs".into(),
+                body: "Why?".into(),
+                single: true,
+            },
+            "Your comment is still being sent.",
+        ),
+        (reply(false), "Your reply is still being sent."),
+        (
+            reply(true),
+            "Your reply is still being added to your review.",
+        ),
+        (
+            Mutation::Edit {
+                comment: "comment".into(),
+                body: "Why not?".into(),
+            },
+            "Your edited comment is still being saved.",
+        ),
+        (
+            Mutation::Delete {
+                comment: "comment".into(),
+            },
+            "Your comment is still being deleted.",
+        ),
+        (
+            Mutation::Discard {
+                review_id: "review".into(),
+            },
+            "Your review is still being discarded.",
+        ),
+        (
+            Mutation::Submit {
+                request: SubmitReviewRequest {
+                    pull_request_id: "PR_1".into(),
+                    commit_oid: "a".repeat(40),
+                    review_id: None,
+                    event: ReviewEvent::Comment,
+                    body: "Looks right".into(),
+                },
+                comments: Vec::new(),
+            },
+            "Your review is still being sent.",
+        ),
+    ] {
+        let write = Write::from(&mutation);
+        assert!(write.sending.starts_with(named), "{}", write.sending);
+    }
+    assert!(UNCONFIRMED.contains(CHECKED_GITHUB));
+}
+
+/// A review with a write under way isn't left, and names what it is sending.
 #[test]
 fn a_pull_request_that_cannot_open_yet_says_why() {
     let mut state = ready();
     assert_eq!(state.refused(1), None);
-    state.discussion.busy = true;
+    drop(state.update_discussion(Action::Begin(anchor())));
+    state.discussion.composer.as_mut().unwrap().content =
+        text_editor::Content::with_text("Is this still needed?");
+    drop(state.update_discussion(Action::SaveNow));
+    let reason = "Your comment is still being sent. Try again once it's posted.";
     drop(state.update(super::super::Action::Open(target(2))));
-    assert!(
-        state
-            .refused(2)
-            .is_some_and(|reason| reason.contains("Wait for the GitHub write"))
+    assert_eq!(state.refused(2), Some(reason));
+    assert_eq!(state.restart_blocker(), Some(reason));
+    assert_eq!(state.discussion_write_blocker(), Some(reason));
+
+    state.discussion.busy = false;
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Resolve {
+        thread: "thread".into(),
+        resolved: true,
+    }));
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(
+        state.refused(2),
+        Some("The thread is still being resolved. Try again once it's done.")
     );
     state.discussion.busy = false;
     drop(state.update(super::super::Action::Open(target(2))));
@@ -981,7 +1076,7 @@ fn a_comment_cannot_join_a_review_of_an_older_head_but_can_post_now() {
     assert!(state.discussion.composer.is_some(), "the draft is kept");
     drop(state.update_discussion(Action::SaveNow));
     assert!(state.discussion.busy, "a single comment needs no review");
-    assert_eq!(state.discussion.applied_notice, "Comment posted to GitHub.");
+    assert_eq!(state.discussion.write.applied, "Comment posted to GitHub.");
 }
 
 #[test]
@@ -1172,7 +1267,7 @@ fn a_draft_comments_disabled_actions_say_why() {
     );
     assert_eq!(
         described(&state, "Delete draft comment").as_deref(),
-        Some("Wait for the GitHub write to finish")
+        Some("Your review change is still being sent. Try again once it's done.")
     );
 }
 
