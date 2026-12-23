@@ -1479,21 +1479,17 @@ impl Cagents {
                     progress,
                 );
                 // Only a terminal's shortcuts depend on where in its pane the
-                // keyboard is.
-                let panel = if matches!(self.cards.get(&card), Some(CardRuntime::Terminal(_))) {
-                    let used = self.workspace.focused() == Some(card);
-                    let known = self.pane_inspectors.keyboard == Some(card);
-                    crate::interaction::focus_reported(panel, move |focused| {
-                        (used && focused.is_some() != known).then_some(
-                            Message::PaneInspectorFocused {
-                                card,
-                                focused: !known,
-                            },
-                        )
+                // keyboard is. Every pane's panel is wrapped, so the panel
+                // keeps its state while a terminal reconnects.
+                let used = self.workspace.focused() == Some(card)
+                    && matches!(self.cards.get(&card), Some(CardRuntime::Terminal(_)));
+                let known = self.pane_inspectors.keyboard == Some(card);
+                let panel = crate::interaction::focus_reported(panel, move |focused| {
+                    (used && focused.is_some() != known).then_some(Message::PaneInspectorFocused {
+                        card,
+                        focused: !known,
                     })
-                } else {
-                    panel
-                };
+                });
                 (panel, spanning_space(), space())
             }
             Some(InspectorLayout::Overlay) => {

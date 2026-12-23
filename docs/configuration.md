@@ -269,8 +269,9 @@ modifiers, joined by `+`. Names are case-insensitive.
   width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
   pane's inspector at once, **Alt+A** to show only projects
   needing attention, and **Ctrl+T** to create a native thread tab.
-- `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
-  terminal scrollback, and searches projects in a pane with nothing to find in.
+- `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript, web
+  page or terminal scrollback, in settings, and on a board, and searches
+  projects in a pane with nothing to find in.
   `search_projects` (**Ctrl+Shift+F**) searches projects. In a focused
   terminal, whose shell gets **Ctrl+F**, **Ctrl+Shift+F** finds in the terminal
   unless you gave `find_in_pane` a chord of its own or none, or gave

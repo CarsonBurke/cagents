@@ -2229,7 +2229,7 @@ fn keyboard_groups<'a>(
 const SHELL_SHORTCUTS_DESCRIPTION: &str = if cfg!(target_os = "macos") {
     "When on, a focused terminal gets the default shortcuts its programs may use, such as those with function keys. Shortcuts with Cmd still work there, as do keys you choose in place of a default. When off, cagents takes them first."
 } else {
-    "When on, a focused terminal gets the default shortcuts its programs may use: those with Alt, a function key, or Ctrl and a letter. Shortcuts with Ctrl+Shift still work there, as do keys you choose in place of a default. When off, cagents takes them first."
+    "When on, a focused terminal gets the default shortcuts its programs may use: function keys, Ctrl with a letter, and Alt with a letter, digit or arrow. Shortcuts with Ctrl+Shift still work there, as do keys you choose in place of a default. When off, cagents takes them first."
 };
 
 /// The Record button of a shortcut row.
