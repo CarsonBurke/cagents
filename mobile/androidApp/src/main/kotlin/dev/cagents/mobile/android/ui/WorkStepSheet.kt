@@ -256,7 +256,7 @@ private fun ColumnScope.PushSheet(offer: BranchPush, label: String, busy: Boolea
         when {
             offer.commits.isEmpty() && offer.moreCommits -> item { SheetNote("Every commit the branch has goes with it.") }
             offer.commits.isEmpty() -> item { SheetNote("Only merges, with nothing else of their own.") }
-            offer.moreCommits -> item { SheetNote("And older commits, too many to list.") }
+            offer.moreCommits -> item { SheetNote("More commits go with it than are listed here.") }
         }
     }
     problem?.let { SheetProblem(it) }

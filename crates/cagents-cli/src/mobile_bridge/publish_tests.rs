@@ -23,6 +23,8 @@ struct Desk {
     first: Option<fn(&Path)>,
     /// Runs in the checkout once it has been changed next.
     meanwhile: Option<fn(&Path)>,
+    /// The branch the project says its others start from.
+    base: &'static str,
     /// Whether the next change's answer is lost.
     lost: bool,
 }
@@ -51,6 +53,7 @@ impl Desk {
             created: Vec::new(),
             first: None,
             meanwhile: None,
+            base: "origin/main",
             lost: false,
         }
     }
@@ -89,7 +92,7 @@ impl Desk {
         call: impl FnOnce(String) -> api::Call,
     ) -> Result<api::Reply, api::Error> {
         let mut board = self.computer.board(vec![item.clone()]);
-        board.projects[0].base = Some("origin/main".into());
+        board.projects[0].base = Some(self.base.into());
         board.projects[0].forge = Forge::Pending;
         let call = call(board::item_id(item));
         Request::of(call).unwrap().answer(&board, self)
@@ -397,6 +400,41 @@ fn a_new_branch_is_pushed_under_its_own_name() {
     let offer = desk.next().push.unwrap();
     assert_eq!(subjects(&offer.commits), ["Say it"]);
     assert!(!offer.creates);
+}
+
+#[test]
+fn commits_of_a_base_the_remote_lacks_are_shown_as_going_too() {
+    let mut desk = Desk::new();
+    desk.base = "main";
+    // The project's own main is ahead of the remote's, by the older of the two.
+    git(
+        desk.root(),
+        &["branch", "--quiet", "--force", "main", "feature~1"],
+    );
+    let offer = desk.next().push.unwrap();
+    assert_eq!(subjects(&offer.commits), ["Name it", "Count in digits"]);
+    assert!(!offer.more_commits);
+
+    // Where nothing says what the remote has, the list doesn't pass for all of it.
+    git(
+        desk.root(),
+        &["update-ref", "-d", "refs/remotes/origin/main"],
+    );
+    let offer = desk.next().push.unwrap();
+    assert_eq!(subjects(&offer.commits), ["Name it"]);
+    assert!(offer.more_commits);
+}
+
+#[test]
+fn tags_the_configuration_would_add_are_not_pushed() {
+    let mut desk = Desk::new();
+    git(desk.root(), &["config", "push.followTags", "true"]);
+    git(desk.root(), &["tag", "-a", "v1", "-m", "v1", "feature"]);
+    let offer = desk.next().push.unwrap();
+
+    desk.push(&offer.seen).unwrap();
+
+    assert_eq!(git(desk.remote.path(), &["tag", "--list"]), "");
 }
 
 #[test]

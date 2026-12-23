@@ -379,12 +379,19 @@ impl<R: Repository + Change> Steps<'_, R> {
                 }
                 (range.commits, range.more_commits)
             }
-            None => match self.own_range(&head)? {
-                Some(range) if range.merge_base == head => return Ok(Ok(None)),
-                Some(range) => (range.commits, range.more_commits),
-                // Nothing to compare with, so every commit it has goes.
-                None => (Vec::new(), true),
-            },
+            None => {
+                let own = self.own_range(&head)?;
+                if own.as_ref().is_some_and(|range| range.merge_base == head) {
+                    return Ok(Ok(None));
+                }
+                // Only what that remote is known to have stays behind: beside
+                // the branch's own commits, those of a base it lacks go too.
+                match self.unpublished(standing, &destination.remote, &head)? {
+                    Some(range) if range.merge_base == head => return Ok(Ok(None)),
+                    Some(range) => (range.commits, range.more_commits),
+                    None => (own.map(|range| range.commits).unwrap_or_default(), true),
+                }
+            }
         };
         let mut offer = api::PushOffer {
             seen: String::new(),
@@ -466,6 +473,34 @@ impl<R: Repository + Change> Steps<'_, R> {
             remote: remote.name.clone(),
             branch: standing.branch.as_str().to_owned(),
         })
+    }
+
+    /// What `head` adds to the project's base as `remote` was last seen to
+    /// have it; `None` where that isn't known.
+    fn unpublished(
+        &mut self,
+        standing: &Standing,
+        remote: &str,
+        head: &Oid,
+    ) -> Result<Option<WorkRange>, api::Error> {
+        let remotes = &standing.snapshot.remotes;
+        let Some(base) = self
+            .reader
+            .project
+            .and_then(|project| project.base.as_deref())
+            .map(|base| base_branch(remotes, base))
+        else {
+            return Ok(None);
+        };
+        let refs = &standing.snapshot.remote_refs;
+        let Some(base) = refs
+            .iter()
+            .find(|record| record.remote == remote && record.branch == base)
+            .map(|record| record.oid.clone())
+        else {
+            return Ok(None);
+        };
+        self.reader.range(object(&base), object(head))
     }
 
     fn own_range(&mut self, head: &Oid) -> Result<Option<WorkRange>, api::Error> {

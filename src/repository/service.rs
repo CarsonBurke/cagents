@@ -2497,6 +2497,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if request.target.sets_upstream() && commit.is_none() {
             arguments.push(OsString::from("--set-upstream"));
         }
+        if commit.is_some() {
+            // Whatever the configuration adds to a push was not shown.
+            arguments.push(OsString::from("--no-follow-tags"));
+            arguments.push(OsString::from("--recurse-submodules=no"));
+        }
         arguments.push(OsString::from(remote.0));
         // An explicit refspec, never a push default: the remote-side ref this
         // updates must be the one the user was shown. `--set-upstream` records
