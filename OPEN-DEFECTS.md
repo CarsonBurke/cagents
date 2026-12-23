@@ -12,9 +12,10 @@ fixed or shows it can't happen, and this file goes away with the last one.
    going on, and stopping one that already edited files may report that it
    never started. The account shown after a move stays the old one
    (`runs/runner.rs` around 422).
-4. The comment store lands on its own first. It counts a comment as given at a
-   revision and to a session (`Comment::given`), so `item_run_comments` and
-   this branch's `Given { run, .. }` have to be rebuilt on that.
+4. The runs now use the comment store that landed on main (`Comment::given`).
+   That merge has not been compiled or tested, and the wire recording
+   `candidate.run.v1.json` still has to be made
+   (`CAGENTS_RECORD_WIRE_FORMAT=1`).
 
 Two that another reader confirmed in the code:
 
