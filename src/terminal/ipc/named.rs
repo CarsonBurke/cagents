@@ -913,6 +913,26 @@ impl Operation for UsageReport {
     type Reply = UsageReportReply;
 }
 
+/// Reads account usage as [`crate::agent_execution::Operation::AccountInfo`]
+/// does. That reply's positional fields can't say why a usage reset can't be
+/// used; this one is JSON, which carries it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountReport {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub query: crate::account::info::Query,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountReportReply(
+    #[serde(with = "automation_reply_json")] pub crate::account::info::Report,
+);
+
+impl Operation for AccountReport {
+    const CAPABILITY: Capability = Capability::AccountReport;
+    type Reply = AccountReportReply;
+}
+
 /// A root Antigravity hook reports whether the lead has a turn in progress.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerminalHookActivity {
@@ -3187,6 +3207,73 @@ mod tests {
             unpriced: vec!["house-model".into()],
         });
         exchange_matches_its_recording(322, &request, &reply);
+    }
+
+    #[test]
+    fn account_report_frames_match_the_recording() {
+        use crate::account::{
+            UsageReset, UsageSource, UsageStatus,
+            info::{AccountInfo, Query, Report, UsageReading},
+            resets::{ResetKind, ResetRestriction, ResetScope},
+        };
+
+        let request = AccountReport {
+            authority: crate::agent_execution::Authority::default(),
+            query: Query {
+                provider: Some(crate::agent::Provider::Claude),
+                account: Some("claude/system".parse().unwrap()),
+                refresh: true,
+            },
+        };
+        let paused = UsageReset {
+            id: "weekly".into(),
+            kind: ResetKind::Granted,
+            scopes: vec![ResetScope::AccountWeekly],
+            available_count: 1,
+            expires_at: Some(1_900_000_000),
+            usable: false,
+            unused_limit_hold: None,
+            restriction: Some(ResetRestriction::Paused),
+            claude_usage: None,
+        };
+        let reply = AccountReportReply(Report {
+            sampled_at: 1_800_000_000_000,
+            caller: None,
+            accounts: vec![AccountInfo {
+                id: "claude/system".parse().unwrap(),
+                provider: crate::agent::Provider::Claude,
+                label: Some("Work".into()),
+                registered_identity: None,
+                observed_identity: None,
+                identity_conflict: false,
+                selected_by_caller: false,
+                default_for_new_chats: true,
+                archived: false,
+                usage: Some(UsageReading {
+                    resets: vec![paused],
+                    windows: Vec::new(),
+                    credits: None,
+                    status: UsageStatus::Ok,
+                    ordinary_usage_allowed: None,
+                    observed_at: 1_799_999_990_000,
+                    source: UsageSource::Cache,
+                    plan: Some("max".into()),
+                    plan_display_name: None,
+                    rate_limit_tier: None,
+                    detail: None,
+                    resets_explained: false,
+                }),
+                remaining: Vec::new(),
+                credits: None,
+                credits_remaining_fraction: None,
+                credits_remaining: None,
+                age_ms: Some(10_000),
+                stale: false,
+                detail: None,
+            }],
+            diagnostics: Vec::new(),
+        });
+        exchange_matches_its_recording(319, &request, &reply);
     }
 
     /// Frames an exchange under protocol `version` and compares it with the

@@ -164,6 +164,13 @@ fn read_report(
     let deadline = query
         .refresh
         .then(|| Instant::now() + Duration::from_secs(90));
+    if let Some(report) = client
+        .account_report(authority.clone(), query.clone(), deadline)
+        .map_err(protocol_error)?
+    {
+        return Ok(report);
+    }
+    // A daemon from before it says only that a reset can't be used.
     let report = match client
         .agent_before(
             authority,

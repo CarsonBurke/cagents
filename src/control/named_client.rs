@@ -493,6 +493,27 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Reads account usage with why each usage reset can't be used.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn account_report(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        query: crate::account::info::Query,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::account::info::Report>, ControlError> {
+        use crate::terminal_ipc::named::AccountReport;
+        if !self.supports(AccountReport::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let request = AccountReport { authority, query };
+        let reply = match deadline {
+            Some(deadline) => self.request_named_until(request, deadline)?,
+            None => self.request_named(request)?,
+        };
+        Ok(reply.map(|reply| reply.0.with_resets_explained()))
+    }
+
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
     fn device_authority(

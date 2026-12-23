@@ -3770,6 +3770,16 @@ pub(super) fn process_request(
     }
 }
 
+/// The usage of the accounts `query` asks for; see
+/// [`crate::terminal_ipc::named::AccountReport`].
+pub(in crate::host) fn account_report(
+    host: &SharedHost,
+    authority: &Authority,
+    query: crate::account::info::Query,
+) -> Result<crate::account::info::Report, String> {
+    account_info::read(host, authority, query)
+}
+
 /// A session listing that says how many sessions of automations that answer
 /// permission prompts it left out; see
 /// [`crate::terminal_ipc::named::SessionListing`].

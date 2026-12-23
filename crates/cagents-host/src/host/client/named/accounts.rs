@@ -34,6 +34,30 @@ pub(super) fn history(
     reply::<AccountsHistory>(frame, proof, history, Vec::new())
 }
 
+pub(super) fn report(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let AccountReport { authority, query } = payload::<AccountReport>(frame)?;
+    // Held through a refresh, as the baseline read holds it.
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::AccountInfo(query.clone()),
+        },
+    )?;
+    let report = crate::host::agent_execution::account_report(host, &authority, query)
+        // Refused as the baseline read is.
+        .map_err(|error| super::super::agent_acceptance_refusal(error.into()))?;
+    reply::<AccountReport>(frame, proof, AccountReportReply(report), Vec::new())
+}
+
 pub(super) fn routing_usage(
     host: &SharedHost,
     client_id: ClientId,
