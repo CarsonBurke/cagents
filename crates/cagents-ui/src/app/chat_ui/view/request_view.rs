@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::app::chat_ui::request_card::{Card, Drawn, FileEvent, FileView, refusal};
+use crate::app::chat_ui::request_keys::CardFocus;
 use crate::chat::subject::{says_more, spelled_out};
 
 /// The column that holds the names of a request's details, so that their
@@ -26,14 +27,14 @@ pub(in crate::app::chat_ui) enum RequestSurface {
 }
 
 /// The keys a card says it takes, which are only ever the ones that work.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::chat_ui) enum CardKeys {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::chat_ui) enum CardKeys<'a> {
     /// None that the card can speak for.
     None,
     /// Shift+Tab in the composer moves the keyboard to this card.
     FromComposer,
-    /// One of its answers has the keyboard.
-    Answering,
+    /// The keyboard is on this of its answers.
+    On(&'a CardFocus),
 }
 
 /// A pending request and what its card needs to draw it.
@@ -53,7 +54,7 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     /// Whether the cards just moved, and a press may not be meant for them.
     pub(in crate::app::chat_ui) settling: bool,
     pub(in crate::app::chat_ui) surface: RequestSurface,
-    pub(in crate::app::chat_ui) keys: CardKeys,
+    pub(in crate::app::chat_ui) keys: CardKeys<'a>,
     pub(in crate::app::chat_ui) prompt_answering: Option<crate::prompt_answering_ui::PromptNote>,
     /// The conversation's directory, which paths are shown relative to.
     pub(in crate::app::chat_ui) directory: &'a std::path::Path,
@@ -159,10 +160,11 @@ impl<'a> RequestCard<'a> {
         if !self.available || refusal(self.request).is_none() {
             return card;
         }
-        // Escape with the keyboard on the card refuses, once whatever has the
-        // keyboard inside it has no use for the key.
+        // Escape with the keyboard on one of the card's controls refuses,
+        // once that control has no use for the key. Text selected in the card
+        // is no control.
         let (target, serial) = (self.target, kept.serial);
-        crate::interaction::focused_unclaimed_key(card, move |event| {
+        crate::interaction::control_unclaimed_key(card, move |event| {
             escape(event, || Action::RefuseRequest(target, serial))
         })
     }
@@ -663,7 +665,7 @@ impl<'a> RequestCard<'a> {
             escape(event, || {
                 Action::CloseDenialNote(target, request.id.clone())
             })
-            .or_else(|| held_enter(event))
+            .or_else(|| ignored_enter(event))
         })
     }
 
@@ -795,32 +797,67 @@ impl<'a> RequestCard<'a> {
                     .into(),
             );
         }
-        rows.extend(self.key_hints());
+        if with_keys.is_some() {
+            // Its line is there with or without keys to name, so the answers
+            // don't move under a press that brings the keyboard to them.
+            rows.push(
+                widget::container(
+                    self.key_hints()
+                        .unwrap_or_else(|| widget::Space::new().into()),
+                )
+                .height(design::LINE_CAPTION)
+                .clip(true)
+                .into(),
+            );
+        }
         widget::column::with_children(rows)
             .spacing(step::GAP_S)
             .into()
     }
 
-    /// `answers`, which say when one of them has the keyboard, and which a
-    /// key held down never presses: it may have been held since before the
-    /// reader saw what it would answer.
+    /// `answers`, which say which of them has the keyboard. Only a plain
+    /// Enter presses one, and only where the reader sees it: a key held down
+    /// may have been held since before they saw what it would answer.
     fn pressed_with_keys(
         &self,
         card: &Card,
         answers: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let (target, serial) = (self.target, card.serial);
-        let known = self.keys == CardKeys::Answering;
+        let known = match self.keys {
+            CardKeys::On(focus) => Some(focus),
+            CardKeys::None | CardKeys::FromComposer => None,
+        };
+        let request = self.request;
         let reported = crate::interaction::focus_reported(answers, move |focused| {
-            let held = focused.is_some();
-            (held != known).then(|| action(Action::RequestKeyboard(target, serial, held)))
+            let focus = focused.map(|focused| {
+                request
+                    .actions
+                    .iter()
+                    .find(|choice| focused.is(&card_answer_id(target, serial, &choice.id)))
+                    .map_or(CardFocus::Control, |choice| {
+                        CardFocus::Answer(choice.id.clone())
+                    })
+            });
+            (focus.as_ref() != known)
+                .then(|| action(Action::RequestKeyboard(target, serial, focus)))
         });
-        crate::interaction::focused_key(reported, held_enter)
+        let seen = crate::interaction::key_out_of_view(reported, move |event| {
+            is_enter(event).then(|| action(Action::RevealRequestAnswer(target)))
+        });
+        crate::interaction::focused_key(seen, ignored_enter)
     }
 
     /// The keys that answer this card from where the keyboard is.
     fn key_hints(&self) -> Option<Element<'a, Message>> {
+        let label = |id: &str| {
+            self.card
+                .and_then(|card| card.answer(id))
+                .or_else(|| self.request.actions.iter().find(|choice| choice.id == id))
+                .map(|choice| choice.label.as_str())
+        };
         match self.keys {
+            _ if !self.available => None,
             CardKeys::None => None,
             CardKeys::FromComposer => {
                 let chord =
@@ -830,14 +867,24 @@ impl<'a> RequestCard<'a> {
                     "in the message box to answer with keys",
                 )]))
             }
-            CardKeys::Answering => {
-                let enter: (&[&str], &'a str) = (&["Enter"], "choose");
-                let refuse = refusal(self.request).map(|choice| {
-                    let choice = self
-                        .card
-                        .and_then(|card| card.answer(&choice.id))
-                        .unwrap_or(choice);
-                    let refuse: (&[&str], &'a str) = (&["Escape"], choice.label.as_str());
+            // Enter is named by what it does where the keyboard is, which may
+            // not be the highlighted answer: that can change by itself, and
+            // the keyboard never follows it.
+            CardKeys::On(focus) => {
+                let does = match focus {
+                    CardFocus::Answer(id) => label(id),
+                    CardFocus::Control => None,
+                };
+                let enter: (&[&str], &'a str) = (&["Enter"], does.unwrap_or("choose"));
+                let does = if self.noting {
+                    Some("close the note")
+                } else {
+                    refusal(self.request)
+                        .filter(|_| !denial_noted(self.request, self.answers))
+                        .and_then(|choice| label(&choice.id))
+                };
+                let refuse = does.map(|does| {
+                    let refuse: (&[&str], &'a str) = (&["Escape"], does);
                     refuse
                 });
                 Some(crate::interaction::key_hints(
@@ -858,7 +905,7 @@ fn escape(event: &keyboard::Event, does: impl FnOnce() -> Action) -> Option<Mess
             repeat,
             ..
         } if modifiers.is_empty() => Some(action(if *repeat {
-            Action::RequestKeyHeld
+            Action::RequestKeyIgnored
         } else {
             does()
         })),
@@ -866,17 +913,24 @@ fn escape(event: &keyboard::Event, does: impl FnOnce() -> Action) -> Option<Mess
     }
 }
 
-/// Takes the repeats of an Enter held down, which answer nothing.
-fn held_enter(event: &keyboard::Event) -> Option<Message> {
+fn is_enter(event: &keyboard::Event) -> bool {
     matches!(
         event,
         keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Enter),
-            repeat: true,
             ..
         }
     )
-    .then(|| action(Action::RequestKeyHeld))
+}
+
+/// Takes an Enter that answers nothing: held down, or pressed with others,
+/// which means something else wherever it means anything.
+fn ignored_enter(event: &keyboard::Event) -> Option<Message> {
+    let plain = matches!(
+        event,
+        keyboard::Event::KeyPressed { modifiers, repeat: false, .. } if modifiers.is_empty()
+    );
+    (is_enter(event) && !plain).then(|| action(Action::RequestKeyIgnored))
 }
 
 /// The answer a card highlights: the refusal while the reader writes its
@@ -934,12 +988,11 @@ impl Runtime {
             .map(|request| {
                 let card = self.request_cards.get(&request.id);
                 decides |= card.is_some_and(Card::keeps_answers_in_view);
-                let keys = match card.map(|card| card.serial) {
-                    Some(serial) if available && self.request_has_keyboard(serial) => {
-                        CardKeys::Answering
-                    }
-                    Some(serial) if next == Some(serial) => CardKeys::FromComposer,
-                    _ => CardKeys::None,
+                let serial = card.map(|card| card.serial);
+                let keys = match serial.and_then(|serial| self.request_keyboard(serial)) {
+                    Some(focus) => CardKeys::On(focus),
+                    None if serial.is_some() && next == serial => CardKeys::FromComposer,
+                    None => CardKeys::None,
                 };
                 let document = Some(self.working_directory().join(".chat"));
                 RequestCard {
@@ -1572,5 +1625,54 @@ mod tests {
             answered(&messages).is_empty(),
             "the press began on another request"
         );
+    }
+
+    /// The card names what each key does where the keyboard is, and the
+    /// answers stay where they are as it comes and goes: a press brings it.
+    #[test]
+    fn the_keys_named_are_those_that_work_and_move_no_answer() {
+        let renderer = crate::app::tests::headless_renderer();
+        let answers = Answers::new();
+        let cards = cards(&asks(vec![edit("a.rs", 3)]));
+        let with = |keys| RequestCard {
+            keys,
+            ..on(&cards, &answers)
+        };
+        let deny = |keys| {
+            let mut element = with(keys).view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            (
+                button_bounds(&nodes, "Deny").unwrap(),
+                node.size().height.to_bits(),
+            )
+        };
+        let says = |keys, text: &str| {
+            let said = read(with(keys)).0;
+            said.iter().filter(|said| *said == text).count()
+        };
+        let (allows, refuses) = (
+            CardFocus::Answer("yes".into()),
+            CardFocus::Answer("no".into()),
+        );
+        for keys in [
+            CardKeys::FromComposer,
+            CardKeys::On(&allows),
+            CardKeys::On(&refuses),
+            CardKeys::On(&CardFocus::Control),
+        ] {
+            assert_eq!(deny(keys), deny(CardKeys::None), "{keys:?}");
+        }
+        let named = |keys, text| says(keys, text) - says(CardKeys::None, text);
+        assert_eq!(named(CardKeys::On(&allows), "Allow once"), 1);
+        assert_eq!(named(CardKeys::On(&allows), "Deny"), 1);
+        // Both keys refuse from the answer that does.
+        assert_eq!(named(CardKeys::On(&refuses), "Allow once"), 0);
+        assert_eq!(named(CardKeys::On(&refuses), "Deny"), 2);
+        assert_eq!(named(CardKeys::On(&CardFocus::Control), "choose"), 1);
     }
 }

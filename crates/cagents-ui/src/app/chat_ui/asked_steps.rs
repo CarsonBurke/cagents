@@ -2,9 +2,11 @@
 //!
 //! A request doesn't name its step. What it asks to run or change is the same
 //! text the step carries, so the two are matched by that, and only where one
-//! running step alone fits. A step that merely might be the one says nothing:
-//! while several run at once, naming the wrong one is worse than leaving it to
-//! the line that closes the conversation.
+//! running step alone fits. A lone running step that holds no text to compare
+//! is taken for the one, but never against its own words, nor while others may
+//! run outside the part of the conversation that is loaded. A step that merely
+//! might be the one says nothing: while several run at once, naming the wrong
+//! one is worse than leaving it to the line that closes the conversation.
 
 use super::*;
 use crate::agent::ActivityState;
@@ -15,7 +17,8 @@ use crate::sidebar::AttentionState;
 pub(super) struct AskedSteps {
     /// By item.
     known: Arc<[String]>,
-    /// An approval names no step, and only one runs, so that is the one.
+    /// An approval names no step, and only one runs, whose text doesn't say
+    /// otherwise, so that is the one.
     only_running: bool,
 }
 
@@ -26,7 +29,8 @@ impl AskedSteps {
             .iter()
             .filter(|request| request.wait() == ActivityState::Approval)
             .peekable();
-        if approvals.peek().is_none() {
+        // What runs last may be past the loaded window.
+        if approvals.peek().is_none() || snapshot.has_later {
             return Self::default();
         }
         let running: Vec<&chat::Item> = snapshot
@@ -40,14 +44,22 @@ impl AskedSteps {
         for request in approvals {
             let subject = request.subject.as_deref();
             let own = subject.map(|subject| asks_itself(subject, provider));
-            let mut fitting = running.iter().filter(|item| {
-                own == Some(true) && subject.is_some_and(|subject| fits(subject, &item.content))
-            });
+            let fit: Vec<_> = running
+                .iter()
+                .map(|item| subject.and_then(|subject| fits(subject, &item.content, provider)))
+                .collect();
+            let mut fitting = running
+                .iter()
+                .zip(&fit)
+                .filter(|(_, fit)| own == Some(true) && **fit == Some(true));
             match (fitting.next(), fitting.next()) {
-                (Some(step), None) => known.push(step.id.clone()),
+                (Some((step, _)), None) => known.push(step.id.clone()),
                 // Whose request this is isn't known either, unless there is
                 // nobody else.
-                _ => unknown |= own.unwrap_or(true) || snapshot.subagents.is_empty(),
+                _ => {
+                    unknown |= (own.unwrap_or(true) || snapshot.subagents.is_empty())
+                        && !fit.contains(&Some(false));
+                }
             }
         }
         Self {
@@ -71,26 +83,38 @@ fn asks_itself(subject: &chat::Subject, provider: Provider) -> bool {
         .is_some_and(|wants| wants.starts_with(" wants ") || wants.starts_with(" asks "))
 }
 
-/// Whether `subject` asks for exactly what the step `content` does.
-fn fits(subject: &chat::Subject, content: &ItemContent) -> bool {
+/// Whether `subject` asks for exactly what the step `content` does, or `None`
+/// where the two hold nothing to compare.
+fn fits(subject: &chat::Subject, content: &ItemContent, provider: Provider) -> Option<bool> {
     let literal = subject.literal.trim();
     match content {
-        ItemContent::Command { command, .. } => !literal.is_empty() && command.trim() == literal,
+        ItemContent::Command { .. } if !subject.changes.is_empty() => Some(false),
+        ItemContent::Command {
+            command, action, ..
+        } => {
+            // Other providers' reads and searches carry a summary in the
+            // command's place.
+            let verbatim = *action == chat::CommandAction::Run || provider == Provider::Codex;
+            let same = command.trim() == literal;
+            (!literal.is_empty() && (same || verbatim)).then_some(same)
+        }
+        // A step can say what it changes only once it has.
+        ItemContent::Changes { changes, .. } if changes.is_empty() => None,
         // A request can leave out patches the step carries, but no file.
-        ItemContent::Changes { changes, .. } => {
-            !changes.is_empty()
-                && changes.len() == subject.changes.len()
+        ItemContent::Changes { changes, .. } if !subject.changes.is_empty() => Some(
+            changes.len() == subject.changes.len()
                 && changes
                     .iter()
                     .zip(&subject.changes)
-                    .all(|(done, asked)| done.path == asked.path && done.kind == asked.kind)
+                    .all(|(done, asked)| done.path == asked.path && done.kind == asked.kind),
+        ),
+        ItemContent::Changes { .. } => (!literal.is_empty()).then_some(false),
+        ItemContent::Tool { input, .. } if !literal.is_empty() => {
+            serde_json::from_str::<serde_json::Value>(input)
+                .ok()
+                .map(|input| chat::readable::value(&input).trim() == literal)
         }
-        ItemContent::Tool { input, .. } => {
-            !literal.is_empty()
-                && serde_json::from_str(input)
-                    .is_ok_and(|input| chat::readable::value(&input).trim() == literal)
-        }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -301,14 +325,59 @@ mod tests {
             ),
             nothing
         );
-        // The one that runs is then the one.
+        // Nor does the only one that runs, whose words are other ones.
         assert_eq!(
             asked(
                 Provider::Claude,
                 &several[..1],
                 vec![asks(wants, "rm -r build", Vec::new())]
             ),
+            nothing
+        );
+        let edit = vec![change("src/a.rs", "")];
+        assert_eq!(
+            asked(
+                Provider::Claude,
+                &several[..1],
+                vec![asks("Claude wants to edit a file", "", edit)]
+            ),
+            nothing
+        );
+    }
+
+    #[test]
+    fn the_only_running_step_stands_in_unless_its_words_differ() {
+        // Claude's searches carry a summary, which isn't what it asks for.
+        let mut search = command("search", "TODO in src");
+        if let ItemContent::Command { action, .. } = &mut Arc::make_mut(&mut search).content {
+            *action = chat::CommandAction::Search;
+        }
+        let request = asks("Claude wants to use Grep", "pattern: TODO", Vec::new());
+        let lone = [search];
+        assert_eq!(
+            asked(Provider::Claude, &lone, vec![request.clone()]),
             (Vec::new(), true)
         );
+        // Codex's are the commands themselves.
+        let asks_codex = asks("Codex wants to run a command", "rg FIXME", Vec::new());
+        assert_eq!(
+            asked(Provider::Codex, &lone, vec![asks_codex]),
+            (Vec::new(), false)
+        );
+    }
+
+    /// The window can end before the steps that run now.
+    #[test]
+    fn no_step_is_named_while_later_ones_are_not_loaded() {
+        let request = asks("Claude wants to run a command", "make", Vec::new());
+        let mut snapshot = Snapshot {
+            items: vec![command("one", "make")],
+            requests: vec![request],
+            ..Snapshot::default()
+        };
+        let read = |snapshot: &Snapshot| AskedSteps::read(snapshot, Provider::Claude);
+        assert_eq!(read(&snapshot).known.to_vec(), ids(&["one"]));
+        snapshot.has_later = true;
+        assert_eq!(read(&snapshot), AskedSteps::default());
     }
 }

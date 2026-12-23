@@ -2403,12 +2403,16 @@ and path so the producer can supply a concrete supported image.
   message box. The keyboard moves to the first request that waits: onto the
   highlighted answer, or onto the one that refuses while none is highlighted.
   **Tab** and **Shift+Tab** move between the answers, **Enter** chooses the
-  focused one, and **Escape** refuses without stopping the agent. The keyboard
-  then returns to the message box. No key answers a request while you are
-  typing a message, where **Escape** still stops the agent, and holding a key
-  down never answers. While you write a note to go with a refusal, **Escape**
-  puts the note away and keeps what you wrote; it isn't sent until you open it
-  again.
+  focused one, and **Escape** refuses without stopping the agent. The card names
+  the answer each key gives. If the focused answer is scrolled out of view,
+  **Enter** only brings it into view. The keyboard then returns to the message
+  box, which ignores **Enter** and **Escape** for half a second, so a key pressed
+  twice doesn't send your draft or stop the agent. No key answers a request while
+  you are typing a message, where **Escape** still stops the agent. Holding a key
+  down, or pressing **Enter** together with other keys, never answers. While you
+  write a note to go with a refusal, **Escape** puts the note away and keeps what
+  you wrote. It isn't sent until you open it again, and until then **Escape**
+  doesn't refuse; choose an answer instead.
 - In Claude's panel, **Rules** shows allow, ask and deny rules with their source;
   **Auto context** lets you describe trusted repositories or services. Additions
   and removals apply to the running provider process and appear only after

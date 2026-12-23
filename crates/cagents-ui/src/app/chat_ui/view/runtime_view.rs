@@ -3391,9 +3391,28 @@ impl Runtime {
                         && press.modifiers == keyboard::Modifiers::SHIFT
                         && matches!(press.key, keyboard::Key::Named(keyboard::key::Named::Tab))
                     {
+                        // The keyboard is here until the next frame. An
+                        // Enter that comes first was for the card.
+                        self.rest_composer_keys();
                         return Some(text_editor::Binding::Custom(action(Action::FocusRequest(
                             target,
                         ))));
+                    }
+                    // An Enter or Escape pressed twice on a card is no
+                    // message to send and no turn to stop.
+                    if (matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                        || submit_chord(
+                            &press,
+                            Some(PromptMode::Send),
+                            Some(PromptMode::Send),
+                            enter_sends,
+                        )
+                        .is_some())
+                        && self.composer_keys_rest()
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
                     }
                     // The message has its own undo history, which takes these
                     // chords ahead of the workspace's while it has a step that

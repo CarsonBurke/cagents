@@ -487,6 +487,11 @@ impl Cards {
         self.settles_at = Some(Instant::now() + after);
     }
 
+    /// Notes that the answers moved for something the reader did.
+    pub(super) fn moved(&mut self) {
+        self.settle(SETTLING);
+    }
+
     /// Whether the cards moved so lately that a press on an answer may have
     /// been meant for something else.
     pub(super) fn settling(&self) -> bool {

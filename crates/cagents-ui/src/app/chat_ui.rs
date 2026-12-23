@@ -4460,8 +4460,12 @@ pub(super) struct Runtime {
     denial_notes: HashSet<String>,
     /// The card of each pending request.
     request_cards: request_card::Cards,
-    /// The card one of whose answers has the keyboard, as it last said.
-    keyboard_card: Option<u64>,
+    /// The card whose answers have the keyboard, and which of them, as it
+    /// last said.
+    keyboard_card: Option<(u64, request_keys::CardFocus)>,
+    /// Until when the composer ignores Enter and Escape: see
+    /// [`request_keys::SECOND_PRESS`].
+    composer_rests: std::cell::Cell<Option<Instant>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

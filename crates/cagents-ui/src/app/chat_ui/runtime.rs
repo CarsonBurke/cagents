@@ -1859,6 +1859,7 @@ impl Runtime {
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
             keyboard_card: None,
+            composer_rests: std::cell::Cell::new(None),
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,

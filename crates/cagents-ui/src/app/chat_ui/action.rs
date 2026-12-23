@@ -663,10 +663,13 @@ pub enum Action {
     FocusRequest(Target),
     /// Refuses the request on this card, as its own refusing answer does.
     RefuseRequest(Target, u64),
-    /// Whether an answer on this card has the keyboard.
-    RequestKeyboard(Target, u64, bool),
-    /// A key held down on a request's card, which does nothing.
-    RequestKeyHeld,
+    /// What on this card's answers has the keyboard, if anything.
+    RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
+    /// Scrolls the answer with the keyboard into view.
+    RevealRequestAnswer(Target),
+    /// A key that must not answer a request or act in its place: one held
+    /// down, pressed with others, or pressed again right after it did.
+    RequestKeyIgnored,
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -1137,7 +1140,8 @@ impl Action {
             Self::FocusRequest(..) => "FocusRequest",
             Self::RefuseRequest(..) => "RefuseRequest",
             Self::RequestKeyboard(..) => "RequestKeyboard",
-            Self::RequestKeyHeld => "RequestKeyHeld",
+            Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
+            Self::RequestKeyIgnored => "RequestKeyIgnored",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",

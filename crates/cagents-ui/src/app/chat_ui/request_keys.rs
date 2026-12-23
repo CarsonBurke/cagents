@@ -5,9 +5,29 @@
 //! first, onto a real button: the highlighted answer, or the one that refuses
 //! while none is highlighted. From there Enter presses the button they see
 //! focused, and Escape refuses.
+//!
+//! A key pressed twice does nothing the second time. Its first press may have
+//! moved the keyboard, so the second lands somewhere it wasn't meant for.
 
 use super::request_card::{Card, refusal};
 use super::*;
+
+/// How long after a key did something on a card a second press of it is taken
+/// for the same one. As long as a card stands before its answers take a
+/// press, which is the same mistake the other way round.
+#[cfg(not(test))]
+pub(super) const SECOND_PRESS: Duration = Duration::from_millis(500);
+#[cfg(test)]
+pub(super) const SECOND_PRESS: Duration = Duration::from_secs(60);
+
+/// What on a card's answers has the keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardFocus {
+    /// The answer with this ID.
+    Answer(String),
+    /// A control that isn't an answer, such as the one that opens a note.
+    Control,
+}
 
 impl Runtime {
     /// The first waiting request that keys can answer, and the answer the
@@ -33,17 +53,39 @@ impl Runtime {
             })
     }
 
-    /// Whether an answer on the card `serial` has the keyboard.
-    pub(super) fn request_has_keyboard(&self, serial: u64) -> bool {
-        self.keyboard_card == Some(serial)
+    /// What on the card `serial` has the keyboard.
+    pub(super) fn request_keyboard(&self, serial: u64) -> Option<&CardFocus> {
+        self.keyboard_card
+            .as_ref()
+            .filter(|(card, _)| *card == serial)
+            .map(|(_, focus)| focus)
     }
 
-    pub(super) fn note_request_keyboard(&mut self, serial: u64, held: bool) {
-        if held {
-            self.keyboard_card = Some(serial);
-        } else if self.request_has_keyboard(serial) {
+    pub(super) fn note_request_keyboard(&mut self, serial: u64, focus: Option<CardFocus>) {
+        if let Some(focus) = focus {
+            self.keyboard_card = Some((serial, focus));
+        } else if self.request_keyboard(serial).is_some() {
             self.keyboard_card = None;
         }
+    }
+
+    /// Has the composer ignore Enter and Escape for as long as a second press
+    /// may take. What is typed there still arrives.
+    pub(super) fn rest_composer_keys(&self) {
+        self.composer_rests.set(Some(Instant::now() + SECOND_PRESS));
+    }
+
+    pub(super) fn composer_keys_rest(&self) -> bool {
+        self.composer_rests
+            .get()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Has a second press of the key that just closed something do nothing,
+    /// on the cards or in the composer.
+    fn rest_all_keys(&mut self) {
+        self.request_cards.settle(SECOND_PRESS);
+        self.rest_composer_keys();
     }
 }
 
@@ -64,6 +106,16 @@ impl Cagents {
         .chain(crate::interaction::reveal_focused())
     }
 
+    /// Shows the answer with the keyboard, for a key that would have given it
+    /// unseen. It takes a key again once it has stood still.
+    pub(super) fn reveal_request_answer(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.request_cards.moved();
+        crate::interaction::reveal_focused()
+    }
+
     /// Closes the box of a refusal's note. What was written stays for when it
     /// is opened again, and isn't sent until then.
     pub(super) fn close_denial_note(&mut self, target: Target, request: &str) -> Task<Message> {
@@ -71,6 +123,7 @@ impl Cagents {
             return Task::none();
         };
         runtime.denial_notes.remove(request);
+        runtime.rest_all_keys();
         let composer = card_control_id(target.card, "chat-composer");
         let opener = runtime.request_cards.get(request).map_or_else(
             || composer.clone(),
@@ -79,20 +132,37 @@ impl Cagents {
         workspace_widget::focus_or(opener, composer).map(cosmic::Action::App)
     }
 
-    /// Gives the answer that refuses the request on the card `serial`, if
-    /// that card is still there.
+    /// What Escape does on the card `serial`, if that card is still there:
+    /// closes what is open over it, or else its note, or else refuses.
     pub(super) fn refuse_request(&mut self, target: Target, serial: u64) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime(target) else {
+        let blocked = self.pane_content_inputs_blocked(target.card);
+        let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        // The Escape that closes a picker over the card isn't for the card.
-        if runtime.open_picker_opener().is_some() {
+        // A dialog and a picker close themselves with the key.
+        if blocked || runtime.open_picker_opener().is_some() {
             return Task::none();
+        }
+        if runtime.has_open_menu() {
+            runtime.rest_all_keys();
+            return self.handle_chat_ui(Action::ComposerActions(target, false));
+        }
+        if runtime.image_viewer.is_some() {
+            runtime.rest_all_keys();
+            return self.handle_chat_ui(Action::CloseImage(images::ViewerHost::Pane(target)));
         }
         let Some(card) = runtime.request_cards.made(serial) else {
             return Task::none();
         };
         if runtime.commands.answering(&card.request.id) {
+            return Task::none();
+        }
+        if runtime.denial_notes.contains(&card.request.id) {
+            let request = card.request.id.clone();
+            return self.close_denial_note(target, &request);
+        }
+        // Refusing now would leave out the note the reader wrote for it.
+        if view::denial_noted(&card.request, &runtime.answers) {
             return Task::none();
         }
         let Some(refusal) = refusal(&card.request) else {
@@ -147,6 +217,9 @@ impl Cagents {
             LatestReader::Follow,
         )?;
         self.decision_inbox.note_answer_sent(session, &request.id);
+        if let Some(runtime) = self.chat_runtime(target) {
+            runtime.rest_composer_keys();
+        }
         let mut tasks = vec![sent];
         tasks.extend(
             answered_from
@@ -162,8 +235,8 @@ mod tests {
     use super::super::test_support::coded_key;
     use super::super::tests::{chat_runtime, live_app_for};
     use super::*;
-    use iced::advanced::widget::operation;
-    use iced::futures::{StreamExt, executor::block_on};
+    use iced::advanced::widget::{Operation, operation};
+    use iced::futures::{FutureExt, StreamExt, executor::block_on};
     use iced::runtime::{UserInterface, user_interface::Cache};
     use keyboard::key::{Code, Named};
 
@@ -216,6 +289,82 @@ mod tests {
         key(Named::Escape, Code::Escape, held)
     }
 
+    fn letter(letter: &str) -> keyboard::Event {
+        let key = keyboard::Key::Character(letter.into());
+        keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(Code::KeyA),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(letter.into()),
+            repeat: false,
+        }
+    }
+
+    fn focus(control: widget::Id) -> Task<Message> {
+        iced::widget::operation::focus(control).map(cosmic::Action::App)
+    }
+
+    /// A frame drawn, which is when a card says what on it has the keyboard.
+    fn drawn() -> Vec<iced::Event> {
+        vec![iced::Event::Window(iced::window::Event::RedrawRequested(
+            Instant::now(),
+        ))]
+    }
+
+    fn keys(events: impl IntoIterator<Item = keyboard::Event>) -> Vec<iced::Event> {
+        events.into_iter().map(iced::Event::Keyboard).collect()
+    }
+
+    /// What has the keyboard: a control by its ID, or selected text without
+    /// one.
+    #[derive(Default)]
+    struct Focused(Option<Option<widget::Id>>);
+
+    impl Operation for Focused {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = Some(id.cloned());
+            }
+        }
+    }
+
+    /// Where the last selectable text above a control is.
+    struct TextAbove {
+        control: widget::Id,
+        last: Option<iced::Rectangle>,
+        found: Option<iced::Rectangle>,
+    }
+
+    impl Operation for TextAbove {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _state: &mut dyn operation::Focusable,
+        ) {
+            match id {
+                None => self.last = Some(bounds),
+                Some(id) if *id == self.control => self.found = self.last,
+                Some(_) => {}
+            }
+        }
+    }
+
+    const WINDOW: iced::Size = iced::Size::new(720.0, 800.0);
+
     fn shift_tab() -> keyboard::Event {
         let mut event = coded_key(Named::Tab, Code::Tab);
         if let keyboard::Event::KeyPressed { modifiers, .. } = &mut event {
@@ -229,12 +378,19 @@ mod tests {
         app: Cagents,
         card: CardId,
         target: Target,
+        /// What the widgets kept from the last frame [`Chat::plays`] drew.
+        cache: Cache,
     }
 
     impl Chat {
         fn asked(requests: &[chat::Request]) -> Self {
             let (app, card, target) = live_app_for(Provider::Claude, Some("request-keys"));
-            let mut chat = Self { app, card, target };
+            let mut chat = Self {
+                app,
+                card,
+                target,
+                cache: Cache::new(),
+            };
             chat.asks(requests);
             chat
         }
@@ -276,7 +432,7 @@ mod tests {
             let mut renderer = crate::app::tests::headless_renderer();
             let mut ui = UserInterface::build(
                 self.app.card_view(self.card, true, false),
-                iced::Size::new(720.0, 800.0),
+                WINDOW,
                 Cache::new(),
                 &mut renderer,
             );
@@ -314,11 +470,119 @@ mod tests {
                 .collect()
         }
 
+        /// Runs `first` and then each of `batches`, as the app does: the
+        /// events of a batch come before what they ask for is done, and the
+        /// focus that moves is there for the next. What was asked for, and
+        /// what has the keyboard in the end.
+        fn plays(
+            &mut self,
+            first: Task<Message>,
+            batches: impl IntoIterator<Item = Vec<iced::Event>>,
+        ) -> (Vec<&'static str>, Option<Option<widget::Id>>) {
+            let executor = crate::app::tests::current_thread_runtime();
+            let entered = executor.enter();
+            let mut renderer = crate::app::tests::headless_renderer();
+            let mut tasks = vec![first];
+            let mut asked = Vec::new();
+            let mut focused = Focused::default();
+            for events in batches.into_iter().chain([Vec::new()]) {
+                let mut ui = UserInterface::build(
+                    self.app.card_view(self.card, true, false),
+                    WINDOW,
+                    std::mem::take(&mut self.cache),
+                    &mut renderer,
+                );
+                for task in tasks.drain(..) {
+                    let Some(mut steps) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    // What isn't ready is the provider's answer.
+                    while let Some(Some(step)) = steps.next().now_or_never() {
+                        let iced::runtime::Action::Widget(mut walk) = step else {
+                            continue;
+                        };
+                        loop {
+                            ui.operate(&renderer, walk.as_mut());
+                            match walk.finish() {
+                                operation::Outcome::Chain(next) => walk = next,
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                let cursor = events
+                    .iter()
+                    .find_map(|event| match event {
+                        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                            Some(iced::mouse::Cursor::Available(*position))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(iced::mouse::Cursor::Unavailable);
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    &events,
+                    cursor,
+                    &mut renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut messages,
+                );
+                focused = Focused::default();
+                ui.operate(&renderer, &mut focused);
+                self.cache = ui.into_cache();
+                for message in messages {
+                    if let Message::ChatUi(action) = &message
+                        && !matches!(
+                            action,
+                            Action::RequestKeyboard(..)
+                                | Action::RequestEndSeen(..)
+                                | Action::ComposerCursor(..)
+                        )
+                    {
+                        asked.push(action.name());
+                    }
+                    tasks.push(self.app.update(message));
+                }
+            }
+            drop(tasks);
+            drop(entered);
+            executor.shutdown_background();
+            (asked, focused.0)
+        }
+
+        /// The point at which the last text above `answer` begins.
+        fn text_above(&self, answer: widget::Id) -> iced::Point {
+            let mut renderer = crate::app::tests::headless_renderer();
+            let mut ui = UserInterface::build(
+                self.app.card_view(self.card, true, false),
+                WINDOW,
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut text = TextAbove {
+                control: answer,
+                last: None,
+                found: None,
+            };
+            ui.operate(&renderer, &mut text);
+            let bounds = text.found.expect("text above the answers");
+            iced::Point::new(bounds.x + 4.0, bounds.y + 8.0)
+        }
+
+        fn types(&mut self, text: &str) {
+            let paste = text_editor::Edit::Paste(Arc::new(text.into()));
+            self.does(Action::Composer(
+                self.target,
+                text_editor::Action::Edit(paste),
+            ));
+        }
+
+        fn written(&self) -> String {
+            self.runtime().composer.text().trim_end().to_owned()
+        }
+
         fn presses_on(&self, control: widget::Id, event: keyboard::Event) -> Vec<Action> {
-            self.presses(
-                iced::widget::operation::focus(control).map(cosmic::Action::App),
-                event,
-            )
+            self.presses(focus(control), event)
         }
 
         /// The answer `event` gives once the reader has moved to the card.
@@ -408,7 +672,7 @@ mod tests {
                 let focus = chat.app.focus_request(chat.target);
                 let pressed = chat.presses(focus, held);
                 assert!(
-                    matches!(pressed.as_slice(), [Action::RequestKeyHeld]),
+                    matches!(pressed.as_slice(), [Action::RequestKeyIgnored]),
                     "{:?}",
                     names(&pressed)
                 );
@@ -527,5 +791,217 @@ mod tests {
         assert_eq!(chat.answers(enter(false)), answer("one", chat::DENY));
         chat.does(Action::RefuseRequest(chat.target, chat.serial("one")));
         assert_eq!(chat.answers(enter(false)), answer("two", chat::DENY));
+    }
+
+    #[test]
+    fn a_key_pressed_twice_on_a_card_does_nothing_in_the_composer() {
+        for (key, answers, then) in [
+            (escape(false), "RefuseRequest", "Interrupt"),
+            (enter(false), "Answer", "Submit"),
+        ] {
+            let mut chat = Chat::asked(&[approval("one")]);
+            chat.types("My next message");
+            let first = chat.app.focus_request(chat.target);
+            let twice = [keys([key.clone()]), keys([key.clone()])];
+            let (asked, focused) = chat.plays(first, twice);
+            assert_eq!(asked, [answers, "RequestKeyIgnored"]);
+            assert_eq!(focused, Some(Some(chat.composer())));
+            assert_eq!(chat.written(), "My next message");
+
+            // A press of its own does what it always does there.
+            chat.runtime().composer_rests.set(None);
+            let (asked, _) = chat.plays(Task::none(), [keys([key])]);
+            assert_eq!(asked, [then]);
+        }
+    }
+
+    #[test]
+    fn what_is_typed_right_after_an_answer_arrives() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        let first = chat.app.focus_request(chat.target);
+        let (asked, _) = chat.plays(first, [keys([enter(false)]), keys([letter("a")])]);
+        assert_eq!(asked, ["Answer", "Composer"]);
+        assert_eq!(chat.written(), "a");
+    }
+
+    /// Both keys can arrive before the keyboard has moved.
+    #[test]
+    fn an_enter_right_behind_shift_tab_sends_no_draft() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.types("Half a message");
+        let first = focus(chat.composer());
+        let (asked, focused) = chat.plays(first, [keys([shift_tab(), enter(false)])]);
+        assert_eq!(asked, ["FocusRequest", "RequestKeyIgnored"]);
+        assert_eq!(focused, Some(Some(chat.answer("one", chat::DENY))));
+        assert_eq!(chat.written(), "Half a message");
+    }
+
+    #[test]
+    fn enter_on_an_answer_out_of_view_only_shows_it() {
+        let ids = ["one", "two", "three", "four", "five", "six"];
+        let mut chat = Chat::asked(&ids.map(approval));
+        let first = focus(chat.answer("six", chat::DENY));
+        let (asked, focused) = chat.plays(first, [keys([enter(false)])]);
+        assert_eq!(asked, ["RevealRequestAnswer"]);
+        assert_eq!(focused, Some(Some(chat.answer("six", chat::DENY))));
+        assert!(chat.runtime().commands.is_idle());
+
+        let (asked, _) = chat.plays(Task::none(), [keys([enter(false)])]);
+        assert_eq!(asked, ["Answer"]);
+        assert!(matches!(
+            chat.sent(),
+            Some(Command::Answer { request_id, .. }) if request_id == "six"
+        ));
+    }
+
+    #[test]
+    fn escape_over_text_selected_in_a_card_refuses_nothing() {
+        let mut plan = approval("ask");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description = "Tidy the build and then run every test again.".into();
+        plan.fields.clear();
+        // A change that isn't a patch is shown as the text it is.
+        let mut change = approval("ask");
+        let subject = change.subject.as_mut().unwrap();
+        subject.literal.clear();
+        subject.changes = vec![chat::FileChange {
+            path: "notes.txt".into(),
+            kind: chat::ChangeKind::Updated,
+            diff: "Some words that are not a patch".into(),
+            lines: chat::LineOrigin::File,
+            patch_too_large: false,
+        }];
+        for request in [approval("ask"), plan, change] {
+            let mut chat = Chat::asked(&[request]);
+            chat.runtime_mut().request_cards.read_to_end_for_test();
+            let deny = chat.answer("ask", chat::DENY);
+            let start = chat.text_above(deny.clone());
+            let pointer = |position, event| {
+                vec![
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+                    iced::Event::Mouse(event),
+                ]
+            };
+            let left = iced::mouse::Button::Left;
+            // The keyboard was on the card before its text was selected.
+            let (_, focused) = chat.plays(
+                focus(deny.clone()),
+                [
+                    pointer(start, iced::mouse::Event::ButtonPressed(left)),
+                    pointer(
+                        start + iced::Vector::new(40.0, 0.0),
+                        iced::mouse::Event::ButtonReleased(left),
+                    ),
+                ],
+            );
+            assert_eq!(focused, Some(None), "the text has the keyboard");
+            let (asked, _) = chat.plays(Task::none(), [keys([escape(false)])]);
+            assert!(!asked.contains(&"RefuseRequest"), "{asked:?}");
+            assert!(chat.runtime().commands.is_idle());
+
+            let (asked, _) = chat.plays(focus(deny), [keys([escape(false)])]);
+            assert_eq!(asked, ["RefuseRequest"]);
+        }
+    }
+
+    /// Reading to the end highlights the answer that allows it. The keyboard
+    /// stays on the one the reader moved to, and the card knows which.
+    #[test]
+    fn the_keyboard_never_follows_the_highlight() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        let first = chat.app.focus_request(chat.target);
+        chat.plays(first, [drawn()]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        let (_, focused) = chat.plays(Task::none(), [drawn()]);
+        assert_eq!(focused, Some(Some(chat.answer("one", chat::DENY))));
+        assert_eq!(
+            chat.runtime().request_keyboard(chat.serial("one")),
+            Some(&CardFocus::Answer(chat::DENY.into()))
+        );
+        chat.plays(Task::none(), [keys([enter(false)])]);
+        assert!(matches!(
+            chat.sent(),
+            Some(Command::Answer { action, .. }) if action == chat::DENY
+        ));
+    }
+
+    #[test]
+    fn escape_never_refuses_over_a_note() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        let field = view::denial_note_id(chat.target, "one");
+        let open = Action::DenialNote(chat.target, "one".into(), true);
+        let twice = || [keys([escape(false)]), keys([escape(false)])];
+
+        // Pressed twice in an empty note.
+        chat.does(open.clone());
+        let (asked, _) = chat.plays(focus(field), twice());
+        assert_eq!(asked, ["CloseDenialNote", "RefuseRequest"]);
+        assert!(chat.runtime().commands.is_idle());
+
+        // From an answer, with a note half written: it is put away, and
+        // refusing would then leave it out.
+        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.does(open);
+        chat.does(Action::Field(
+            chat.target,
+            "one".into(),
+            chat::DENIAL_NOTE.into(),
+            "Use the".into(),
+        ));
+        let deny = chat.answer("one", chat::DENY);
+        chat.plays(focus(deny), twice());
+        assert!(chat.runtime().denial_notes.is_empty());
+        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        chat.plays(Task::none(), twice());
+        assert!(chat.runtime().commands.is_idle());
+
+        // Without a note it refuses again.
+        chat.does(Action::DenialNote(chat.target, "one".into(), false));
+        chat.runtime_mut().request_cards.settle(Duration::ZERO);
+        let deny = chat.answer("one", chat::DENY);
+        chat.plays(focus(deny), [keys([escape(false)])]);
+        assert!(chat.sent().is_some());
+    }
+
+    #[test]
+    fn enter_with_other_keys_answers_nothing() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        let deny = chat.answer("one", chat::DENY);
+        for held in [
+            keyboard::Modifiers::SHIFT,
+            keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::ALT,
+            keyboard::Modifiers::LOGO,
+        ] {
+            let mut event = enter(false);
+            if let keyboard::Event::KeyPressed { modifiers, .. } = &mut event {
+                *modifiers = held;
+            }
+            let (asked, _) = chat.plays(focus(deny.clone()), [keys([event])]);
+            assert_eq!(asked, ["RequestKeyIgnored"], "{held:?}");
+        }
+    }
+
+    /// The Escape is for what is open over the card, whichever of the two
+    /// hears it.
+    #[test]
+    fn escape_refuses_nothing_while_a_menu_is_open() {
+        let open: [fn(&mut Runtime); 4] = [
+            |runtime| runtime.permission_picker = true,
+            |runtime| runtime.account_picker = true,
+            |runtime| runtime.composer_actions = true,
+            |runtime| runtime.branch_picker = true,
+        ];
+        for open in open {
+            let mut chat = Chat::asked(&[approval("one")]);
+            open(chat.runtime_mut());
+            let deny = chat.answer("one", chat::DENY);
+            chat.plays(focus(deny), [keys([escape(false)])]);
+            assert!(chat.runtime().commands.is_idle());
+
+            open(chat.runtime_mut());
+            chat.does(Action::RefuseRequest(chat.target, chat.serial("one")));
+            assert!(chat.runtime().commands.is_idle());
+        }
     }
 }

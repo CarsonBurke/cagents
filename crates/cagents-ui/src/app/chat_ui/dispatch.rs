@@ -4310,12 +4310,17 @@ impl Cagents {
                     }
                     let written_in = view::denial_note_id(target, &request);
                     runtime.denial_notes.insert(request);
+                    // The box moves the answers, and an Enter pressed twice
+                    // must not send the note it opened.
+                    runtime.request_cards.moved();
                     return iced::widget::operation::focus(written_in).map(cosmic::Action::App);
                 }
                 runtime.denial_notes.remove(&request);
                 runtime
                     .answers
                     .remove(&(request, chat::DENIAL_NOTE.to_owned()));
+                runtime.request_cards.moved();
+                runtime.rest_composer_keys();
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
@@ -4361,12 +4366,13 @@ impl Cagents {
             }
             Action::FocusRequest(target) => return self.focus_request(target),
             Action::RefuseRequest(target, serial) => return self.refuse_request(target, serial),
-            Action::RequestKeyboard(target, serial, held) => {
+            Action::RequestKeyboard(target, serial, focus) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.note_request_keyboard(serial, held);
+                    runtime.note_request_keyboard(serial, focus);
                 }
             }
-            Action::RequestKeyHeld => {}
+            Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
+            Action::RequestKeyIgnored => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();

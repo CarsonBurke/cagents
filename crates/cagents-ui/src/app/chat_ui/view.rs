@@ -3027,7 +3027,7 @@ fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
 }
 
 /// Whether the reader has written the note only a refusal sends.
-fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
+pub(super) fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
     answers
         .get(&(request.id.clone(), chat::DENIAL_NOTE.to_owned()))
         .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
