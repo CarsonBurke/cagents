@@ -20,6 +20,27 @@ pub struct Found {
 mod tests {
     use super::*;
 
+    /// A scanned profile with `sites` sites, all selected.
+    fn profile(sites: usize) -> Found {
+        let sites: Vec<_> = (0..sites)
+            .map(|index| Site {
+                host: format!("site-{index:03}.example.invalid"),
+                cookies: index + 1,
+            })
+            .collect();
+        Found {
+            profile: Profile {
+                browser: cagents_browser_import::Browser::Firefox,
+                install: cagents_browser_import::Install::System,
+                name: "Fixture profile".into(),
+                database: PathBuf::from("/fixture/cookies.sqlite"),
+            },
+            selected: sites.iter().map(|site| site.host.clone()).collect(),
+            sites,
+            error: None,
+        }
+    }
+
     #[test]
     fn the_result_leads_with_what_was_imported_and_names_only_real_counts() {
         let report = |cookies, sites, skipped, undecryptable| Summary {
@@ -30,22 +51,95 @@ mod tests {
             skipped,
             undecryptable,
         };
+        let one = summary(report(1, 1, 0, 0));
+        assert_eq!(one.title, "Browser logins imported");
         assert_eq!(
-            summary(report(1, 1, 0, 0)),
-            "Imported 1 cookie for 1 site from 1 profile. Reload a tab to use its imported login."
+            one.body,
+            "Cookies for 1 site from 1 profile are now in the in-app browser. Reload any open tabs to use them."
         );
+        assert_eq!(one.details, ["1 cookie imported."]);
+        assert!(one.imported && !one.incomplete);
+
+        // Skipped cookies are routine; ones that couldn't be read are not.
+        let skipped = summary(report(12, 3, 4, 0));
         assert_eq!(
-            summary(report(12, 3, 4, 2)),
-            "Imported 12 cookies for 3 sites from 1 profile. 4 unsupported, partitioned, or expired cookies were skipped. 2 cookies couldn't be decrypted and were skipped; signing in to those sites again in the source browser usually fixes this. Reload a tab to use its imported login."
+            skipped.details,
+            [
+                "12 cookies imported.",
+                "4 cookies skipped: expired, partitioned or unsupported."
+            ]
         );
-        assert_eq!(summary(report(0, 0, 0, 0)), "No cookies were imported.");
-        assert_eq!(
+        assert!(!skipped.incomplete);
+        let undecryptable = summary(report(12, 3, 0, 2));
+        assert!(undecryptable.details[1].starts_with("2 cookies couldn't be decrypted."));
+        assert!(undecryptable.imported && undecryptable.incomplete);
+
+        let none = summary(report(0, 0, 0, 0));
+        assert_eq!(none.title, "No browser logins imported");
+        assert!(none.details.is_empty());
+        assert!(!none.imported);
+        let stopped = summary(Summary {
+            cancelled: true,
+            ..report(0, 0, 1, 0)
+        });
+        assert_eq!(stopped.title, "Import stopped");
+        assert_eq!(stopped.body, "No cookies were imported.");
+        assert!(!stopped.imported);
+    }
+
+    /// Every step closes as other dialogs do: its answers end at the
+    /// dialog's right edge, and a clean import offers nothing to do again.
+    #[test]
+    fn every_step_closes_at_the_right_and_only_a_partial_import_offers_another() {
+        let window = cosmic::iced::Size::new(1200.0, 900.0);
+        let bounds = |app: &Cagents, id: &'static str| {
+            dialog_ui::tests::action_geometry(
+                app.browser_import_dialog().unwrap(),
+                window,
+                &widget::Id::new(id),
+            )
+            .3
+        };
+        let present = |app: &Cagents, id: &'static str| {
+            super::super::tests::focused_element(
+                app.browser_import_dialog().unwrap(),
+                iced::widget::operation::focus(widget::Id::new(id)).map(cosmic::Action::App),
+            )
+            .is_some()
+        };
+        let edge = (window.width + 620.0) / 2.0 - space::L;
+        let ends = |app: &Cagents, id| {
+            let control = bounds(app, id);
+            assert!(
+                (control.x + control.width - edge).abs() < 1.0,
+                "{id} ends at {}, not {edge}",
+                control.x + control.width
+            );
+        };
+        let (cancel, scan) = ("dialog.browser-import.cancel", "dialog.browser-import.scan");
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_browser_import(Action::Open));
+        ends(&app, scan);
+        app.browser_import.phase = Phase::Importing;
+        ends(&app, cancel);
+        let report = |undecryptable| {
             summary(Summary {
-                cancelled: true,
-                ..report(0, 0, 1, 0)
-            }),
-            "Stopped early. No cookies were imported. 1 unsupported, partitioned, or expired cookie was skipped."
-        );
+                cancelled: false,
+                cookies: 709,
+                sites: 230,
+                profiles: 9,
+                skipped: 936,
+                undecryptable,
+            })
+        };
+        app.browser_import.phase = Phase::Finished(report(0));
+        ends(&app, cancel);
+        assert!(!present(&app, scan));
+        app.browser_import.phase = Phase::Finished(report(1));
+        ends(&app, cancel);
+        assert!(present(&app, scan));
+        app.browser_import.phase = Phase::Finished(Outcome::failed(IMPORT_FAILED, "Gone"));
+        ends(&app, scan);
     }
 
     /// At the minimum 900x600 window with 150% interface scale, a long site
@@ -132,23 +226,7 @@ mod tests {
         drop(app.update_browser_import(Action::Open));
         drop(app.update_browser_import(Action::Consent));
         let generation = app.browser_import.generation;
-        let sites: Vec<_> = (0..85)
-            .map(|index| Site {
-                host: format!("site-{index:03}.example.invalid"),
-                cookies: index + 1,
-            })
-            .collect();
-        let found = vec![Found {
-            profile: Profile {
-                browser: cagents_browser_import::Browser::Firefox,
-                install: cagents_browser_import::Install::System,
-                name: "Fixture profile".into(),
-                database: PathBuf::from("/fixture/cookies.sqlite"),
-            },
-            selected: sites.iter().map(|site| site.host.clone()).collect(),
-            sites,
-            error: None,
-        }];
+        let found = vec![profile(85)];
         drop(app.update_browser_import(Action::Scanned(generation, Ok(found))));
         assert!(matches!(app.browser_import.phase, Phase::Selection));
         assert_only_the_list_scrolls(&app);
@@ -163,7 +241,14 @@ mod tests {
         app.browser_import.errors = (0..30)
             .map(|index| format!("Profile {index} could not be read: the database is locked."))
             .collect();
-        app.browser_import.phase = Phase::Finished("Imported 12 cookies for 3 sites.".into());
+        app.browser_import.phase = Phase::Finished(summary(Summary {
+            cancelled: false,
+            cookies: 12,
+            sites: 3,
+            profiles: 1,
+            skipped: 0,
+            undecryptable: 0,
+        }));
         assert_only_the_list_scrolls(&app);
         reachable(
             &app,
@@ -230,16 +315,32 @@ mod tests {
         assert_eq!(focused(&app, asked), cancel);
         let kept = app.update_browser_import(Action::KeepWorking);
         assert_eq!(focused(&app, kept), cancel);
-        let scanned = app.update_browser_import(Action::Scanned(generation, Ok(Vec::new())));
+        let scanned = app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(1)])));
         assert_eq!(focused(&app, scanned), filter);
         assert_eq!(app.nested_modal_focus_target(), filter);
         // Within a step the keyboard stays where it is.
         let typed = app.update_browser_import(Action::Filter("exa".into()));
         assert_eq!(focused(&app, typed), None);
+        // With nothing selected there is nothing to import, and the step stays.
+        drop(app.update_browser_import(Action::Profile(0, false)));
         let nothing = app.update_browser_import(Action::Import);
-        assert_eq!(focused(&app, nothing), cancel);
+        assert_eq!(focused(&app, nothing), None);
+        assert!(app.browser_import.step() == Step::Selection);
         let result = app.update_browser_import(Action::Finished(generation, Err("Gone".into())));
-        assert_eq!(focused(&app, result), None);
+        assert_eq!(focused(&app, result), cancel);
+
+        // A scan that finds no profile has no sites to choose from.
+        app.browser_import.phase = Phase::Scanning;
+        drop(app.update_browser_import(Action::Scanned(generation, Ok(Vec::new()))));
+        assert!(app.browser_import.step() == Step::Finished);
+
+        // Once it is stopping, Escape doesn't ask to stop it again.
+        app.browser_import.phase = Phase::Scanning;
+        app.browser_import.cancel.store(true, Ordering::Relaxed);
+        let again = app.update_browser_import(Action::Cancel);
+        assert_eq!(focused(&app, again), None);
+        assert!(app.browser_import.step() == Step::Working);
+        app.browser_import.cancel.store(false, Ordering::Relaxed);
 
         // Under another dialog the import moves nothing.
         app.browser_import.phase = Phase::Scanning;
@@ -448,7 +549,7 @@ const PAGE_ROWS: usize = 60;
 
 /// Names what was looked for, so someone whose browser is missing can tell
 /// whether it is unsupported or simply has no profile yet.
-const SUPPORTED_NONE_FOUND: &str = "No browser profiles with cookies were found. Import works with Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Opera GX, Helium, Thorium, Firefox, LibreWolf, Floorp, Waterfox and Zen, including Flatpak and Snap installs.";
+const SUPPORTED_NONE_FOUND: &str = "No profiles with cookies were found on this computer. Import works with Chrome, Chromium, Edge, Brave, Vivaldi, Opera, Opera GX, Helium, Thorium, Firefox, LibreWolf, Floorp, Waterfox and Zen, including Flatpak and Snap installs.";
 
 #[derive(Clone, Copy)]
 enum SelectionRow {
@@ -488,8 +589,35 @@ enum Phase {
     Selection,
     Extracting,
     Importing,
-    Finished(String),
+    Finished(Outcome),
 }
+
+/// How an import ended, as its last step says it.
+struct Outcome {
+    title: &'static str,
+    body: String,
+    /// Counts and causes nobody has to act on to use what was imported.
+    details: Vec<String>,
+    imported: bool,
+    /// Something selected was left out that another import may bring.
+    incomplete: bool,
+}
+
+impl Outcome {
+    /// Nothing was imported, for the reason `body` gives.
+    fn failed(title: &'static str, body: impl Into<String>) -> Self {
+        Self {
+            title,
+            body: body.into(),
+            details: Vec::new(),
+            imported: false,
+            incomplete: true,
+        }
+    }
+}
+
+const IMPORT_FAILED: &str = "Couldn't import browser logins";
+const IMPORT_STOPPED: &str = "Import stopped";
 
 /// What the dialog asks or shows. Moving to another of these replaces the
 /// control that was pressed.
@@ -560,39 +688,47 @@ struct Summary {
     undecryptable: usize,
 }
 
-/// The finished import's result, leading with whether anything was imported
-/// and naming only the counts that are not zero.
-fn summary(report: Summary) -> String {
-    let mut text = String::new();
-    if report.cancelled {
-        text.push_str("Stopped early. ");
+/// The finished import's result: what was imported and what to do next, with
+/// the counts that are not zero as details.
+fn summary(report: Summary) -> Outcome {
+    let imported = report.cookies > 0;
+    let mut details = Vec::new();
+    if imported {
+        details.push(format!("{} imported.", count(report.cookies, "cookie")));
     }
-    if report.cookies == 0 {
-        text.push_str("No cookies were imported.");
-    } else {
-        text.push_str(&format!(
-            "Imported {} for {} from {}.",
-            count(report.cookies, "cookie"),
-            count(report.sites, "site"),
-            count(report.profiles, "profile"),
+    if report.skipped > 0 {
+        details.push(format!(
+            "{} skipped: expired, partitioned or unsupported.",
+            count(report.skipped, "cookie")
         ));
     }
-    match report.skipped {
-        0 => {}
-        1 => text.push_str(" 1 unsupported, partitioned, or expired cookie was skipped."),
-        n => text.push_str(&format!(
-            " {n} unsupported, partitioned, or expired cookies were skipped."
-        )),
+    if report.undecryptable > 0 {
+        details.push(format!(
+            "{} couldn't be decrypted. Signing in again in the source browser, then importing again, usually fixes this.",
+            count(report.undecryptable, "cookie")
+        ));
     }
-    match report.undecryptable {
-        0 => {}
-        1 => text.push_str(" 1 cookie couldn't be decrypted and was skipped; signing in to its site again in the source browser usually fixes this."),
-        n => text.push_str(&format!(" {n} cookies couldn't be decrypted and were skipped; signing in to those sites again in the source browser usually fixes this.")),
+    Outcome {
+        title: match (report.cancelled, imported) {
+            (true, _) => IMPORT_STOPPED,
+            (false, true) => "Browser logins imported",
+            (false, false) => "No browser logins imported",
+        },
+        body: if imported {
+            format!(
+                "Cookies for {} from {} are now in the in-app browser. Reload any open tabs to use them.",
+                count(report.sites, "site"),
+                count(report.profiles, "profile"),
+            )
+        } else if report.cancelled {
+            "No cookies were imported.".into()
+        } else {
+            "None of the selected cookies could be imported.".into()
+        },
+        details,
+        imported,
+        incomplete: report.cancelled || !imported || report.undecryptable > 0,
     }
-    if report.cookies > 0 {
-        text.push_str(" Reload a tab to use its imported login.");
-    }
-    text
 }
 
 fn message(action: Action) -> Message {
@@ -702,7 +838,7 @@ impl Cagents {
                     })
                     .await
                     .unwrap_or_else(|_| {
-                        Err("The local profile scan stopped. Retry the scan.".into())
+                        Err("The scan of this computer's browsers stopped.".into())
                     });
                     message(Action::Scanned(generation, found))
                 });
@@ -710,10 +846,18 @@ impl Cagents {
             Action::Scanned(generation, found) if generation == self.browser_import.generation => {
                 self.browser_import.confirm_cancel = false;
                 if self.browser_import.cancel.load(Ordering::Relaxed) {
-                    self.browser_import.phase =
-                        Phase::Finished("Scan cancelled. No cookies were imported.".into());
+                    self.browser_import.phase = Phase::Finished(Outcome::failed(
+                        IMPORT_STOPPED,
+                        "No cookies were imported.",
+                    ));
                 } else {
                     match found {
+                        Ok(found) if found.is_empty() => {
+                            self.browser_import.phase = Phase::Finished(Outcome::failed(
+                                "No browser profiles found",
+                                SUPPORTED_NONE_FOUND,
+                            ));
+                        }
                         Ok(found) => {
                             self.browser_import.rows = selection_rows(&found, "");
                             self.browser_import.query.clear();
@@ -721,7 +865,10 @@ impl Cagents {
                             self.browser_import.found = found;
                             self.browser_import.phase = Phase::Selection;
                         }
-                        Err(error) => self.browser_import.phase = Phase::Finished(error),
+                        Err(error) => {
+                            self.browser_import.phase =
+                                Phase::Finished(Outcome::failed(IMPORT_FAILED, error));
+                        }
                     }
                 }
             }
@@ -767,8 +914,6 @@ impl Cagents {
                     .cloned()
                     .collect::<Vec<_>>();
                 if selected.is_empty() {
-                    self.browser_import.phase =
-                        Phase::Finished("No sites selected. No cookies were imported.".into());
                     return Task::none();
                 }
                 self.browser_import.phase = Phase::Extracting;
@@ -839,7 +984,7 @@ impl Cagents {
                         skipped: 0,
                         undecryptable: 0,
                         errors: vec![
-                            "The local extraction worker stopped. Retry the import.".into(),
+                            "Reading the selected cookies stopped before it finished.".into(),
                         ],
                     });
                     message(Action::Extracted(generation, Arc::new(extracted)))
@@ -860,8 +1005,10 @@ impl Cagents {
                     .unwrap_or_default();
                 if self.browser_import.cancel.load(Ordering::Relaxed) {
                     self.browser_import.confirm_cancel = false;
-                    self.browser_import.phase =
-                        Phase::Finished("Import cancelled. No cookies were written.".into());
+                    self.browser_import.phase = Phase::Finished(Outcome::failed(
+                        IMPORT_STOPPED,
+                        "No cookies were imported.",
+                    ));
                     return Task::none();
                 }
                 let (sender, result) = crossbeam_channel::bounded(1);
@@ -875,14 +1022,17 @@ impl Cagents {
                     .values()
                     .find(|card| matches!(card, CardRuntime::Browser(_)))
                 else {
-                    self.browser_import.phase =
-                        Phase::Finished("Open an in-app browser tab and retry.".into());
+                    self.browser_import.phase = Phase::Finished(Outcome::failed(
+                        IMPORT_FAILED,
+                        "No in-app browser tab is open. Open one, then try again.",
+                    ));
                     return Task::none();
                 };
                 if browser.handle.import_cookies(request).is_err() {
-                    self.browser_import.phase = Phase::Finished(
-                        "The browser is unavailable. Reopen its tab and retry.".into(),
-                    );
+                    self.browser_import.phase = Phase::Finished(Outcome::failed(
+                        IMPORT_FAILED,
+                        "The in-app browser isn't responding. Reopen its tab, then try again.",
+                    ));
                     return Task::none();
                 }
                 self.browser_import.phase = Phase::Importing;
@@ -911,12 +1061,14 @@ impl Cagents {
                         skipped: report.skipped + self.browser_import.skipped,
                         undecryptable: self.browser_import.undecryptable,
                     }),
-                    Err(error) => error,
+                    Err(error) => Outcome::failed(IMPORT_FAILED, error),
                 });
             }
             Action::Cancel => {
                 if self.browser_import.busy() {
-                    self.browser_import.confirm_cancel = true;
+                    // Once it is stopping there is nothing left to ask.
+                    self.browser_import.confirm_cancel =
+                        !self.browser_import.cancel.load(Ordering::Relaxed);
                 } else {
                     self.browser_import.phase = Phase::Closed;
                     self.browser_import.found.clear();
@@ -968,31 +1120,33 @@ impl Cagents {
         if !state.open() {
             return None;
         }
-        let mut content: Vec<Element<'_, Message>> =
-            vec![crate::design::title("Import browser logins").into()];
-        let button = |label: &'static str, action| {
-            let id = match action {
-                Action::Cancel | Action::KeepWorking => Some("dialog.browser-import.cancel"),
-                Action::Consent => Some("dialog.browser-import.scan"),
-                Action::Import => Some("dialog.browser-import.import"),
-                _ => None,
-            };
-            let button = if matches!(action, Action::ConfirmCancel) {
-                crate::ui_controls::button::destructive(label)
-            } else {
-                crate::ui_controls::button::secondary(label)
-            };
-            let button = button.on_press(message(action));
-            match id {
-                Some(id) => button.id(widget::Id::new(id)).into(),
-                None => button.into(),
-            }
+        use crate::ui_controls::button;
+        // The control that backs out of the step shown, where the keyboard
+        // starts, and the one that scans.
+        let back = |label: &'static str, action| {
+            button::secondary(label)
+                .id(widget::Id::new("dialog.browser-import.cancel"))
+                .on_press(message(action))
         };
+        let scan = |button: button::Button<'static, Message>| {
+            button
+                .id(widget::Id::new("dialog.browser-import.scan"))
+                .on_press(message(Action::Consent))
+        };
+        let title = match &state.phase {
+            _ if state.confirm_cancel => "Stop this import?",
+            Phase::Selection => "Choose sites to import",
+            Phase::Finished(outcome) => outcome.title,
+            _ => "Import browser logins",
+        };
+        let mut content: Vec<Element<'_, Message>> = vec![crate::design::title(title).into()];
         let actions: Element<'_, Message> = if state.confirm_cancel {
-            content.push(notice_body("Stop this import? A scan may be waiting for the desktop keyring. Cookies already written into the in-app browser remain there."));
-            super::dialog_ui::confirmation_actions(
-                button("Keep going", Action::KeepWorking),
-                button("Stop import", Action::ConfirmCancel),
+            content.push(notice_body(
+                "Cookies already imported stay in the in-app browser.",
+            ));
+            dialog_ui::confirmation_actions(
+                back("Keep going", Action::KeepWorking),
+                button::destructive("Stop import").on_press(message(Action::ConfirmCancel)),
             )
         } else {
             match &state.phase {
@@ -1000,34 +1154,56 @@ impl Cagents {
                     if state.reason == Some(crate::browser::ImportOffer::KeyringLost) {
                         content.push(notice_body("Your desktop keyring isn't available, so the in-app browser can't read the logins it saved with it. They may return once the keyring is back. Until then, you can still import from Firefox-based browsers or Chromium profiles that don't use this keyring; Chromium profiles encrypted with the same keyring can't be read until it returns."));
                     }
-                    content.push(notice_body("Read cookie databases from browser profiles on this machine? This covers Chrome, Edge, Brave, Vivaldi, Opera, Helium and other Chromium-based browsers, and Firefox, LibreWolf, Floorp, Waterfox and Zen. You choose the sites before importing. Chromium-based browsers may ask to unlock your desktop keyring."));
-                    content.push(notice_body("Cookie values stay in this app's browser and are never sent to its terminal service. Source profiles are read-only. Imported logins are saved in the in-app browser for your tabs, not agents' pages; some sites may still require signing in."));
-                    widget::row::with_children(vec![
-                        button("Skip", Action::Cancel),
-                        button("Scan local profiles", Action::Consent),
-                    ])
-                    .spacing(space::S)
-                    .into()
+                    content.push(notice_body("Stay signed in to your sites by copying cookies from the other browsers on this computer. You choose the sites before anything is imported."));
+                    content.push(notice_detail("Works with Chrome, Edge, Brave, Vivaldi, Opera, Helium and other Chromium-based browsers, and with Firefox, LibreWolf, Floorp, Waterfox and Zen. Chromium-based browsers may ask to unlock your desktop keyring."));
+                    content.push(notice_detail("Your other browsers aren't changed. Imported logins are saved in the in-app browser for your tabs, not agents' pages. Some sites may still ask you to sign in."));
+                    dialog_ui::confirmation_actions(
+                        // Offered unasked, it is skipped; opened by hand, cancelled.
+                        back(
+                            if state.reason.is_some() {
+                                "Skip"
+                            } else {
+                                "Cancel"
+                            },
+                            Action::Cancel,
+                        ),
+                        scan(button::primary("Find browsers")),
+                    )
                 }
                 Phase::Scanning | Phase::Extracting | Phase::Importing => {
-                    content.push(notice_body(if state.cancel.load(Ordering::Relaxed) {
-                        "Stopping… Close a pending keyring prompt to finish cancelling."
-                    } else {
-                        match state.phase {
-                            Phase::Scanning => "Reading local profile names and sites…",
-                            Phase::Extracting => {
-                                "Reading selected cookies. Your desktop keyring may ask for access…"
-                            }
-                            _ => "Importing selected sites into the in-app browser…",
-                        }
-                    }));
-                    button("Cancel", Action::Cancel)
+                    let stopping = state.cancel.load(Ordering::Relaxed);
+                    content.push(
+                        widget::row::with_children(vec![
+                            crate::ui_controls::activity_spinner(
+                                16.0,
+                                crate::design::accent_color,
+                            ),
+                            notice_body(match state.phase {
+                                _ if stopping => {
+                                    "Stopping… If your desktop keyring is asking for access, close its prompt."
+                                }
+                                Phase::Scanning => "Looking for browser profiles and their sites…",
+                                Phase::Extracting => {
+                                    "Reading the selected cookies. Your desktop keyring may ask for access…"
+                                }
+                                _ => "Importing into the in-app browser…",
+                            }),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    );
+                    dialog_ui::closing_actions(
+                        None,
+                        [button::secondary("Cancel")
+                            .id(widget::Id::new("dialog.browser-import.cancel"))
+                            .focus_stop(true)
+                            .on_press_maybe((!stopping).then(|| message(Action::Cancel)))
+                            .into()],
+                    )
                 }
                 Phase::Selection => {
-                    if state.found.is_empty() {
-                        content.push(notice_body(SUPPORTED_NONE_FOUND));
-                    }
-                    content.push(notice_body("Choose sites to import. If profiles overlap, the first selected profile wins. Container and partitioned cookies are skipped. Some logins may still need signing in."));
+                    content.push(notice_detail("If profiles have the same cookie, the first selected profile's is used. Some sites may still ask you to sign in."));
                     content.push(
                         crate::ui_controls::field::search("Filter sites or profiles", &state.query)
                             .id(widget::Id::new("dialog.browser-import.filter"))
@@ -1093,31 +1269,9 @@ impl Cagents {
                             }
                         }
                     }
-                    let pages = state.rows.len().div_ceil(PAGE_ROWS).max(1);
-                    content.push(
-                        widget::row::with_children(vec![
-                            crate::ui_controls::button::secondary("Previous")
-                                .on_press_maybe(
-                                    (state.page > 0).then(|| message(Action::Page(state.page - 1))),
-                                )
-                                .into(),
-                            // Next keeps its place as the page number
-                            // gains a digit.
-                            crate::ui_controls::reserved(
-                                crate::design::body(format!("Page {} of {pages}", state.page + 1)),
-                                [crate::design::body(format!("Page {pages} of {pages}")).into()],
-                                iced::alignment::Horizontal::Center,
-                            ),
-                            crate::ui_controls::button::secondary("Next")
-                                .on_press_maybe(
-                                    (state.page + 1 < pages)
-                                        .then(|| message(Action::Page(state.page + 1))),
-                                )
-                                .into(),
-                        ])
-                        .spacing(space::S)
-                        .into(),
-                    );
+                    if rows.is_empty() {
+                        rows.push(crate::design::caption("No matching sites or profiles").into());
+                    }
                     // The rows scroll on their own, so the filter and pager
                     // stay in view while a page is read; a short window
                     // scrolls the whole body as well.
@@ -1125,16 +1279,54 @@ impl Cagents {
                         widget::column::with_children(rows).spacing(space::S),
                         360.0,
                     ));
-                    widget::row::with_children(vec![
-                        button("Cancel", Action::Cancel),
-                        button("Scan again", Action::Consent),
-                        button("Import selected", Action::Import),
-                    ])
-                    .spacing(space::S)
-                    .into()
+                    let pages = state.rows.len().div_ceil(PAGE_ROWS);
+                    if pages > 1 {
+                        content.push(
+                            widget::row::with_children(vec![
+                                button::secondary("Previous")
+                                    .on_press_maybe(
+                                        (state.page > 0)
+                                            .then(|| message(Action::Page(state.page - 1))),
+                                    )
+                                    .into(),
+                                // Next keeps its place as the page number
+                                // gains a digit.
+                                crate::ui_controls::reserved(
+                                    crate::design::body(format!(
+                                        "Page {} of {pages}",
+                                        state.page + 1
+                                    )),
+                                    [crate::design::body(format!("Page {pages} of {pages}"))
+                                        .into()],
+                                    iced::alignment::Horizontal::Center,
+                                ),
+                                button::secondary("Next")
+                                    .on_press_maybe(
+                                        (state.page + 1 < pages)
+                                            .then(|| message(Action::Page(state.page + 1))),
+                                    )
+                                    .into(),
+                            ])
+                            .spacing(space::S)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        );
+                    }
+                    let selected = state.found.iter().any(|found| !found.selected.is_empty());
+                    dialog_ui::confirmation_actions_beside(
+                        Some(scan(button::quiet("Scan again").outdent()).into()),
+                        back("Cancel", Action::Cancel),
+                        button::primary("Import selected")
+                            .id(widget::Id::new("dialog.browser-import.import"))
+                            .disabled_reason("Select at least one site")
+                            .on_press_maybe(selected.then(|| message(Action::Import))),
+                    )
                 }
-                Phase::Finished(detail) => {
-                    content.push(notice_body(detail.clone()));
+                Phase::Finished(outcome) => {
+                    content.push(notice_body(outcome.body.as_str()));
+                    if !outcome.details.is_empty() {
+                        content.push(notice_detail(outcome.details.join("\n")));
+                    }
                     // The summary stays above however long the error report is.
                     if !state.errors.is_empty() {
                         content.push(dialog_ui::scrolled_region(
@@ -1142,19 +1334,30 @@ impl Cagents {
                                 state
                                     .errors
                                     .iter()
-                                    .map(|error| crate::design::body(error.clone()).into())
+                                    .map(|error| notice_body(error.as_str()))
                                     .collect::<Vec<_>>(),
                             )
-                            .spacing(space::L),
+                            .spacing(space::S),
                             360.0,
                         ));
                     }
-                    widget::row::with_children(vec![
-                        button("Done", Action::Cancel),
-                        button("Retry", Action::Consent),
-                    ])
-                    .spacing(space::S)
-                    .into()
+                    if !outcome.imported {
+                        dialog_ui::confirmation_actions(
+                            back("Close", Action::Cancel),
+                            scan(button::primary("Try again")),
+                        )
+                    } else {
+                        // A whole import leaves nothing to do again.
+                        let again = (outcome.incomplete || !state.errors.is_empty())
+                            .then(|| scan(button::secondary("Import again")).into());
+                        dialog_ui::closing_actions(
+                            None,
+                            again.into_iter().chain([button::primary("Done")
+                                .id(widget::Id::new("dialog.browser-import.cancel"))
+                                .on_press(message(Action::Cancel))
+                                .into()]),
+                        )
+                    }
                 }
                 Phase::Closed => return None,
             }
@@ -1163,12 +1366,12 @@ impl Cagents {
         // retry or cancel the import stay in reach at any size and scale.
         Some(dialog_ui::overlay(
             dialog_ui::scrolling_surface_with_actions(
-                widget::column::with_children(content).spacing(space::L),
+                widget::column::with_children(content).spacing(space::M),
                 actions,
                 620.0,
                 760.0,
             ),
-            Some(message(Action::Cancel)),
+            Some(message(state.escape_action())),
             1.0,
         ))
     }
