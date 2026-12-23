@@ -17,6 +17,7 @@
 //! land, which a board doesn't wait for, and another reads what each session's
 //! conversation did to pull requests and branches, so a card can say who holds
 //! it.
+mod acts;
 mod board;
 mod census;
 mod conversations;

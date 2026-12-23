@@ -205,6 +205,25 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Has the daemon merge or close a pull request, or open one, once; see
+    /// [`crate::work::act`]. `Ok(None)` from a daemon that predates it, which
+    /// is sent nothing. After any other error it may have been done.
+    pub fn work_act(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        act: crate::work::act::Act,
+        timeout: Duration,
+    ) -> Result<Option<crate::work::act::Outcome>, ControlError> {
+        use crate::terminal_ipc::named::WorkAct;
+        if !self.supports(WorkAct::CAPABILITY) {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + timeout;
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named_until(WorkAct { authority, act }, deadline)?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// Reads or keeps what the person did with items of the Work board, and
     /// answers with the record of each item `request` names. `Ok(None)` from
     /// a daemon that predates it, which is sent nothing.

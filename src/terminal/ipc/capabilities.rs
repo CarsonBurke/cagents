@@ -60,6 +60,7 @@ pub enum Capability {
     PhoneAccess,
     WorkHolders,
     WorkShow,
+    WorkAct,
 }
 
 impl Capability {
@@ -111,6 +112,7 @@ impl Capability {
         Self::PhoneAccess,
         Self::WorkHolders,
         Self::WorkShow,
+        Self::WorkAct,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -162,6 +164,7 @@ impl Capability {
             Self::PhoneAccess => "mobile.phone_access.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
+            Self::WorkAct => "work.act.v1",
         }
     }
 

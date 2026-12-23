@@ -1,5 +1,6 @@
 //! The Work board's shared-library session and settings adapters.
 
+pub mod act;
 pub mod holders;
 pub mod show;
 

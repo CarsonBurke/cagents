@@ -12,8 +12,8 @@ use crate::terminal_ipc::named::{
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
     PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
     ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    TerminalHookActivity, UpdateInterruptionImpact, WorkHolders, WorkHoldersReply, WorkShow,
-    WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    TerminalHookActivity, UpdateInterruptionImpact, WorkAct, WorkActReply, WorkHolders,
+    WorkHoldersReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -553,6 +553,32 @@ fn dispatch(
                 _ => None,
             };
             reply::<WorkShow>(frame, proof, WorkShowReply(shown), Vec::new())
+        }
+        Some(WorkAct::CAPABILITY) => {
+            let mut request = payload::<WorkAct>(frame)?;
+            if request.authority.presenter().is_none()
+                && let Some(presenter) = host.client_standing().presenter(client_id)
+            {
+                request.authority.presented_by(presenter);
+            }
+            // A push runs the repository's hooks, which must not hold the
+            // fence that shutdown and upgrades take.
+            admit_person_change(host, client_id, &request.authority)?;
+            drop(super::super::candidates::items::admit_person(
+                host,
+                &request.authority,
+                "Only the person can merge, close or open pull requests with this command.",
+            )?);
+            let refused = |message: String| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+            };
+            let outcome = host
+                .services()
+                .work()
+                .ok_or_else(|| refused("The Work board is unavailable".into()))?
+                .act(host, request.act)
+                .map_err(refused)?;
+            reply::<WorkAct>(frame, proof, WorkActReply(outcome), Vec::new())
         }
         Some(TerminalHookActivity::CAPABILITY) => {
             use crate::agent_execution::{Operation, mailbox::Hook};
@@ -1330,9 +1356,20 @@ fn candidate_writer(
     client: ClientId,
     authority: &crate::agent_execution::Authority,
 ) -> Result<super::super::candidates::Handle, ProtocolError> {
+    admit_person_change(host, client, authority)?;
+    host.services()
+        .candidates()
+        .ok_or_else(|| super::super::candidates::invalid("Candidates are unavailable"))
+}
+
+/// Admits a change as the baseline's are that are only the person's.
+fn admit_person_change(
+    host: &SharedHost,
+    client: ClientId,
+    authority: &crate::agent_execution::Authority,
+) -> Result<(), ProtocolError> {
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // These writes are admitted as the baseline's that are only the person's.
     admit_shared_request(
         host,
         client,
@@ -1343,10 +1380,7 @@ fn candidate_writer(
                 through_ms: 0,
             },
         },
-    )?;
-    host.services()
-        .candidates()
-        .ok_or_else(|| super::super::candidates::invalid("Candidates are unavailable"))
+    )
 }
 
 fn reopen_observed_project(

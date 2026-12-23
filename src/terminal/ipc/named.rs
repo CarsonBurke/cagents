@@ -473,6 +473,24 @@ impl Operation for WorkShow {
     type Reply = WorkShowReply;
 }
 
+/// Merges or closes a pull request, or opens one for a branch, once and now;
+/// see [`crate::work::act`]. Only the person may. JSON-encoded as
+/// [`WorkHolders`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkAct {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub act: crate::work::act::Act,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkActReply(#[serde(with = "automation_reply_json")] pub crate::work::act::Outcome);
+
+impl Operation for WorkAct {
+    const CAPABILITY: Capability = Capability::WorkAct;
+    type Reply = WorkActReply;
+}
+
 /// Reads and keeps what the person did with items of the Work board: the
 /// comments they left and their last look. JSON, so a field added later is
 /// left out by a peer that doesn't know it.
@@ -1752,7 +1770,7 @@ mod tests {
             work::{
                 CheckOutcome, Column, PullRequestState, Relation, Review, Scope,
                 holders::{Contributor, Standing},
-                show::{Asked, Occupant, Place, PullRequest, Shown, Subject},
+                show::{Asked, Occupant, Place, PullRequest, Shown, Subject, Unopened},
             },
         };
         let holder = contributor();
@@ -1782,10 +1800,18 @@ mod tests {
                     number: 7,
                     title: Some("Fix the login page".into()),
                     url: Some("https://github.com/acme/app/pull/7".into()),
+                    head: Some("a".repeat(40)),
+                    into: Some("main".into()),
                     state: Some(PullRequestState::Open),
                     draft: true,
                     checks: Some(CheckOutcome::Passing),
                     review: Some(Review::Required),
+                }),
+                unopened: Some(Unopened {
+                    head: "a".repeat(40),
+                    into: "main".into(),
+                    commits: 2,
+                    uncommitted: 1,
                 }),
                 others: vec![Contributor {
                     relation: Relation::Reviewed,
@@ -1802,6 +1828,29 @@ mod tests {
                 holder: Some(holder),
                 reading: true,
                 forge_error: Some("GitHub did not answer".into()),
+            }),
+        );
+    }
+
+    #[test]
+    fn work_act_frames_match_the_recording() {
+        use crate::{
+            agent_execution::Authority,
+            work::act::{Act, Outcome},
+        };
+        match_recording(
+            WorkAct {
+                authority: Authority::session("token".into()),
+                act: Act::Open {
+                    project: "/work/project/.git".into(),
+                    branch: "fix/login".into(),
+                    head: "a".repeat(40),
+                    into: "main".into(),
+                },
+            },
+            WorkActReply(Outcome::Opened {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
             }),
         );
     }
