@@ -445,7 +445,7 @@ impl Outgoing {
     /// Whether `snapshot` shows the turn this message was to start failing
     /// before it began: the provider took the message, then stopped working
     /// with an error of its own and no turn begun. Nothing of it reached the
-    /// conversation, or it would have settled already. The error tells
+    /// conversation, as a message shown there begins a turn. The error tells
     /// only once it differs from the one shown when this went, or the
     /// conversation was seen working first, or [`TURN_PATIENCE`] is `waited`
     /// out: the same error again is this message failing the same way.
@@ -458,7 +458,9 @@ impl Outgoing {
     /// Whether `snapshot` shows this very message anywhere since it went:
     /// among the reader's messages after the newest it had then, or among
     /// those held for later. A message whose outcome is unknown may arrive
-    /// behind others sent since.
+    /// behind others sent since. Where the window doesn't show which of the
+    /// reader's messages came after that one, an older message can read the
+    /// same, so one that starts a turn is not looked for until a turn has.
     fn seen_in(&self, snapshot: &Snapshot, items: bool) -> bool {
         let text = self.prompt.text().trim();
         if text.is_empty() {
@@ -468,7 +470,16 @@ impl Outgoing {
             .queued_messages
             .iter()
             .any(|message| !self.held.contains(&message.id) && message.text.trim() == text);
+        let told = !self.in_transcript()
+            || snapshot.turn_generation > self.turns
+            || (self.from_end
+                && (ends_there(snapshot)
+                    || snapshot
+                        .items
+                        .iter()
+                        .any(|item| Some(item.id.as_str()) == self.newest_user.as_deref())));
         held || (items
+            && told
             && snapshot
                 .items
                 .iter()
@@ -2189,12 +2200,65 @@ mod tests {
 
         let mut published = (*chat_runtime(&app, card).snapshot).clone();
         published.generation += 1;
+        published.turn_generation += 1;
         published.items.push(user_text("first", "First thought"));
         published.items.push(user_text("second", "Second thought"));
         show_chat_snapshot_for_test(&mut app, card, published);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.unconfirmed().is_empty());
         assert!(runtime.composer.text().trim().is_empty());
+    }
+
+    /// A message not confirmed is not taken for an older one that reads the
+    /// same, which the window comes to show as it moves through history.
+    #[test]
+    fn an_unconfirmed_message_is_not_taken_for_an_older_one() {
+        let end = |snapshot: &mut Snapshot| {
+            snapshot.has_later = false;
+            snapshot.items = vec![user_text("recent", "continue")];
+        };
+        let earlier = |snapshot: &mut Snapshot| {
+            snapshot.has_later = true;
+            snapshot.items = vec![user_text("old", "continue")];
+        };
+        for from_end in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            publish(&mut app, card, |snapshot| {
+                if from_end {
+                    end(snapshot);
+                } else {
+                    earlier(snapshot);
+                }
+            });
+            sending(&mut app, card, "continue");
+            settle(
+                &mut app,
+                card,
+                Err(chat::failure::delivery::UNACKNOWLEDGED_INPUT.into()),
+            );
+            publish(&mut app, card, |snapshot| {
+                if from_end {
+                    earlier(snapshot);
+                } else {
+                    end(snapshot);
+                }
+            });
+            assert_eq!(
+                chat_runtime(&app, card).commands.unconfirmed().len(),
+                1,
+                "from the end: {from_end}"
+            );
+            publish(&mut app, card, |snapshot| {
+                end(snapshot);
+                snapshot.turn_generation += 1;
+                snapshot.items.push(user_text("sent", "continue"));
+            });
+            assert!(
+                chat_runtime(&app, card).commands.unconfirmed().is_empty(),
+                "from the end: {from_end}"
+            );
+        }
     }
 
     /// A message never confirmed outlives the connection it went over, as
