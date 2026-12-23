@@ -1608,6 +1608,85 @@ fn a_picker_row_keeps_its_read_only_promise_when_the_checkout_returns() {
     );
 }
 
+/// Resuming a conversation whose agent ended in an open terminal pane
+/// continues it in chat in that pane's place, with the draft the terminal
+/// kept, rather than stopping at the ended terminal (#8742). A terminal
+/// whose agent may still run keeps the conversation.
+#[test]
+fn a_conversation_that_ended_in_a_terminal_resumes_in_its_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    let recipe = entry.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+    app.chat_ui = chat_ui::State::with_draft_attachments(
+        [(terminal, "unsent".to_owned())].into(),
+        Default::default(),
+    );
+
+    drop(app.resume_saved_conversation(entry.clone()));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [terminal]);
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
+        unreachable!();
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    assert_eq!(app.existing_conversation_card(&entry.session, None), None);
+    drop(app.resume_saved_conversation(entry.clone()));
+    let chat = app.workspace.focused().unwrap();
+    assert_ne!(chat, terminal);
+    let CardKind::Chat(session) = &app.card_state(chat).unwrap().kind else {
+        panic!("the conversation continues in chat");
+    };
+    assert!(same_conversation(session, &entry.session));
+    assert!(app.chat_start_began(chat));
+    assert_eq!(app.held_chat_draft(chat), Some("unsent"));
+    assert_eq!(app.terminal_close_state.completed_release, Some(terminal));
+}
+
+/// The ended terminal a resumed conversation leaves behind waits for a close
+/// already under way, and says nothing of it: the reader pressed no Close.
+#[test]
+fn a_resumed_conversations_ended_terminal_closes_in_its_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let other = app.workspace.focused();
+    let entry = saved(directory.path());
+    let recipe = entry.session.launch.terminal_recipe().unwrap();
+    let mut source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    source.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+    app.terminal_close_state.completed_release = Some(other.unwrap_or_default());
+
+    drop(app.resume_saved_conversation(entry));
+    assert_ne!(app.workspace.focused(), Some(terminal));
+    assert!(app.terminal_close_state.queued.contains(terminal));
+    assert!(app.status.is_none(), "{:?}", app.status);
+
+    app.terminal_close_state.completed_release = None;
+    drop(app.next_queued_card_close());
+    assert_eq!(app.terminal_close_state.completed_release, Some(terminal));
+}
+
 #[test]
 fn missing_history_restores_its_indexed_worktree_without_its_terminal() {
     let instance = tempfile::tempdir().unwrap();

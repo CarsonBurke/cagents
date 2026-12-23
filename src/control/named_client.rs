@@ -32,6 +32,25 @@ impl ControlClient {
         )
     }
 
+    /// Reviews or deletes one worktree for the person; see
+    /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
+    pub fn worktree_deletion(
+        &mut self,
+        request: crate::worktree_deletion::Request,
+    ) -> Result<Option<crate::worktree_deletion::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
+    }
+
+    /// Whether a landed worktree may be cleared with others. `Ok(None)` from
+    /// a daemon that predates it.
+    pub fn plan_worktree_clearing(
+        &mut self,
+        request: crate::work::PlanClearing,
+        timeout: Duration,
+    ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.
@@ -40,6 +59,22 @@ impl ControlClient {
         target: crate::terminal_ipc::named::RemoveAgentName,
     ) -> Result<Option<crate::terminal_ipc::named::RemoveAgentNameReply>, ControlError> {
         self.request_named(target)
+    }
+
+    /// Reads what stopped agents left unfinished, or settles it as the
+    /// person; see [`crate::chat::unfinished`]. `Ok(None)` from a daemon that
+    /// predates it.
+    pub fn chat_unfinished(
+        &mut self,
+        request: crate::chat::unfinished::Request,
+    ) -> Result<Option<crate::chat::unfinished::Reply>, ControlError> {
+        // A connection waiting for notifications reads without a deadline.
+        self.stream
+            .set_read_timeout(Some(super::io_timeout()))
+            .map_err(ControlError::Configure)?;
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatUnfinished(request))?
+            .map(|reply| reply.0))
     }
 
     /// Arranges a pane, channel or project in every window; see
@@ -153,6 +188,23 @@ impl ControlClient {
             listed,
             answerers,
         })
+    }
+
+    /// Reads or keeps what the person did with items of the Work board, and
+    /// answers with the record of each item `request` names. `Ok(None)` from
+    /// a daemon that predates it, which is sent nothing.
+    pub fn candidate_items(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::candidates::items::ItemRequest,
+    ) -> Result<Option<Vec<crate::candidates::items::ItemRecord>>, ControlError> {
+        use crate::terminal_ipc::named::CandidateItems;
+        if !self.supports(CandidateItems::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(CandidateItems { authority, request })?;
+        Ok(reply.map(|reply| reply.0))
     }
 
     /// `authority` as the selected device knows it: a hosted session's
@@ -506,6 +558,12 @@ mod tests {
         );
         assert_eq!(
             client.chat_automations(Default::default(), chat).unwrap(),
+            None
+        );
+        // Nor does it keep what the person does with the board's items.
+        let request = crate::candidates::items::ItemRequest::Read { items: Vec::new() };
+        assert_eq!(
+            client.candidate_items(Default::default(), request).unwrap(),
             None
         );
         assert!(

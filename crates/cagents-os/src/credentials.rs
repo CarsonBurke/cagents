@@ -1,4 +1,4 @@
-//! What a surface may show of a failed GitHub read: no credential `gh` quoted.
+//! What a surface may show of what Git or `gh` printed: no credential.
 
 /// `line` with each prefixed GitHub token, `Authorization` value and address's
 /// user information replaced by `[redacted]`.

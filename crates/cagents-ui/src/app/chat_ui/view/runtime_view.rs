@@ -2844,6 +2844,7 @@ impl Runtime {
                                         &answer_context,
                                         request,
                                         &self.answers,
+                                        self.denial_notes.contains(&request.id),
                                         self.plans.get(&request.id).map(|plan| PlanView {
                                             items: &plan.items,
                                             fences: &plan.fences,
@@ -3008,11 +3009,6 @@ impl Runtime {
                 .into()
             })
         };
-        if self.parent_transcript_selected()
-            && let Some(notice) = self.account_route_notice_view()
-        {
-            content.push(notice);
-        }
         if let Some(panel) = completion_panel {
             content.push(
                 widget::container(panel)

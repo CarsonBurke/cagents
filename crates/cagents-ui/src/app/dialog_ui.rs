@@ -183,24 +183,19 @@ impl Cagents {
         }
     }
 
-    /// The "Don't ask again" checkbox of a routine question. The whole row is
-    /// one control, so it takes keyboard focus and a click on its label.
+    /// The "Don't ask again" checkbox of a routine question.
     pub(super) fn dont_ask_again_control(
         &self,
         confirmation: settings::Confirmation,
         enabled: bool,
     ) -> Element<'_, Message> {
-        let ticked = self.dialogs.dont_ask_again.contains(&confirmation);
-        let toggle = move |ticked| Message::DontAskAgain(confirmation, ticked);
-        widget::button::custom(
-            crate::ui_controls::field::checkbox(ticked)
-                .label("Don't ask again")
-                .on_toggle_maybe(enabled.then_some(toggle)),
-        )
-        .class(crate::ui_controls::button::quiet_class())
-        .id(dont_ask_again_id(confirmation))
-        .on_press_maybe(enabled.then_some(toggle(!ticked)))
-        .into()
+        crate::ui_controls::field::checkbox(self.dialogs.dont_ask_again.contains(&confirmation))
+            .label("Don't ask again")
+            .id(dont_ask_again_id(confirmation))
+            .on_toggle_maybe(
+                enabled.then_some(|ticked| Message::DontAskAgain(confirmation, ticked)),
+            )
+            .into()
     }
 }
 

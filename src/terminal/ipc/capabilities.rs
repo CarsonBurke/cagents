@@ -54,6 +54,11 @@ pub enum Capability {
     RemoveAgentName,
     AgentSettings,
     Arrange,
+    WorktreeDeletion,
+    CandidateItems,
+    WorktreeClearing,
+    PhoneAccess,
+    ChatUnfinished,
 }
 
 impl Capability {
@@ -99,6 +104,11 @@ impl Capability {
         Self::RemoveAgentName,
         Self::AgentSettings,
         Self::Arrange,
+        Self::WorktreeDeletion,
+        Self::CandidateItems,
+        Self::WorktreeClearing,
+        Self::PhoneAccess,
+        Self::ChatUnfinished,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -144,6 +154,11 @@ impl Capability {
             Self::RemoveAgentName => "workspace.agent_name.remove.v1",
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
+            Self::WorktreeDeletion => "worktree.deletion.v1",
+            Self::CandidateItems => "candidate.items.v1",
+            Self::WorktreeClearing => "worktree.clearing.v1",
+            Self::PhoneAccess => "mobile.phone_access.v1",
+            Self::ChatUnfinished => "chat.unfinished.v1",
         }
     }
 

@@ -48,10 +48,22 @@ name = "pane_downloads"
 required-features = ["engine"]
 
 [[test]]
+name = "popups"
+required-features = ["engine"]
+
+[[test]]
+name = "find_and_zoom"
+required-features = ["engine"]
+
+[[test]]
+name = "dialogs"
+required-features = ["engine"]
+
+[[test]]
 name = "agent_pdfs"
 required-features = ["engine"]
 [dependencies]
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 # Zeroes every buffer that held an imported cookie's value.

@@ -3904,187 +3904,27 @@ fn automatic_handoff_keeps_the_original_history_after_a_late_publication_failure
 }
 
 fn automatic_handoff(fail_publication: bool) {
+    use account_move_tests::{AccountMove, CONVERSATION as conversation};
     use std::os::unix::fs::PermissionsExt;
-    struct Idle(Option<(std::path::PathBuf, std::path::PathBuf)>);
-
-    impl Drop for Idle {
-        fn drop(&mut self) {
-            if let Some((transcript, destination)) = &self.0 {
-                use std::io::Write;
-                writeln!(
-                    std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(transcript)
-                        .unwrap(),
-                    "{{\"shutdown\":true}}"
-                )
-                .unwrap();
-                std::fs::write(destination, "{\"conflict\":true}\n").unwrap();
-            }
-        }
-    }
-    impl Adapter for Idle {
-        fn initialize(&mut self) -> Result<Step, String> {
-            Ok(Step::default())
-        }
-        fn command(&mut self, _: Command) -> Result<Step, String> {
-            Err("No work is issued by this fixture".into())
-        }
-        fn receive(&mut self, _: Value) -> Result<Step, String> {
-            Ok(Step {
-                events: vec![
-                    Event::Ready(true),
-                    Event::Session {
-                        id: "12345678-1234-4234-8234-123456789abc".into(),
-                        title: None,
-                    },
-                ],
-                ..Step::default()
-            })
-        }
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let cwd = directory.path().canonicalize().unwrap();
-    let provider = directory.path().join("claude");
-    let conversation = "12345678-1234-4234-8234-123456789abc";
-    std::fs::write(&provider, format!(r#"#!/bin/sh
-printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{conversation}"}}'
-while IFS= read -r frame; do
-    request=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-    if [ -n "$request" ]; then
-        printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"commands":[],"models":[]}}}}}}\n' "$request"
-    fi
-done
-"#)).unwrap();
-    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let original_home = directory.path().join("original");
-    let alternate_home = directory.path().join("alternate");
-    std::fs::create_dir_all(&alternate_home).unwrap();
-    let project: String = cwd
-        .to_str()
-        .unwrap()
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let transcript = original_home
-        .join("projects")
-        .join(&project)
-        .join(format!("{conversation}.jsonl"));
-    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    std::fs::write(&transcript, "{}\n").unwrap();
-    let divergent = alternate_home
-        .join("projects")
-        .join(&project)
-        .join(format!("{conversation}.jsonl"));
-    let proof = HostSessionProof {
-        host_session_id: "account-handoff".into(),
-        boot_id: "boot".into(),
-        host_incarnation: "incarnation".into(),
-    };
-    let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
-        proof.clone(),
-    )));
-    let source = Session {
-        id: TerminalId::new(),
-        owned_codex_listener: None,
-        native_continuity: Default::default(),
-        proof: Some(proof),
-        terminal: None,
-        launch: chat::Launch {
-            provider: Provider::Claude,
-            session_id: Some(conversation.into()),
-            recipe: LaunchRecipe {
-                program: provider.to_str().unwrap().into(),
-                arguments: Vec::new(),
-                working_directory: cwd,
-                environment: BTreeMap::from([
-                    ("HOME".into(), directory.path().to_str().unwrap().into()),
-                    (
-                        "CLAUDE_CONFIG_DIR".into(),
-                        original_home.to_str().unwrap().into(),
-                    ),
-                    (crate::account::routing::AUTOMATIC_MARKER.into(), "1".into()),
-                ]),
-                unset_environment: Default::default(),
-            },
-            draft_model: None,
-        },
-    };
-    let mut process_recipe = source.launch.recipe.clone();
-    process_recipe.program = "/bin/cat".into();
-    let spec = ProcessSpec::from(&process_recipe);
-    let mut initial = Step {
-        writes: vec![json!({"ready": true})],
-        events: vec![
-            Event::Ready(true),
-            Event::Session {
-                id: conversation.into(),
-                title: None,
-            },
-        ],
-        ..Step::default()
-    };
-    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let handle = Handle::start_owned(
-        spec,
-        Box::new(Idle(
-            fail_publication.then(|| (transcript.clone(), divergent.clone())),
-        )),
-        initial,
-        store,
-        source.clone(),
-        Default::default(),
-        None,
-        |_| {},
-    )
-    .unwrap();
-    {
-        let mut state = host.lock().unwrap();
-        state.register_client(1);
-        state.chats.insert(source.id, {
-            let __exec_instance = uuid::Uuid::nil();
-            let __session = source.clone();
-            let __handle = handle.clone();
-            let __stream = crate::host::chat::presentation::ChatStream::shared(
-                __handle.clone(),
-                __exec_instance,
-                &__session,
-                BTreeMap::from([(1, false)]),
-                BTreeMap::new(),
-            );
-            Record {
-                console_recipe: None,
-                paired_terminal: None,
-                source_process: None,
-                completion_observed: false,
-                stream: __stream,
-            }
-        });
-    }
-    let mut replacement = source.clone();
-    replacement.id = TerminalId::new();
-    replacement.proof = None;
-    replacement.launch.recipe.environment.insert(
-        "CLAUDE_CONFIG_DIR".into(),
-        alternate_home.to_str().unwrap().into(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while handle.confirmed_session_id().is_none() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
-    let generation = handle.snapshot(None).unwrap().generation;
+    let chat = AccountMove::new(fail_publication);
+    let AccountMove {
+        host,
+        handle,
+        source,
+        replacement,
+        original_home,
+        alternate_home,
+        transcript,
+        moved: divergent,
+        ..
+    } = &chat;
+    let switch = |generation| Some(AutomaticSwitch::in_place(generation));
+    let generation = chat.generation;
     let resume = ClientRequest::ChatResumeDirect {
         source: source.clone(),
         execution_environment: Default::default(),
     };
-    assert!(process(&host, 1, resume.clone()).is_err());
+    assert!(process(host, 1, resume.clone()).is_err());
     let mut pinned = source.clone();
     pinned
         .launch
@@ -4100,18 +3940,18 @@ done
     // Refusals before the close changed nothing, and say so, with the
     // daemon's own sentence.
     let pinned = recover_account(
-        &host,
+        host,
         1,
         pinned,
         pinned_replacement,
-        Some(generation),
+        switch(generation),
         Default::default(),
     )
     .unwrap_err();
     assert_eq!(pinned.code, ProtocolErrorCode::NotAdmitted);
     assert_eq!(
         pinned.message,
-        "This conversation has an explicitly pinned account"
+        "This conversation stays on the account chosen for it or its project"
     );
     assert!(!handle.is_completed());
     assert!(host.lock().unwrap().chat_spawning.is_empty());
@@ -4121,11 +3961,11 @@ done
         .chat_spawning
         .insert(source.id, source.clone());
     let owned = recover_account(
-        &host,
+        host,
         1,
         source.clone(),
         replacement.clone(),
-        Some(generation),
+        switch(generation),
         Default::default(),
     )
     .unwrap_err();
@@ -4136,13 +3976,13 @@ done
     // The other account already holds a different copy of this
     // conversation, so its history can't be prepared there.
     std::fs::create_dir_all(divergent.parent().unwrap()).unwrap();
-    std::fs::write(&divergent, "{\"other\":true}\n").unwrap();
+    std::fs::write(divergent, "{\"other\":true}\n").unwrap();
     let diverged = recover_account(
-        &host,
+        host,
         1,
         source.clone(),
         replacement.clone(),
-        Some(generation),
+        switch(generation),
         Default::default(),
     )
     .unwrap_err();
@@ -4153,19 +3993,19 @@ done
     );
     assert!(!handle.is_completed());
     assert!(host.lock().unwrap().chat_spawning.is_empty());
-    std::fs::remove_file(&divergent).unwrap();
-    // The close's own refusal is never reported as refused before any
-    // effect: once the actor has taken it, the original may be closing.
+    std::fs::remove_file(divergent).unwrap();
+    // A conversation that moved on since the switch was chosen is refused
+    // before the close, so nothing has happened to it.
     let stale = recover_account(
-        &host,
+        host,
         1,
         source.clone(),
         replacement.clone(),
-        Some(generation + 1),
+        switch(generation + 1),
         Default::default(),
     )
     .unwrap_err();
-    assert_ne!(stale.code, ProtocolErrorCode::NotAdmitted, "{stale:?}");
+    assert_eq!(stale.code, ProtocolErrorCode::NotAdmitted, "{stale:?}");
     assert!(!handle.is_completed());
     assert!(host.lock().unwrap().chat_spawning.is_empty());
     // An alternate account that cannot take the history refuses the switch
@@ -4175,15 +4015,15 @@ done
     // daemon user can, so the step only runs unprivileged.
     if unsafe { libc::geteuid() } != 0 {
         let alternate_projects = alternate_home.join("projects");
-        std::fs::remove_dir(alternate_projects.join(&project)).unwrap();
+        std::fs::remove_dir(divergent.parent().unwrap()).unwrap();
         std::fs::set_permissions(&alternate_projects, std::fs::Permissions::from_mode(0o500))
             .unwrap();
         let unwritable = recover_account(
-            &host,
+            host,
             1,
             source.clone(),
             replacement.clone(),
-            Some(generation),
+            switch(generation),
             Default::default(),
         );
         std::fs::set_permissions(&alternate_projects, std::fs::Permissions::from_mode(0o700))
@@ -4201,12 +4041,19 @@ done
         assert!(host.lock().unwrap().chat_spawning.is_empty());
         assert_eq!(std::fs::read_dir(&alternate_projects).unwrap().count(), 0);
     }
+    let subagent = |transcript: &std::path::Path| {
+        transcript
+            .with_extension("")
+            .join("subagents/agent-a1.jsonl")
+    };
+    std::fs::create_dir_all(subagent(transcript).parent().unwrap()).unwrap();
+    std::fs::write(subagent(transcript), "{\"agentId\":\"a1\"}\n").unwrap();
     let response = recover_account(
-        &host,
+        host,
         1,
         source.clone(),
         replacement.clone(),
-        Some(generation),
+        switch(generation),
         Default::default(),
     );
     if fail_publication {
@@ -4217,32 +4064,34 @@ done
         {
             let state = host.lock().unwrap();
             assert!(state.chat_spawning.is_empty());
-            assert!(state.chats[&source.id].handle().same_actor(&handle));
+            assert!(state.chats[&source.id].handle().same_actor(handle));
             assert!(!state.chats.contains_key(&replacement.id));
         }
         assert_eq!(
-            std::fs::read_to_string(&divergent).unwrap(),
+            std::fs::read_to_string(divergent).unwrap(),
             "{\"conflict\":true}\n"
         );
-        assert_eq!(
-            std::fs::read_dir(divergent.parent().unwrap())
+        let files = |directory: &std::path::Path| {
+            std::fs::read_dir(directory)
                 .unwrap()
-                .count(),
-            1
-        );
+                .filter(|entry| entry.as_ref().unwrap().path().is_file())
+                .count()
+        };
+        assert_eq!(files(divergent.parent().unwrap()), 1);
+        assert_eq!(files(subagent(divergent).parent().unwrap()), 0);
         assert_eq!(
-            std::fs::read_to_string(&transcript).unwrap(),
+            std::fs::read_to_string(transcript).unwrap(),
             "{}\n{\"shutdown\":true}\n"
         );
         let parked = original_home.with_extension("parked");
-        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::rename(original_home, &parked).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::copy(
-            parked.join(transcript.strip_prefix(&original_home).unwrap()),
-            &transcript,
+            parked.join(transcript.strip_prefix(original_home).unwrap()),
+            transcript,
         )
         .unwrap();
-        let refused = process(&host, 1, resume.clone()).unwrap_err();
+        let refused = process(host, 1, resume.clone()).unwrap_err();
         assert!(
             refused.message.contains("original account home changed"),
             "{refused:?}"
@@ -4250,11 +4099,11 @@ done
         assert!(
             host.lock().unwrap().chats[&source.id]
                 .handle()
-                .same_actor(&handle)
+                .same_actor(handle)
         );
-        std::fs::remove_dir_all(&original_home).unwrap();
-        std::fs::rename(&parked, &original_home).unwrap();
-        let response = process(&host, 1, resume.clone()).unwrap();
+        std::fs::remove_dir_all(original_home).unwrap();
+        std::fs::rename(&parked, original_home).unwrap();
+        let response = process(host, 1, resume.clone()).unwrap();
         let ServerResponse::ChatAttached { session, snapshot } = response else {
             panic!("Expected the original conversation to reopen");
         };
@@ -4263,7 +4112,7 @@ done
         assert!(snapshot.ready);
         let state = host.lock().unwrap();
         let reopened = &state.chats[&source.id].handle();
-        assert!(!reopened.same_actor(&handle));
+        assert!(!reopened.same_actor(handle));
         assert_eq!(
             reopened.confirmed_session_id().as_deref(),
             Some(conversation)
@@ -4272,7 +4121,7 @@ done
         let reopened = reopened.clone();
         drop(state);
         assert!(matches!(
-            process(&host, 1, resume.clone()).unwrap(),
+            process(host, 1, resume.clone()).unwrap(),
             ServerResponse::ChatAttached { session: retry, .. } if retry == session
         ));
         assert!(
@@ -4283,21 +4132,21 @@ done
         // A normal start can replace the ended actor with the same saved
         // descriptor. That new execution is not a reply to this recovery.
         reopened.close_for_resume().unwrap();
-        assert!(process(&host, 1, resume.clone()).is_err());
+        assert!(process(host, 1, resume.clone()).is_err());
         assert!(
             host.lock().unwrap().chats[&source.id]
                 .handle()
                 .same_actor(&reopened)
         );
-        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::rename(original_home, &parked).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::copy(
-            parked.join(transcript.strip_prefix(&original_home).unwrap()),
-            &transcript,
+            parked.join(transcript.strip_prefix(original_home).unwrap()),
+            transcript,
         )
         .unwrap();
         start(
-            &host,
+            host,
             2,
             source.clone(),
             None,
@@ -4315,7 +4164,7 @@ done
             || false,
         )
         .unwrap();
-        let refused = process(&host, 1, resume).unwrap_err();
+        let refused = process(host, 1, resume).unwrap_err();
         assert!(
             refused.message.contains("original conversation changed"),
             "{refused:?}"
@@ -4325,7 +4174,7 @@ done
                 .handle()
                 .same_actor(&different)
         );
-        process(&host, 2, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
+        process(host, 2, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
         return;
     }
     let response = response.unwrap();
@@ -4334,20 +4183,16 @@ done
     };
     assert_eq!(session.launch.session_id.as_deref(), Some(conversation));
     assert_eq!(snapshot.session_id.as_deref(), Some(conversation));
+    assert_eq!(std::fs::read(divergent).unwrap(), b"{}\n");
     assert_eq!(
-        std::fs::read(
-            alternate_home
-                .join("projects")
-                .join(project)
-                .join(format!("{conversation}.jsonl"))
-        )
-        .unwrap(),
-        b"{}\n"
+        std::fs::read(subagent(divergent)).unwrap(),
+        std::fs::read(subagent(transcript)).unwrap(),
+        "the conversation can still message the subagents it started"
     );
     assert!(handle.is_completed());
     assert!(host.lock().unwrap().chat_spawning.is_empty());
     process(
-        &host,
+        host,
         1,
         ClientRequest::ChatClose {
             chat_id: session.id,

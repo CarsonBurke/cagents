@@ -398,6 +398,8 @@ impl Server {
         let sampled_activity = state.activity();
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
+        let background_commands = state.background_commands.clone();
+        let worked_at_exit = state.worked_at_exit;
         let schedule_pending_until = state.schedule.pending_until();
         let schedule = state.schedule.outline();
         let stops_schedule = state.capabilities.stops_schedule;
@@ -408,19 +410,6 @@ impl Server {
         let compact = state.capabilities.compact;
         let prompt_eligible =
             super::super::super::accepts_prompt(&state) && self.actor.can_admit_work();
-        use crate::notifications::Kind;
-        let notification_content = [
-            Kind::Succeeded,
-            Kind::Failed,
-            Kind::Cancelled,
-            Kind::Waiting,
-            Kind::ReviewRequested,
-            Kind::Interrupted,
-            Kind::MessageReceived,
-        ]
-        .into_iter()
-        .map(|kind| (kind, chat::notification::notification_content(&state, kind)))
-        .collect();
         drop(state);
         after_copy();
         let completed = self.actor.is_completed();
@@ -478,7 +467,7 @@ impl Server {
             usage,
             requests,
             request_readings,
-            notification_content,
+            notification_content: Vec::new(),
             prompt_revision,
             native_continuity: continuity,
             close,
@@ -499,6 +488,8 @@ impl Server {
             stop_subagent,
             interrupt_stops_background,
             background_tasks: Some(background_tasks),
+            background_commands,
+            worked_at_exit,
             schedule_pending_until,
             schedule,
             stops_schedule,
@@ -519,6 +510,7 @@ impl Server {
             outbox_latest: journal.latest()?,
             waiting_attention: journal.waiting_attention,
             legacy_waiting_settled: false,
+            helper_lost: false,
             changed,
         })
     }

@@ -397,13 +397,7 @@ mod tests {
             line(),
             api::ServerLine::Ok {
                 id: 1,
-                page: None,
-                commands: None,
-                session: None,
-                start: None,
-                worktree: None,
-                channel: None,
-                agent: None,
+                reply: api::Reply::default()
             }
         );
         assert!(

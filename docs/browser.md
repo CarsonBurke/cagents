@@ -14,7 +14,17 @@ A pane that hibernates, or that cagents reopens after a restart, comes
 back on the page it showed, scrolled where it was left, with its back and
 forward history.
 
-A page's popup becomes a new-window request. Only text reaches the
+A window a page opens gets a pane of its own, beside the page's, and the two
+stay connected as in any browser: a sign-in's popup reaches the page that opened
+it through `window.opener`, and closing itself closes its pane and gives the
+keyboard back to the page. A page that opens one after the person has gone on to
+another pane or channel leaves them there; the window waits beside its page.
+While a page and a popup window it opened are both open, neither hibernates,
+which would part them, and the page stays another 30 seconds once the window
+closes, to finish what the window told it. Pages opened as tabs hibernate as
+usual. A restart, or a switch to drawing in software after a GPU failure,
+reopens each page on its own. An agent's page opens its windows through the
+daemon, as separate pages of the agent's. Only text reaches the
 clipboard: a page that copies an image is refused, and a page that reads
 the clipboard with `navigator.clipboard.read` or `readText` reads its text
 only, and only once the person allows it each time. A paste is plain
@@ -259,6 +269,17 @@ Chromium's subprocesses.
   no button press began.
 - Chromium opens a page's file dialog itself, through the desktop's file
   chooser portal.
+- A page's `alert`, `confirm`, `prompt` and `beforeunload` dialogs wait for
+  the person under the pane's toolbar, named by the origin that asks and, for
+  an embedded page, the one around it. Only then does the page go on, and it
+  takes no presses or typing meanwhile. The page chooses when a dialog
+  appears, so accepting takes no press or key for the first half second, nor
+  for half a second after the person last typed what they were typing then.
+  One dialog shows at a time, and another frame's waits for it, except that
+  the question before leaving goes first. A dialog goes when its page does,
+  when the pane is told to go elsewhere, after which the page asks nothing
+  more, and with a pane that hibernates. An agent answers the dialogs of a
+  pane it drives over DevTools; while it isn't connected they are dismissed.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in
@@ -273,11 +294,13 @@ Chromium's subprocesses.
   in folder; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person
-    presses a key or button in the pane. One the page starts by itself
-    after another waits, nothing written, until the person allows or blocks
-    it, as Chrome asks. The host decides this itself rather than rely on
-    Chrome's download limiter, which belongs to Chrome's own browser
-    windows, not to the Alloy-style windowless browsers the panes use.
+    presses a key or button in the pane, or one at the very address they
+    opened. After the first, one that address redirects to, or a page
+    starts by itself, waits, nothing written, until the person allows or
+    blocks it, as Chrome asks. The host decides this itself rather than
+    rely on Chrome's download limiter, which belongs to Chrome's own
+    browser windows, not to the Alloy-style windowless browsers the panes
+    use.
   - An interrupted download stays in the host, since Chromium resumes one
     interrupted for a transient reason by itself. Its row says why it
     stopped and offers Resume until it goes on or is cancelled.
@@ -383,7 +406,10 @@ ELFs name as NEEDED and do not find beside them, mapped through
 `packaging/cef-runtime-depends`; the packager fails on a library the table
 leaves out and on an entry nothing needs. The release builder runs the
 shipped host, cross-checks the Depends with `dpkg-shlibdeps`, and the offline
-Ubuntu 24.04 smoke installs the package and runs the host there.
+Ubuntu 24.04 smoke installs each package and has its host draw a page there.
+`cagents-browser --self-test` does that on any installation, without a desktop:
+it starts a snapshot host, draws a page and fails, saying why, if the page
+comes back blank or not at all.
 
 The release builder keeps the prepared distribution in its cache's `cef/`
 directory, and the release workflow caches it by `scripts/cef-dist`'s hash. A

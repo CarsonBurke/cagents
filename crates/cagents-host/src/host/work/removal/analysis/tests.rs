@@ -370,7 +370,7 @@ fn ignored_files_are_listed_and_bound_by_the_token() {
 }
 
 #[test]
-fn a_checked_out_submodule_blocks() {
+fn a_checked_out_submodule_is_beyond_a_snapshot() {
     let fixture = Fixture::new();
     let head = fixture.head();
     git(
@@ -386,11 +386,54 @@ fn a_checked_out_submodule_blocks() {
     std::fs::create_dir_all(fixture.worktree.join("sub")).unwrap();
     assert!(!matches!(fixture.inspect().verdict, Verdict::Blocked(_)));
 
-    std::fs::create_dir_all(fixture.worktree.join("sub/.git")).unwrap();
-    assert_eq!(
-        blocker(&fixture.inspect()),
-        &Blocker::Submodule("sub".into())
+    git(
+        &fixture.worktree,
+        &["clone", "-q", fixture.repository.to_str().unwrap(), "sub"],
     );
+    let inspection = fixture.inspect();
+    assert_eq!(inspection.verdict, DISCARD_ONLY);
+    assert_eq!(inspection.nested, ["sub/"]);
+}
+
+/// `git submodule deinit` empties the folder, while the submodule's own
+/// repository, with commits that may be nowhere else, stays in the worktree's
+/// record and goes with it.
+#[test]
+fn a_submodule_no_longer_checked_out_is_unsaved() {
+    let fixture = Fixture::new();
+    let add = |name: &str| {
+        git(
+            &fixture.worktree,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                fixture.repository.to_str().unwrap(),
+                name,
+            ],
+        );
+    };
+    add("libs/sub");
+    add("shown");
+    git(&fixture.worktree, &["commit", "-q", "-m", "submodules"]);
+    // One still checked out is named once.
+    assert_eq!(fixture.inspect().nested, ["libs/sub/", "shown/"]);
+
+    git(
+        &fixture.worktree,
+        &["submodule", "--quiet", "deinit", "-f", "libs/sub"],
+    );
+    assert!(fixture.admin().join("modules/libs/sub/HEAD").exists());
+    git(
+        &fixture.worktree,
+        &["submodule", "--quiet", "deinit", "-f", "shown"],
+    );
+    std::fs::remove_dir_all(fixture.admin().join("modules/shown")).unwrap();
+    let inspection = fixture.inspect();
+    assert_eq!(inspection.verdict, DISCARD_ONLY);
+    assert_eq!(inspection.nested, ["libs/sub/"]);
 }
 
 #[test]
@@ -524,6 +567,23 @@ fn detached_commits_no_ref_reaches_are_unsaved() {
             beyond_snapshot: false,
         }
     );
+}
+
+/// A removal reads the content again after saving it.
+#[test]
+fn a_removals_own_snapshot_holds_nothing_for_it() {
+    let fixture = Fixture::new();
+    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+    write(&fixture.worktree, "one.txt", "one\n");
+    commit(&fixture.worktree, "one");
+    let request = fixture.request();
+    let cancellation = CancellationToken::new();
+    let first = fixture.inspect();
+    let taken = snapshot(&request, first.token.as_deref().unwrap(), &cancellation).unwrap();
+
+    let again = inspect_again(&request, Some(&taken), &cancellation).unwrap();
+    assert_eq!((again.verdict, again.token), (first.verdict, first.token));
+    assert_eq!(fixture.inspect().verdict, Verdict::CommitsKept);
 }
 
 #[test]
@@ -715,11 +775,22 @@ fn a_merged_pull_request_head_lands_the_commits() {
     commit(&fixture.repository, "merge #1");
     assert_eq!(fixture.inspect().verdict, Verdict::CommitsKept);
 
-    let request = Request {
+    // A pull request merged into another branch says nothing about main.
+    let elsewhere = Request {
         merged_head: Some(fixture.head()),
         ..fixture.request()
     };
-    assert_eq!(fixture.inspect_with(&request).verdict, Verdict::Landed);
+    assert_eq!(
+        fixture.inspect_with(&elsewhere).verdict,
+        Verdict::CommitsKept
+    );
+    let request = Request {
+        targets: vec!["refs/heads/main".into()],
+        ..elsewhere
+    };
+    let inspection = fixture.inspect_with(&request);
+    assert_eq!(inspection.verdict, Verdict::Landed);
+    assert_eq!(inspection.landed_in.as_deref(), Some("refs/heads/main"));
 }
 
 #[test]
@@ -852,11 +923,51 @@ fn only_a_canonical_top_level_is_inspected() {
 }
 
 #[test]
-fn git_before_2_40_is_unsupported() {
-    assert!(super::supported("git version 2.40.0"));
-    assert!(super::supported("git version 3.0.1.windows.1"));
-    assert!(!super::supported("git version 2.39.5 (Apple Git-154)"));
-    assert!(!super::supported("not git"));
+fn the_documented_git_is_enough_to_inspect() {
+    let at_least = |version| super::at_least(version, super::MINIMUM_GIT);
+    assert!(at_least("git version 2.36.0"));
+    assert!(at_least("git version 2.39.5 (Apple Git-154)"));
+    assert!(at_least("git version 3.0.1.windows.1"));
+    assert!(!at_least("git version 2.35.9"));
+    assert!(!at_least("not git"));
+}
+
+/// Without merge proofs a squash-merged branch still keeps its commits, and
+/// landed content that is uncommitted here counts as unsaved.
+#[test]
+fn git_before_2_40_proves_no_merge() {
+    let fixture = Fixture::new();
+    write(&fixture.worktree, "a.txt", "new\n");
+    commit(&fixture.worktree, "feature");
+    write(&fixture.repository, "a.txt", "new\n");
+    commit(&fixture.repository, "squashed");
+    let inspect = |version| {
+        super::analyze_with(
+            version,
+            &fixture.request(),
+            super::Objects::Quarantine,
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap()
+        .inspection
+        .verdict
+    };
+    assert_eq!(inspect("git version 2.40.0"), Verdict::Landed);
+    assert_eq!(inspect("git version 2.39.5"), Verdict::CommitsKept);
+
+    write(&fixture.repository, "d/c.txt", "landed\n");
+    commit(&fixture.repository, "more");
+    write(&fixture.worktree, "d/c.txt", "landed\n");
+    assert_eq!(inspect("git version 2.40.0"), Verdict::Landed);
+    assert!(matches!(
+        inspect("git version 2.39.5"),
+        Verdict::Unsaved {
+            uncommitted: true,
+            unreachable: false,
+            beyond_snapshot: false
+        }
+    ));
 }
 
 #[test]

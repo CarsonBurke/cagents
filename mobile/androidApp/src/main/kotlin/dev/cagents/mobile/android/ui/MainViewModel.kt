@@ -6,7 +6,9 @@ import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
+import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.PreferencesSetStore
+import dev.cagents.mobile.android.data.PreferencesStartStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
 import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.StartsUnderWay
@@ -18,6 +20,7 @@ import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.AnswerTurns
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
@@ -28,6 +31,7 @@ import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.WorkStarter
+import dev.cagents.mobile.client.answerFailure
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.pairAgainToStartWork
@@ -37,7 +41,9 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SendMode
+import dev.cagents.mobile.protocol.TerminalHistory
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -238,8 +244,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** A conversation the app's own notification asked for, until it is shown. */
     val requestedConversation: StateFlow<String?> = graph.conversationLinks.requested
 
+    /** It shows, in place of whatever was open over the lists: it is what the person wants now. */
     fun conversationOpened(session: String) {
+        endDeciding()
         graph.conversationLinks.opened(session)
+    }
+
+    /** The session whose request is open over the Attention list, with its computer's ID. */
+    private val decidingOn = MutableStateFlow<Pair<String, String>?>(null)
+
+    /**
+     * The session whose request is open over the Attention list, to answer
+     * it there. Kept here since the app lock takes the screen away while a
+     * notification can still open something else.
+     */
+    val deciding: StateFlow<String?> = combine(decidingOn, settings) { on, settings ->
+        // Another computer's session means nothing here.
+        on?.takeIf { it.first == settings.computerId }?.second
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    fun decide(session: String) {
+        decidingOn.value = settings.value.computerId to session
+    }
+
+    fun endDeciding() {
+        decidingOn.value = null
     }
 
     private val _phoneKey = MutableStateFlow<Result<PhoneKeyInfo>?>(null)
@@ -412,6 +441,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Stops following [session]'s terminal, unless another has taken its place. */
     fun unwatchTerminal(session: String) = controller.unwatchTerminal(session)
 
+    /**
+     * Reads the newest rows of the terminal followed or those [above] a page
+     * read before. One of [read] and [refused] hears of it: with why, and
+     * whether those rows are gone from the terminal for good.
+     */
+    fun readTerminalHistory(session: String, above: String?, read: (TerminalHistory) -> Unit, refused: (String, gone: Boolean) -> Unit) {
+        viewModelScope.launch {
+            var gone = false
+            failureOf({ e ->
+                gone = e is RequestFailed && e.code == ErrorCode.NotFound
+                explain(e)
+            }) { read(controller.readTerminalHistory(session, above)) }?.let { refused(it, gone) }
+        }
+    }
+
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
     suspend fun readConversation(session: String, checkpoint: String) =
         controller.readConversation(session, checkpoint)
@@ -441,7 +485,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Answers a request; [done] says whether the computer took it. Once it
      * has, [settled] is kept for the transcript, as long as the computer
-     * that shows is still the one it was answered on.
+     * that shows is still the one it was answered on. The conversation is
+     * followed until then, though the person may leave it meanwhile: the
+     * computer drops an answer whose conversation is let go.
      */
     fun answer(
         session: String,
@@ -453,56 +499,101 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         done: (Boolean) -> Unit,
     ) {
         val changes = remote.value.computerChanges
+        openConversation(session)
         act(
             onSuccess = {
+                closeConversation(session)
                 settled?.let { settledRequests.add(it, changes) }
                 done(true)
             },
-            onFailure = { done(false) },
+            onFailure = {
+                closeConversation(session)
+                done(false)
+            },
+            explain = { answerFailure(it, computer()) },
         ) { controller.answer(session, request, action, answers, note) }
     }
 
-    /** The New channel or New tab sheet showing, by its sheet's ID, kept across rotation. */
-    private var newWork: NewWorkRun? = null
+    private val _answering = MutableStateFlow<Map<Answering, String>>(emptyMap())
 
-    /** What each sheet's start holds, outliving the app. */
-    private val startsUnderWay = StartsUnderWay(app.getSharedPreferences("starts", android.content.Context.MODE_PRIVATE))
+    /** The answers given from Attention that are under way: the label of each. */
+    internal val answering: StateFlow<Map<Answering, String>> = _answering.asStateFlow()
+
+    /** The computer takes one answer from a list at a time, so one tapped meanwhile waits its turn. */
+    private val answerTurns = AnswerTurns()
 
     /**
-     * What [sheet] has loaded and started; the same run while the sheet stays
-     * open. A sheet back after the app was ended carries on from what its
-     * start kept, and the [prompt] the sheet kept.
+     * Gives [answer] to the request [entry] leads with, once: its card waits
+     * until the computer takes the request away, or says why it didn't take
+     * the answer.
      */
-    internal fun newWork(sheet: String, prompt: String): NewWorkRun =
-        newWork?.takeIf { it.sheet == sheet } ?: run {
-            val (memory, error) = startsUnderWay.read(sheet) ?: (StartMemory() to null)
-            NewWorkRun(
-                sheet = sheet,
-                scope = viewModelScope,
-                starter = WorkStarter(controller, { UUID.randomUUID().toString() }, memory),
-                restoredError = error,
-                restoredPrompt = prompt,
-                loadOptions = controller::workOptions,
-                describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
-                describeLoad = { e -> optionsFailure(e) },
-                onStarted = ::followStart,
-                keep = { kept, error -> startsUnderWay.write(sheet, kept, error) },
-            )
-        }.also {
-            if (it !== newWork) {
-                newWork?.close()
-                newWork = it
+    internal fun answer(entry: AttentionEntry, answer: QuickAnswer) {
+        val session = entry.session?.id ?: return
+        val request = entry.request ?: return
+        val key = Answering.of(entry) ?: return
+        fun waits(shown: Attention) = shown.inbox.needsYou.any { Answering.of(it) == key }
+        // As of the computer it shows from: a card of the last computer's,
+        // tapped as a switch lands, answers nothing.
+        if (!waits(attention.value)) return
+        var claimed = false
+        _answering.update { under ->
+            claimed = key !in under
+            if (claimed) under + (key to answer.label) else under
+        }
+        if (!claimed) return
+        viewModelScope.launch {
+            try {
+                // One answered elsewhere, or the last computer's, while this waited its turn asks nothing any more.
+                val given = answerTurns.take { if (waits(attention.value)) controller.answer(session, request, answer) }
+                if (!given) return@launch
+                // The list follows; a card still there after that can be answered again.
+                withTimeoutOrNull(ANSWER_SETTLES) { attention.first { shown -> !waits(shown) } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _messages.send(answerFailure(e, computer()))
+            } finally {
+                _answering.update { it - key }
             }
         }
-
-    /** [sheet] closed: what it loaded is let go. A start under way still finishes. */
-    internal fun closeNewWork(sheet: String) {
-        startsUnderWay.forget(sheet)
-        newWork?.takeIf { it.sheet == sheet }?.let {
-            it.close()
-            newWork = null
-        }
     }
+
+    /** The New chat sheets' runs, kept across rotation; what their starts hold also outlives the app. */
+    private val newWork = NewWorkRuns(
+        StartsUnderWay(PreferencesStartStore(app.getSharedPreferences("starts", android.content.Context.MODE_PRIVATE))),
+    ) { target, kept, finished, keep ->
+        NewWorkRun(
+            sheet = target.sheet,
+            keeper = DraftKeeper(drafts, settings.value.computer, target.draft, viewModelScope),
+            scope = viewModelScope,
+            starter = WorkStarter(controller, { UUID.randomUUID().toString() }, kept?.memory ?: StartMemory()),
+            restoredError = kept?.error,
+            finished = finished,
+            options = StartOptions(viewModelScope, controller::workOptions, ::optionsFailure),
+            describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
+            onStarted = ::followStart,
+            keep = keep,
+        )
+    }
+
+    /** What [target]'s sheet has loaded and started; see [NewWorkRuns.open]. */
+    internal fun newWork(target: NewWorkTarget): NewWorkRun = newWork.open(target, settings.value.computerId)
+
+    internal fun closeNewWork(sheet: String) = newWork.close(sheet)
+
+    /** The project a chat was last started in from this phone, by computer. */
+    private val startedIn = PreferencesTextStore(app.getSharedPreferences("started-in", android.content.Context.MODE_PRIVATE))
+
+    /**
+     * Where a chat not asked for in any one project starts: the project the
+     * phone last started one in, or the computer's only one. Otherwise null,
+     * for the person to choose.
+     */
+    internal fun projectToStartIn(): String? =
+        projectToStartIn(startedIn.read(settings.value.computerId), remote.value.projects.orEmpty().map { it.id })
+
+    /** A chat was started in [project]; see [projectToStartIn]. */
+    internal fun startedIn(project: String) = startedIn.write(settings.value.computerId, project)
 
     private val _starting = MutableStateFlow<Map<String, PendingStart>>(emptyMap())
 
@@ -553,10 +644,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun act(
         onSuccess: () -> Unit = {},
         onFailure: () -> Unit = {},
+        explain: (Exception) -> String = ::explain,
         block: suspend () -> Unit,
     ) = viewModelScope.launch {
         val failure = try {
-            failureOf(block)
+            failureOf(explain, block)
         } catch (e: CancellationException) {
             onFailure()
             throw e
@@ -571,26 +663,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Runs [block] and says what went wrong, for the person; null when it worked. */
-    private suspend fun failureOf(block: suspend () -> Unit): String? = try {
+    private suspend fun failureOf(explain: (Exception) -> String = ::explain, block: suspend () -> Unit): String? = try {
         block()
         null
-    } catch (e: RequestFailed) {
-        if (e.code == ErrorCode.UnknownOp) {
-            unknownOpHint(settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) })
-        } else {
-            e.message ?: "The computer refused."
-        }
-    } catch (e: ConnectionLost) {
-        "Not connected to the computer. Try again once it reconnects."
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        e.message ?: "That didn't work."
+        explain(e)
+    }
+
+    private fun explain(e: Exception): String = when {
+        e is RequestFailed && e.code == ErrorCode.UnknownOp -> unknownOpHint(computer())
+        e is RequestFailed -> e.message ?: "The computer refused."
+        e is ConnectionLost -> "Not connected to the computer. Try again once it reconnects."
+        else -> e.message ?: "That didn't work."
+    }
+}
+
+/** A request answered from Attention: a token tells one session's requests apart, not two sessions'. */
+internal data class Answering(val session: String, val token: String) {
+    companion object {
+        fun of(entry: AttentionEntry): Answering? {
+            return Answering(entry.session?.id ?: return null, entry.request?.token ?: return null)
+        }
     }
 }
 
 /** How long a started agent waits to be listed before its channel stops showing it as starting. */
 private val STARTING_WAIT = 30.seconds
+
+/** How long an answered request may take to leave the list. */
+private val ANSWER_SETTLES = 10.seconds
 
 /** How many notices Clear all acknowledges at once, so a long section doesn't flood the connection. */
 private const val ACKNOWLEDGING_AT_ONCE = 4

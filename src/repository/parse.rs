@@ -955,9 +955,16 @@ pub fn parse_working_files(output: &[u8]) -> Result<WorkingFiles, GitParseError>
         *tracked |= field[0] != b'?';
     }
     let tracked_count = tagged.values().filter(|tracked| **tracked).count();
+    let untracked = tagged
+        .values()
+        .enumerate()
+        .filter(|(_, tracked)| !**tracked)
+        .filter_map(|(index, _)| u32::try_from(index).ok())
+        .collect();
     Ok(WorkingFiles {
         paths: tagged.into_keys().collect(),
         tracked_count,
+        untracked,
         ..WorkingFiles::default()
     })
 }
@@ -1266,7 +1273,8 @@ pub(super) fn parse_batch_blobs(
 ///
 /// `--porcelain` lines are `<flag> TAB <from>:<to> TAB <summary>`, and `!`
 /// means a remote refused the update, which is definitive evidence that its
-/// ref did not move. A remote with several push URLs is pushed to each in
+/// ref did not move, unless the summary is `[remote failure]`: then it never
+/// said. A remote with several push URLs is pushed to each in
 /// turn, each reporting under its own `To` header, and one can refuse what
 /// another accepted. So the push was refused only when every destination it
 /// was sent to reported `!`; a destination that reported nothing, perhaps
@@ -1277,19 +1285,82 @@ pub(super) fn push_refused_everywhere(
     refspec: &str,
     destinations: Option<&[OsString]>,
 ) -> bool {
-    let flags: Vec<u8> = output
+    let refusals: Vec<bool> = output
         .split(|byte| *byte == b'\n')
         .filter_map(|line| {
             let mut columns = line.split(|byte| *byte == b'\t');
             let flag = columns.next()?;
-            (columns.next()? == refspec.as_bytes()).then(|| flag.first().copied().unwrap_or(b' '))
+            (columns.next()? == refspec.as_bytes()).then(|| {
+                flag.first() == Some(&b'!')
+                    && !columns
+                        .next()
+                        .is_some_and(|summary| summary.starts_with(b"[remote failure]"))
+            })
         })
         .collect();
     destinations.is_some_and(|destinations| {
         !destinations.is_empty()
-            && flags.len() == destinations.len()
-            && flags.iter().all(|flag| *flag == b'!')
+            && refusals.len() == destinations.len()
+            && refusals.iter().all(|refused| *refused)
     })
+}
+
+/// Whether a failed push may have sent a destination the update, as far as
+/// its output tells.
+///
+/// Git's exit status doesn't: a connection lost over HTTP ends with 1, as a
+/// `pre-push` hook's refusal does, and the server may still apply what it was
+/// sent. But the hook runs first, so Git then prints neither a status for the
+/// ref nor `Done`, and says nothing of the connection. A hook that prints one
+/// of these itself only makes the outcome less certain.
+pub(super) fn push_may_have_sent(
+    stdout: &[u8],
+    stderr: &[u8],
+    refspec: &str,
+    destinations: Option<&[OsString]>,
+) -> bool {
+    // What one destination reported follows its hook's output, so it is kept.
+    // An earlier one's may be among what is left out.
+    let several = destinations.is_none_or(|destinations| destinations.len() != 1);
+    let dropped = crate::process::OUTPUT_DROPPED.trim_ascii_end();
+    stdout.split(|byte| *byte == b'\n').any(|line| {
+        line == b"Done"
+            || line.split(|byte| *byte == b'\t').nth(1) == Some(refspec.as_bytes())
+            || several && line == dropped
+    }) || stderr.split(|byte| *byte == b'\n').any(|line| {
+        [
+            b"error: RPC failed".as_slice(),
+            b"send-pack: unexpected disconnect",
+            b"fatal: the remote end hung up unexpectedly",
+        ]
+        .iter()
+        .any(|start| line.starts_with(start))
+            || several && line == dropped
+    })
+}
+
+/// Whether a failed push that shows no sign of having sent anything, by
+/// [`push_may_have_sent`], says that Git never reached the remote.
+///
+/// Git ends with one of these when it can't read what refs the remote has,
+/// which it does before it sends anything; a connection lost later ends with
+/// another message.
+pub(super) fn push_never_connected(stderr: &[u8]) -> bool {
+    stderr
+        .split(|byte| *byte == b'\n')
+        .rfind(|line| line.starts_with(b"fatal: "))
+        .is_some_and(|line| {
+            [
+                b"fatal: Could not read from remote repository.".as_slice(),
+                b"fatal: unable to access '",
+                b"fatal: Authentication failed for '",
+                b"fatal: could not read Username for '",
+                b"fatal: could not read Password for '",
+            ]
+            .iter()
+            .any(|start| line.starts_with(start))
+                || line.starts_with(b"fatal: repository '") && line.ends_with(b"' not found")
+        })
 }
 
 /// Classifies raw bytes without ever decoding them lossily.

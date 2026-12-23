@@ -2,18 +2,20 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
+import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.DetailKind
-import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.RequestKind
@@ -22,9 +24,11 @@ import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.ServerLine
+import dev.cagents.mobile.protocol.StartAccount
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Surface
+import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
@@ -179,6 +183,13 @@ class RecordedMessagesTest {
         assertEquals(2, screen.rows)
         assertEquals(listOf("Running tests", "  3 passed"), screen.lines)
         assertFalse(screen.clipped)
+
+        assertFalse(screen.earlier)
+        assertTrue(event<Event.TerminalScreenUpdated>("event terminal_screen with rows above it").screen.earlier)
+        assertEquals(
+            TerminalHistory(80, listOf("Running tests", ""), above = "412-80-8-9f86d081884c7d65"),
+            assertIs<ServerLine.Ok>(server("ok terminal history")).history,
+        )
 
         val ending = event<Event.TerminalWatchEnded>("event terminal_ended").ending
         assertEquals(terminal.id, ending.session)
@@ -459,6 +470,21 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun startingWorkOffersModelsAndAccounts() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start choices")).welcome.supports(Feature.StartChoices))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartChoices))
+        val (codex, claude) = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with models and accounts")).start).providers
+        assertEquals(ModelChoice("gpt-5.5", "GPT-5.5", listOf("low", "high"), "low"), codex.models[0])
+        assertEquals("gpt-5.5", codex.defaultModel)
+        assertEquals("codex/system" to null, codex.defaultAccount to codex.preferredAccount)
+        assertEquals(null to "claude/system", claude.defaultAccount to claude.preferredAccount)
+        val (personal, work) = codex.accounts
+        assertEquals(StartAccount("codex/system", "Personal", "Pro", Allowance("Weekly", 57, 1700000000000)), personal)
+        assertTrue(work.limited && work.signedOut)
+        assertEquals(listOf("gpt-5.5-mini"), work.offer?.models?.map { it.id })
+    }
+
+    @Test
     fun aPhonePairedBeforeStartingWorkIsToldToPairAgain() {
         val withheld = assertIs<ServerLine.WelcomeLine>(server("welcome start work withheld")).welcome
         assertFalse(withheld.supports(Feature.StartWork))
@@ -496,6 +522,8 @@ class RecordedMessagesTest {
             "conversation.unwatch" to Call.UnwatchConversation(session),
             "terminal.watch" to Call.WatchTerminal(session),
             "terminal.unwatch" to Call.UnwatchTerminal(session),
+            "terminal.history" to Call.ReadTerminalHistory(session),
+            "terminal.history above" to Call.ReadTerminalHistory(session, above = "412-80-8-9f86d081884c7d65"),
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),
@@ -513,6 +541,11 @@ class RecordedMessagesTest {
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),
             "conversation.answer with note" to Call.Answer(session, "r2", "deny", emptyList(), note = "Use the staging database instead."),
+            "request.answer" to Call.AnswerRequest("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", "pR1q8cJm0kXz4Vb2nT7wYg", "allow"),
+            "request.answer with choice and note" to Call.AnswerRequest(
+                "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", "pR1q8cJm0kXz4Vb2nT7wYg", "deny",
+                listOf(FieldAnswer("registry", listOf("crates-io"))), note = "Wait until the changelog is merged.",
+            ),
             "conversation.remove_queued" to Call.RemoveQueued(session, "q1"),
             "conversation.send_queued_now" to Call.SendQueuedNow(session),
             "conversation.set_model" to Call.SetModel(session, "opus", "high"),
@@ -536,6 +569,11 @@ class RecordedMessagesTest {
                 "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", "workspaceWrite",
                 "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94",
                 model = "gpt-5.5", reasoning = "high",
+            ),
+            "session.start on an account" to Call.StartSession(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", null,
+                "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
+                model = "gpt-5.5-mini", account = "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46",
             ),
             // The worked example in docs/mobile-api.md.
             "notifications.register" to Call.RegisterPush(

@@ -1788,7 +1788,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
 
     // While cagents chooses, it starts on the system login.
     let starts = app.starts_new_work(Provider::Claude).unwrap();
-    assert!(starts.automatic);
+    assert_eq!(starts.default, None);
     assert_eq!(app.default_account(Provider::Claude).id(), system);
     let state = &app.account_ui;
     assert_eq!(
@@ -1885,10 +1885,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{spoken:?}"
     );
     let inspected = rendered_texts(switcher(&app, &first), 360.0);
-    assert!(
-        inspected.contains(&"Used for new chats".to_owned()),
-        "{inspected:?}"
-    );
+    assert!(inspected.contains(&"Automatic".to_owned()), "{inspected:?}");
     // A managed account is what the switcher lists, and the CLI's own
     // login is named for what it is, so neither row says where it lives
     // on a line of its own.
@@ -1922,7 +1919,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     registry.set_default(&app.account_ui.account(&first).unwrap().account);
     app.account_ui.set_registry(registry);
     let starts = app.starts_new_work(Provider::Claude).unwrap();
-    assert!(!starts.automatic);
+    assert_eq!(starts.default.as_ref(), Some(&first));
     let state = &app.account_ui;
     assert_eq!(
         choice_of(&starts, state.account(&first).unwrap()),
@@ -1983,8 +1980,177 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
 }
 
+/// While the reader's default is out, new chats start on another account.
+/// The default stays their choice, and the pane and the status bar's switcher
+/// both show where new chats start meanwhile.
+#[test]
+fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
+    use crate::ui_controls::Choice;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let default = app.account_ui.add_managed_fixture(provider, 411);
+    let other = app.account_ui.add_managed_fixture(provider, 412);
+    let account = app.account_ui.account(&default).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&account));
+    app.account_ui
+        .set_session_usage_fixture(&default, Some(0.9));
+    app.account_ui.set_session_usage_fixture(&other, Some(0.1));
+    let choices = |app: &Cagents| {
+        let starts = app.starts_new_work(provider).unwrap();
+        [&default, &other].map(|id| choice_of(&starts, app.account_ui.account(id).unwrap()))
+    };
+    let tags = |app: &Cagents| {
+        let shown = app.chip_lead(provider).unwrap().0.id.clone();
+        let texts = rendered_texts(
+            app.account_switcher(provider, &shown, app.account_ui.now_ms),
+            360.0,
+        );
+        let tags = ["Default", "Used for new chats", "Automatic"]
+            .into_iter()
+            .filter(|tag| texts.iter().any(|text| text == tag))
+            .collect::<Vec<_>>();
+        (shown, tags)
+    };
+    // It is used until it is out, however little is left.
+    assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
+    assert_eq!(tags(&app), (default.clone(), Vec::new()));
+
+    app.account_ui
+        .set_session_usage_fixture(&default, Some(1.0));
+    assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
+    assert_eq!(
+        tags(&app),
+        (other.clone(), vec!["Default", "Used for new chats"])
+    );
+    // New chats already start on the other account, so nothing is suggested.
+    let mut forecasts = forecast::Forecasts::default();
+    forecasts.next_up.insert(
+        provider,
+        forecast::NextUp {
+            account: other.clone(),
+            remaining_basis_points: 9_000,
+            window_remaining_basis_points: 5_000,
+            window: crate::account::routing::ScoredWindow::Session,
+        },
+    );
+    app.account_ui.forecasts = Arc::new(forecasts);
+    assert!(suggestion(&app, provider).is_none());
+
+    // It can be made the default in turn, from either place.
+    let name = |id: &AccountId| {
+        app.account_ui
+            .display_name(app.account_ui.account(id).unwrap())
+            .to_owned()
+    };
+    let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+    let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+    let pressed = press(
+        group(&app, provider, &layout, None),
+        size,
+        &format!("Start new chats on {}", name(&other)),
+    );
+    assert!(
+        matches!(pressed.as_slice(), [Message::AccountUi(Action::SetDefault(id))] if *id == other),
+        "{pressed:?}"
+    );
+    let spoken = accessible(
+        app.account_switcher(provider, &other, app.account_ui.now_ms),
+        iced::Size::new(360.0, 600.0),
+    )
+    .into_iter()
+    .map(|(label, _, _)| label)
+    .collect::<Vec<_>>();
+    assert!(
+        spoken.contains(&format!("{}, chosen automatically", name(&other)))
+            && spoken.contains(&format!("Use {} by default", name(&default))),
+        "{spoken:?}"
+    );
+
+    // With no other account to take it, new chats wait for the default.
+    app.account_ui.set_session_usage_fixture(&other, Some(1.0));
+    assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
+    assert_eq!(tags(&app), (default.clone(), Vec::new()));
+}
+
+/// A new chat's composer says why it starts on another account than the
+/// default, both where it shows that account and where it still shows the
+/// default, which ran out after the draft was opened.
+#[test]
+fn a_new_chat_says_why_it_leaves_the_default() {
+    use crate::account::routing::Hold;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let [default, other] = [413, 414].map(|key| app.account_ui.add_managed_fixture(provider, key));
+    let account = |app: &Cagents, id| app.account_ui.account(id).unwrap().account.clone();
+    let chosen = account(&app, &default);
+    app.choose_accounts_for_test(|registry| registry.set_default(&chosen));
+    app.account_ui.set_session_usage_fixture(&other, Some(0.1));
+    let said = |app: &Cagents, hold: Hold| {
+        [&default, &other].map(|id| {
+            let mut recipe = crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: "/elsewhere".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            account(app, id).bind_home(&mut recipe).unwrap();
+            hold.record(&mut recipe);
+            let accounts = app.chat_accounts(provider, &recipe).unwrap();
+            assert!(
+                accounts
+                    .choices
+                    .iter()
+                    .any(|choice| choice.selected && choice.id == id)
+            );
+            accounts.rerouted
+        })
+    };
+    app.account_ui
+        .set_session_usage_fixture(&default, Some(0.9));
+    assert_eq!(said(&app, Hold::Preferred), [None, None]);
+
+    app.account_ui
+        .set_session_usage_fixture(&default, Some(1.0));
+    assert_eq!(
+        said(&app, Hold::Preferred),
+        [
+            Some(
+                "This account is out, so new conversations start on another until it has usage again."
+            ),
+            Some(
+                "Your default account is out, so new conversations start here until it has usage again."
+            ),
+        ]
+    );
+    // One the reader picked for the chat stays, so there is nothing to say.
+    assert_eq!(said(&app, Hold::Pinned), [None, None]);
+
+    let now = app.account_ui.now_ms;
+    app.account_ui
+        .account_mut(&default)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", now));
+    assert_eq!(
+        said(&app, Hold::Preferred),
+        [
+            Some(
+                "This account isn't signed in, so new conversations start on another until it is."
+            ),
+            Some(
+                "Your default account isn't signed in, so new conversations start here until it is."
+            ),
+        ]
+    );
+}
+
 /// A heading folds its accounts away, and shows their history above
-/// them on request.
+/// them once there is some or on request.
 #[test]
 fn a_heading_folds_its_accounts_and_shows_their_history() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -2034,7 +2200,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         let state = &app.account_ui;
         state.name(state.account(&id).unwrap(), false)
     };
-    // History is shown on request, not by default.
+    // With no history to show, it takes no room until asked for.
     let shown = texts(&app, 1_400.0);
     assert!(!shown.contains(&unavailable), "{shown:?}");
     assert!(shown.contains(&account_name(&app)), "{shown:?}");
@@ -2074,6 +2240,10 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
             "width {width}: {shown:?}"
         );
     }
+    assert_eq!(
+        app.settings.usage_history_shown(Provider::Claude),
+        Some(true)
+    );
     // Folded, the heading stays and its accounts go.
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     let folded = texts(&app, 1_400.0);
@@ -2085,4 +2255,112 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     assert!(!folded.contains(&unavailable), "{folded:?}");
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
+    // Putting an empty history away is no choice to hide what comes later.
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(!texts(&app, 1_400.0).contains(&unavailable));
+    assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
+}
+
+/// A provider with usage history shows it without being asked, even when
+/// none of it falls in the chart's range, until the person hides it: a choice
+/// kept in the settings, for that provider alone.
+#[test]
+fn usage_history_shows_by_default_until_hidden() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut other = crate::app::tests::context_inspector_test_app(false);
+    for app in [&mut app, &mut other] {
+        app.settings_path = Some(path.clone());
+        app.settings_write_blocked = false;
+    }
+    // One cagents added stays listed while its CLI is missing.
+    app.account_ui.add_managed_fixture(Provider::Claude, 8802);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.4,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let inputs = [Provider::Claude, Provider::Codex]
+        .map(|provider| forecast::Input {
+            id: Account::system(provider).id(),
+            name: provider.label().into(),
+            cache_key: None,
+            account: Account::system(provider),
+            snapshot: Some(snapshot.clone()),
+            listed: true,
+            enabled: true,
+            signed_in: true,
+        })
+        .into();
+    let mut forecasts = forecast::compute_from_remote_result(
+        inputs,
+        Ok(Some(Default::default())),
+        &forecast::Forecasts::default(),
+        now,
+        forecast::ChartRange::ThreeDays,
+    );
+    for forecast in forecasts.providers.values_mut() {
+        forecast.chart = None;
+        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+    }
+    app.account_ui.forecasts = Arc::new(forecasts);
+    let shows = |app: &Cagents, provider| {
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+            .iter()
+            .any(|text| text.contains("No readings in the last"))
+    };
+    assert!(shows(&app, Provider::Claude));
+    assert!(shows(&app, Provider::Codex));
+
+    let control = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        accessible(
+            group(app, Provider::Claude, &layout, None),
+            iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0),
+        )
+        .iter()
+        .any(|(name, _, _)| *name == format!("{} usage history", Provider::Claude.label()))
+    };
+    // The control is there exactly where there is history in view to hide:
+    // not under a folded heading, nor for a CLI that went missing.
+    assert!(control(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    assert!(!control(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    app.account_ui.installed.insert(Provider::Claude, false);
+    assert!(!control(&app));
+    assert!(!shows(&app, Provider::Claude));
+    app.account_ui.installed.insert(Provider::Claude, true);
+
+    let task = app.update(Message::AccountUi(Action::History(Provider::Claude)));
+    crate::app::tests::settle_settings_task(&mut app, task);
+    let saved = crate::settings::load(&path).unwrap();
+    assert_eq!(saved.usage_history_shown(Provider::Claude), Some(false));
+    // Another open window takes the choice, and its own saves keep it.
+    drop(other.update(Message::SharedPreferencesObserved {
+        generation: other.settings_persistence.ack_generation,
+        settings: Box::new(saved),
+    }));
+    for settings in [&other.settings, &*other.settings_persistence.base] {
+        assert_eq!(settings.usage_history_shown(Provider::Claude), Some(false));
+    }
+    assert!(!shows(&app, Provider::Claude));
+    assert!(shows(&app, Provider::Codex));
+    assert_eq!(
+        app.settings.usage_history_shown(Provider::Claude),
+        Some(false)
+    );
+    assert_eq!(app.settings.usage_history_shown(Provider::Codex), None);
+
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(shows(&app, Provider::Claude));
 }

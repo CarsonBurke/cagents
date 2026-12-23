@@ -867,15 +867,16 @@ impl RemoteActor {
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
-    ) -> Result<(), String> {
-        let receiver = self.enqueue_payload(InputPayload::Interrupt {
-            run,
-            including_subagents,
-        })?;
+    ) -> Result<(), Rejection> {
+        let receiver = self
+            .enqueue_payload(InputPayload::Interrupt {
+                run,
+                including_subagents,
+            })
+            .map_err(Rejection::Refused)?;
         receiver
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
-            .map_err(|_| UNACKNOWLEDGED_STOP.to_owned())?
-            .map_err(String::from)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_STOP.into()))?
     }
 
     /// See [`super::super::super::Handle::show_settled_schedule`]: the exited
@@ -1170,7 +1171,10 @@ impl RemoteActor {
             self.0.wake.notify();
         }
         match response? {
-            ConditionalClosePublication::Changed => Ok(false),
+            ConditionalClosePublication::Changed => {
+                self.refresh_after_refused_close();
+                Ok(false)
+            }
             ConditionalClosePublication::Closed(publication) => {
                 self.publish_close_result(Ok(*publication), detached == DetachedWork::Stop)?;
                 Ok(true)
@@ -1181,7 +1185,10 @@ impl RemoteActor {
         let require_exact = args.get(1).and_then(Value::as_bool) != Some(true);
         let publication = match self.call("try_close_if_idle", self.close_args(args, require_exact))
         {
-            Ok(ConditionalClosePublication::Changed) => return Ok(false),
+            Ok(ConditionalClosePublication::Changed) => {
+                self.refresh_after_refused_close();
+                return Ok(false);
+            }
             Ok(ConditionalClosePublication::Closed(publication)) => Ok(*publication),
             Err(error) => Err(error),
         };
@@ -1189,6 +1196,23 @@ impl RemoteActor {
         // final publication independently proves this provider's cleanup.
         self.publish_close_result(publication, require_exact)
             .map(|()| true)
+    }
+    /// Catches the projection up with a conversation that moved on without
+    /// it. Text and items advance the generation without publishing metadata,
+    /// so an unwatched chat can go idle at a generation the daemon never saw,
+    /// and every later close would name the same outdated one. Revision zero
+    /// asks for the whole state: the revision the daemon holds is current.
+    /// A failure leaves the refusal standing, and the next close asks again.
+    fn refresh_after_refused_close(&self) {
+        match self.call::<Option<Resident>>("state", json!([0])) {
+            Ok(Some(state)) => {
+                self.publish_resident(state);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(%error, "could not refresh a chat whose idle close was refused")
+            }
+        }
     }
     pub(super) fn publish_close_result(
         &self,

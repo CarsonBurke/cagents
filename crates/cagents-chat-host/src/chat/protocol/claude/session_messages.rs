@@ -273,7 +273,15 @@ impl Claude {
                 continue;
             }
             if let Some(message) = message {
+                let start = step.events.len();
                 self.apply_message(message, &mut step, true, false);
+                if record.steered {
+                    for event in &mut step.events[start..] {
+                        if let Event::Item(item) = event {
+                            item.set_steered(true);
+                        }
+                    }
+                }
             }
             step.events.extend(
                 record
@@ -1353,6 +1361,7 @@ impl Claude {
                                         .unwrap_or(description)
                                 }),
                                 reference,
+                                steered: false,
                             },
                             content => content,
                         },
@@ -1378,6 +1387,7 @@ impl Claude {
                                 reference: None,
                                 path: String::new(),
                                 description: format!("Claude document: {title}"),
+                                steered: false,
                             },
                             started_at: None,
                             at: None,

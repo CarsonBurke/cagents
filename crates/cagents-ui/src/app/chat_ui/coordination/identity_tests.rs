@@ -1,5 +1,107 @@
 use super::*;
 
+fn listed_helper(status: ToolStatus, waiting: bool) -> chat::Subagent {
+    chat::Subagent {
+        id: "toolu_step".into(),
+        kind: String::new(),
+        description: "Survey the suites".into(),
+        status,
+        model: None,
+        waiting,
+        detail: String::new(),
+        background: true,
+        items: vec![std::sync::Arc::new(chat::Item {
+            id: "child".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Text {
+                text: "Looking.".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        })],
+    }
+}
+
+/// A launch that waited for its agent says so again once a message has set
+/// the agent back to work, and otherwise says how the launch itself went.
+#[test]
+fn a_waited_for_agent_sent_back_to_work_reads_running_again() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let step = claude_step(
+        "Agent",
+        serde_json::json!({"description": "Survey the suites", "prompt": "Survey them.", "run_in_background": false}),
+        "No other suite has it.",
+    );
+    let Kind::Spawn(spawn) = step.step().reading.kind.clone() else {
+        panic!("an Agent call starts an agent");
+    };
+    assert!(spawn.waits);
+    for (agent, call, verb, detail) in [
+        (
+            ToolStatus::Running,
+            ToolStatus::Running,
+            "Running",
+            "Working",
+        ),
+        (
+            ToolStatus::Succeeded,
+            ToolStatus::Succeeded,
+            "Started",
+            "Finished",
+        ),
+        (
+            ToolStatus::Running,
+            ToolStatus::Succeeded,
+            "Running",
+            "Working",
+        ),
+        (
+            ToolStatus::Waiting,
+            ToolStatus::Succeeded,
+            "Running",
+            "Waiting on background work",
+        ),
+    ] {
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
+            vec![listed_helper(agent, false)];
+        let row = runtime.spawn_row(step.step(), &spawn, call, "");
+        assert_eq!(row.verb, verb, "{agent:?} {call:?}");
+        assert_eq!(row.state.text, detail, "{agent:?} {call:?}");
+    }
+}
+
+/// A launch's row says the agent it started is running while it is at it,
+/// as a running step's row does, and that it started it once it is done.
+#[test]
+fn a_background_agents_row_reads_running_while_it_is_at_it() {
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let step = claude_step(
+        "Agent",
+        serde_json::json!({"description": "Survey the suites", "prompt": "Survey them.", "run_in_background": true}),
+        "Async agent launched successfully.",
+    );
+    let Kind::Spawn(spawn) = step.step().reading.kind.clone() else {
+        panic!("an Agent call starts an agent");
+    };
+    for (status, waiting, verb) in [
+        (ToolStatus::Running, false, "Running"),
+        // Asking the person, or waiting on its own background work.
+        (ToolStatus::Running, true, "Running"),
+        (ToolStatus::Waiting, false, "Running"),
+        (ToolStatus::Succeeded, false, "Started"),
+        (ToolStatus::Failed, false, "Started"),
+        (ToolStatus::Stopped, false, "Started"),
+    ] {
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
+            vec![listed_helper(status, waiting)];
+        let row = runtime.spawn_row(step.step(), &spawn, ToolStatus::Succeeded, "");
+        assert_eq!(row.verb, verb, "{status:?} {waiting}");
+        assert_eq!(row.shown, "Survey the suites");
+    }
+}
+
 /// A type someone chose follows the agent's name after the row's
 /// separator, so it does not read as part of the name; the default type
 /// is left off, and a type that is the agent's only name is not repeated.
@@ -21,9 +123,10 @@ fn an_agent_row_sets_a_chosen_type_apart_from_its_name() {
         serde_json::json!({"description": "Find callers", "prompt": "Find them.", "subagent_type": "**Explore**"}),
         ToolStatus::Running,
     );
+    // At work, it reads as a running step does.
     assert_eq!(
         (chosen.verb.as_ref(), chosen.shown.as_str()),
-        ("Started", "Find callers")
+        ("Running", "Find callers")
     );
     assert_eq!(chosen.preview, "");
     let kind = chosen.agent_type.as_ref().unwrap();
@@ -33,7 +136,7 @@ fn an_agent_row_sets_a_chosen_type_apart_from_its_name() {
     // Refused, the row reads "Couldn't start Review the change", with
     // nothing run on after the name.
     for (status, verb) in [
-        (ToolStatus::Running, "Started"),
+        (ToolStatus::Running, "Running"),
         (ToolStatus::Failed, "Couldn't start"),
     ] {
         let step = claude_step(
@@ -1400,6 +1503,10 @@ fn a_rows_text_reads_as_the_message_without_its_markdown() {
     );
     // Only what a tooltip can show is read.
     assert!(plain(&"word ".repeat(10_000)).len() <= 4 * TIP_CHARS);
+    // A span that goes on past what is read shows no marker (#8816).
+    let read = plain(&format!("Run `{}` now", "cargo test ".repeat(300)));
+    assert!(read.starts_with("Run cargo test"), "{read}");
+    assert!(!read.contains('`'), "{read}");
 }
 
 #[test]

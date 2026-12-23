@@ -10,6 +10,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -39,7 +40,8 @@ sealed interface ServerLine {
     /**
      * An answer: [page] for a detail read, and for starting work what
      * `work.options` offers ([start]), the worktree, channel and agent
-     * made, and the agent's [session] once the computer has one.
+     * made, and the agent's [session] once the computer has one, or the
+     * [history] of a terminal.
      */
     data class Ok(
         val id: Long,
@@ -49,6 +51,7 @@ sealed interface ServerLine {
         val channel: String? = null,
         val agent: String? = null,
         val session: String? = null,
+        val history: TerminalHistory? = null,
     ) : ServerLine
 
     /** [id] is null for an error that answers no request. */
@@ -92,6 +95,7 @@ fun decodeServerLine(line: String): ServerLine {
             channel = obj.string("channel"),
             agent = obj.string("agent"),
             session = obj.string("session"),
+            history = obj["history"]?.let { WireJson.decodeFromJsonElement<TerminalHistory>(it) },
         )
         "error" -> ServerLine.Error(
             id = obj.long("id"),
@@ -175,6 +179,18 @@ enum class SendMode(val wire: String) {
 
 data class FieldAnswer(val field: String, val values: List<String>)
 
+private fun JsonObjectBuilder.putAnswers(answers: List<FieldAnswer>) {
+    if (answers.isEmpty()) return
+    put("answers", buildJsonArray {
+        answers.forEach { answer ->
+            add(buildJsonObject {
+                put("field", answer.field)
+                put("values", buildJsonArray { answer.values.forEach { add(JsonPrimitive(it)) } })
+            })
+        }
+    })
+}
+
 /** What the app asks of the bridge: an `op` and its parameters. */
 sealed class Call(val op: String) {
     open fun params(): JsonObject? = null
@@ -237,6 +253,15 @@ sealed class Call(val op: String) {
     data class UnwatchConversation(override val session: String) : OnSession("conversation.unwatch")
     data class WatchTerminal(override val session: String) : OnSession("terminal.watch")
     data class UnwatchTerminal(override val session: String) : OnSession("terminal.unwatch")
+
+    /** Reads the newest rows of the terminal the phone watches, its screen's included, or those [above] a page read before, as [TerminalHistory.above] names it. */
+    data class ReadTerminalHistory(override val session: String, val above: String? = null) : OnSession("terminal.history") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            above?.let { put("above", it) }
+        }
+    }
+
     data class RefreshReadCheckpoint(override val session: String) : OnSession("conversation.read_checkpoint")
     data class ReadConversation(override val session: String, val checkpoint: String) : OnSession("conversation.read") {
         override fun params(): JsonObject = buildJsonObject {
@@ -358,16 +383,28 @@ sealed class Call(val op: String) {
             put("session", session)
             put("request", request)
             put("action", action)
-            if (answers.isNotEmpty()) {
-                put("answers", buildJsonArray {
-                    answers.forEach { answer ->
-                        add(buildJsonObject {
-                            put("field", answer.field)
-                            put("values", buildJsonArray { answer.values.forEach { add(JsonPrimitive(it)) } })
-                        })
-                    }
-                })
-            }
+            putAnswers(answers)
+            if (note.isNotEmpty()) put("note", note)
+        }
+    }
+
+    /**
+     * Answers the request [token] names, and no other, without watching its
+     * conversation. Under [Feature.AnswerUnwatched].
+     */
+    data class AnswerRequest(
+        val session: String,
+        /** The request's [RequestSummary.token]. */
+        val token: String,
+        val action: String,
+        val answers: List<FieldAnswer> = emptyList(),
+        val note: String = "",
+    ) : Call("request.answer") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("token", token)
+            put("action", action)
+            putAnswers(answers)
             if (note.isNotEmpty()) put("note", note)
         }
     }
@@ -423,6 +460,8 @@ sealed class Call(val op: String) {
         val model: String? = null,
         /** The reasoning effort shown with [model]; absent is the provider's own default. */
         val reasoning: String? = null,
+        /** The account shown, by its ID; absent lets the computer pick it. */
+        val account: String? = null,
     ) : Call("session.start") {
         override fun params() = buildJsonObject {
             put("channel", channel)
@@ -431,6 +470,7 @@ sealed class Call(val op: String) {
             permissionMode?.let { put("permission_mode", it) }
             model?.let { put("model", it) }
             reasoning?.let { put("reasoning", it) }
+            account?.let { put("account", it) }
             put("prompt", prompt)
             put("idempotency_key", idempotencyKey)
         }

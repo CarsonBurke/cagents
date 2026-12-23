@@ -618,7 +618,15 @@ fn publication_prunes_question_anchors_after_their_items_leave_the_window() {
 
 /// A live runtime showing `items`, and the handle that publishes to it.
 pub(super) fn live_runtime(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
-    let (mut runtime, handle) = cold_runtime(items);
+    live_runtime_of(Provider::Claude, items)
+}
+
+/// As [`live_runtime`], for a conversation with `provider`.
+pub(super) fn live_runtime_of(
+    provider: Provider,
+    items: &[chat::Item],
+) -> (Runtime, Arc<ClientHandle>) {
+    let (mut runtime, handle) = cold_runtime_of(provider, items);
     // This helper supplies ready rendered content to focused widget tests.
     // Native/cold preparation timing must drive the actual async subscription.
     preparation::drain_fixture(&mut runtime);
@@ -626,10 +634,17 @@ pub(super) fn live_runtime(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>)
 }
 
 /// A live runtime that has just opened `items`, nothing prepared yet.
+#[cfg(feature = "measurements")]
 fn cold_runtime(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
-    let account = Account::system(Provider::Claude);
+    cold_runtime_of(Provider::Claude, items)
+}
+
+/// A live runtime with `provider` that has just opened `items`, nothing
+/// prepared yet.
+fn cold_runtime_of(provider: Provider, items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
+    let account = Account::system(provider);
     let session = fresh_chat_session(
-        Provider::Claude,
+        provider,
         TerminalId::new(),
         "/project".into(),
         &account,
@@ -657,12 +672,12 @@ fn cold_runtime(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
 }
 
 /// A chat pane on a headless renderer, driven one frame at a time.
-struct Pane {
-    runtime: Runtime,
+pub(super) struct Pane {
+    pub(super) runtime: Runtime,
     handle: Arc<ClientHandle>,
-    items: Vec<chat::Item>,
+    pub(super) items: Vec<chat::Item>,
     /// Everything a published snapshot carries besides its items.
-    metadata: Snapshot,
+    pub(super) metadata: Snapshot,
     generation: u64,
     renderer: cosmic::Renderer,
     cache: Cache,
@@ -673,7 +688,7 @@ struct Pane {
 }
 
 impl Pane {
-    fn new(items: Vec<chat::Item>) -> Self {
+    pub(super) fn new(items: Vec<chat::Item>) -> Self {
         let (runtime, handle) = live_runtime(&items);
         Self::showing(runtime, handle, items)
     }
@@ -698,7 +713,7 @@ impl Pane {
 
     /// Explicitly prepare geometry outside the steady-frame timing. A
     /// Loading placeholder is never accepted as the giant-body workload.
-    fn settle_geometry(&mut self) -> usize {
+    pub(super) fn settle_geometry(&mut self) -> usize {
         use iced::advanced::widget::Operation;
         #[derive(Default)]
         struct Probe {
@@ -801,7 +816,7 @@ impl Pane {
     }
 
     /// Publishes the items as a provider frame would, without taking it.
-    fn publish(&mut self) {
+    pub(super) fn publish(&mut self) {
         self.generation += 1;
         let mut snapshot = Snapshot {
             generation: self.generation,
@@ -861,8 +876,20 @@ impl Pane {
     }
 
     /// One frame: the refresh, the view, its diff and layout, and its draw.
-    fn frame(&mut self) -> [Duration; 4] {
+    pub(super) fn frame(&mut self) -> [Duration; 4] {
         self.frame_with_pointer(false).0
+    }
+
+    /// Turns the wheel over the transcript, toward its start when `pixels`
+    /// is positive, and shows where that leaves the reader.
+    pub(super) fn wheel(&mut self, pixels: f32) {
+        self.pending_events
+            .push(iced::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: pixels },
+            }));
+        self.frame_with_pointer(true);
+        self.settle_geometry();
+        self.frame();
     }
 
     fn press_transcript(&mut self) -> (Duration, Vec<Message>) {
@@ -1079,12 +1106,12 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
         labels.0
     };
     let initial = labels(&runtime, &mut tree);
-    // One row: what was done to whom, and how it stands. Its tool call and
+    // One row: what is being done by whom, and how it stands. Its tool call and
     // the agent's transcript are reached from the row, not a footer.
     assert!(
         initial
             .iter()
-            .any(|label| label.starts_with("Started Scout")),
+            .any(|label| label.starts_with("Running Scout")),
         "{initial:?}"
     );
     assert!(
@@ -1122,6 +1149,13 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
     Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Stopped;
     assert_ne!(runtime.turn_fingerprint(&runtime.turns[0], dark), waiting);
     let stopped = labels(&runtime, &mut tree);
+    // Once the agent is done, the row says what the step did.
+    assert!(
+        stopped
+            .iter()
+            .any(|label| label.starts_with("Started Scout")),
+        "{stopped:?}"
+    );
     assert!(
         !stopped
             .iter()

@@ -217,6 +217,61 @@ fn isolated(name: &str) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
+fn a_clearing_plan_leaves_what_a_person_might_miss() {
+    let Some(root) = isolated("a_clearing_plan_leaves_what_a_person_might_miss") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let stays = |item: &str| {
+        let request = crate::work::PlanClearing {
+            scope: Scope::All,
+            item: item.into(),
+        };
+        let handle = fixture.service.handle();
+        handle.clearing_plan(&fixture.host, &request).unwrap().stays
+    };
+    assert_eq!(stays("landed"), None);
+    assert!(stays("feature").unwrap().contains("no landing target"));
+
+    std::fs::create_dir(landed.join("build")).unwrap();
+    std::fs::write(landed.join("build/output"), "generated\n").unwrap();
+    assert_eq!(stays("landed"), None);
+    // The project's own list decides what a tool makes again, and one that
+    // can't be read decides nothing.
+    const DISPOSABLE: &str = "cagents.cleanupDisposableDirectories";
+    git(
+        &fixture.repository,
+        &["config", "--local", DISPOSABLE, "[]"],
+    );
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it holds ignored files: build/")
+    );
+    git(&fixture.repository, &["config", "--local", DISPOSABLE, "x"]);
+    assert!(stays("landed").unwrap().contains("can't be read"));
+    git(
+        &fixture.repository,
+        &["config", "--local", "--unset", DISPOSABLE],
+    );
+
+    let mut resident = Command::new("sleep")
+        .arg("30")
+        .current_dir(&landed)
+        .spawn()
+        .unwrap();
+    let refusal = stays("landed").unwrap();
+    resident.kill().unwrap();
+    resident.wait().unwrap();
+    assert!(
+        refusal.contains(&format!("process {}", resident.id())),
+        "{refusal}"
+    );
+    assert_eq!(stays("landed"), None);
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
 fn an_archived_automation_does_not_block_worktree_removal() {
     use crate::{
         agent::Provider,
@@ -371,6 +426,27 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
         .unwrap_err();
     assert_eq!(error, CHANGED);
     assert!(feature.exists());
+
+    // Reading again after a snapshot, and finding a change, keeps hold of the
+    // snapshot, so that the refusal can say where it is.
+    let request = worktree_content::Request {
+        path: feature.clone(),
+        targets: Vec::new(),
+        merged_head: None,
+    };
+    let cancellation = CancellationToken::new();
+    let reviewed = analysis::inspect(&request, &cancellation)
+        .unwrap()
+        .token
+        .unwrap();
+    let mut taken = None;
+    let mut confirm = || confirm_content(&request, &reviewed, true, &mut taken, &cancellation);
+    confirm().unwrap();
+    std::fs::write(feature.join("late"), "written since\n").unwrap();
+    assert!(matches!(confirm(), Err(ContentError::Changed)));
+    std::fs::remove_file(feature.join("late")).unwrap();
+    let taken = taken.expect("the snapshot was forgotten");
+    git(&feature, &["update-ref", "-d", &taken.refname]);
 
     // A process inside the worktree refuses the removal.
     let mut resident = Command::new("sleep")

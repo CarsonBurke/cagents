@@ -5,9 +5,10 @@ use std::cell::Cell;
 use super::PROTOCOL_VERSION;
 
 pub use cagents_repository::peer_encoding::{
-    CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, PULL_REQUEST_READS,
+    CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, PULL_REQUEST_READS, WORK_DESCRIPTIONS,
     WORKTREE_HEAD_COMPARISON, before_conversation_issues, before_conversation_pull_request_files,
-    before_pull_request_reads, before_worktree_head_comparison, encoding_before,
+    before_pull_request_reads, before_work_descriptions, before_worktree_head_comparison,
+    encoding_before,
 };
 
 /// The first protocol with `ToolStatus::Waiting`. An older client is told such
@@ -133,6 +134,16 @@ pub const UNCONFIRMED_TERMINAL_CLEANUP: u16 = 317;
 /// a turn already at work (`Phase::Steer`). A client before it is sent such a
 /// message as `Phase::Final`, as every reader message was before.
 pub const READER_STEERS: u16 = 319;
+
+/// The first protocol whose transcripts say whether an image the reader sent
+/// reached a turn already at work (`ItemContent::Image::steered`), as
+/// [`READER_STEERS`] does for their words. A client before it is sent the
+/// image without it.
+pub const IMAGE_STEERS: u16 = 321;
+
+pub fn before_image_steers<T>(_: &T) -> bool {
+    encoding_before(IMAGE_STEERS)
+}
 
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
@@ -922,6 +933,40 @@ mod tests {
         assert_eq!(
             encoding_for(READER_STEERS, || encode(Phase::Steer)),
             encode(Phase::Steer)
+        );
+    }
+
+    /// An image that steered says so to a client that knows it can. An older
+    /// client is sent the image as before, and an older source's is read
+    /// without the place it never gave.
+    #[test]
+    fn an_older_peer_exchanges_images_without_their_place_in_a_turn() {
+        use crate::chat::ItemContent;
+        let image = |steered| {
+            (
+                ItemContent::Image {
+                    path: "/shot.png".into(),
+                    description: "Screenshot".into(),
+                    reference: None,
+                    steered,
+                },
+                // What follows it, which a misread field would shift.
+                7_u32,
+            )
+        };
+        let encode = |steered| postcard::to_stdvec(&image(steered)).unwrap();
+        let current = encode(true);
+        assert_eq!(
+            postcard::from_bytes::<(ItemContent, u32)>(&current).unwrap(),
+            image(true)
+        );
+        let older = encoding_for(IMAGE_STEERS - 1, || encode(true));
+        assert_eq!(older.len(), current.len() - 1);
+        assert_eq!(
+            decoding_from(IMAGE_STEERS - 1, || {
+                postcard::from_bytes::<(ItemContent, u32)>(&older).unwrap()
+            }),
+            image(false)
         );
     }
 

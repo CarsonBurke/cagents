@@ -1409,6 +1409,13 @@ impl Cagents {
             pull_request_review::Action::Open,
         );
         let open = self.apply_pull_request_review(card, action);
+        // The pane says why it stays on another review beside that review's
+        // files, which may be hidden, and the press was elsewhere.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
+            && let Some(reason) = pane.review.refused(number)
+        {
+            self.status = Some(TransientNotice::warning(reason.to_owned()).answering_gesture());
+        }
         Task::batch([created, focus, source, open])
     }
 
@@ -1481,6 +1488,19 @@ impl Cagents {
 
     #[cfg(target_os = "linux")]
     pub(super) fn add_browser(&mut self, url: Url) -> Task<Message> {
+        self.add_browser_pane(url, None)
+    }
+
+    /// Opens `url`, in the window the page in a pane already has open for it
+    /// if there is one. That window's pane goes beside its page's, wherever
+    /// that is filed, and takes the keyboard only from it: a page may open
+    /// one after the person has gone on to something else.
+    #[cfg(target_os = "linux")]
+    pub(super) fn add_browser_pane(
+        &mut self,
+        url: Url,
+        window: Option<(CardId, crate::browser::PageWindow)>,
+    ) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
         // system browser can show goes there, and the notice says why. A
         // check that might succeed on a second try starts again, so the next
@@ -1502,9 +1522,26 @@ impl Cagents {
         if self.refuse_workspace_write() {
             return Task::none();
         }
+        let (opener, window) = window.unzip();
+        // The page's pane closed meanwhile, and its window goes with it.
+        if opener.is_some_and(|opener| {
+            self.card_state(opener)
+                .is_none_or(|state| !state.existence.is_open())
+        }) {
+            return Task::none();
+        }
+        let shown = opener.is_none_or(|opener| self.workspace.card(opener).is_some());
+        // A pane being renamed, or what the palette searches, keeps the
+        // keyboard from a window the page opens meanwhile.
+        let focus = opener.is_none_or(|opener| {
+            self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
+        });
         let scope = self
             .active_workspace
             .clone()
+            // A worktree's own strip takes no new pane, not even the window
+            // of a page in it, which then opens in the channel.
+            .filter(|_| shown)
             .and_then(|active| self.open_checkout_channel_for_new_pane(&active))
             .unwrap_or_else(Task::none);
         let card_id = CardId::new();
@@ -1526,14 +1563,18 @@ impl Cagents {
                 BrowserStart {
                     session: &session,
                     draft: None,
+                    window,
                 },
                 None,
                 false,
-                true,
+                // One that takes no keyboard may be out of view; the strip
+                // shows it if not.
+                focus,
                 effective_surface_scale(self.window_geometry.scale_factor, self.settings.ui_scale),
                 Some(factory),
             ) {
-                Ok(runtime) => {
+                Ok(mut runtime) => {
+                    runtime.opener = opener;
                     self.cards
                         .insert(card_id, CardRuntime::Browser(Box::new(runtime)));
                 }
@@ -1547,7 +1588,14 @@ impl Cagents {
             self.cards.insert(card_id, CardRuntime::Loading);
         }
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
-        let (index, durable_index) = self.pane_insertion_indices();
+        let (index, durable_index) = opener.map_or_else(
+            || self.pane_insertion_indices(),
+            |opener| self.pane_insertion_indices_after(opener),
+        );
+        let durable_index = opener
+            .filter(|_| !shown)
+            .and_then(|opener| self.card_index(opener))
+            .map_or(durable_index, |opener| opener + 1);
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.insert(
             durable_index,
@@ -1563,13 +1611,22 @@ impl Cagents {
                 kind: CardKind::Browser(session),
             },
         );
-        durable.focused = Some(card_id);
+        if focus {
+            durable.focused = Some(card_id);
+        }
         // The person opened it here, so it is the person's for good.
         self.remember_persons_browser(browser_id);
-        self.register_channel_card(card_id);
+        match opener {
+            Some(opener) if !shown || self.slots_shown() => self.file_beside(card_id, opener),
+            _ => self.register_channel_card(card_id),
+        }
         self.register_presence(
             card_id,
-            Exposure::Visible,
+            if focus {
+                Exposure::Visible
+            } else {
+                Exposure::Offscreen
+            },
             Residency::Hydrating {
                 epoch: INITIAL_HYDRATION_EPOCH,
             },
@@ -1577,6 +1634,16 @@ impl Cagents {
         if let Some(error) = startup_error {
             self.status = Some(self.fail_runtime_notice(card_id, error, PaneFailure::Open));
         }
+        if !shown {
+            if let Some(opener) = opener {
+                self.hand_filed_focus(opener, card_id);
+            }
+            self.persist();
+            return Task::batch([scope, self.sync_chrome()]);
+        }
+        // The pane the person is using stays where it is on screen, though the
+        // window takes room before it.
+        let anchor = (!focus).then(|| self.workspace.capture_viewport_anchor());
         let update = self
             .workspace
             .add_card(
@@ -1589,12 +1656,16 @@ impl Cagents {
                 )
                 .expect("browser card is valid"),
                 index,
-                true,
+                focus,
             )
             .unwrap_or_else(|error| {
                 self.report_strip_error(StripAttempt::Open, Some(card_id), &error);
                 ViewportUpdate::unchanged()
             });
+        let update = match anchor {
+            Some(anchor) => self.workspace.restore_viewport_anchor(anchor),
+            None => update,
+        };
         self.persist();
         Task::batch([
             scope,

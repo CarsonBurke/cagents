@@ -72,6 +72,8 @@ pub(super) struct History {
     /// Result carriers' ancestor calls across the visible branches. Offset
     /// metadata only; no input or patch bodies are retained.
     pub(super) result_calls: history_branches::ResultCalls,
+    /// The reader's messages that steered a turn the agent was at work on.
+    pub(super) steers: HashSet<u64>,
     pub(super) stop_markers: HashMap<u64, Vec<String>>,
     pub(super) stopped_tools: HashMap<u64, HashMap<usize, u64>>,
     pub(super) unavailable_results: HashMap<u64, HashSet<usize>>,
@@ -369,6 +371,8 @@ pub(super) type HistoryCalls = HashMap<usize, std::sync::Arc<Value>>;
 #[derive(Debug)]
 pub(super) struct HistoryRecord {
     pub(super) frame: Value,
+    /// The reader's message here steered a turn the agent was at work on.
+    pub(super) steered: bool,
     pub(super) stop_markers: Vec<String>,
     pub(super) stopped_tools: HashSet<usize>,
     pub(super) unavailable_results: HashSet<usize>,
@@ -401,10 +405,19 @@ pub(super) struct HistoryNode {
     /// The record's part in a manual compaction, when it has one.
     pub(super) compact_record: Option<CompactRecord>,
     pub(super) visible: bool,
+    /// What the agent said or did.
+    pub(super) assistant: bool,
+    /// The reader's message Claude Code took into a running turn, as against
+    /// one cagents delivered there.
+    pub(super) queued_reader: bool,
     pub(super) message: bool,
     pub(super) task_notice: bool,
     pub(super) top_level: bool,
     pub(super) turn_boundary: bool,
+    /// Where the record begins or ends a turn, whether the reader's own
+    /// message began the work that follows. A compaction's summary does
+    /// neither: the turn it was made in goes on.
+    pub(super) asks: Option<bool>,
     pub(super) tool_result_carrier: bool,
     pub(super) range: (u64, u64, usize),
     pub(super) order: usize,
@@ -435,6 +448,61 @@ pub(super) struct Compaction {
     /// within the new chain, or one it never kept; the summarised turns
     /// continue from here then.
     pub(super) preceding: Option<String>,
+}
+/// Which of the reader's messages in `chain` steered a turn, placed as
+/// [`TurnWork`](crate::chat::turn_work::TurnWork) places them live. Claude
+/// Code writes the prompt that begins a turn as a `user` record and one it
+/// takes into a running turn as an attachment, so only an attachment, after
+/// something the agent said or did in a turn the reader began, is a steer.
+///
+/// `branch` holds every record that leads to the newest: a turn can begin
+/// with one that is never shown, which `chain` leaves out.
+pub(super) fn index_steers(
+    nodes: &HashMap<String, HistoryNode>,
+    branch: &HashSet<&str>,
+    chain: &[Link],
+) -> HashSet<u64> {
+    let mut steers = HashSet::new();
+    if !nodes
+        .values()
+        .any(|node| node.visible && node.queued_reader)
+    {
+        return steers;
+    }
+    let by_offset: HashMap<u64, &HistoryNode> = nodes
+        .values()
+        .filter(|node| node.visible && node.top_level)
+        .map(|node| (node.range.0, node))
+        .collect();
+    let mut unshown: Vec<(u64, bool)> = branch
+        .iter()
+        .filter_map(|id| nodes.get(*id))
+        .filter(|node| !node.visible)
+        .filter_map(|node| Some((node.range.0, node.asks?)))
+        .collect();
+    unshown.sort_unstable();
+    let mut unshown = unshown.into_iter().peekable();
+    let (mut asked, mut worked) = (false, false);
+    for offset in chain.iter().filter_map(Link::offset) {
+        while let Some((_, asks)) = unshown.next_if(|(at, _)| *at < offset) {
+            (asked, worked) = (asks, false);
+        }
+        let Some(node) = by_offset.get(&offset) else {
+            continue;
+        };
+        if let Some(asks) = node.asks {
+            (asked, worked) = (asks, false);
+        } else if node.assistant {
+            worked = true;
+        } else if node.queued_reader {
+            if asked && worked {
+                steers.insert(offset);
+            } else {
+                (asked, worked) = (true, false);
+            }
+        }
+    }
+    steers
 }
 /// Attach each receipt to its last surviving carrier on the displayed
 /// history. A native stop record in that turn is authoritative.

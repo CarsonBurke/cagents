@@ -491,6 +491,7 @@ struct InnerPayload {
     next: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    reads: Arc<Reads>,
     wake: Arc<dyn Fn(Wake) + Send + Sync>,
     reader: Mutex<Option<JoinHandle<()>>>,
     pending: Pending,
@@ -554,6 +555,10 @@ impl OutputObservation {
         if epoch != self.epoch {
             return false;
         }
+        self.observe_current()
+    }
+
+    fn observe_current(&mut self) -> bool {
         !std::mem::replace(&mut self.pending, true)
     }
 
@@ -660,22 +665,140 @@ fn transmit(
     let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
     write_request(&mut wire, proof, id, request)
 }
-/// Send a presentation read if the daemon was last told the chat is
-/// visible; otherwise the visible frame still to come makes the daemon
-/// announce a change, which reads then. A sent read is returned as its
-/// [`SentRead`].
-fn transmit_read(
-    wire: &Mutex<Wire>,
-    proof: &HostSessionProof,
-    id: u64,
-    request: ClientRequest,
-) -> Result<Option<SentRead>, String> {
-    let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
-    if !wire.announced {
-        return Ok(None);
+/// The connection's presentation reads. At most one is on the wire, sent by
+/// the reader when the daemon announces a change, or by the visibility worker
+/// right behind the frame that shows the chat, which spares that announcement's
+/// round trip.
+struct Reads {
+    publication: Arc<Publications>,
+    body_requested: Arc<AtomicBool>,
+    /// Taken after the wire's lock, and never held across socket IO.
+    state: Mutex<ReadState>,
+}
+#[derive(Default)]
+struct ReadState {
+    /// The read awaiting its reply.
+    pending: Option<SentRead>,
+    /// Whether something may have changed that no sent read covers.
+    due: bool,
+    /// Whether the next read asks for everything, because what is held is not
+    /// a base the daemon's changes can follow.
+    resync: bool,
+    ahead: Ahead,
+}
+/// One read made while the chat is hidden, for when it is shown. The daemon
+/// is told the chat is visible for just that long, as it answers no other
+/// subscriber.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Ahead {
+    #[default]
+    No,
+    /// No sent read began after it was asked for.
+    Asked,
+    Sent,
+}
+impl ReadState {
+    fn sendable(&self) -> bool {
+        self.due && self.pending.is_none()
     }
-    let hidings = wire.hidings;
-    write_request(&mut wire, proof, id, request).map(|()| Some(SentRead { id, hidings }))
+}
+impl Reads {
+    fn new(publication: Arc<Publications>, body_requested: Arc<AtomicBool>) -> Self {
+        Self {
+            publication,
+            body_requested,
+            state: Mutex::default(),
+        }
+    }
+    fn state(&self) -> std::sync::MutexGuard<'_, ReadState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn mark_due(&self) {
+        self.state().due = true;
+    }
+    /// The held body cannot be followed; ask for the whole window next.
+    fn resync(&self) {
+        let mut state = self.state();
+        state.resync = true;
+        state.due = true;
+    }
+    fn pending(&self) -> Option<SentRead> {
+        self.state().pending
+    }
+    /// The pending read's reply has been dealt with. Until then no other read
+    /// goes out, as it would follow a base the reply is about to replace.
+    /// Returns whether that ends a read ahead: one whose reply could not be
+    /// used is made again, but one that `failed` is left to the read that
+    /// showing the chat makes, as nothing would pace another try.
+    fn answered(&self, failed: bool) -> bool {
+        let mut state = self.state();
+        state.pending = None;
+        let ended = state.ahead == Ahead::Sent && (failed || !state.resync);
+        if ended {
+            state.ahead = Ahead::No;
+        }
+        ended
+    }
+    /// Ask for one read of a hidden chat.
+    fn ask_ahead(&self) {
+        let mut state = self.state();
+        state.ahead = Ahead::Asked;
+        state.due = true;
+    }
+    fn cancel_ahead(&self) {
+        self.state().ahead = Ahead::No;
+    }
+    fn reads_ahead(&self) -> bool {
+        self.state().ahead != Ahead::No
+    }
+    /// Send the read that is due, unless one is already on the wire or the
+    /// daemon was last told the chat is hidden. It then stays due: the reply,
+    /// or the visible frame still to come, sends it.
+    fn send_due(
+        &self,
+        wire: &Mutex<Wire>,
+        proof: &HostSessionProof,
+        next: &AtomicU64,
+        chat_id: TerminalId,
+    ) -> Result<(), String> {
+        // Asked after every frame, so the wire, which a long prompt can hold,
+        // is waited for only when there is something to send.
+        if !self.state().sendable() {
+            return Ok(());
+        }
+        let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
+        if !wire.announced {
+            return Ok(());
+        }
+        let (id, after_generation) = {
+            let mut state = self.state();
+            if !state.sendable() {
+                return Ok(());
+            }
+            let id = next.fetch_add(1, Ordering::Relaxed);
+            state.due = false;
+            if state.ahead == Ahead::Asked {
+                state.ahead = Ahead::Sent;
+            }
+            state.pending = Some(SentRead {
+                id,
+                hidings: wire.hidings,
+            });
+            let held = self.publication.current.load();
+            let follows =
+                !state.resync && (held.resident || !self.body_requested.load(Ordering::Acquire));
+            (id, follows.then_some(held.snapshot.generation))
+        };
+        write_request(
+            &mut wire,
+            proof,
+            id,
+            ClientRequest::ChatRead {
+                chat_id,
+                after_generation,
+            },
+        )
+    }
 }
 /// A presentation read on the wire: its request id, and how many hidden
 /// frames had been sent before it.
@@ -866,6 +989,7 @@ impl ClientHandle {
             .iter()
             .any(|item| item.role == super::Role::User);
         let schedule = ScheduleObservation::new(snapshot.generation, snapshot.schedule.outline());
+        let publication = Arc::new(Publications::new(snapshot));
         let (stream, peer) = UnixStream::pair().expect("socket pair");
         let (cancel, cancel_peer) = UnixStream::pair().expect("socket pair");
         let (visibility_tx, visibility_rx) = crossbeam_channel::bounded(1);
@@ -893,7 +1017,8 @@ impl ClientHandle {
                         hidings: 0,
                     })),
                     cancel,
-                    publication: Arc::new(Publications::new(snapshot)),
+                    reads: Arc::new(Reads::new(publication.clone(), body_requested.clone())),
+                    publication,
                     body_requested,
                     user_item_seen: Arc::new(AtomicBool::new(user_item_seen)),
                     prompt_accepted: Arc::new(AtomicBool::new(false)),
@@ -2246,6 +2371,7 @@ impl ClientHandle {
         let next = Arc::new(AtomicU64::new(attach_request + 1));
         let alive = Arc::new(AtomicBool::new(true));
         let visible = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(Reads::new(publication.clone(), body_requested.clone()));
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
         let file_pending: FilePending = Arc::new(Mutex::new(BTreeMap::new()));
         let text_copy_pending: TextCopyPending = Arc::new(Mutex::new(BTreeMap::new()));
@@ -2274,6 +2400,7 @@ impl ClientHandle {
                 alive: alive.clone(),
                 wake: wake.clone(),
                 visible: visible.clone(),
+                reads: reads.clone(),
                 reader: Mutex::new(None),
                 pending: pending.clone(),
                 file_pending: file_pending.clone(),
@@ -2292,25 +2419,42 @@ impl ClientHandle {
         let visibility_value = visible.clone();
         let visibility_proof = proof.clone();
         let visibility_next = next.clone();
+        let visibility_reads = reads.clone();
         let visibility_worker = thread::Builder::new()
             .name(format!("chat-visibility-{id}"))
             .spawn(move || {
                 trace_worker_stack("chat_visibility");
                 // The daemon starts out knowing of no follow-ups held here.
                 let mut holds_followups = false;
+                // Whether the daemon was told the chat is hidden since the
+                // last read made for showing it.
+                let mut fell_behind = false;
                 while visibility_rx.recv().is_ok() {
                     if !visibility_alive.load(Ordering::Acquire) {
                         break;
                     }
                     let held = presence.holds_followups.load(Ordering::Acquire);
+                    let shown = presence.visibility.swap(false, Ordering::AcqRel).then(|| {
+                        visibility_value.load(Ordering::Acquire) || visibility_reads.reads_ahead()
+                    });
+                    match shown {
+                        Some(false) => fell_behind = true,
+                        // What was held when the daemon stopped announcing
+                        // changes may be old, so ask for them right behind
+                        // the visible frame. The daemon announces a change
+                        // for that frame too, and the read this makes finds
+                        // nothing newer.
+                        Some(true) if std::mem::take(&mut fell_behind) => {
+                            visibility_reads.mark_due();
+                        }
+                        _ => {}
+                    }
                     let requests = [
                         (held != holds_followups)
                             .then_some(ClientRequest::ChatHoldsFollowups { chat_id: id, held }),
-                        presence.visibility.swap(false, Ordering::AcqRel).then(|| {
-                            ClientRequest::ChatVisibility {
-                                chat_id: id,
-                                visible: visibility_value.load(Ordering::Acquire),
-                            }
+                        shown.map(|visible| ClientRequest::ChatVisibility {
+                            chat_id: id,
+                            visible,
                         }),
                     ];
                     holds_followups = held;
@@ -2320,6 +2464,14 @@ impl ClientHandle {
                             &visibility_proof,
                             visibility_next.fetch_add(1, Ordering::Relaxed),
                             request,
+                        )
+                    });
+                    let sent = sent.and_then(|()| {
+                        visibility_reads.send_due(
+                            &visibility_wire,
+                            &visibility_proof,
+                            &visibility_next,
+                            id,
                         )
                     });
                     if sent.is_err() {
@@ -2338,15 +2490,24 @@ impl ClientHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(visibility_worker);
         let visibility_stop = inner.visibility_tx.clone();
+        let presence = inner.presence.clone();
         // Ready consumes any pre-attachment unread edge; do not publish a wake
         // before the UI has installed the matching runtime generation.
         let worker = thread::Builder::new().name(format!("chat-client-{id}")).spawn(move || {
             trace_worker_stack("chat_reader");
+            let shown = || visible.load(Ordering::Acquire);
+            let reading = || shown() || reads.reads_ahead();
+            // The daemon hears that a chat read ahead is hidden again.
+            // Returns whether this was the end of such a read.
+            let answered = |failed| {
+                let ahead = reads.answered(failed) && !shown();
+                if ahead {
+                    presence.visibility.store(true, Ordering::Release);
+                    let _ = visibility_stop.try_send(());
+                }
+                ahead
+            };
             publication.bind_source_thread();
-            let mut read_pending = false;
-            let mut sent_read = SentRead { id: 0, hidings: 0 };
-            let mut read_again = false;
-            let mut resync = false;
             // Since when the agent's process has been missing reads, and when
             // it last missed one.
             let mut unanswered: Option<(Instant, Instant)> = None;
@@ -2393,13 +2554,11 @@ impl ClientHandle {
                         user_item_seen.fetch_or(final_snapshot.items.iter().any(|item| item.role == super::Role::User), Ordering::AcqRel);
                         let resident = publication.replace(final_snapshot, &body_requested, false, false);
                         if resident != Some(true) && body_requested.load(Ordering::Acquire) {
-                            resync = true;
-                            read_again = true;
-                            if visible.load(Ordering::Acquire) && !read_pending {
-                                match transmit_read(&wire, &proof, next.fetch_add(1, Ordering::Relaxed), ClientRequest::ChatRead { chat_id: id, after_generation: None }) {
-                                    Ok(sent) => { read_pending = sent.is_some(); read_again = sent.is_none(); sent_read = sent.unwrap_or(sent_read); }
-                                    Err(error) => break error,
-                                }
+                            reads.resync();
+                            if reading()
+                                && let Err(error) = reads.send_due(&wire, &proof, &next, id)
+                            {
+                                break error;
                             }
                         }
                         if let Some(reply) = envelope.request_id.and_then(|id| pending.lock().unwrap_or_else(|p|p.into_inner()).remove(&id)) {
@@ -2481,9 +2640,14 @@ impl ClientHandle {
                             Err(error) => break error.into(),
                         }
                     },
-                    ServerMessage::ChatChanged { chat_id } if chat_id == id && visible.load(Ordering::Acquire) => {
-                        if read_pending { read_again = true; continue; }
-                        read_again = true;
+                    ServerMessage::ChatChanged { chat_id } if chat_id == id && reading() => {
+                        reads.mark_due();
+                        // The daemon takes a chat read ahead for a visible
+                        // one, so this stands for the output it would have
+                        // reported of a hidden one.
+                        if !shown() && observed.lock().unwrap_or_else(|p| p.into_inner()).observe_current() {
+                            wake(Wake::Observed);
+                        }
                     },
                     ServerMessage::ChatChanged { chat_id } if chat_id == id => {},
                     ServerMessage::ChatObserved { chat_id, epoch } if chat_id == id => {
@@ -2531,28 +2695,26 @@ impl ClientHandle {
                         wake(Wake::SideAnswer(answer));
                     },
                     ServerMessage::Response { response: ServerResponse::ChatSnapshot { chat_id, snapshot: update } } if chat_id == id => {
-                        read_pending = false;
                         unanswered = None;
                         if let Some(update) = update {
-                            resync = false;
+                            reads.state().resync = false;
                             user_item_seen.fetch_or(update.items.iter().any(|item| item.role == super::Role::User), Ordering::AcqRel);
                             let resident = publication.replace(update, &body_requested, true, false);
                             let state = publication.current.load();
                             tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
                                 resident_bytes = state.snapshot.transcript_bytes());
                             if resident != Some(true) && body_requested.load(Ordering::Acquire) {
-                                resync = true; read_again = true;
+                                reads.resync();
                             }
-                            if visible.load(Ordering::Acquire) { wake(Wake::Changed); }
+                            if shown() { wake(Wake::Changed); }
                         } else if body_requested.load(Ordering::Acquire) && !publication.current.load().resident {
                             // A conditional read was already in flight at hide.
                             // Its unchanged response cannot hydrate an evicted base.
-                            resync = true;
-                            read_again = true;
+                            reads.resync();
                         }
+                        answered(false);
                     },
                     ServerMessage::Response { response: ServerResponse::ChatUpdate { chat_id, update } } if chat_id == id => {
-                        read_pending = false;
                         unanswered = None;
                         let (base, revision) = publication.capture();
                         let observed_user = update.changes.iter().any(|change| {
@@ -2585,33 +2747,36 @@ impl ClientHandle {
                         user_item_seen.fetch_or(accepted && observed_user, Ordering::AcqRel);
                         let resident = publication.current.load().resident;
                         if !accepted || (body_requested.load(Ordering::Acquire) && !resident) {
-                            resync = true; read_again = true;
-                        } else if visible.load(Ordering::Acquire) { wake(Wake::Changed); }
+                            reads.resync();
+                        } else if shown() { wake(Wake::Changed); }
+                        answered(false);
                         let state = publication.current.load();
                         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
                             resident_bytes = state.snapshot.transcript_bytes());
                     },
                     ServerMessage::Error(error)
-                        if read_pending && sent_read.overtaken(envelope.request_id, &error, &wire) =>
+                        if reads.pending().is_some_and(|sent| sent.overtaken(envelope.request_id, &error, &wire)) =>
                     {
                         // The daemon refused a read that a hide overtook, so
                         // a kept body is not marked with an error it no
                         // longer has. If the chat is visible again by now,
                         // read again; otherwise showing it will.
-                        read_pending = false;
-                        read_again = true;
+                        answered(false);
+                        reads.mark_due();
                     },
                     ServerMessage::Error(error) => {
-                        read_pending = false;
                         // The failure is this reader's, not the daemon's:
                         // the next read asks for everything, so an unchanged
                         // conversation still replaces it.
-                        resync = true;
+                        reads.state().resync = true;
+                        // Nobody asked to see a chat read ahead, and showing
+                        // it reads it again, so its failure is not reported.
+                        let unasked = answered(true);
                         // A busy agent's process misses a read now and then,
                         // and the daemon asks for another shortly. Keep
                         // showing the conversation until it has missed them
                         // for a while.
-                        let quiet = error.retryable
+                        let quiet = unasked || error.retryable
                             && super::failure::actor_transport::timed_out(&error.message).is_some()
                             && {
                                 // Misses far apart, as across a while hidden,
@@ -2648,15 +2813,10 @@ impl ClientHandle {
                     ServerMessage::Response { .. } => {},
                     _ => break "Unexpected native chat protocol frame".into(),
                 }
-                if read_again && !read_pending && visible.load(Ordering::Acquire) {
-                    let after_generation = {
-                        let state = publication.current.load();
-                        (!resync && (state.resident || !body_requested.load(Ordering::Acquire))).then_some(state.snapshot.generation)
-                    };
-                    match transmit_read(&wire, &proof, next.fetch_add(1, Ordering::Relaxed), ClientRequest::ChatRead { chat_id: id, after_generation }) {
-                        Ok(sent) => { read_pending = sent.is_some(); read_again = sent.is_none(); sent_read = sent.unwrap_or(sent_read); }
-                        Err(error) => break error,
-                    }
+                if reading()
+                    && let Err(error) = reads.send_due(&wire, &proof, &next, id)
+                {
+                    break error;
                 }
             },
             };
@@ -2781,6 +2941,15 @@ impl ClientHandle {
             metadata,
             false,
         );
+    }
+
+    /// The last activity reported, leaving its edge to be taken.
+    pub fn activity(&self) -> ActivityState {
+        self.inner
+            .activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .state
     }
 
     /// Drains one coalesced activity edge without touching presentation state.
@@ -3140,6 +3309,23 @@ impl ClientHandle {
         self.set_interest(visible, visible)
     }
 
+    /// Bring the kept body of a hidden chat up to date once, for when it is
+    /// shown, without waking the surface or following it further. Nothing
+    /// happens for a chat that is followed already or keeps no body.
+    pub fn read_ahead(&self) -> Result<(), String> {
+        if self.inner.visible.load(Ordering::Acquire)
+            || !self.inner.body_requested.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.inner.reads.ask_ahead();
+        self.inner
+            .presence
+            .visibility
+            .store(true, Ordering::Release);
+        self.notify_presence()
+    }
+
     /// Keep control notifications flowing for queued commands without keeping
     /// renderable history resident in an offscreen UI card.
     pub fn set_interest(&self, interested: bool, retain_body: bool) -> Result<(), String> {
@@ -3169,6 +3355,9 @@ impl ClientHandle {
             return Err("Chat is disconnected".into());
         }
         let changed = self.inner.visible.swap(interested, Ordering::AcqRel) != interested;
+        if interested || !retain_body {
+            self.inner.reads.cancel_ahead();
+        }
         let (old, current, result) = {
             let mut revision = self
                 .inner

@@ -298,7 +298,7 @@ impl Actor {
         let mut garbage_lines = 0usize;
         let mut garbage_total = 0u64;
         let mut last_ignored = None;
-        let mut startup_progress = self.started;
+        let mut startup_progress = None;
         let mut metadata_changed = false;
         loop {
             if !provider_exited && self.stop.load(Ordering::Acquire) {
@@ -437,7 +437,7 @@ impl Actor {
                 self.first_frame = true;
                 let step = self.adapter.receive(frame)?;
                 self.provider_step(step)?;
-                startup_progress = Instant::now();
+                startup_progress = Some(Instant::now());
             }
             // Move any unread suffix once per poll. `scanned` is already
             // relative to this suffix, including when it holds a partial line.
@@ -2981,6 +2981,11 @@ impl Actor {
             self.published_schedule = state.schedule.clone();
             state.schedule.outline()
         });
+        let commands = (state.background_commands != self.published_commands).then(|| {
+            self.published_commands
+                .clone_from(&state.background_commands);
+            state.background_commands.clone()
+        });
         drop(state);
         self.adapter.maintain_turn_outcome(unknown);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
@@ -3008,6 +3013,9 @@ impl Actor {
                 generation,
                 schedule,
             });
+        }
+        if let Some(commands) = commands {
+            (self.notify)(Update::BackgroundCommands(commands));
         }
         if became_ready {
             (self.notify)(Update::Ready);

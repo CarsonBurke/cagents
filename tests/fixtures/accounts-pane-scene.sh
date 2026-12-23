@@ -13,8 +13,9 @@
 # session's --width, default 1500) and the theme, such as 1500-dark-pane:
 #   switcher  the status bar's Codex switcher while cagents chooses
 #   pane      the pane while cagents chooses
-#   history   the pane with Codex's usage history shown, where the side has
-#             the heading's history control
+#   history   the pane after pressing Codex's usage history control, where
+#             the side has one: hidden where history shows by default, shown
+#             where it doesn't
 #   menu      the actions menu of first@invalid, the account running out
 #   chosen    the pane once the reader chose it for new chats
 # CODEX_FIGURES sets the accounts' figures, as for account-usage-scene.sh.
@@ -76,6 +77,8 @@ relaunch() { # theme
         mkdir -p "${settings%/*}"
         touch "$settings"
         sed -i "/^app_theme *=/d" "$settings"
+        # Each theme starts with no choice of what history to show.
+        sed -i "/^\[usage_history\]/,/^\$/{/^[a-z_-]* *= *\(true\|false\)/d}" "$settings"
         printf "app_theme = \"%s\"\n%s\n" "$1" "$(cat "$settings")" >"$settings"' sh "$1"
     # Fresh figures, checked into the cache the app starts from, and the
     # history leading up to them; cagents chooses the account.
@@ -113,8 +116,12 @@ for theme in ${THEMES:-light dark}; do
         "$ne" drive click 'Codex usage history' >/dev/null
         sleep 2
         shot history
-        "$ne" drive click 'Codex usage history' >/dev/null
-        sleep 1
+        # The chart names the accounts too, so it goes before their rows are
+        # looked for.
+        if has 'back and ahead'; then
+            "$ne" drive click 'Codex usage history' >/dev/null
+            sleep 1
+        fi
     fi
     # The first account's actions, beside its name at the row's right end.
     row=$(locate 'text.startswith("first@invalid") and x > 250' "$width - 45, y + h / 2")

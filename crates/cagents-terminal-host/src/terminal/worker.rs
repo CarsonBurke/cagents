@@ -13,6 +13,7 @@ mod handle;
 pub(crate) mod holder;
 mod input_queue;
 mod joins;
+mod last_agent;
 mod manager_environment;
 mod pty_reader;
 #[cfg(test)]
@@ -757,6 +758,7 @@ struct PublishedState {
     activity: Mutex<Option<TerminalOutputActivity>>,
     agent_activity: Mutex<Option<crate::agent::Activity>>,
     agent_process: Mutex<Option<AgentProcess>>,
+    last_agent: Mutex<last_agent::LastAgent>,
     waiting_agent: Mutex<Option<WaitingAgent>>,
     agent_observer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     semantic_events: OnceLock<Weak<Sender<TerminalEvent>>>,
@@ -925,6 +927,7 @@ impl PublishedState {
             activity: Mutex::new(None),
             agent_activity: Mutex::new(None),
             agent_process: Mutex::new(None),
+            last_agent: Mutex::default(),
             waiting_agent: Mutex::new(None),
             agent_observer: OnceLock::new(),
             semantic_events: OnceLock::new(),
@@ -1921,6 +1924,21 @@ fn apply_commit_credit(
         Some(Change::Set(value)) => command.env(ENVIRONMENT, value),
         Some(Change::Remove) => command.env_remove(ENVIRONMENT),
         None => {}
+    }
+}
+
+/// Asks for cagents' default subagent cache lifetime in a terminal that runs
+/// Claude, where nothing it runs with decides it.
+fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) {
+    use crate::agent::{Provider, claude::subagent_cache};
+    if !matches!(Provider::launched(execution), Some((Provider::Claude, _))) {
+        return;
+    }
+    let variables = subagent_cache::variables(execution, |name| {
+        command.get_env(name)?.to_str().map(str::to_owned)
+    });
+    for (name, value) in variables.into_iter().flatten() {
+        command.env(name, value);
     }
 }
 

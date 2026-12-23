@@ -217,6 +217,7 @@ class SmokeBoundary(unittest.TestCase):
             for flag in ("--unshare-all", "--clearenv", "--die-with-parent", "--new-session"):
                 self.assertIn(flag, arguments)
             self.assertEqual(arguments[arguments.index("--uid") + 1], "0")
+            self.assertEqual(arguments[arguments.index("--cap-add") + 1], "CAP_SETFCAP")
             self.assertEqual(arguments[arguments.index("--gid") + 1], "0")
             binds = [(arguments[i], arguments[i + 1], arguments[i + 2])
                      for i, argument in enumerate(arguments) if argument in ("--bind", "--ro-bind")]
@@ -694,6 +695,33 @@ class SmokeBoundary(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertFalse(self.network_calls.exists())
         self.assertEqual(self.recorded(), [])
+
+    def test_release_builder_refuses_a_source_with_a_submodule(self):
+        self.build_cache()
+
+        def git(*arguments):
+            return subprocess.run(["git", "-C", str(ROOT), *arguments], env=self.environment, check=True,
+                                  capture_output=True, text=True, timeout=HANG_GUARD).stdout.strip()
+
+        head, objects = git("rev-parse", "HEAD"), git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+        # Everything written goes beside the checkout's own objects and index.
+        written = self.directory / "objects"
+        written.mkdir()
+        self.environment |= {
+            "GIT_OBJECT_DIRECTORY": str(written), "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
+            "GIT_INDEX_FILE": str(self.directory / "index"),
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        }
+        git("read-tree", head)
+        git("update-index", "--add", "--cacheinfo", f"160000,{head},vendor/nested")
+        source = git("commit-tree", git("write-tree"), "-p", head, "-m", "Add a submodule")
+        output = self.directory / "out"
+        result = self.invoke(BUILD, ["--ref", source, "--notes", str(self.notes), "--output", str(output)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("source ref contains submodules", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(self.network_calls.exists())
 
     def test_release_builder_reclaims_only_recognized_scratch_in_its_marked_cache(self):
         cache = self.build_cache()
@@ -1173,9 +1201,17 @@ class ShutdownOrdering(unittest.TestCase):
                     'if [ "$1" = "/proc/$SMOKE_PID/exe" ]; then : > "$SMOKE_OBSERVED"; fi\n'
                 )
                 readlink.chmod(0o755)
+                # The wait for the process keeps its pauses. The later one asks a
+                # status that never changes here, so its pauses are skipped.
+                pause = tools / "sleep"
+                pause.write_text(
+                    '#!/bin/sh\n[ -e "/proc/$SMOKE_PID" ] || exit 0\n'
+                    'exec ' + shlex.quote(shutil.which("sleep")) + ' "$@"\n'
+                )
+                pause.chmod(0o755)
                 cli = tools / "fixture-cli"
                 cli.write_text(
-                    f"#!{sys.executable}\n"
+                    f"#!{sys.executable} -IS\n"
                     "import json,os,signal,socket,sys\nfrom pathlib import Path\n"
                     "if sys.argv[1:]==['--json','daemon','stop-for-rebuild','--including-subagents']:\n"
                     " p=int(os.environ['SMOKE_PID']);fd=os.pidfd_open(p)\n"

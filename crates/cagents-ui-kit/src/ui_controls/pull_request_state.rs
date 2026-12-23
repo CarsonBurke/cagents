@@ -97,6 +97,8 @@ impl WorktreePullRequestState {
 pub enum ReferenceKind {
     PullRequest,
     Issue,
+    /// Either: the number exists, but nothing here says which it is.
+    Numbered,
 }
 
 impl ReferenceKind {
@@ -105,6 +107,7 @@ impl ReferenceKind {
         match self {
             Self::PullRequest => Icon::PullRequest,
             Self::Issue => Icon::Issue,
+            Self::Numbered => Icon::Open,
         }
     }
 
@@ -112,6 +115,7 @@ impl ReferenceKind {
         match self {
             Self::PullRequest => "Pull request",
             Self::Issue => "Issue",
+            Self::Numbered => "Issue or pull request",
         }
     }
 }
@@ -833,6 +837,9 @@ mod tests {
             review: None,
             updated_at: String::new(),
             read: None,
+            size: None,
+            created_at: None,
+            mergeable: None,
         };
         assert_eq!(
             WorktreePullRequestState::from_work(&pull_request),

@@ -126,20 +126,113 @@ fn deletion_answers_stay_in_reach_beside_a_long_failure() {
     );
 }
 
+/// Deleting is what the person asked for, so Enter does it.
 #[test]
-fn deletion_opens_on_cancel_and_enter_or_escape_keeps_the_channel_and_cards() {
+fn deletion_opens_on_delete_and_enter_deletes_the_channel() {
+    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    let opening = app.handle_channel_ui(Action::Delete(channel));
+    assert_eq!(
+        super::super::tests::focused_element(app.channel_dialog_view().unwrap(), opening),
+        Some(confirm_id())
+    );
+    let message = super::super::dialog_ui::tests::enter_control(
+        app.channel_dialog_view().unwrap(),
+        confirm_id(),
+    );
+    assert!(matches!(message, Message::ChannelUi(Action::ConfirmDelete)));
+    drop(app.update(message));
+    assert!(!app.channel_ui.modal_open());
+    assert!(app.channel_ui.is_deleting(channel));
+}
+
+/// A tick counts once the deletion goes ahead, and then the next one isn't
+/// asked about.
+#[test]
+fn dont_ask_again_is_remembered_by_deleting_and_forgotten_by_cancelling() {
+    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    let tick = || Message::DontAskAgain(CONFIRMATION, true);
+    drop(app.handle_channel_ui(Action::Delete(channel)));
+    drop(app.update(tick()));
+    drop(app.update(Message::ChannelUi(Action::Dismiss)));
+    assert!(app.settings.asks(CONFIRMATION));
+    assert!(!app.dialogs.dont_ask_again.contains(&CONFIRMATION));
+
+    drop(app.handle_channel_ui(Action::Delete(channel)));
+    drop(app.update(tick()));
+    drop(app.update(Message::ChannelUi(Action::ConfirmDelete)));
+    assert!(!app.settings.asks(CONFIRMATION));
+
+    let (mut next, channel, _survivor, _card) = channel_with_a_conversation();
+    next.settings.set_asks(CONFIRMATION, false);
+    drop(next.handle_channel_ui(Action::Delete(channel)));
+    assert!(!next.channel_ui.modal_open());
+    assert!(next.channel_ui.is_deleting(channel));
+}
+
+/// A deletion refused after the answer keeps the channel, so the tick made
+/// with it isn't kept either.
+#[test]
+fn a_tick_on_a_refused_deletion_is_forgotten() {
+    let (mut app, channel, _survivor, card) = channel_with_a_conversation();
+    drop(app.handle_channel_ui(Action::Delete(channel)));
+    drop(app.update(Message::DontAskAgain(CONFIRMATION, true)));
+    app.shared_views.requested_transfers.insert(
+        uuid::Uuid::new_v4(),
+        shared_views::RequestedTransfer {
+            card,
+            created_channel: None,
+        },
+    );
+    drop(app.handle_channel_ui(Action::ConfirmDelete));
+    assert!(!app.channel_ui.modal_open(), "the deletion was tried");
+    assert!(app.settings.asks(CONFIRMATION));
+    assert!(!app.dialogs.dont_ask_again.contains(&CONFIRMATION));
+    assert!(!app.channel_ui.is_deleting(channel));
+}
+
+/// Not being asked doesn't hide why the last deletion failed.
+#[test]
+fn a_skipped_confirmation_still_shows_an_earlier_failure() {
+    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    app.settings.set_asks(CONFIRMATION, false);
+    app.channel_ui.failed.insert(channel, "Disk full".into());
+    drop(app.handle_channel_ui(Action::Delete(channel)));
+    assert!(app.channel_ui.modal_open());
+    assert!(!app.channel_ui.is_deleting(channel));
+}
+
+/// The channel changed under an answer: the same key pressed again must not
+/// agree to what the question now says.
+#[test]
+fn a_changed_channel_is_asked_about_again_from_cancel() {
+    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    drop(app.handle_channel_ui(Action::Delete(channel)));
+    let arrival = app.durable.cards[0].id;
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .iter_mut()
+        .find(|current| current.id == channel)
+        .unwrap()
+        .cards
+        .push(arrival);
+    let again = app.update(Message::ChannelUi(Action::ConfirmDelete));
+    assert!(!app.channel_ui.is_deleting(channel));
+    assert_eq!(
+        super::super::tests::focused_element(app.channel_dialog_view().unwrap(), again),
+        Some(cancel_id())
+    );
+}
+
+#[test]
+fn cancel_or_escape_keeps_the_channel_and_cards() {
     for enter in [false, true] {
         let (mut app, channel, _survivor, card) = channel_with_a_conversation();
         let original = app.card_state(card).unwrap().clone();
-        let opening = app.handle_channel_ui(Action::Delete(channel));
-        assert_eq!(
-            super::super::tests::focused_element(app.channel_dialog_view().unwrap(), opening),
-            Some(widget::Id::new("dialog.channel.close"))
-        );
+        drop(app.handle_channel_ui(Action::Delete(channel)));
         let cancel = if enter {
             let message = super::super::dialog_ui::tests::enter_control(
                 app.channel_dialog_view().unwrap(),
-                State::focus_target(),
+                cancel_id(),
             );
             assert!(matches!(message, Message::ChannelUi(Action::Dismiss)));
             message
@@ -1257,6 +1350,42 @@ fn channel_exists(app: &Cagents, id: ChannelId) -> bool {
     app.durable.channels.iter().any(|channel| channel.id == id)
 }
 
+/// Both confirmations say which agents a deletion stops, as of now.
+#[test]
+fn a_channel_deletion_names_the_agents_it_stops() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let (mut app, doomed, survivor, conversation) = channel_with_a_conversation();
+    drop(app.handle_channel_ui(Action::Delete(doomed)));
+    super::super::sidebar_selection_ui::tests::select(&mut app, &[doomed, survivor]);
+    drop(app.begin_sidebar_group_delete());
+    let card = app.card_state(conversation).unwrap();
+    // The confirmation names it as its pane is named.
+    let warning = format!(
+        "1 agent is still working and will be stopped: {}.",
+        app.card_display_title(card)
+    );
+    for (state, stopped) in [
+        (ActivityState::Working, true),
+        (ActivityState::Approval, true),
+        (ActivityState::Question, true),
+        (ActivityState::Idle, false),
+        (ActivityState::Unknown, false),
+    ] {
+        app.sidebar_state
+            .set_card_activity(conversation, Activity::new(Provider::Claude, state));
+        for (dialog, mut view) in [
+            ("one", app.channel_dialog_view().unwrap()),
+            ("several", app.sidebar_selection_dialog().unwrap()),
+        ] {
+            let texts = super::super::chat_ui::test_support::texts(
+                &mut view,
+                iced::Size::new(1200.0, 900.0),
+            );
+            assert_eq!(texts.contains(&warning), stopped, "{dialog}: {texts:?}");
+        }
+    }
+}
+
 /// Deleting a channel never silently takes an editor's unsaved or
 /// in-flight work with it: every route asks first or refuses, and the
 /// confirmation names the file and offers Save before anything closes.
@@ -1450,10 +1579,13 @@ fn discarding_the_named_editor_completes_the_confirmed_deletion_and_cancel_keeps
         let (mut app, doomed, _conversation, editor) =
             channel_with_an_editor(RepositoryRuntime::dirty_fixture);
         drop(app.handle_channel_ui(Action::Delete(doomed)));
+        drop(app.update(Message::DontAskAgain(CONFIRMATION, true)));
         drop(app.handle_channel_ui(Action::ConfirmDelete));
+        assert!(app.settings.asks(CONFIRMATION), "nothing is deleted yet");
         if discard {
             drop(app.update(Message::DiscardAndCloseRepository(editor)));
             assert!(app.dialogs.dirty_repository_close.is_none());
+            assert!(!app.settings.asks(CONFIRMATION));
             assert!(
                 app.channel_ui.is_deleting(doomed),
                 "the deletion the user confirmed goes ahead"

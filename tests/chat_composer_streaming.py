@@ -160,6 +160,79 @@ class Streaming(unittest.TestCase):
         self.assertEqual(sum(f.get("type") == "result" for f in peer.frames), 1)
         self.assertFalse(any(f.get("uuid") == "fixture-message-1" for f in self.history()))
 
+    def test_rewriting_the_frames_for_another_conversation_does_not_cut_a_replay_short(self):
+        def said(name):
+            return {"type": "assistant", "uuid": name + "-@TURN@",
+                    "message": {"id": name + "-@TURN@", "role": "assistant",
+                                "content": [{"type": "text", "text": name + " " * 4096}]}}
+        # More than one short read takes, so that a reader has some left.
+        later = [said(f"later-{index}") for index in range(20)]
+        first = self.start_replay({"_await": "go-on"}, *later, {"_end": True})
+        # In place, as a shell redirection does, and shorter than what the
+        # first conversation has already played.
+        (self.config / "fixture-frames.jsonl").write_text(json.dumps(said("other")) + "\n")
+        second = Peer(self.project, self.config)
+        self.addCleanup(second.close)
+        second.send(prompt(2))
+        second.until(lambda f: f.get("uuid", "").startswith("other-"))
+        (self.config / "fixture-release.go-on").touch()
+        first.until(lambda f: f.get("uuid") == "later-19-1")
+        self.assertEqual([f["uuid"] for f in first.frames if f.get("uuid", "").startswith("later-")],
+                         [f"later-{index}-1" for index in range(20)])
+        first.process.stdin.close()
+        self.assertEqual(first.process.wait(timeout=HANG_GUARD), 0)
+        self.assertEqual(first.process.stderr.read(), b"")
+
+    def test_a_streamed_frame_sends_its_text_in_deltas_and_records_it_once_whole(self):
+        def streamed(name, text):
+            return {"type": "assistant", "uuid": name + "-@TURN@", "_streamed": True,
+                    "message": {"id": name + "-@TURN@", "role": "assistant",
+                                "content": [{"type": "text", "text": text}]}}
+        text = "Reading the parser first: é😀中. " * 8
+        (self.config / "fixture-stream-reply").write_text("0.01\n24\n")
+        peer = self.start_replay(streamed("short", text), streamed("cut", "x" * 240000))
+        whole = peer.until(lambda f: f.get("uuid") == "short-1")
+        self.assertNotIn("_streamed", whole)
+        chunks = [f["event"]["delta"]["text"] for f in peer.frames if delta(f)]
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(chunks), text)
+        start = next(f["event"] for f in peer.frames
+                     if f.get("event", {}).get("type") == "message_start")
+        self.assertEqual(start["message"]["id"], "short-1")
+        peer.until(delta)
+        # A stop partway through leaves nothing of that message behind.
+        peer.interrupt()
+        self.assertEqual([f["uuid"] for f in self.history()],
+                         ["prompt-1", "replay-start-1", "short-1", "fixture-stop-1"])
+
+    def test_input_during_a_streamed_frame_is_answered_and_leaves_the_frame_whole(self):
+        text = "Reading the parser first. " * 40
+        (self.config / "fixture-stream-reply").write_text("0.02\n24\n")
+        peer = self.start_replay(
+            {"type": "assistant", "uuid": "streamed-@TURN@", "_streamed": True,
+             "message": {"id": "streamed-@TURN@", "role": "assistant",
+                         "content": [{"type": "text", "text": text}]}},
+            {"_end": True})
+        peer.until(delta)
+        peer.send(control("get_usage"))
+        peer.send(prompt(7))
+        whole = peer.until(lambda f: f.get("uuid") == "streamed-1")
+        self.assertEqual(whole["message"]["content"], [{"type": "text", "text": text}])
+        self.assertTrue(any(f.get("type") == "control_response" for f in peer.frames))
+        self.assertFalse(any(f.get("type") == "control_request" for f in peer.frames))
+        self.assertTrue(any(f.get("command_uuid") == "prompt-7" and f.get("state") == "queued"
+                            for f in peer.frames))
+        self.assertEqual([f["uuid"] for f in self.history()][:3],
+                         ["prompt-1", "replay-start-1", "streamed-1"])
+
+    def test_a_streamed_frame_without_text_sends_no_empty_line(self):
+        peer = self.start_replay(
+            {"type": "assistant", "uuid": "call-@TURN@", "_streamed": True,
+             "message": {"id": "call-@TURN@", "role": "assistant",
+                         "content": [{"type": "thinking", "thinking": "Quietly."}]}})
+        peer.until(lambda f: f.get("uuid") == "call-1")
+        self.assertFalse(any(delta(f) for f in peer.frames))
+
     def test_eof_during_long_replay_pause_exits_without_a_sleeper(self):
         peer = self.start_replay({"_sleep": 600})
         peer.process.stdin.close()

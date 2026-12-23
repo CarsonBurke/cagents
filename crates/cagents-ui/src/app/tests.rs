@@ -1167,6 +1167,12 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
         browser_shortcut(card, &press(keyboard::Key::Character("l".into()), primary)),
         Some(Message::FocusBrowserAddress(_))
     ));
+    for (typed, step) in [("=", 1), ("+", 1), ("-", -1), ("0", 0)] {
+        assert!(matches!(
+            browser_shortcut(card, &press(keyboard::Key::Character(typed.into()), primary)),
+            Some(Message::BrowserView(_, browser_view::Action::Zoom(zoomed))) if zoomed == step
+        ));
+    }
     // Shift selects by word in the address field and is not a browser chord.
     assert!(browser_shortcut(card, &press(left, alt | keyboard::Modifiers::SHIFT)).is_none());
 }
@@ -2315,9 +2321,9 @@ fn a_checkouts_filter_beneath_the_palette_neither_opens_nor_takes_focus() {
     );
 }
 
+/// An app whose focused pane is a browser, laid out in the window's frame.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_browser_address_beneath_the_palette_takes_no_focus() {
+pub(super) fn app_showing_a_page() -> (Cagents, CardId) {
     let (mut app, card) = super::browser_menu::tests::app_with_page();
     let page = Url::parse("https://example.test/").unwrap();
     app.card_state_mut(card).unwrap().kind = CardKind::Browser(crate::model::BrowserSession {
@@ -2330,14 +2336,59 @@ fn the_browser_address_beneath_the_palette_takes_no_focus() {
         fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
     });
     drop(app.workspace.resize_viewport(1600.0));
+    (app, card)
+}
+
+/// Draws the window's frame with the keyboard in `control`, as a focus
+/// operation leaves it, and applies what the frame's widgets report.
+#[cfg(target_os = "linux")]
+pub(super) fn draw_focused(app: &mut Cagents, control: Option<&widget::Id>) {
+    use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, mouse, window};
+    let mut renderer = headless_renderer();
+    let mut published = Vec::new();
+    let mut ui = UserInterface::build(frame(app), CLICK_WINDOW, Cache::new(), &mut renderer);
+    if let Some(control) = control {
+        ui.operate(&renderer, &mut focusable::focus::<()>(control.clone()));
+    }
+    let _ = ui.update(
+        &[Event::Window(window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut published,
+    );
+    drop(ui);
+    for message in published {
+        if let cosmic::Action::App(message @ Message::BrowserTyping { .. }) = message {
+            drop(app.update(message));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_browser_address_beneath_the_palette_takes_no_focus() {
+    let (mut app, card) = app_showing_a_page();
     click_field_beneath_the_palette(
         &mut app,
         &card_control_id(card, "browser.address"),
-        |message| matches!(message, Message::BrowserAddressFocus { focused: true, .. }),
+        |message| {
+            matches!(
+                message,
+                Message::BrowserTyping {
+                    control: Some(ChromeControl::Address),
+                    ..
+                }
+            )
+        },
         |app| {
             assert!(matches!(
                 app.cards.get(&card),
-                Some(CardRuntime::Browser(browser)) if !browser.address_focused
+                Some(CardRuntime::Browser(browser)) if browser.typing.is_none()
             ));
         },
     );
@@ -4914,6 +4965,10 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             number: 1,
             url: Url::parse("https://github.com/o/r/pull/1").unwrap(),
         }),
+        Message::PullRequestUi(pull_request_ui::Action::OpenChanges {
+            card: focused,
+            path: PathBuf::from("/worktree"),
+        }),
         Message::PullRequestUi(pull_request_ui::Action::OpenCheck(
             Url::parse("https://example.com").unwrap(),
         )),
@@ -6257,7 +6312,7 @@ fn initial_native_window_size_replaces_the_estimated_geometry() {
 }
 
 #[test]
-fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_origin() {
+fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origin() {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     app.cards.insert(card, CardRuntime::Settings);
@@ -6267,7 +6322,7 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
     let task = app.update(Message::ResetSettings);
     assert_eq!(
         focused_element(cosmic::Application::dialog(&app).unwrap(), task),
-        Some(widget::Id::new("dialog.reset-settings.cancel"))
+        Some(widget::Id::new("dialog.reset-settings.confirm"))
     );
     assert!(!app.core.keyboard_nav());
     let press = |key, backwards| {
@@ -6280,8 +6335,8 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
             .shift(backwards)
             .event()
     };
-    // Resetting can't be undone, so Enter on the opening focus cancels,
-    // and the reset is one Tab, Shift+Tab or arrow away. Either way focus
+    // Resetting is what was asked for, so Enter on the opening focus does
+    // it, and Cancel is one Tab, Shift+Tab or arrow away. Either way focus
     // wraps within the two actions rather than reaching the window.
     let cancel = widget::Id::new("dialog.reset-settings.cancel");
     let reset = widget::Id::new("dialog.reset-settings.confirm");
@@ -8292,7 +8347,9 @@ fn an_agent_waits_out_its_worktrees_deletion_for_its_row_attach() {
     let _ = app.update(Message::ProjectUi(project_ui::Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Err("the worktree has changes".into()),
+        result: Err(worktree_deletion::Failure::retry(
+            "the worktree has changes",
+        )),
     }));
     // The card is started, by the row attach or by the sweep hydrating it
     // outright, and no hibernated agent is left waiting on the deletion.
@@ -13051,7 +13108,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                     .collect(),
             })),
         );
-        let first = app.source_control_mutations[&key.canonical_path];
+        let first = app.source_control_mutations[&key.canonical_path].clone();
         assert_eq!(first.kind, MutationKind::Stage);
         let report = mutation_report(MutationOperation::Stage, Ok(outcome));
         assert!(report.is_some());
@@ -13068,7 +13125,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                 old_path: None,
             }],
         })));
-        let second = app.source_control_mutations[&key.canonical_path];
+        let second = app.source_control_mutations[&key.canonical_path].clone();
         assert_eq!(second.kind, MutationKind::Stage);
         assert_ne!(second.id, first.id);
         let report = mutation_report(
@@ -13139,6 +13196,167 @@ fn git_mutation_ownership_survives_navigation_and_fences_old_completions() {
     assert!(source_control(&app).busy());
     assert_eq!(app.source_control_mutations[&key.canonical_path].id, newer);
     assert!(source_control(&app).error.is_none());
+}
+
+#[test]
+fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let cancel = |app: &mut Cagents, key: &ActiveWorktreeKey| {
+        drop(app.update(Message::Sidebar(SidebarAction::CancelMutation {
+            key: key.clone(),
+        })));
+    };
+
+    let push = app.begin_mutation(&key, MutationKind::Push, None).unwrap();
+    let token = app.source_control_mutations[&key.canonical_path]
+        .cancellation
+        .clone();
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Brief
+    );
+    // A tick for an earlier command says nothing about this one.
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: uuid::Uuid::new_v4(),
+    }));
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Brief
+    );
+    drop(app.update(Message::SourceControlMutationSlow {
+        key: key.clone(),
+        operation: push,
+    }));
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Long { cancellable: true }
+    );
+
+    // Leaving for another worktree and coming back still offers it.
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    app.active_workspace = Some(sibling.canonical_path.clone());
+    drop(app.rebind_source_control());
+    app.active_workspace = Some(key.canonical_path.clone());
+    drop(app.rebind_source_control());
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Long { cancellable: true }
+    );
+
+    assert!(!token.is_cancelled());
+    cancel(&mut app, &key);
+    assert!(token.is_cancelled());
+    assert_eq!(
+        source_control(&app).mutation_wait,
+        sidebar::MutationWait::Cancelling
+    );
+    assert!(source_control(&app).busy(), "Git has not stopped yet");
+
+    let report = MutationReport::worker_failed(MutationOperation::Push, "stopped").cancelled();
+    source_control_mutated(&mut app, &key, push, Some(report), false);
+    assert!(!source_control(&app).busy());
+    assert_eq!(
+        source_control(&app)
+            .error
+            .as_ref()
+            .map(|problem| problem.headline.as_str()),
+        Some("Push cancelled.")
+    );
+    assert_eq!(app.notices.len(), 0, "the user knows: they cancelled it");
+}
+
+/// Cancel reaches the hook that is running, not only the panel's state.
+#[tokio::test]
+async fn cancelling_from_the_panel_stops_the_running_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_path_buf();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    std::fs::write(root.join("file"), "one\n").unwrap();
+    git(&["add", "file"]);
+    git(&["commit", "-qm", "first"]);
+    std::fs::write(root.join("file"), "two\n").unwrap();
+    git(&["add", "file"]);
+    let hook = root.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch .git/hook-ran\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let head = git(&["rev-parse", "HEAD"]);
+
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let operation = app
+        .begin_mutation(&key, MutationKind::Commit, None)
+        .unwrap();
+    let task = app.mutation_task(
+        key.clone(),
+        operation,
+        MutationOperation::Commit,
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: root.clone(),
+                message: "second".into(),
+            },
+            amend: false,
+        },
+        |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
+    );
+    let mut messages = iced::runtime::task::into_stream(task).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
+                messages.next().await
+            else {
+                continue;
+            };
+            match message {
+                Message::SourceControlMutationSlow { .. } => {
+                    drop(app.update(message));
+                    while !root.join(".git/hook-ran").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    drop(app.update(Message::Sidebar(SidebarAction::CancelMutation {
+                        key: key.clone(),
+                    })));
+                }
+                Message::SourceControlMutated { report, .. } => break report,
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("cancelling ends the commit");
+    assert_eq!(
+        report.unwrap().outcome,
+        sidebar::MutationReportOutcome::Cancelled
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert!(!root.join(".git/index.lock").exists());
 }
 
 #[test]
@@ -14425,6 +14643,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
+        automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
@@ -16758,7 +16977,7 @@ fn failed_terminal_hydration_frees_budget_for_an_immediate_sweep() {
 }
 
 /// Four terminal panes with the first focused, as the window restores them.
-fn four_terminals() -> (Cagents, Vec<CardId>) {
+pub(super) fn four_terminals() -> (Cagents, Vec<CardId>) {
     let mut app = context_inspector_test_app(false);
     let cards: Vec<CardState> = (0..4).map(|_| terminal_card_state()).collect();
     let ids: Vec<CardId> = cards.iter().map(|card| card.id).collect();
@@ -17745,18 +17964,18 @@ fn only_the_discard_confirmations_own_answers_survive_the_modal_guard() {
 }
 
 #[test]
-fn discard_confirmation_starts_on_cancel_and_enter_does_not_admit_a_mutation() {
+fn discard_confirmation_starts_on_discard_and_cancel_does_not_admit_a_mutation() {
     let mut app = context_inspector_test_app(false);
     let opening = app.update(Message::Sidebar(SidebarAction::RequestDiscard {
         key: discard_key(),
         request: discard_request(false),
     }));
-    let cancel = sidebar::discard_cancel_id();
     assert_eq!(
         focused_element(app.dialog().unwrap(), opening),
-        Some(cancel.clone())
+        Some(sidebar::discard_confirm_id())
     );
-    let message = dialog_ui::tests::enter_control(app.dialog().unwrap(), cancel);
+    let message =
+        dialog_ui::tests::enter_control(app.dialog().unwrap(), sidebar::discard_cancel_id());
     assert!(matches!(
         message,
         Message::Sidebar(SidebarAction::CancelDiscard)
@@ -17767,14 +17986,14 @@ fn discard_confirmation_starts_on_cancel_and_enter_does_not_admit_a_mutation() {
 }
 
 #[test]
-fn discard_reexposed_after_transient_close_still_focuses_cancel() {
+fn discard_reexposed_after_transient_close_still_focuses_discard() {
     let mut app = context_inspector_test_app(false);
     drop(app.update(Message::Sidebar(SidebarAction::RequestDiscard {
         key: discard_key(),
         request: discard_request(false),
     })));
     // The transient close owner is drawn above discard. Its actual Cancel
-    // reducer must restore the lower confirmation's safe focus target.
+    // reducer must restore the lower confirmation's own focus target.
     app.dialogs.transient_work_close = Some(window::Id::unique());
     let cancel_upper = dialog_ui::tests::enter_control(
         app.dialog().unwrap(),
@@ -17786,7 +18005,7 @@ fn discard_reexposed_after_transient_close_still_focuses_cancel() {
     let cancel = sidebar::discard_cancel_id();
     assert_eq!(
         focused_element(app.dialog().unwrap(), restoring),
-        Some(cancel.clone())
+        Some(sidebar::discard_confirm_id())
     );
     let enter = dialog_ui::tests::enter_control(app.dialog().unwrap(), cancel);
     assert!(matches!(
@@ -17904,6 +18123,8 @@ fn deleting_a_worktree_mounts_its_confirmation_and_confirming_starts_the_deletio
         "with nothing blocking it, the confirming button is offered: {labels:?}"
     );
 
+    app.project_ui
+        .answer_deletion_check(worktree_id, worktree_deletion::Answer::clean());
     let _ = app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete));
     assert!(
         app.project_ui
@@ -17936,9 +18157,13 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
     );
     let _ = app.open_candidates(None);
     let candidate = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(candidate, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        candidate,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
 
     let _ = app.delete_dismissed_worktrees(
         vec![candidate],
@@ -17973,7 +18198,7 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
 #[test]
 fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     use crate::candidates::{Candidate, CandidateId, State};
-    use crate::candidates_ui::{Action, Bulk, Listed};
+    use crate::candidates_ui::{Action, Listed};
     let (mut app, _directory, project, worktree) = deletable_worktree_app();
     let _ = app.open_candidates(None);
     let id = CandidateId::new_v4();
@@ -17994,19 +18219,21 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
         worktree_gone: false,
         session_ended: false,
     };
-    app.candidates_selection_ui
-        .confirmed
-        .insert(id, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        id,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     app.settings.set_candidates_enabled(false);
     let _ = app.sync_candidates_enabled();
     assert!(!app.candidates_ui.reading());
 
-    let _ = app.update(Message::CandidatesUi(Action::Changed(
-        Bulk::Dismiss {
-            delete_worktrees: true,
-        },
-        vec![(id, Ok(Box::new(dismissed.clone())))],
-    )));
+    let _ = app.update(Message::CandidatesUi(Action::Dismissed {
+        delete_worktrees: true,
+        results: vec![(id, Ok(Box::new(dismissed.clone())))],
+    }));
     assert!(
         app.project_ui
             .deleting_directory(Path::new("/repo/feature")),
@@ -18029,12 +18256,10 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     );
 
     // A dismissal refused, in bulk or from a page since closed, says so.
-    let _ = app.update(Message::CandidatesUi(Action::Changed(
-        Bulk::Dismiss {
-            delete_worktrees: false,
-        },
-        vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
-    )));
+    let _ = app.update(Message::CandidatesUi(Action::Dismissed {
+        delete_worktrees: false,
+        results: vec![(CandidateId::new_v4(), Err("refused in bulk".into()))],
+    }));
     let notice = app
         .notices
         .recent()
@@ -18065,12 +18290,7 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     // A read's answer still lists nothing.
     let _ = app.update(Message::CandidatesUi(Action::Listed(
         crate::live_read::Ticket::outdated(),
-        Ok(Some(Listed {
-            candidates: vec![dismissed],
-            sessions: Vec::new(),
-            truncated: false,
-            revision: None,
-        })),
+        Ok(Some(Listed::new(vec![dismissed], Vec::new(), None))),
     )));
     assert!(app.candidates_ui.candidates().is_empty());
 
@@ -18099,9 +18319,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // One confirmed under another identity is kept, and the notice says so
     // after the dismissal's own summary.
-    app.candidates_selection_ui
-        .confirmed
-        .insert(named, (project, WorktreeId::new(), "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        named,
+        (
+            (project, WorktreeId::new(), "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(
@@ -18118,9 +18342,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Two candidates confirmed with the same checkout delete it once.
     for id in [named, unnamed] {
-        app.candidates_selection_ui
-            .confirmed
-            .insert(id, (project, worktree, "/repo/feature".into()));
+        app.candidates_selection_ui.confirmed.insert(
+            id,
+            (
+                (project, worktree, "/repo/feature".into()),
+                worktree_deletion::Answer::clean().consent(false).unwrap(),
+            ),
+        );
     }
     let _ = app.delete_dismissed_worktrees(
         vec![named, unnamed],
@@ -18136,9 +18364,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Another batch's completion leaves this one's confirmation alone.
     let pending = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(pending, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        pending,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));
@@ -18304,8 +18536,12 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         Some("pre-commit hook failed: exit status 1")
     );
     assert_eq!(
-        source_control(&app).error.as_deref(),
-        Some("Couldn't commit.")
+        source_control(&app).error,
+        Some(sidebar::MutationProblem {
+            headline: "Couldn't commit.".into(),
+            cause: "pre-commit hook failed: exit status 1".into(),
+            output: None,
+        })
     );
 
     // Partial discard -> Warning with exact counts, raw per-path failure in details.
@@ -18340,7 +18576,10 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
             .is_some_and(|details| details.contains("d.rs") && details.contains("os error 13"))
     );
     assert_eq!(
-        source_control(&app).error.as_deref(),
+        source_control(&app)
+            .error
+            .as_ref()
+            .map(|problem| problem.headline.as_str()),
         Some("Discarded 3 of 4 files.")
     );
 }
@@ -18612,12 +18851,7 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
             .expect("a read in flight");
         drop(app.update(Message::CandidatesUi(Action::Listed(
             ticket,
-            Ok(Some(Listed {
-                candidates: Vec::new(),
-                sessions: Vec::new(),
-                truncated: false,
-                revision: None,
-            })),
+            Ok(Some(Listed::new(Vec::new(), Vec::new(), None))),
         ))));
         assert!(!app.candidates_ui.reading());
     };
@@ -18917,6 +19151,9 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                             review: Some(Review::Approved),
                             updated_at: github_pr.updated_at.clone(),
                             read: Some(read),
+                            size: None,
+                            created_at: None,
+                            mergeable: None,
                         }),
                         linear: None,
                         sessions: Vec::new(),
@@ -18926,6 +19163,9 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                         derived: Column::InReview,
                         pinned: false,
                         head_comparison: None,
+                        subject: None,
+                        summary: None,
+                        size: None,
                     }],
                     linear_unavailable: None,
                 }),

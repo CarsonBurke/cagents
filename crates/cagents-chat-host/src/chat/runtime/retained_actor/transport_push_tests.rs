@@ -83,6 +83,37 @@ fn idle_retained_proxies_wait_for_a_publication() {
     });
 }
 
+/// Streamed text moves a conversation on without publishing metadata, so an
+/// unwatched chat goes idle at a generation its daemon has not seen.
+#[test]
+fn a_refused_idle_close_learns_the_generation_that_refused_it() {
+    isolated("CAGENTS_RETAINED_REFUSED_CLOSE_TEST", || {
+        let mut proof = RemoteActor::fixture().0.proof.clone();
+        let _lease = leased_proof(&mut proof);
+        let proxy = Proxy::start(&proof, |_| {});
+        settled(&proxy);
+        for retire in [false, true] {
+            let known = proxy.actor.state().generation;
+            let current = {
+                let mut state = proxy.local.0.state.lock().unwrap();
+                state.generation += 1;
+                state.generation
+            };
+            assert_ne!(known, current);
+            let closed = if retire {
+                proxy
+                    .actor
+                    .try_retire_idle_provider(known, DetachedWork::Spare)
+            } else {
+                proxy.actor.try_stop_if_idle(known, DetachedWork::Spare)
+            };
+            assert_eq!(closed, Ok(false));
+            assert!(!proxy.local.is_completed());
+            assert_eq!(proxy.actor.state().generation, current);
+        }
+    });
+}
+
 /// Real helpers have separate processes. These thread-hosted helpers share
 /// a process-wide orphan reaper, so finish every provider before any serve
 /// loop performs its final orphan check.
@@ -244,6 +275,70 @@ fn publications_local_visibility_and_proxy_drop_wake_a_parked_observer() {
         }
         worker.join().unwrap();
     });
+}
+
+/// A killed process closes its sockets before it counts as gone, and until its
+/// parent reaps it, it still has the identity its record names.
+#[test]
+fn a_killed_helper_is_lost_though_its_process_is_not_reaped_yet() {
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::process::Stdio;
+
+    const PROOF: &str = "CAGENTS_RETAINED_KILLED_HELPER_PROOF";
+    isolated("CAGENTS_RETAINED_KILLED_HELPER_TEST", || {
+        if let Ok(proof) = std::env::var(PROOF) {
+            // This process is the helper, serving its parent until killed.
+            let startup = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+            let (mut server, _root) = tests::resident_server(None);
+            server.proof = serde_json::from_str(&proof).unwrap();
+            server.installed = false;
+            server.serve(UnixStream::from(startup), None).unwrap();
+            return;
+        }
+        let mut proof = RemoteActor::fixture().0.proof.clone();
+        let _lease = leased_proof(&mut proof);
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let (control, startup) = UnixStream::pair().unwrap();
+        let mut helper = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+            .env(PROOF, serde_json::to_string(&proof).unwrap())
+            .env("TMPDIR", root.path())
+            .stdin(Stdio::from(OwnedFd::from(control)))
+            .spawn()
+            .unwrap();
+        let attached = receive::<Result<Attached, String>>(&startup, TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let process = attached.identity.record.holder.clone();
+        assert_eq!(u32::try_from(process.pid), Ok(helper.id()));
+        let socket = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("fixture.sock"))
+            .find(|socket| socket.exists())
+            .unwrap();
+        let actor =
+            RemoteActor::from_attached_at(attached, proof.clone(), None, socket, |_| {}).unwrap();
+        assert!(!actor.state().helper_lost);
+
+        helper.kill().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while actor.state().failure.is_none() {
+            assert!(Instant::now() < deadline, "its end went unnoticed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(process.is_current(), "nothing has reaped it");
+        assert!(actor.state().helper_lost);
+        helper.wait().unwrap();
+    });
+}
+
+/// It gave this attachment up for a newer one.
+#[test]
+fn a_helper_that_hangs_up_and_runs_on_is_not_lost() {
+    let actor = RemoteActor::fixture();
+    actor.publish_hung_up("Retained actor readiness connection closed");
+    assert!(actor.state().failure.is_some());
+    assert!(!actor.state().helper_lost);
 }
 
 #[test]

@@ -127,7 +127,10 @@ pub(super) fn chat_command(
         chat::Command::SetModel { model, reasoning } => Some((model.clone(), reasoning.clone())),
         _ => None,
     };
-    let outcome = if let Some(key) = delivery {
+    let interrupts = matches!(command, chat::Command::Interrupt);
+    let outcome = if interrupts {
+        super::super::unfinished::stopping(host, Some(chat_id), || handle.try_command(command))
+    } else if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
         // Explicit resume can allocate a new chat ID for the same lineage.
@@ -989,7 +992,9 @@ pub(super) fn process_inner(
             client,
             source,
             replacement,
-            idle_generation,
+            // An automatic switch that comes over the wire is given its own
+            // admission in `process_wire_request`.
+            idle_generation.map(AutomaticSwitch::in_place),
             execution_environment,
         ),
         ClientRequest::ChatResumeDirect {

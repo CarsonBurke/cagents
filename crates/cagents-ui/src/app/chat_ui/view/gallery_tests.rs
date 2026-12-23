@@ -45,6 +45,7 @@ fn picture(id: &str, role: chat::Role, description: &str) -> chat::Item {
             path: "data:image/png;base64,AAAA".into(),
             description: description.into(),
             reference: None,
+            steered: false,
         },
     )
 }

@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::agent::Provider;
 use crate::chat::local_time;
 
+pub use cagents_repository::timestamp::parse_rfc3339;
+
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod cache;
 pub mod capacity;
@@ -1342,6 +1344,78 @@ impl UsageSnapshot {
         })
     }
 
+    /// The window every summary of an account leads with as of `now` - the
+    /// chat footer's ring, the status bar's chip, each row of the account
+    /// pickers, the phone's - so that one account never shows two figures at
+    /// once: the account-wide window with the least left.
+    ///
+    /// Providers can omit the binding mark even at 99% of a week used. One
+    /// model's own allowance leads only where the account has nothing else,
+    /// as Antigravity's pools are, since running out of it leaves every other
+    /// model working. A window whose reset time has passed since its figure
+    /// was read has been refilled, so its old figure does not lead; with
+    /// every window refilled, none does.
+    pub fn lead_window(&self, now: u64) -> Option<&UsageWindow> {
+        tightest(
+            self.leading_windows()
+                .filter(|window| !self.window_has_reset(window, now)),
+        )
+    }
+
+    /// The windows that can lead a summary: the account-wide ones, or, for an
+    /// account with nothing else, its models' own allowances.
+    fn leading_windows(&self) -> impl Iterator<Item = &UsageWindow> {
+        let account_wide = self
+            .windows
+            .iter()
+            .any(|window| window.kind != WindowKind::Scoped);
+        self.windows
+            .iter()
+            .filter(move |window| !account_wide || window.kind != WindowKind::Scoped)
+    }
+
+    /// Whether every window that could lead a summary has reset since it was
+    /// read, as of `now`: refilled, though only the next check can give the
+    /// figures. One model's allowance still running does not hold the account.
+    pub fn refilled(&self, now: u64) -> bool {
+        let mut leading = self.leading_windows().peekable();
+        leading.peek().is_some() && leading.all(|window| self.window_has_reset(window, now))
+    }
+
+    /// Once an account window refills, the remaining figures determine urgency.
+    /// Keep an explicit denial unless an exhausted account-wide window refilled.
+    pub fn summary_status(&self, now: u64) -> UsageStatus {
+        if matches!(
+            self.status,
+            UsageStatus::NeedsLogin | UsageStatus::Unavailable
+        ) {
+            return self.status;
+        }
+        if self.ordinary_usage_allowed == Some(false) {
+            return if self.account_limit_has_reset(now) {
+                UsageStatus::Ok
+            } else {
+                UsageStatus::Limited
+            };
+        }
+        if self
+            .leading_windows()
+            .any(|window| self.window_has_reset(window, now))
+        {
+            UsageStatus::Ok
+        } else {
+            self.status
+        }
+    }
+
+    /// Whether, as of `now`, the account is limited in a way that `shown`,
+    /// the window a summary shows, doesn't say: the provider allows no
+    /// ordinary use whatever the figures are, or there is no figure.
+    pub fn limited_beyond(&self, shown: Option<&UsageWindow>, now: u64) -> bool {
+        self.summary_status(now) == UsageStatus::Limited
+            && (self.ordinary_usage_allowed == Some(false) || shown.is_none())
+    }
+
     /// The window that decides when this account next runs out.
     ///
     /// The provider's own choice where it made one - Claude marks the limit
@@ -1564,84 +1638,6 @@ pub fn span_label(span_secs: u64) -> String {
     }
 }
 
-/// Unix seconds for an RFC 3339 timestamp such as
-/// `2026-09-22T23:30:00.267281+00:00`, or `None` for anything else.
-pub fn parse_rfc3339(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 20 {
-        return None;
-    }
-    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
-        let slice = text.get(range)?;
-        slice
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-            .then(|| slice.parse().ok())?
-    };
-    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
-        return None;
-    }
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
-    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
-    let (hour, minute, second) = (digits(11..13)?, digits(14..16)?, digits(17..19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
-        return None;
-    }
-    // A leap second is folded into the next second rather than refused.
-    if second > 60 {
-        return None;
-    }
-    let mut rest = &text[19..];
-    if let Some(fraction) = rest.strip_prefix('.') {
-        let end = fraction
-            .find(|character: char| !character.is_ascii_digit())
-            .unwrap_or(fraction.len());
-        if end == 0 {
-            return None;
-        }
-        rest = &fraction[end..];
-    }
-    let offset = match rest {
-        "Z" | "z" => 0,
-        zone if zone.len() == 6 && matches!(zone.as_bytes()[0], b'+' | b'-') => {
-            if zone.as_bytes()[3] != b':' {
-                return None;
-            }
-            let digits = |text: &str| {
-                text.bytes()
-                    .all(|byte| byte.is_ascii_digit())
-                    .then(|| text.parse::<i64>().ok())
-                    .flatten()
-            };
-            let hours = digits(&zone[1..3]).filter(|hours| *hours <= 23)?;
-            let minutes = digits(&zone[4..6]).filter(|minutes| *minutes <= 59)?;
-            let magnitude = hours * 3_600 + minutes * 60;
-            if zone.starts_with('-') {
-                -magnitude
-            } else {
-                magnitude
-            }
-        }
-        _ => return None,
-    };
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset)
-}
-
-/// Days since the Unix epoch for a proleptic Gregorian date (Howard
-/// Hinnant's `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month_index = (month + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
 /// A duration until something happens, at the two most significant units:
 /// `3d 4h`, `2h 14m`, `14m`, `<1m`.
 pub fn format_remaining(seconds: i64) -> String {
@@ -1848,39 +1844,6 @@ mod tests {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
-        }
-    }
-
-    #[test]
-    fn rfc3339_timestamps_resolve_to_unix_seconds() {
-        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(
-            parse_rfc3339("2026-09-22T23:30:00.267281+00:00"),
-            Some(1_790_119_800)
-        );
-        // The offset is subtracted: 01:30 at +02:00 is 23:30 UTC the day before.
-        assert_eq!(
-            parse_rfc3339("2026-09-23T01:30:00+02:00"),
-            Some(1_790_119_800)
-        );
-        assert_eq!(
-            parse_rfc3339("2000-02-29T12:00:00-05:30"),
-            Some(951_845_400)
-        );
-        for invalid in [
-            "",
-            "2026-09-22",
-            "2026-13-01T00:00:00Z",
-            "2026-09-22T24:00:00Z",
-            "2026-09-22T23:30:00",
-            "2026-09-22T23:30:00++1:00",
-            "2026-09-22T23:30:00+24:00",
-            "2026-09-22T23:30:00+01:60",
-            "2026-09-22T23:30:00.+00:00",
-            "2026-09-22T23:30:00+0000",
-            "not a timestamp at all",
-        ] {
-            assert_eq!(parse_rfc3339(invalid), None, "{invalid:?} parsed");
         }
     }
 

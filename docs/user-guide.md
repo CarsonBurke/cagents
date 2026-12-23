@@ -158,7 +158,7 @@ determine which models and permission modes are available.
   program. Other shell keys reach the program unless you bind them to
   workspace actions.
   **Ctrl+F** finds in the focused terminal,
-  chat transcript or editor, and otherwise searches projects. The
+  chat transcript, editor or web page, in settings, and on a board. The
   review chords act in pull request and local diff panes.
   `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
   also belong to the workspace.
@@ -250,11 +250,11 @@ remembers the order and which sections are expanded.
   [A conversation's work](#a-conversations-work)). It appears once there is
   something to list.
 - **Source control** and **Files** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it sits beneath the Work row it
-  belongs to, and folding it folds it in every chat in the window. In a terminal
-  or an editor, which follows no conversation, it opens by default, and folding
-  it there folds it in that pane until cagents restarts. A folder that is not a
-  Git worktree has only **Files**.
+  behind a switch in its header. In a chat it shows a worktree of the chat's work
+  and names its branch, and folding it folds it in every chat in the window. In a
+  terminal or an editor, which follows no conversation, it opens by default, and
+  folding it there folds it in that pane until cagents restarts. A folder that is
+  not a Git worktree has only **Files**.
 - With an editor focused, **Problems** lists its language server's
   diagnostics, and a references or definitions request lists its results.
   Neither appears while there is nothing to show. When the server can't be
@@ -267,7 +267,8 @@ remembers the order and which sections are expanded.
 The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
-  file names.
+  file names. Files with uncommitted changes carry their Git status, and a
+  folder has a dot when something in it changed; hover either to read it.
 - **Source control** provides diffs, staging, commits, push/publish, and history. Its
   views are **Changes** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
@@ -312,7 +313,8 @@ button (its tooltip reads "Pull requests in" and the project's name). It
 opens that project's open PRs, including those with no local worktree. The
 **pull request pane** shows open pull requests on the left, and the selected
 one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub.
+progress and links to GitHub. To open one that has merged or closed, search for
+its number, such as `#123`, and choose **Open #123**.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
@@ -539,18 +541,26 @@ yet pushed and changes not yet committed; hover one for the detail. A PR in
 another repository names that repository beneath its title. When GitHub can't
 be reached, rows keep their last known state and say when it was read.
 
-Pressing a row opens it: a pull request in the review pane, or on GitHub,
-as **Settings → Open pull requests in** says, and a worktree without one at its
-first change in the diff editor. The shown work's changes and files sit beneath
-its row, so they never belong to a worktree you have to guess at; with Work
-folded, or a search leaving that row out, they return as their own section.
-Until you press a row, the shown work is the worktree the conversation runs in,
-else the first work checked out in Projects. Pressing one changes only what the
-inspector shows: the sidebar keeps its selection, and each conversation keeps
-its choice while cagents runs.
-An open PR's row also lists its checks, the ones most in need of attention
-first; choose a check to open its page. A PR with no worktree here says so in
-place of changes.
+Pressing a row opens its work in a pane. A pull request opens in the
+[review pane](#pull-request-review), also once it has merged or closed, and the
+inspector stays as it was. It opens on GitHub instead when **Settings → Links →
+Open pull requests in** says so, when no project in the sidebar has its
+repository, or while GitHub CLI isn't signed in. A worktree without a pull
+request opens at its first uncommitted change in the diff editor; when it has
+none, its source control comes into view. A row stays marked while a pane shows
+its work.
+
+Point at a pull request's row for its buttons: review it, open it on GitHub, or
+list its checks beneath the row, the ones most in need of attention first; choose
+a check to open its page. A row's menu copies a pull request's number, link,
+title or branch, and opens a worktree's folder.
+
+**Source control** shows the changes and files of one worktree and names its
+branch: the one the conversation runs in, when it made changes there, else the
+first it changed that the sidebar lists. **Show changes** in a row's menu shows
+that row's worktree instead, and so does opening a worktree's changes from its
+row. Each conversation keeps its choice while cagents runs, and the sidebar keeps
+its selection.
 
 A long list folds its merged pull requests into one **Merged** row; press it to
 list them. The search button on the Work header, shown on hover or focus, finds
@@ -569,8 +579,12 @@ button in the sidebar opens it as a pane, and `cagents work` reads it from the
 command line.
 
 The pane shows one column per state below, or every card in one list newest
-first. The scope menu narrows it to one project, and search matches branches,
-projects, worktree paths, pull request titles and numbers, and Linear tickets.
+first. A card is called what its work does: its pull request's title, else the
+subject of its branch's first commit, else what the agent there calls it. Its
+branch is on the line beneath, and is the title only while nothing describes
+the work. The scope menu narrows the pane to one project, and search matches
+titles, branches, projects, worktree paths, pull request numbers and Linear
+tickets.
 The daemon pushes each changed board to open panes, so a commit, an edited file
 or a merged pull request moves its card on its own. While the pane is in view
 GitHub is checked every 30 seconds, and every pass while a check is running;
@@ -645,7 +659,7 @@ is the first of these that applies:
 | **Active** | An agent there is working or waiting |
 | **Landed** | Its pull request merged and nothing local remains beyond it: its status read clean, and it is at the merged head, behind it, or already in the default branch. A candidate for removal |
 | **Active** | The last local activity was within three hours |
-| **Stale** | No activity for `work_stale_after_days` days (default 7) |
+| **Stale** | No activity, and no change to its pull request, for `work_stale_after_days` days (default 7) |
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
 | **In progress** | Everything else: commits, changes, drafts and closed drafts |
 
@@ -654,6 +668,21 @@ is the first of these that applies:
 follows it between worktrees and is forgotten once the branch is gone or its
 pull request has merged or closed, at the next scan that Git and GitHub both
 answer; a worktree's pin is forgotten with the worktree.
+
+`cagents work comments` keeps what you want to say about a branch or a pull
+request until you do something with it. A comment goes to no agent on its own,
+and not to GitHub.
+
+```sh
+cagents work comments                          # everything with comments that wait
+cagents work comments add fix/login "Say why"  # a branch, a worktree's path, or a pull request's number or address
+cagents work comments edit 3f2a "Say why here" # by the start of its ID, as listed
+cagents work comments remove 3f2a
+```
+
+A comment on a branch goes with it into its pull request, and stays listed after
+both are finished and off the board. One on a worktree without a branch stays
+with that worktree. Agents can read your comments, and only you can write them.
 
 ### Worktrees
 
@@ -680,23 +709,47 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view lists the work agents filed for review with
-`cagents candidates create`. The **Candidates** button at the top right of the
-tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's
-**Open candidates** open the pane on it, and a worktree or pull request
-conversation with a candidate links to it.
+The Work pane's fourth view is one list of the work there is to go through:
+your open pull requests, drafts too, and every branch with commits of its own
+or uncommitted changes, in every open project. It opens on the pull requests.
+The two buttons at the right above the list, each with a count, show branches
+that have none yet or pull requests; press the one that is on for both. Your
+choice is remembered. The **Candidates** button at the top right of the tab
+bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's **Open
+candidates** open the pane on it.
 
-The view keeps itself current: while it is on screen in the focused window it
-reads the list again every 15 seconds and an open candidate every 5, and when
-the window regains focus or the pane comes back into view it reads a list
-older than that at once. When the list can't be read, the reason shows with
-**Try again**, beside the candidates read earlier if there are any.
+Each row names the work as its card on the board does and says when it last
+changed. Beneath are the first sentence of its description, the lines it adds
+and removes, how many files it changes and how its checks went. When an agent
+there waits for you, or something keeps the work from landing, such as a
+failing check or a merge conflict, that takes the description's place. A branch
+counts its commits since it left the default branch; hover its marks to see how
+much is not committed yet. Work nobody touched for as long as makes a card
+**Stale** waits behind one line at the end of the list.
+
+`↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
+its worktree when it has none. `Space` selects the row, holding `Shift` selects
+as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
+mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
+stay selected when a filter hides them, but are left alone until they are
+listed again. Rows keep their places while you go through them, and are put in
+order when you come back to the view.
+
+The filter finds rows that have every word you type in their title, description,
+project, branch, pull request number, Linear ticket or the agents working
+there. **Working** keeps only what an agent is on.
+
+An agent can file its branch for review with `cagents candidates create`, which
+gives the row a title and description of its own and a page to read them on.
+Until it has a pull request, press the branches button to list it. A worktree
+or conversation whose work was filed links to that page. A selection of filed
+work can be dismissed together.
 
 Candidates are on by default. To remove them, turn off **Show candidates**
 under **Settings → General → Work**. The view, its button, links, palette
 entry and shortcut then go away, and the window stops checking the daemon for
-candidates. Agents can still file them with the `cagents` CLI, and turning the
-setting back on lists them again.
+candidates. Agents can still file work with the `cagents` CLI, and it is there
+when you turn the setting back on.
 
 ### Preparing a worktree (`.cagents/worktree.toml`)
 
@@ -747,6 +800,32 @@ cagents work rm fix/login --delete-branch --yes  # landed work only
 cagents work rm fix/login --fetch --dry-run  # fetch remotes before judging
 cagents work snapshots                       # what earlier removals kept
 ```
+
+`cagents work rm --landed` clears a project's landed worktrees together:
+
+```sh
+cagents work rm --landed --dry-run               # what would go, and why the rest stays
+cagents work rm --landed --yes                   # remove them, keeping their branches
+cagents work rm --landed --delete-branch --yes   # delete their branches too
+```
+
+It never saves or discards anything. A worktree stays if:
+
+- removing it would lose something, including ignored files outside folders
+  that tools recreate, such as `node_modules` and `target`
+  ([the list](configuration.md#merged-worktree-notices-and-ignored-files) can be changed per project)
+- a terminal, chat or process is in it, or a run is about to start there
+- its work landed in a branch other than the default one, such as that of
+  another pull request
+- it was worked in within the last 3 hours, since an agent may still be using
+  it from another directory. Such an agent shows only through its last commit
+  and its uncommitted files, not through what it reads
+
+Each worktree is removed on its own plan, so one that changes in the meantime
+is left alone. If any can't be removed, the others still are, and the command
+names those and fails. Remove a worktree that stays by naming its branch.
+Commits only its own reflog still reaches, such as those a `git reset --hard`
+left behind, go with a worktree, as they do when Git removes one.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
 one with `git stash apply --index REF` in any worktree of the project. The
@@ -1022,15 +1101,24 @@ and when that project closes it moves to another open one and keeps answering.
 It turns off only when you close the last open project, and moves to the next
 project you open, still off until you turn it on.
 
-They never race you. If you answer first, the automation's answer is dropped,
-and a prompt it hasn't decided within about a minute stays for you, as does
-whatever was already waiting when you turned it on. Each decision appears in the
-session's transcript, such as "Approved by Permission reviewer: …", and under
-**Decisions** on the automation's page, where selecting one opens its
-session. A waiting prompt says whether an automation is still deciding it or has
-left it for you, and offers **Turn off for this session**, which holds for the
-sessions that resume it; the session's permissions menu has the same switch.
-Only you can change these settings; an agent's request is refused.
+They never race you. You can answer a prompt at any time, and if you answer
+first, the automation's answer is dropped. A prompt has no time limit: when many
+arrive at once, they wait their turn. One is left for you when the automation
+can't tell what you'd want, and when it was already waiting as you turned the
+automation on. When a run fails, or is ended because it made no progress for six
+minutes, its prompts wait a minute and are then tried one at a time in a new
+conversation, taking turns with new prompts. While runs keep failing, as in an
+outage, the wait grows to 25 minutes and stays there until one works; you are
+notified of the first failure only. A prompt whose runs keep failing while
+others are decided is left for you. Prompts still undecided when cagents
+restarts are decided afterwards. Each decision appears in the session's
+transcript, such as "Approved by Permission reviewer: …", and under
+**Decisions** on the automation's page, where selecting one opens its session. A
+waiting prompt says whether an automation is deciding it, will decide it, will
+try it again or has left it for you, and offers **Turn off for this session**,
+which holds for the sessions that resume it; the session's permissions menu has
+the same switch. Only you can change these settings; an agent's request is
+refused.
 
 ```sh
 cagents automation session SESSION_ID off
@@ -1267,6 +1355,18 @@ The address bar keeps the complete URL and accepts local addresses such as
 and **Alt+Right** navigate history. The loading indicator reserves its space,
 and Stop cancels navigation. Search input uses the configured search URL.
 
+**Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
+and previous match, and **Escape** closes the find bar with the match still
+selected. Reloading the page or opening another also closes the bar.
+**Ctrl++** and **Ctrl+-** zoom the page and **Ctrl+0** puts it back to its own
+size, as does the percentage the toolbar shows while a page is zoomed. Each
+site keeps its zoom.
+
+A page that asks something, with a dialog of its own or before you leave it with
+unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
+**Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
+rest until it loads again. Closing the pane doesn't ask.
+
 ## Native agent chat
 
 Run `cagents provider status` to see which provider CLIs the daemon finds,
@@ -1283,7 +1383,9 @@ Enter, or click a conversation to open it.
 The picker includes saved native chats that were closed in an earlier run and
 conversation history from the configured Claude, Codex, and OMP accounts. It
 keeps the exact conversation, original account, and working directory; an
-already-open conversation takes you to its existing pane. Claude's terminal
+already-open conversation takes you to its existing pane. A conversation whose
+agent has ended in a terminal pane continues in chat in that pane's place, as
+**Switch to native chat** on the pane does. Claude's terminal
 resume picker excludes SDK sessions, so use this picker for native Claude chats.
 Closing a pane does not delete its saved conversation.
 
@@ -1741,8 +1843,8 @@ across native and CLI views automatically.
   agent run in one. Codex started any other way in a terminal, such as by
   typing `codex` in a shell, keeps its conversation inside its own
   process, so its switch is unavailable and says what to do instead: quit
-  Codex, close its tab, and open the conversation from **Resume
-  conversation**, which continues it in chat.
+  Codex and open the conversation from **Resume conversation**, which
+  continues it in chat.
   cagents never picks a thread by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust
@@ -1809,6 +1911,9 @@ and path so the producer can supply a concrete supported image.
   newest one back to edit. Escape in the composer interrupts active
   work when no picker is open. `Ctrl+End` returns to the latest messages;
   **New activity** indicates messages received while reading earlier history.
+- Drop files anywhere on a chat, or choose them from the composer's **+** menu,
+  to attach them. In a device window, files from this computer are sent to the
+  device first. A folder can't be sent there, so the composer names it as left out.
 - Type `@` to search tracked files by name. Attachment chips show the file name,
   offer removal, and reveal the full path on hover. Up on the first line
   recalls earlier prompts, including restored conversation history, once
@@ -1908,6 +2013,18 @@ it, and provider session storage remains the source for resumed history.
 - Worktree rows distinguish unread updates from **working** and **waiting**
   agents. Attention is tracked per pane: activating a pane acknowledges only
   that pane, not every session in the worktree.
+- A channel, worktree or pane row says **cut off** when a chat in it lost work
+  nobody asked to stop: its daemon crashed, was ended by the system or lost
+  power while the agent, or a command it had started, was running. It says
+  **crashed** when the agent's own program ended in the middle of its work.
+  The row's tooltip names the commands that were running, which only Claude
+  Code reports. A folded project or **Worktrees** row says it for the rows it
+  hides, and a folder project's header for the chats outside its channels.
+  Stopping or closing the chat, or confirming an update or a stop of the
+  daemon, leaves no mark. Reading the chat doesn't clear the mark: its next
+  turn does, or **Mark as done** in the row's menu. A command meant to run
+  until stopped, such as a development server, is marked too, since cagents
+  can't tell it from one that would have finished.
 - OMP status comes from its terminal-title lifecycle, Codex from its local
   shared-daemon API, Claude from `agents --json` for the detected CLI and
   account, and native chats from provider protocol events. When evidence is

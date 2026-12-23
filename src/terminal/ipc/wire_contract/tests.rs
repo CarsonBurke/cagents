@@ -1,9 +1,14 @@
 use super::*;
 use crate::terminal_ipc::{
-    ClientRequest, PROTOCOL_VERSION, ServerMessage, ServerResponse, decoding_from, encoding_for,
+    ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
+    decoding_from, encoding_for,
 };
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
+
+fn traced() -> Shapes {
+    Shapes::trace::<ClientEnvelope, ServerEnvelope>().unwrap_or_else(|error| panic!("{error}"))
+}
 
 #[test]
 fn candidate_steward_trigger_downgrades_to_manual_before_protocol_318() {
@@ -315,6 +320,19 @@ fn this_protocols_wire_format_is_recorded() {
          positional, so bump PROTOCOL_VERSION, record the new protocol with {RECORD}=1, and \
          prove or retire each OlderClient:\n{}",
         changed.join("\n")
+    );
+    // `differences` ignores type names, but the exceptions made for older
+    // clients are looked up by them, and the daemon's proof reads this
+    // recording rather than the types.
+    let names = |shapes: &Shapes| shapes.containers.keys().cloned().collect::<BTreeSet<_>>();
+    assert!(
+        recorded == current,
+        "the wire format is unchanged, but protocol {PROTOCOL_VERSION}'s recording names its \
+         types differently. Record it again with {RECORD}=1; PROTOCOL_VERSION stays. Only one \
+         of the two has: {:?}",
+        names(&recorded)
+            .symmetric_difference(&names(&current))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -994,6 +1012,99 @@ fn an_agents_names_reach_an_older_client_only_as_names_it_knows() {
     assert_eq!(following, 7);
     assert_eq!(seen.agent_title, None);
     assert_eq!(seen.title, pane.title);
+}
+
+/// What cards say of their work is new to an older client, which is sent the
+/// card it knows.
+#[test]
+fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
+    use crate::{
+        terminal_ipc::WORK_DESCRIPTIONS,
+        work::{Column, Item, ItemKey, PullRequest, PullRequestState, Size},
+    };
+
+    let size = Some(Size {
+        additions: 14,
+        deletions: 5,
+        files: 3,
+    });
+    let item = Item {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        key: ItemKey::Branch("fix/redirect".into()),
+        branch: Some("fix/redirect".into()),
+        worktree: None,
+        head: None,
+        comparison: None,
+        dirty: None,
+        pull_request: Some(PullRequest {
+            number: 7,
+            title: "Fix the redirect".into(),
+            url: "https://github.com/owner/repo/pull/7".into(),
+            state: PullRequestState::Open,
+            draft: false,
+            head_oid: "a".into(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: "2026-10-01T00:00:00Z".into(),
+            read: None,
+            size,
+            created_at: Some("2026-09-30T00:00:00Z".into()),
+            mergeable: Some(true),
+        }),
+        linear: None,
+        sessions: Vec::new(),
+        last_activity: None,
+        error: None,
+        column: Column::InReview,
+        derived: Column::InReview,
+        pinned: false,
+        head_comparison: None,
+        subject: Some("fix: keep the query on a redirect".into()),
+        summary: Some("Signing in lost the page asked for.".into()),
+        size,
+    };
+    // An older client's encoding is today's of a card without them, cut
+    // before them: three absent.
+    let older = WORK_DESCRIPTIONS - 1;
+    let pull_request = item.pull_request.as_ref().unwrap();
+    let known = PullRequest {
+        size: None,
+        created_at: None,
+        mergeable: None,
+        ..pull_request.clone()
+    };
+    assert_eq!(
+        [
+            encoding_for(older, || postcard::to_stdvec(pull_request)).unwrap(),
+            vec![0, 0, 0]
+        ]
+        .concat(),
+        postcard::to_stdvec(&known).unwrap()
+    );
+    let described = Item {
+        pull_request: None,
+        ..item.clone()
+    };
+    let known = Item {
+        subject: None,
+        summary: None,
+        size: None,
+        ..described.clone()
+    };
+    assert_eq!(
+        [
+            encoding_for(older, || postcard::to_stdvec(&described)).unwrap(),
+            vec![0, 0, 0]
+        ]
+        .concat(),
+        postcard::to_stdvec(&known).unwrap()
+    );
+
+    let bytes = postcard::to_stdvec(&(&item, 9u32)).unwrap();
+    let (seen, following): (Item, u32) = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!((&seen, following), (&item, 9));
 }
 
 #[test]

@@ -556,7 +556,7 @@ pub struct State {
     /// are projected again then.
     pub(super) schedule_changes_at: Option<u64>,
     /// The same for the rows outside the channels; see
-    /// [`Cagents::refresh_row_schedules`].
+    /// [`Cagents::refresh_chat_rows`].
     pub(super) row_schedule_changes_at: Option<u64>,
     /// A confirmed deletion waiting while the user saves or discards the
     /// unsaved editors it named, with the consent they gave.
@@ -886,6 +886,22 @@ impl Consent {
         self.conversations
     }
 
+    /// The agents among its panes that `state` shows in the middle of a turn,
+    /// working or waiting for the person. Read as the confirmation is drawn:
+    /// one can start or finish while it is open.
+    pub(super) fn working_agents(&self, state: &crate::sidebar::SidebarState) -> Vec<CardId> {
+        self.panes
+            .iter()
+            .map(|(card, _)| *card)
+            .filter(|card| {
+                state.card_activity(*card).is_some_and(|activity| {
+                    activity.state == crate::agent::ActivityState::Working
+                        || activity.state.waits_on_user()
+                })
+            })
+            .collect()
+    }
+
     /// The conversations and terminals deleting closes, as the confirmation
     /// names them: "its conversation and 2 terminals".
     fn closes(&self) -> Option<String> {
@@ -927,6 +943,17 @@ impl Consent {
                 .iter()
                 .all(|(card, _)| self.unsaved.iter().any(|(named, _)| named == card))
     }
+}
+
+const QUESTION: super::dialog_ui::Question = super::dialog_ui::Question::DeleteChannel;
+const CONFIRMATION: settings::Confirmation = settings::Confirmation::DeleteChannel;
+
+fn cancel_id() -> widget::Id {
+    widget::Id::new("dialog.channel.close")
+}
+
+fn confirm_id() -> widget::Id {
+    widget::Id::new("dialog.channel.confirm")
 }
 
 #[derive(Debug, Clone)]
@@ -1011,13 +1038,6 @@ impl State {
 
     pub(super) fn was_deleted(&self, id: ChannelId) -> bool {
         self.deleted.contains(&id)
-    }
-
-    pub(super) fn focus_target() -> widget::Id {
-        super::dialog_ui::Question::DeleteChannel.initial_focus(
-            widget::Id::new("dialog.channel.close"),
-            widget::Id::new("dialog.channel.confirm"),
-        )
     }
 }
 
@@ -1286,6 +1306,7 @@ impl Cagents {
                 self.delete_consented_channel(deletion.channel, &deletion.consent)
             }
             Action::Dismiss => {
+                self.dismiss_confirmation(CONFIRMATION);
                 // Declining to delete a channel whose deletion failed is the
                 // answer to that failure, so its row stops asking.
                 if let Some(dismissed) = self.channel_ui.dialog.take()
@@ -2319,8 +2340,10 @@ impl Cagents {
             .is_none_or(|state| !state.kind.is_utility())
     }
 
-    /// Opens a channel's delete confirmation, or deletes an empty channel at
-    /// once unless `always_confirm`.
+    /// Opens a channel's delete confirmation. An empty channel goes at once
+    /// unless `always_confirm`, and any does once the person chose not to be
+    /// asked, though unsaved editors still ask to be saved and a deletion
+    /// that failed still says why.
     fn begin_channel_deletion(&mut self, id: ChannelId, always_confirm: bool) -> Task<Message> {
         if self.channel_ui.is_deleting(id) || self.refuse_workspace_write() {
             return Task::none();
@@ -2337,10 +2360,26 @@ impl Cagents {
         if consent.conversations == 0 && consent.unsaved.is_empty() && !always_confirm {
             return self.delete_channel(id);
         }
+        if !self.asks(CONFIRMATION) && !self.channel_ui.failed.contains_key(&id) {
+            return self.delete_consented_channel(id, &consent);
+        }
         self.open_channel_deletion_dialog(id, consent, false)
     }
 
-    /// Shows the delete confirmation for `consent`, opening on Cancel.
+    /// Where the delete confirmation takes the keyboard: Delete, or Cancel
+    /// when the channel changed under an answer already given, so that the
+    /// same key pressed again doesn't agree to what it now says.
+    pub(super) fn channel_dialog_focus(&self) -> widget::Id {
+        let ready = !self.workspace_write_held()
+            && self
+                .channel_ui
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.changed);
+        QUESTION.initial_focus_if(ready, cancel_id(), confirm_id())
+    }
+
+    /// Shows the delete confirmation for `consent`.
     fn open_channel_deletion_dialog(
         &mut self,
         id: ChannelId,
@@ -2376,7 +2415,8 @@ impl Cagents {
             failure: self.channel_ui.failed.get(&id).cloned(),
             kept,
         });
-        iced::widget::operation::focus(State::focus_target()).map(cosmic::Action::App)
+        self.dismiss_confirmation(CONFIRMATION);
+        iced::widget::operation::focus(self.channel_dialog_focus()).map(cosmic::Action::App)
     }
 
     /// Whether this editor holds work that closing it would lose: unsaved
@@ -2452,7 +2492,15 @@ impl Cagents {
             return self.open_channel_deletion_dialog(id, current, true);
         }
         if current.unsaved.is_empty() {
-            return self.delete_channel(id);
+            let deletion = self.delete_channel(id);
+            // A tick is a choice only once a deletion goes ahead.
+            let remember = if self.channel_deletion_started(id) {
+                self.commit_confirmation(CONFIRMATION)
+            } else {
+                self.dismiss_confirmation(CONFIRMATION);
+                Task::none()
+            };
+            return Task::batch([remember, deletion]);
         }
         // Each unsaved editor is offered Save first, as closing it alone
         // would; the deletion continues once every one is resolved.
@@ -2536,8 +2584,15 @@ impl Cagents {
         }
     }
 
+    /// Whether channel `id`, just asked to be deleted, is going or gone rather
+    /// than refused.
+    pub(super) fn channel_deletion_started(&self, id: ChannelId) -> bool {
+        self.channel_ui.is_deleting(id)
+            || !self.durable.channels.iter().any(|channel| channel.id == id)
+    }
+
     /// Why `cards` cannot be deleted with their channel yet, if anything.
-    fn channel_deletion_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
+    pub(super) fn channel_deletion_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
         if cards.iter().any(|card| self.pane_transfer_pending(*card)) {
             Some("Wait for the pane move to finish before deleting this channel.")
         } else if cards
@@ -3363,17 +3418,13 @@ impl Cagents {
                 Some(closes) => format!("Delete \"{}\" and close {closes}?", dialog.title),
             }),
         ];
+        let working = dialog.consent.working_agents(&self.sidebar_state);
+        rows.extend(self.stopped_cards(&working).map(super::notice_warning));
         if let Some(kept) = &dialog.kept {
             rows.push(design::caption(kept.as_str()).into());
         }
         if let Some(unsaved) = unsaved_editors_notice(&dialog.consent.unsaved) {
-            rows.push(
-                widget::text::body(unsaved)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into(),
-            );
+            rows.push(super::notice_warning(unsaved));
         }
         if dialog.changed {
             rows.push(
@@ -3394,13 +3445,16 @@ impl Cagents {
         if let Some(reason) = self.workspace_write_hold_reason() {
             rows.push(design::caption(reason).into());
         }
+        if self.asks(CONFIRMATION) {
+            rows.push(self.dont_ask_again_control(CONFIRMATION, true));
+        }
         let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
-                .id(widget::Id::new("dialog.channel.close"))
+                .id(cancel_id())
                 .on_press(Message::ChannelUi(Action::Dismiss)),
             crate::ui_controls::button::destructive("Delete channel")
                 .instead("Retry delete", dialog.failure.is_some())
-                .id(widget::Id::new("dialog.channel.confirm"))
+                .id(confirm_id())
                 .on_press_maybe(
                     (!self.workspace_write_held())
                         .then_some(Message::ChannelUi(Action::ConfirmDelete)),
@@ -3409,7 +3463,7 @@ impl Cagents {
         // A long failure or list of unsaved editors scrolls; the answers stay
         // in reach.
         Some(super::dialog_ui::confirmation_surface(
-            super::dialog_ui::Question::DeleteChannel,
+            QUESTION,
             widget::column::with_children(rows).spacing(space::M),
             actions,
             480.0,
@@ -3595,6 +3649,7 @@ impl Cagents {
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
                 let mut schedules = Vec::new();
+                let mut unfinished = Vec::new();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
                 let panes = match &active_order {
@@ -3638,6 +3693,7 @@ impl Cagents {
                     {
                         chats += 1;
                     }
+                    unfinished.extend(self.notification_ui.unfinished.fact(card));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
                     // left from a chat since handed to a terminal is stale.
@@ -3712,6 +3768,7 @@ impl Cagents {
                 }
                 let activity = attention.activity();
                 let unread = attention.unread != 0;
+                let unfinished = sidebar::Unfinished::of(unfinished);
                 let scheduled =
                     super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
                 if let Some(at) = schedules
@@ -3776,6 +3833,7 @@ impl Cagents {
                         && row.deletion == deletion
                         && row.notification_preview.as_ref() == notification_preview
                         && row.scheduled == scheduled
+                        && row.unfinished == unfinished
                         && row.branch.as_deref() == branch
                 });
                 if !unchanged {
@@ -3803,6 +3861,7 @@ impl Cagents {
                     row = row
                         .with_notification_preview(notification_preview.cloned())
                         .with_scheduled(scheduled)
+                        .with_unfinished(unfinished)
                         .with_branch(branch.map(str::to_owned));
                     changed_rows.push((position, index, row));
                 }
@@ -3814,7 +3873,7 @@ impl Cagents {
         }
         self.work_ui.place_sessions(places);
         self.channel_ui.schedule_changes_at = schedule_changes_at;
-        self.refresh_row_schedules(now);
+        self.refresh_chat_rows(now);
         if changed_rows.is_empty() && row_counts.is_empty() {
             return;
         }
@@ -3836,11 +3895,12 @@ impl Cagents {
 
 impl Cagents {
     /// What the rows outside the channels say of the scheduled chats they
-    /// show, as a channel's row says of its own: a worktree's or checkout's,
-    /// a pane's, and a folded header's. Where a chat shows depends on the
-    /// pane checkouts and attention owners the worktree pass derives after
-    /// the channels', so both passes end here.
-    pub(super) fn refresh_row_schedules(&mut self, now: u64) {
+    /// show, and of what stopped ones left unfinished, as a channel's row
+    /// says of its own: a worktree's or checkout's, a pane's, and a folded
+    /// header's. Where a chat shows depends on the pane checkouts and
+    /// attention owners the worktree pass derives after the channels', so
+    /// both passes end here.
+    pub(super) fn refresh_chat_rows(&mut self, now: u64) {
         let mut changes_at = None::<u64>;
         let mut row_schedules = BTreeMap::new();
         for (row, schedules) in self
@@ -3860,6 +3920,17 @@ impl Cagents {
         }
         self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.row_schedule_changes_at = changes_at;
+        let unfinished = self
+            .sidebar_state
+            .chat_rows(
+                &self.durable,
+                &self.sidebar_model.projects,
+                self.unfinished_cards(),
+            )
+            .into_iter()
+            .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))
+            .collect();
+        self.sidebar_state.set_row_unfinished(unfinished);
     }
 
     /// Folds attention into the rows the sidebar draws: counts first, then

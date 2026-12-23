@@ -176,6 +176,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
         {"type":"text","text":"Still readable"},
     ]);
     let record = HistoryRecord {
+        steered: false,
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
@@ -357,7 +358,7 @@ fn unverified_owned_claude_image_history_never_downgrades_to_a_coincident_path()
             assert_eq!(items.len(), 2, "unverified marker must remain literal");
             assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == &marker));
             assert!(
-                matches!(&items[1].content, ItemContent::Image { path, reference:None, description } if path.is_empty() && description.contains("originating device")),
+                matches!(&items[1].content, ItemContent::Image { path, reference:None, description, .. } if path.is_empty() && description.contains("originating device")),
                 "a real coincident local PNG is not preview authority"
             );
             // The foreign claim still cannot create trusted metadata, but
@@ -460,7 +461,7 @@ fn referenced_image_payload_history_and_queue_keep_real_bytes_and_identity() {
             matches!(&items[0].content, ItemContent::Text { text: restored, .. } if restored == &text)
         );
         assert!(
-            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, description } if restored == &reference && path.starts_with("data:image/png;base64,") && description == &reference.label())
+            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, description, .. } if restored == &reference && path.starts_with("data:image/png;base64,") && description == &reference.label())
         );
         assert!(
             items[1].id.ends_with(":2"),
@@ -6435,6 +6436,7 @@ fn a_helpers_saved_skill_instructions_are_its_steps_output() {
 fn saved_instructions_without_their_call_load_nowhere() {
     let mut adapter = Claude::default();
     let call = HistoryRecord {
+        steered: false,
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
@@ -6444,6 +6446,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     };
     adapter.replay_history_page(&[call]).unwrap();
     let instructions = HistoryRecord {
+        steered: false,
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
@@ -6596,10 +6599,11 @@ fn saved_meta_claude_code_never_streams_stays_hidden() {
     }
 }
 
-/// A message sent into a run Claude Code started on schedule steers it, once
-/// the agent is at work there.
+/// A message sent into a run Claude Code started on schedule begins an
+/// exchange, though the agent is at work there: the reader had not asked for
+/// that work.
 #[test]
-fn a_message_into_a_scheduled_run_steers_it() {
+fn a_message_into_a_scheduled_run_begins_an_exchange() {
     let mut adapter = Claude {
         ready: true,
         async_input: true,
@@ -6620,13 +6624,24 @@ fn a_message_into_a_scheduled_run_steers_it() {
         placed.extend(turn.place_step(&mut adapter.receive(frame).unwrap()));
     }
     assert!(placed.iter().all(|(_, steered)| !steered), "{placed:?}");
-    let mut steer = adapter
-        .send_prompt("use the other host".into(), vec![], PromptMode::Steer)
-        .unwrap();
-    let started = json!({"type":"command_lifecycle","command_uuid":steer.writes[0]["uuid"],"state":"started"});
-    let mut placed = turn.place_step(&mut steer);
-    placed.extend(turn.place_step(&mut adapter.receive(started).unwrap()));
-    assert_eq!(placed, [("use the other host".to_owned(), true)]);
+    let mut placed = Vec::new();
+    for text in ["use the other host", "and its port"] {
+        let mut sent = adapter
+            .send_prompt(text.into(), vec![], PromptMode::Steer)
+            .unwrap();
+        let started = json!({"type":"command_lifecycle","command_uuid":sent.writes[0]["uuid"],"state":"started"});
+        placed.extend(turn.place_step(&mut sent));
+        placed.extend(turn.place_step(&mut adapter.receive(started).unwrap()));
+        let answer = json!({"type":"assistant","uuid":text,"message":{"content":[{"type":"text","text":"Doing that."}]}});
+        placed.extend(turn.place_step(&mut adapter.receive(answer).unwrap()));
+    }
+    assert_eq!(
+        placed,
+        [
+            ("use the other host".to_owned(), false),
+            ("and its port".to_owned(), true)
+        ]
+    );
 }
 
 /// A run Claude Code started on schedule opens its turn with the same notice
@@ -7863,9 +7878,10 @@ fn history_keeps_mid_turn_peer_queued_command_deliveries_and_handbacks() {
         json!({"type":"assistant","uuid":"working","parentUuid":"launch-ack","sessionId":id,"message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"Working..."}]}}),
         // Non-visible attachment sitting between working and the queued deliveries, as Claude Code records.
         json!({"type":"attachment","uuid":"hook-att","parentUuid":"working","sessionId":id,"attachment":{"type":"file","path":"README.md"}}),
-        // Non-peer queued_command attachments and malformed/sidechain ones must stay hidden.
+        // The reader's own message taken into the turn is theirs, not a delivery.
         json!({"type":"attachment","uuid":"human-queued","parentUuid":"hook-att","sessionId":id,"attachment":{
-            "type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"Already a user frame"}}),
+            "type":"queued_command","commandMode":"prompt","source_uuid":"src-human","origin":{"kind":"human"},"prompt":"Check main too"}}),
+        // Other queued_command attachments and malformed/sidechain ones must stay hidden.
         json!({"type":"attachment","uuid":"coord-queued","parentUuid":"human-queued","sessionId":id,"attachment":{
             "type":"queued_command","origin":{"kind":"coordinator"},"prompt":"Internal coordinator note"}}),
         json!({"type":"attachment","uuid":"empty-peer","parentUuid":"coord-queued","sessionId":id,"attachment":{
@@ -7921,8 +7937,8 @@ fn history_keeps_mid_turn_peer_queued_command_deliveries_and_handbacks() {
 
     let items = snapshot.items();
     let item_ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
-    assert!(!item_ids.iter().any(|id| id.starts_with("human-queued")
-        || id.starts_with("coord-queued")
+    assert!(item_ids.contains(&"src-human:0"));
+    assert!(!item_ids.iter().any(|id| id.starts_with("coord-queued")
         || id.starts_with("empty-peer")
         || id.starts_with("blank-peer")
         || id.starts_with("preamble-only-peer")
@@ -11525,6 +11541,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let frame = notification_frame("old-history", "tool-one", "task-one", "completed");
     let expected = delivery(&frame);
     let record = HistoryRecord {
+        steered: false,
         stop_markers: Vec::new(),
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
@@ -15946,16 +15963,27 @@ fn a_background_shell_that_outlives_its_turn_counts_as_a_live_task() {
     lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
     assert!(!lead.snapshot.holds_work());
     assert_eq!(lead.snapshot.background_tasks, 1);
+    assert_eq!(lead.snapshot.background_commands, ["Serve"]);
 
-    // A watcher counts too: stopping the provider would end it as well.
+    // A watcher counts too: stopping the provider would end it as well. It
+    // is no command whose work would be lost, though.
     lead.receive(level(json!([
         {"task_id":"bcmd","task_type":"local_bash","description":"Serve"},
         {"task_id":"watch","task_type":"monitor","description":"Watch","ambient":true}
     ])));
     assert_eq!(lead.snapshot.background_tasks, 2);
+    assert_eq!(lead.snapshot.background_commands, ["Serve"]);
+
+    // Claude Code can also mark a command itself as one that only watches.
+    lead.receive(level(json!([
+        {"task_id":"tail","task_type":"local_bash","description":"Follow the log","ambient":true},
+        {"task_id":"bbuild","task_type":"local_bash","description":"Build"}
+    ])));
+    assert_eq!(lead.snapshot.background_commands, ["Build"]);
 
     lead.receive(level(json!([])));
     assert_eq!(lead.snapshot.background_tasks, 0);
+    assert!(lead.snapshot.background_commands.is_empty());
 }
 
 /// Until Claude Code reports its level, the commands seen to start in the
@@ -19605,6 +19633,54 @@ fn native_attribution_uses_the_exact_spawn_environment() {
 }
 
 #[test]
+fn a_chat_asks_for_the_subagent_cache_default_unless_its_launch_decides() {
+    use crate::agent::claude::SUBAGENT_CACHE_ENV;
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let chat = crate::model::LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().to_path_buf(),
+        environment: [("HOME".into(), directory.path().display().to_string())].into(),
+        unset_environment: Default::default(),
+    };
+    let lifetime_with = |recipe: &crate::model::LaunchRecipe, exported: Option<&str>| {
+        let mut spec = ProcessSpec::from(recipe);
+        // The helper that starts the provider receives these already applied.
+        spec.withhold_environment();
+        spec.unset_environment.clear();
+        apply_subagent_cache(&mut spec, recipe, |name| {
+            (Some(name) == exported).then(|| "1".into())
+        });
+        spec.environment.remove(SUBAGENT_CACHE_ENV)
+    };
+    let lifetime = |recipe: &crate::model::LaunchRecipe| lifetime_with(recipe, None);
+    assert_eq!(lifetime(&chat).as_deref(), Some("1h"));
+
+    // The chat doesn't receive these, but they are still the person's choice.
+    for name in ["ENABLE_PROMPT_CACHING_1H", "FORCE_PROMPT_CACHING_5M"] {
+        assert_eq!(lifetime_with(&chat, Some(name)), None, "{name}");
+    }
+    // Anything else it doesn't receive has no say in what it runs with.
+    assert_eq!(
+        lifetime_with(&chat, Some("ANTHROPIC_BASE_URL")).as_deref(),
+        Some("1h")
+    );
+
+    let mut chosen = chat.clone();
+    chosen
+        .environment
+        .insert(SUBAGENT_CACHE_ENV.into(), "5m".into());
+    assert_eq!(lifetime(&chosen).as_deref(), Some("5m"));
+    // Withheld, so the environment alone no longer shows a choice.
+    chosen.unset_environment.insert(SUBAGENT_CACHE_ENV.into());
+    assert_eq!(lifetime(&chosen), None);
+
+    let mut settled = chat;
+    settled.arguments = vec![r#"--settings={"subagentPromptCacheTtl":"5m"}"#.into()];
+    assert_eq!(lifetime(&settled), None);
+}
+
+#[test]
 fn attribution_launch_scans_exact_native_option_values() {
     let directory = tempfile::tempdir().unwrap();
     let launch = Launch {
@@ -21741,4 +21817,295 @@ fn claude_places_what_it_starts_mid_turn_by_how_the_reader_sent_it() {
             ("later task".to_owned(), false),
         ]
     );
+}
+
+/// The reader's messages among `items`, by ID and words, with whether each
+/// steered.
+fn reader_messages<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<(String, String, bool)> {
+    items
+        .into_iter()
+        .filter(|item| item.reader_message())
+        .map(|item| {
+            let text = match &item.content {
+                ItemContent::Text { text, .. } => text.clone(),
+                _ => String::new(),
+            };
+            (item.id.clone(), text, item.steered())
+        })
+        .collect()
+}
+
+/// A message Claude Code takes into a running turn, recorded as it does: the
+/// attachment has a UUID of its own and names the one the message was sent
+/// with.
+fn queued_reader_message(uuid: &str, source: &str, prompt: Value) -> Value {
+    json!({"type":"attachment","uuid":uuid,"isSidechain":false,"attachment":{
+        "type":"queued_command","commandMode":"prompt","humanTurn":true,
+        "origin":{"kind":"human"},"source_uuid":source,"prompt":prompt}})
+}
+
+#[test]
+fn a_steer_reads_the_same_live_and_in_a_reopened_conversation() {
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        ..Default::default()
+    };
+    let mut turn = crate::chat::turn_work::TurnWork::default();
+    let mut live = Vec::new();
+    let mut feed = |mut step: Step| {
+        turn.place_step(&mut step);
+        live.extend(step.events.into_iter().filter_map(|event| match event {
+            Event::Item(item) => Some(item),
+            _ => None,
+        }));
+    };
+    let said = |uuid: &str, text: &str| {
+        json!({"type":"assistant","uuid":uuid,"message":{"id":uuid,"role":"assistant",
+            "content":[{"type":"text","text":text}]}})
+    };
+    let mut records = Vec::new();
+    for (text, mode, answer) in [
+        ("Fix the test", PromptMode::Send, "Looking at the test."),
+        (
+            "Leave the clock alone",
+            PromptMode::Steer,
+            "Leaving the clock alone.",
+        ),
+    ] {
+        let sent = adapter.send_prompt(text.into(), vec![], mode).unwrap();
+        let mut frame = sent.writes[0].clone();
+        let id = frame["uuid"].as_str().unwrap().to_owned();
+        let started =
+            json!({"type":"command_lifecycle","command_uuid":id.as_str(),"state":"started"});
+        records.push(if mode == PromptMode::Steer {
+            queued_reader_message("attached", &id, frame["message"]["content"].take())
+        } else {
+            frame
+        });
+        feed(sent);
+        feed(adapter.receive(started).unwrap());
+        feed(adapter.receive(said(answer, answer)).unwrap());
+        records.push(said(answer, answer));
+    }
+
+    let mut reopened = Claude {
+        history: Some(correlation_history(records)),
+        ..Claude::default()
+    };
+    let mut snapshot = HistoryHarness::default();
+    snapshot.apply(reopened.initialize().unwrap().events);
+    let order = |items: &[&Item]| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+    let reopened = snapshot.items();
+    let reopened: Vec<&Item> = reopened.iter().collect();
+    let live: Vec<&Item> = live.iter().collect();
+    assert_eq!(order(&reopened), order(&live));
+    let placed = reader_messages(reopened);
+    assert_eq!(placed, reader_messages(live));
+    assert_eq!(
+        placed
+            .iter()
+            .map(|(_, text, steered)| (text.as_str(), *steered))
+            .collect::<Vec<_>>(),
+        [("Fix the test", false), ("Leave the clock alone", true)]
+    );
+}
+
+#[test]
+fn a_reopened_steer_is_placed_from_its_turn_and_shown_once() {
+    let user = |uuid: &str, text: &str| {
+        json!({"type":"user","uuid":uuid,"origin":{"kind":"human"},
+            "message":{"role":"user","content":text}})
+    };
+    let said = |uuid: String| {
+        json!({"type":"assistant","message":{"id":uuid,"role":"assistant",
+            "content":[{"type":"text","text":"Working."}]},"uuid":uuid})
+    };
+    let mut records = vec![user("prompt", "Begin")];
+    // Taken in before the agent did anything in the turn.
+    records.push(queued_reader_message("q-early", "early", json!("And this")));
+    // The turn is longer than one page, so its steer is read without its prompt.
+    records.extend((0..120).map(|step| said(format!("step-{step}"))));
+    records.push(queued_reader_message(
+        "q-steer",
+        "steer",
+        json!([{"type":"text","text":"Use this one"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]),
+    ));
+    // The same message recorded again, and one that also has a user record.
+    records.push(queued_reader_message(
+        "q-again",
+        "steer",
+        json!("Use this one"),
+    ));
+    records.push(said("more".into()));
+    records.push(queued_reader_message("q-both", "both", json!("Next")));
+    records.push(user("both", "Next"));
+    let mut history = correlation_history(records);
+    let mut pages = Vec::new();
+    loop {
+        let page = history.page().unwrap();
+        if page.is_empty() {
+            break;
+        }
+        let step = Claude::default().replay_history_page(&page).unwrap();
+        pages.push(reader_messages(step.events.iter().filter_map(
+            |event| match event {
+                Event::Item(item) => Some(item),
+                _ => None,
+            },
+        )));
+    }
+    let message = |id: &str, text: &str, steered| (id.to_owned(), text.to_owned(), steered);
+    assert_eq!(
+        pages,
+        [
+            vec![
+                message("steer:0", "Use this one", true),
+                message("steer:1", "", true),
+                message("both:0", "Next", false),
+            ],
+            vec![
+                message("prompt:0", "Begin", false),
+                message("early:0", "And this", false),
+            ],
+        ]
+    );
+}
+
+/// Which of the reader's messages in a reopened conversation of `records`
+/// steered, by the IDs they were sent with.
+fn reopened_steers(records: Vec<Value>) -> Vec<(String, bool)> {
+    let page = correlation_history(records).page().unwrap();
+    let step = Claude::default().replay_history_page(&page).unwrap();
+    reader_messages(step.events.iter().filter_map(|event| match event {
+        Event::Item(item) => Some(item),
+        _ => None,
+    }))
+    .into_iter()
+    .map(|(id, _, steered)| (id.trim_end_matches(":0").to_owned(), steered))
+    .collect()
+}
+
+/// The first message taken into a turn the reader did not begin begins an
+/// exchange in a reopened conversation, as it does live, whatever began the
+/// turn and whether or not that is shown.
+#[test]
+fn a_reopened_message_into_a_turn_begun_otherwise_begins_an_exchange() {
+    let user = |uuid: &str, text: &str| json!({"type":"user","uuid":uuid,"message":{"role":"user","content":text}});
+    let said = |uuid: &str| {
+        json!({"type":"assistant","uuid":uuid,"message":{"id":uuid,"role":"assistant",
+            "content":[{"type":"text","text":uuid}]}})
+    };
+    let framed = "[cagents message from session 1234 \"Survey\"]\nDone.";
+    let fired = chat::schedule::Fired::Job.new_id().to_string();
+    for (begun_by, opening) in [
+        ("a report cagents delivered", user("opening", framed)),
+        (
+            "a background task",
+            user(
+                "opening",
+                "<task-notification><task-id>survey</task-id><status>completed</status><summary>Surveyed</summary></task-notification>",
+            ),
+        ),
+        ("a job cagents ran", user(&fired, "Check the build")),
+        (
+            "a prompt that is never shown",
+            json!({"type":"user","uuid":"opening","isMeta":true,"promptSource":"system",
+                "turnOrigin":"scheduled",
+                "message":{"role":"user","content":"Continue from where you left off."}}),
+        ),
+    ] {
+        let placed = reopened_steers(vec![
+            user("prompt", "Begin"),
+            said("answer"),
+            opening,
+            said("work"),
+            // Another report, taken into the turn, is not the reader's.
+            queued_reader_message("q-report", "report", json!(framed)),
+            said("work on that"),
+            queued_reader_message("q-begins", "begins", json!("Only the slow ones")),
+            said("more work"),
+            queued_reader_message("q-steer", "steer", json!("And say which")),
+            said("answer again"),
+        ]);
+        let steered = |id: &str| {
+            let (_, steered) = placed.iter().find(|(item, _)| item == id)?;
+            Some(*steered)
+        };
+        assert_eq!(steered("begins"), Some(false), "{begun_by}: {placed:?}");
+        assert_eq!(steered("steer"), Some(true), "{begun_by}: {placed:?}");
+    }
+}
+
+/// Claude Code can make room in the middle of a turn, which goes on.
+#[test]
+fn a_reopened_steer_after_a_compaction_still_steers_the_turn() {
+    let said = |uuid: &str| {
+        json!({"type":"assistant","uuid":uuid,"message":{"id":uuid,"role":"assistant",
+            "content":[{"type":"text","text":uuid}]}})
+    };
+    let placed = reopened_steers(vec![
+        json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Begin"}}),
+        said("work"),
+        json!({"type":"system","subtype":"compact_boundary","uuid":"boundary",
+            "parentUuid":null,"logicalParentUuid":"work"}),
+        json!({"type":"user","uuid":"summary","isCompactSummary":true,
+            "isVisibleInTranscriptOnly":true,
+            "message":{"role":"user","content":"What came before, in short."}}),
+        queued_reader_message("q-first", "first", json!("Use the barrier")),
+        said("more work"),
+        queued_reader_message("q-second", "second", json!("And say which")),
+        said("answer"),
+    ]);
+    let expect = |id: &str, steered| (id.to_owned(), steered);
+    assert_eq!(
+        placed,
+        [
+            expect("prompt", false),
+            expect("first", true),
+            expect("second", true)
+        ]
+    );
+}
+
+/// A stop whose turn Claude Code recorded no end for shows after the steer it
+/// followed, whose saved record has another UUID than it had live.
+#[test]
+fn a_reopened_stop_follows_the_steer_it_came_after() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    let mut transcript = tempfile::tempfile().unwrap();
+    let mut steer = queued_reader_message("q-steer", "steer", json!("Use this one"));
+    steer["parentUuid"] = json!("work");
+    for frame in [
+        json!({"type":"user","uuid":"prompt","parentUuid":null,"message":{"content":"Begin"}}),
+        json!({"type":"assistant","uuid":"work","parentUuid":"prompt",
+            "message":{"content":[{"type":"text","text":"Working."}]}}),
+        steer,
+    ] {
+        writeln!(transcript, "{frame}").unwrap();
+    }
+    transcript.rewind().unwrap();
+    let mut history = History::index_for_start(
+        transcript,
+        SESSION,
+        4096,
+        16,
+        vec![StopReceipt {
+            id: "saved-stop".into(),
+            anchors: vec!["steer".into(), "work".into(), "prompt".into()],
+        }],
+    )
+    .unwrap();
+    let page = history.page().unwrap();
+    let step = Claude::default().replay_history_page(&page).unwrap();
+    let ids: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(item) => Some(item.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["prompt:0", "work:0", "steer:0", "saved-stop"]);
 }

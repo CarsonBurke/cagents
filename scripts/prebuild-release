@@ -26,7 +26,8 @@ when memory runs short. A commit requested with `request` builds
 at normal priority, ahead of the background prebuild.
 
   (none)            prebuild until nothing is left to do
-  status [--json]   bundles, the build running, and the failures
+  status [--json]   bundles, the build running, the failures, and what is wrong
+                    if bundles have stopped coming, which the sentinel reports
   request SHA       build SHA at normal priority next, starting the service
   wait SHA          block until SHA is bundled; exit 1 if its build failed
   pin SHA / unpin SHA
@@ -96,6 +97,11 @@ GRACE_SECONDS = 60
 # A failed build is tried once more this long after, in case what failed was
 # the host rather than the commit; a second failure, or failing tests, is final.
 RETRY_FAILED_SECONDS = 3600
+# When bundles have stopped coming, rather than one commit's build failing or a
+# busy host delaying it: this many commits failed since the newest bundle, or
+# main has had commits to bundle for this long.
+FAILING_COMMITS = 3
+OVERDUE_SECONDS = 2 * 24 * 3600
 FAILURE_LOG_SECONDS = 30 * 24 * 3600
 FAILURE_LOG_BYTES = 128 * 2**20
 FAILURE_LOG_COUNT = 32
@@ -557,31 +563,91 @@ def commit_time(repository, sha):
     return int(shown) if shown.isdigit() else None
 
 
+def unbundled_since(repository, store, sha):
+    """Since when main has had commits newer than its newest bundle, up to
+    `sha`, and that bundle's commit; without one, since `sha` itself, and None.
+    After a quiet night, the morning's first commit is new, however old the
+    bundle. The time is None if every commit is bundled."""
+    # Only bundles of main's history up to `sha` say how far behind it they are.
+    bundled = [(commit_time(repository, receipt["sha"]), receipt["sha"])
+               for _, receipt in store.kept() if is_ancestor(repository, receipt["sha"], sha)]
+    bundled = [entry for entry in bundled if entry[0] is not None]
+    if not bundled:
+        return commit_time(repository, sha), None
+    newest = max(bundled)[1]
+    newer = git(repository, "rev-list", "--first-parent", "--reverse", f"{newest}..{sha}", check=False).split()
+    return commit_time(repository, newer[0]) if newer else None, newest
+
+
+def owed_since(repository, sentinel, bundle, tip):
+    """Since when main has had a commit that `bundle`, if any, leaves out and
+    that nothing but the prebuild kept from being bundled. Such a commit is of
+    the version `tip` declares, as an earlier one was released, and either
+    passed its tests, whatever failed later, or follows the last one that
+    failed them. None if there is none."""
+    owed = git(repository, "rev-list", "--first-parent", "--reverse",
+               f"{bundle}..{tip}" if bundle else tip, check=False).split()
+    bump = git(repository, "log", "-1", "--first-parent", "--format=%H", "-G", '^version = "', tip,
+               "--", "Cargo.toml", check=False)
+    if bump in owed:
+        owed = owed[owed.index(bump):]
+    # A bisection can pass an old commit late, and only then can it be built
+    # in place of a failing tip.
+    since = [verdict["finished"] for sha in owed
+             if (verdict := sentinel_verdict(sentinel, sha)).get("passed") is True and verdict.get("finished")]
+    failed = next((index for index in reversed(range(len(owed))) if verdict_failed(sentinel, owed[index])), -1)
+    if owed[failed + 1:]:
+        since.append(commit_time(repository, owed[failed + 1]))
+    return min(filter(None, since), default=None)
+
+
+def health(repository, store, sentinel):
+    """Whether bundles of main keep coming, as (True, None), or (False, why
+    not). (None, None) if that can't be told: main is behind on bundles, but
+    for its own failing tests or an awaited version bump."""
+    tip = (read_json(sentinel / "state.json") or {}).get("compiled")
+    if not tip:
+        return None, None
+    if store.built(tip):
+        return True, None
+    bundles = store.kept()
+    newest = bundles[0][1] if bundles else None
+    last = "There is no bundle" if newest is None else (
+        f"The newest bundle is {newest['sha']} ({newest['version']}), built "
+        f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(newest['built_at']))}")
+    failures = [record for path in store.failures.glob("*.json") if (record := read_json(path))
+                # Failing tests are main's fault, and reported as its.
+                and record.get("status") != "tests failed"
+                and record.get("failed_at", 0) > (newest["built_at"] if newest else 0)]
+    if len(failures) >= FAILING_COMMITS:
+        latest = max(failures, key=lambda record: record["failed_at"])
+        lines = [line.strip() for line in (latest.get("log_tail") or "").splitlines() if line.strip()]
+        reason = f": {lines[-1][:300]}" if lines else ""
+        return False, (f"{last}. Every build since has failed, most recently {latest['sha']}: "
+                       f"{latest['status']}{reason}")
+    behind, bundle = unbundled_since(repository, store, tip)
+    if bundle and (behind is None or time.time() - behind < OVERDUE_SECONDS):
+        return True, None
+    since = None if tip in (read_json(store.root / "released.json") or {}) \
+        else owed_since(repository, sentinel, bundle, tip)
+    if since is None or time.time() - since < OVERDUE_SECONDS:
+        return None, None
+    return False, (f"{last}. Main has had commits to bundle since "
+                   f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(since))}")
+
+
 def starved(repository, store, sha, state):
     """Whether the background prebuild of `sha` is starved, as ("waited" or
     "stale", why), or (None, None)."""
     since = state.get("stopped_since")
     if since and time.time() - since >= STARVED_SECONDS:
         return "waited", f"it has made way for {(time.time() - since) / 60:.0f} min without finishing a bundle"
-    # Only bundles of main's history up to the target say how far behind it
-    # they are.
-    bundled = [(commit_time(repository, receipt["sha"]), receipt["sha"])
-               for _, receipt in store.kept() if is_ancestor(repository, receipt["sha"], sha)]
-    bundled = [entry for entry in bundled if entry[0] is not None]
-    if bundled:
-        # How long main has had commits newer than every bundle: after a quiet
-        # night, the morning's first commit is new, however old the bundle.
-        newest = max(bundled)[1]
-        newer = git(repository, "rev-list", "--first-parent", "--reverse", f"{newest}..{sha}", check=False).split()
-        oldest = commit_time(repository, newer[0]) if newer else None
-        if oldest is not None and time.time() - oldest >= STALE_BUNDLE_SECONDS:
-            return "stale", (f"main has had commits newer than its newest bundle for "
-                             f"{(time.time() - oldest) / 3600:.1f} h")
+    oldest, bundled = unbundled_since(repository, store, sha)
+    if oldest is None or time.time() - oldest < STALE_BUNDLE_SECONDS:
         return None, None
-    built = commit_time(repository, sha)
-    if built is not None and time.time() - built >= STALE_BUNDLE_SECONDS:
-        return "stale", f"there is no bundle, and {sha} is {(time.time() - built) / 3600:.1f} h old"
-    return None, None
+    hours = f"{(time.time() - oldest) / 3600:.1f} h"
+    return "stale", (f"main has had commits newer than its newest bundle for {hours}" if bundled
+                     else f"there is no bundle, and {sha} is {hours} old")
 
 
 def prepare_checkout(repository, sha):
@@ -1125,6 +1191,7 @@ def status(repository, store, sentinel, as_json):
                            for path in store.failures.glob("*.json")),
         "state": read_json(store.root / "state.json") or {},
     }
+    report["healthy"], report["problem"] = health(repository, store, sentinel)
     if building:
         log = store.bundles / f".{building['sha']}.partial/build.log"
         with contextlib.suppress(OSError):
@@ -1133,6 +1200,8 @@ def status(repository, store, sentinel, as_json):
     if as_json:
         print(json.dumps(report, indent=2))
         return 0
+    if report["problem"]:
+        print(f"problem  {report['problem']}")
     for bundle in report["bundles"]:
         print(f"bundled  {bundle['sha']}  {bundle['version']}  "
               f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(bundle['built_at']))}  "

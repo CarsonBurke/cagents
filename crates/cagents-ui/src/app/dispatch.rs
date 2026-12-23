@@ -79,12 +79,6 @@ impl Cagents {
                     project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
-                Message::ChatUi(chat_ui::Action::Dropped(..)) => {
-                    self.status = Some(TransientNotice::warning(
-                        "File attachments require transfer to the selected device; use files already on that device",
-                    ));
-                    return ControlFlow::Break(Task::none());
-                }
                 Message::OpenRepository => {
                     self.chat_ui.awaiting_folder = None;
                     return ControlFlow::Break(
@@ -619,6 +613,13 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::RepositoryIdentified {
+                project_id,
+                repository,
+            } => {
+                self.repository_load.identify(project_id, repository);
+                Task::none()
+            }
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -849,7 +850,7 @@ impl Cagents {
                         } else {
                             MutationOperation::Unstage
                         };
-                        Self::mutation_task(
+                        self.mutation_task(
                             key,
                             operation,
                             action,
@@ -1002,6 +1003,7 @@ impl Cagents {
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
+                self.type_in_page(id);
                 self.focus_workspace_card(id)
             }
             Message::HoverKeyboardHeldOutside(card) => {
@@ -1304,6 +1306,7 @@ impl Cagents {
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
+                        into.usage_history = settings.usage_history.clone();
                         into.adopt_experiments(&settings);
                         into.set_candidates_enabled(settings.candidates_enabled);
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
@@ -2067,6 +2070,14 @@ impl Cagents {
                 ])
             }
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
+            #[cfg(target_os = "linux")]
+            Message::OpenPageWindow {
+                opener,
+                url,
+                window,
+            } => self.add_browser_pane(url, Some((opener, window))),
+            #[cfg(target_os = "linux")]
+            Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
             Message::BrowserSystemOpened {
                 card,
@@ -2192,12 +2203,16 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::FocusBrowserAddress(card) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                    browser.address_focused = true;
+                    browser.typing = Some(ChromeControl::Address);
                 }
                 iced::widget::operation::focus(card_control_id(card, "browser.address")).chain(
                     iced::widget::operation::select_all(card_control_id(card, "browser.address")),
                 )
             }
+            #[cfg(target_os = "linux")]
+            Message::BrowserView(card, action) => self.update_browser_view(card, action),
+            #[cfg(target_os = "linux")]
+            Message::BrowserDialog(card, action) => self.update_browser_dialog(card, action),
             Message::RetryCard(card) => self.retry_card(card),
             Message::RelaunchFromEndedScreen(card) => self.relaunch_from_ended_screen(card),
             #[cfg(target_os = "linux")]
@@ -2209,9 +2224,9 @@ impl Cagents {
                 Task::none()
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserAddressFocus { card, focused } => {
+            Message::BrowserTyping { card, control } => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                    browser.address_focused = focused;
+                    browser.typing = control;
                 }
                 Task::none()
             }
@@ -2259,7 +2274,7 @@ impl Cagents {
                         // opened, as in other browsers, so Space or Page
                         // Down scrolls it rather than editing the address.
                         if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
-                            browser.address_focused = false;
+                            browser.typing = None;
                         }
                         Task::batch([
                             navigate,
@@ -3169,7 +3184,11 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
-                let loaded = handled!(self.source_control_loaded(key, request, result));
+                let loaded = self.source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 Task::batch([loaded, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
@@ -3178,7 +3197,11 @@ impl Cagents {
                 result,
             } => {
                 let read = key.clone();
-                let loaded = handled!(self.secondary_source_control_loaded(key, request, result));
+                let loaded = self.secondary_source_control_loaded(key, request, result);
+                if loaded.is_break() {
+                    self.drop_unread_review(&read);
+                }
+                let loaded = handled!(loaded);
                 Task::batch([loaded, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
@@ -3199,6 +3222,10 @@ impl Cagents {
                 report,
                 committed,
             } => handled!(self.index_mutation_settled(key, operation, report, committed)),
+            Message::SourceControlMutationSlow { key, operation } => {
+                self.source_control_mutation_slow(&key, operation);
+                Task::none()
+            }
             Message::StageNeedsConfirmation {
                 key,
                 operation,

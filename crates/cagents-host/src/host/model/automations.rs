@@ -871,6 +871,20 @@ impl Registry {
     pub(crate) fn active_automation_directories(
         &self,
     ) -> Result<Vec<(std::path::PathBuf, bool)>, String> {
+        Ok(self
+            .active_firings()?
+            .into_iter()
+            .map(|(directory, firing)| {
+                let waiting = firing.is_some_and(|firing| firing.awaits_agent_slot());
+                (directory, waiting)
+            })
+            .collect())
+    }
+
+    /// The firings [`Self::active_automation_directories`] is about.
+    pub(crate) fn active_firings(
+        &self,
+    ) -> Result<Vec<(std::path::PathBuf, Option<Firing>)>, String> {
         let mut query = self
             .db
             .prepare(
@@ -894,12 +908,8 @@ impl Registry {
                     .agent
                     .target
                     .directory;
-                let waiting = firing
-                    .as_deref()
-                    .map(decode::<Firing>)
-                    .transpose()?
-                    .is_some_and(|firing| firing.awaits_agent_slot());
-                Ok((directory, waiting))
+                let firing = firing.as_deref().map(decode::<Firing>).transpose()?;
+                Ok((directory, firing))
             })
             .collect()
     }
@@ -1566,8 +1576,14 @@ impl Registry {
             .result
             .diagnostic
             .or_else(|| waited.then(|| SLOT_WAITED.to_owned()));
-        let interrupted_owned =
-            state == FiringState::Interrupted && !automation_chat_detached(&tx, run.agent)?;
+        // What a run answering prompts did needs no looking into: it only
+        // reads, and nothing it says is used once it ended this way. Its
+        // agent is closed instead, and the automation goes on.
+        let interrupted_owned = state == FiringState::Interrupted
+            && !automation_chat_detached(&tx, run.agent)?
+            && !read_definition(&tx, automation.id, firing.revision)?
+                .when
+                .answers_prompts();
         if interrupted_owned {
             automation.blocked = Some("The run's outcome or ownership is uncertain. Inspect and close it before scheduling more work.".into());
             automation.enabled = false;

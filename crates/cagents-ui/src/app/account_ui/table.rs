@@ -53,8 +53,6 @@ pub(in crate::app) struct Table {
     pub(in crate::app) linking: bool,
     /// The providers whose accounts are folded away under their heading.
     pub(in crate::app) collapsed: BTreeSet<Provider>,
-    /// The providers whose usage history is shown above their accounts.
-    pub(in crate::app) history: BTreeSet<Provider>,
     /// How far back and ahead the pooled charts reach.
     pub(in crate::app) range: forecast::ChartRange,
 }
@@ -809,7 +807,13 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
         );
     }
-    items.push(design::horizontal_rule());
+    // What follows the rows isn't one of them: the pointer rings none of it.
+    let mut items = vec![
+        crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(items).spacing(space::XXS),
+        ),
+        design::horizontal_rule(),
+    ];
     if codex {
         items.push(
             crate::ui_controls::field::checkbox(state.table.own_codex_config)
@@ -823,11 +827,9 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
     );
-    widget::container(crate::ui_controls::pointer_moves_focus(
-        widget::column::with_children(items).spacing(space::XXS),
-    ))
-    .width(300)
-    .into()
+    widget::container(widget::column::with_children(items).spacing(space::XXS))
+        .width(300)
+        .into()
 }
 
 /// What the add menu says about how new accounts relate to each other and to
@@ -944,13 +946,19 @@ fn heading<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center);
     let mut controls: Vec<Element<'a, Message>> = Vec::new();
-    if !missing && state.forecasts.providers.contains_key(&provider) {
-        let shown = state.table.history.contains(&provider);
+    // Folded, there is no history in view for the control to show or hide.
+    if !missing && !collapsed && state.forecasts.providers.contains_key(&provider) {
+        let shown = app.shows_usage_history(provider);
         controls.push(
             crate::ui_controls::icon_button(
                 Icon::History,
-                format!("{} usage history", provider.label()),
+                format!(
+                    "{} {} usage history",
+                    if shown { "Hide" } else { "Show" },
+                    provider.label()
+                ),
             )
+            .name(format!("{} usage history", provider.label()))
             .compact()
             .pressed(shown)
             .on_press(action(Action::History(provider)))
@@ -1082,7 +1090,9 @@ fn group<'a>(
     }
 
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
-    if state.table.history.contains(&provider)
+    // A missing CLI leaves the heading without the control that hides it.
+    if !missing
+        && app.shows_usage_history(provider)
         && let Some(summary) = pool_summary(app, provider)
     {
         lines.push(summary);
@@ -1090,12 +1100,12 @@ fn group<'a>(
     // The choice of the account new chats start on, where there is one.
     let choosing = state.starts_new_work(provider, state.now_ms);
     if let Some(starts) = &choosing {
-        lines.push(automatic_row(provider, starts.automatic));
+        lines.push(automatic_row(provider, starts.default.is_none()));
     }
     // Where the pane's project has an account of its own, cagents' pick
     // outside it is not where its new chats start, so no row is marked
     // as in use; the project's own account has its name beside it instead.
-    let project_decides = choosing.is_some() && app.starts_new_work(provider).is_none();
+    let project_decides = app.project_decides(provider);
     let suggestion = suggestion(app, provider);
     for account in &rows {
         let choice = choosing
@@ -1195,13 +1205,16 @@ fn card<'a>(lines: Vec<Element<'a, Message>>) -> Element<'a, Message> {
 }
 
 /// How `account`'s choice of where new chats start is drawn: the reader's
-/// choice, the one cagents made while it chooses, or neither.
+/// choice, the one cagents made because it chooses or because the reader's
+/// is out, or neither.
 fn choice_of(starts: &StartsNewWork, account: &AccountState) -> crate::ui_controls::Choice {
     use crate::ui_controls::Choice;
-    match (starts.account == account.id, starts.automatic) {
-        (false, _) => Choice::Off,
-        (true, false) => Choice::Chosen,
-        (true, true) => Choice::InUse,
+    if starts.default.as_ref() == Some(&account.id) {
+        Choice::Chosen
+    } else if starts.chose(&account.id) {
+        Choice::InUse
+    } else {
+        Choice::Off
     }
 }
 

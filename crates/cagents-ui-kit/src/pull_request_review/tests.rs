@@ -63,8 +63,13 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
                 command.arguments.iter().any(|arg| arg == argument),
                 "{command:?}"
             );
-            if argument.starts_with("+refs/") {
-                assert!(command.arguments.iter().any(|arg| arg == "origin"));
+            if argument.starts_with('+') {
+                for expected in ["origin", "+refs/pull/1/head:refs/cagents/pull/1/head"] {
+                    assert!(
+                        command.arguments.iter().any(|arg| arg == expected),
+                        "{command:?}"
+                    );
+                }
             }
             Ok(ProcessOutput {
                 success: true,
@@ -114,20 +119,16 @@ fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
             "--git-common-dir",
             "/fixture/review-remote-casing/.git\n".into(),
         ),
+        // The base is GitHub's `baseRefOid`, not wherever `main` now points.
         (
             "git",
-            "+refs/pull/1/head:refs/cagents/pull/1/head",
+            "+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:refs/cagents/pull/1/base",
             String::new(),
         ),
         (
             "git",
             "refs/cagents/pull/1/head^{commit}",
             format!("{}\n", "a".repeat(40)),
-        ),
-        (
-            "git",
-            "+refs/heads/main:refs/cagents/pull/1/base",
-            String::new(),
         ),
         (
             "git",
@@ -2195,6 +2196,197 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
     assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
 }
 
+/// A pull request opened by its number has the pane from the moment it is
+/// asked for: its number shows while it is looked up, not the list it may
+/// not be on. Asked for again it keeps its place, unless it couldn't be
+/// read. One that can't be found, or is closed first, gives the list back.
+#[test]
+fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
+    let (mut state, _) = state();
+    let repository = target(35).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: repository.clone(),
+        worktree: "/repo".into(),
+    })));
+    assert!(!state.is_open());
+
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(state.shows(&repository, 35) && state.target().is_none());
+    assert!(!state.shows(&repository, 36));
+    let header = element_texts(state.header(false, false));
+    assert!(header.iter().any(|text| text == "#35"), "{header:?}");
+    assert_eq!(
+        element_texts(state.summary(false)),
+        ["Loading pull request"]
+    );
+    let close = press_named(|| state.header(false, false), "Close review").unwrap();
+    assert!(matches!(close.as_slice(), [Action::Close]), "{close:?}");
+
+    let asked = state.generation;
+    drop(state.update(Action::OpenNumber(35)));
+    assert_eq!(state.generation, asked, "the lookup under way goes on");
+    drop(state.update(Action::TargetLoaded {
+        generation: asked,
+        number: 35,
+        result: Ok(target(35)),
+    }));
+    assert!(state.shows(&repository, 35) && state.target().is_some());
+    let read = state.generation;
+    drop(state.update(Action::OpenNumber(35)));
+    assert_eq!(state.generation, read, "the open review keeps its place");
+    state.load = LoadState::Failed("Offline.".into());
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(state.shows(&repository, 35) && state.target().is_none());
+
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 35,
+        result: Err("Not found.".into()),
+    }));
+    assert!(!state.is_open());
+    drop(state.update(Action::OpenNumber(36)));
+    drop(state.update(Action::Close));
+    assert!(!state.is_open());
+}
+
+/// A list's copy of a pull request says less than the review's own, once it
+/// has loaded. Pressing its row again still keeps the reader's place, and
+/// reads it anew only when it couldn't be read.
+#[test]
+fn a_listed_pull_request_opened_again_keeps_its_place() {
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(35))));
+    let mut read = target(35);
+    Arc::make_mut(&mut read.pull_request).body = Some("Why it changed.".into());
+    state.target = Some(read.clone());
+    state.load = LoadState::Ready;
+
+    let generation = state.generation;
+    drop(state.update(Action::Open(target(35))));
+    assert_eq!(state.generation, generation);
+    assert_eq!(state.target(), Some(&read));
+    assert!(!state.refreshing);
+
+    // What it read before stays, and is read again once that failed.
+    state.read_error = Some("Offline.".into());
+    drop(state.update(Action::Open(target(35))));
+    assert_eq!(state.generation, generation);
+    assert!(state.refreshing);
+    state.refreshing = false;
+
+    state.load = LoadState::Failed("Offline.".into());
+    drop(state.update(Action::Open(target(35))));
+    assert_ne!(state.generation, generation);
+    assert_eq!(state.load, LoadState::Loading);
+
+    let elsewhere = ReviewTarget {
+        worktree: "/elsewhere".into(),
+        ..target(35)
+    };
+    drop(state.update(Action::Open(elsewhere.clone())));
+    assert_eq!(state.target(), Some(&elsewhere));
+}
+
+/// A remote can name a repository in another case than GitHub, whose own
+/// spelling comes later. The review and the lookup under way stay.
+#[test]
+fn github_spelling_the_repository_differently_closes_nothing() {
+    let (mut state, _) = state();
+    let named = target(35).repository;
+    let spelled = GitHubRepoKey::new(
+        named.host.clone(),
+        named.port,
+        named.owner.to_uppercase(),
+        named.name.to_uppercase(),
+    )
+    .unwrap();
+    assert_ne!(named, spelled);
+    let source = |repository: &GitHubRepoKey, worktree: &str| {
+        Some(ReviewSource {
+            repository: repository.clone(),
+            worktree: worktree.into(),
+        })
+    };
+    let worktree = target(35).worktree.display().to_string();
+    drop(state.set_source(source(&spelled, &worktree)));
+    drop(state.update(Action::OpenNumber(35)));
+    drop(state.set_source(source(&named, &worktree)));
+    assert_eq!(state.opening, Some(35));
+    assert_eq!(state.source(), source(&named, &worktree).as_ref());
+
+    drop(state.update(Action::Open(target(35))));
+    drop(state.set_source(source(&spelled, &worktree)));
+    assert!(state.shows(&named, 35));
+    drop(state.set_source(source(&spelled, "/elsewhere")));
+    assert!(!state.is_open());
+}
+
+/// With the side panel hidden, the pane's main area is all there is to say
+/// which pull request is opening, and why one didn't.
+#[test]
+fn the_main_area_says_what_is_opening_and_why_it_failed() {
+    let (mut state, _) = state();
+    let repository = target(35).repository;
+    drop(state.set_source(Some(ReviewSource {
+        repository: repository.clone(),
+        worktree: "/repo".into(),
+    })));
+    let says = |state: &State, hidden| {
+        state
+            .opening_page(hidden, false)
+            .map(element_texts)
+            .unwrap_or_default()
+            .join(" ")
+    };
+    let page = |state: &State, name| press_named(|| state.opening_page(true, false).unwrap(), name);
+    let on_github = Url::parse(&repository.pull_request_url(35)).unwrap();
+    assert_eq!(says(&state, true), "");
+
+    drop(state.update(Action::OpenNumber(35)));
+    assert!(says(&state, false).contains("Loading #35"));
+    let header = press_named(|| state.header(false, false), "Open on GitHub").unwrap();
+    assert!(
+        matches!(header.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
+        "{header:?}"
+    );
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 35,
+        result: Err("Not found.".into()),
+    }));
+    assert_eq!(says(&state, false), "", "the side panel says so");
+    let failed = says(&state, true);
+    assert!(
+        failed.contains("Couldn’t open #35") && failed.contains("Not found."),
+        "{failed}"
+    );
+    let elsewhere = page(&state, "Open on GitHub").unwrap();
+    assert!(
+        matches!(elsewhere.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
+        "{elsewhere:?}"
+    );
+    for action in page(&state, "Try again").unwrap() {
+        drop(state.update(action));
+    }
+    assert!(state.shows(&repository, 35));
+
+    drop(state.update(Action::TargetLoaded {
+        generation: state.generation,
+        number: 35,
+        result: Ok(target(35)),
+    }));
+    assert!(says(&state, true).contains("Loading #35"));
+    state.load = LoadState::Failed("Offline.".into());
+    let failed = says(&state, true);
+    assert!(
+        failed.contains("Couldn’t load #35") && failed.contains("Offline."),
+        "{failed}"
+    );
+    assert_eq!(says(&state, false), "");
+    state.load = LoadState::Ready;
+    assert_eq!(says(&state, true), "", "its files take over");
+}
+
 #[test]
 fn a_new_source_or_closed_lookup_rejects_old_browser_results() {
     let (mut state, _) = state();
@@ -2339,10 +2531,81 @@ fn directory_marks_tally_their_files() {
         .position(|row| row.file.is_none() && row.path == path("src"))
         .unwrap();
     assert_eq!(tallies[src], (1, 2, 0));
-    assert_eq!(Mark::from_tally(1, 2), Mark::Mixed);
+    assert_eq!(CheckState::of(1, 2), CheckState::Mixed);
     assert_eq!(state.files_under(&path("src")).len(), 2);
     assert_eq!(state.progress(), (1, 3));
     assert_eq!(state.progress_label(), "1 of 3 viewed");
+}
+
+#[test]
+fn a_viewed_mark_says_what_it_is_of_and_how_much_of_it_was_viewed() {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::{Role, Toggled};
+
+    let (mut state, _) = state();
+    let names = ["docs/later.md", "src/a.rs", "src/b.rs", "top.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            vec![remote_file("src/a.rs", true), remote_file("top.rs", true)],
+        ),
+    );
+    for file in &mut state.files {
+        if file.entry.path == path("docs/later.md") {
+            file.sync = ViewedSync::Unknown;
+        }
+    }
+
+    let mut list = state.file_scrollable(false, 600.0, None);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(list.as_widget());
+    let node = list.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 600.0)),
+    );
+    let nodes = list
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let mut marks: Vec<_> = nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node())
+        .filter(|node| node.role() == Role::CheckBox)
+        .map(|node| (node.label(), node.toggled(), node.description()))
+        .collect();
+    marks.sort_by_key(|(name, ..)| *name);
+    let mixed = Some(Toggled::Mixed);
+    assert_eq!(
+        marks,
+        [
+            // Not loaded yet, which pressing the file's own mark explains.
+            (Some("docs viewed"), mixed, None),
+            (
+                Some("docs/later.md viewed"),
+                mixed,
+                Some("Viewed state not loaded")
+            ),
+            (Some("src viewed"), mixed, Some("Mark folder viewed")),
+            (
+                Some("src/a.rs viewed"),
+                Some(Toggled::True),
+                Some("Mark not viewed")
+            ),
+            (
+                Some("src/b.rs viewed"),
+                Some(Toggled::False),
+                Some("Mark viewed")
+            ),
+            (
+                Some("top.rs viewed"),
+                Some(Toggled::True),
+                Some("Mark not viewed")
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -2355,9 +2618,6 @@ fn a_file_toggle_is_optimistic_and_settles_on_success() {
     drop(state.update(Action::ToggleViewed(path("a.rs"))));
     assert!(state.files[0].viewed);
     assert_eq!(state.files[0].sync, ViewedSync::Pending);
-    // A second toggle while pending is ignored rather than raced.
-    drop(state.update(Action::ToggleViewed(path("a.rs"))));
-    assert!(state.files[0].viewed);
     drop(state.update(Action::ViewedApplied {
         authority_revision: state.authority_revision,
         generation: state.generation,
@@ -2366,6 +2626,48 @@ fn a_file_toggle_is_optimistic_and_settles_on_success() {
     assert_eq!(state.files[0].sync, ViewedSync::Settled);
     assert!(state.notice.is_none());
     assert!(api.viewed.lock().unwrap().is_empty(), "the task never ran");
+}
+
+/// A press while the last mark is on its way changes the mark, and is sent
+/// once GitHub has answered, unless GitHub already has it that way.
+#[test]
+fn a_mark_changed_while_it_is_sent_ends_as_last_pressed() {
+    let applied = || ViewedOutcome::Applied;
+    let refused = || ViewedOutcome::NotApplied("GitHub refused.".into());
+    let unknown = || ViewedOutcome::Unknown("Connection lost.".into());
+    for (presses, outcome, sync) in [
+        (2, applied(), ViewedSync::Pending),
+        (2, unknown(), ViewedSync::Pending),
+        (2, refused(), ViewedSync::Settled),
+        (3, applied(), ViewedSync::Settled),
+    ] {
+        let (mut state, _) = state();
+        open_with(
+            &mut state,
+            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
+        );
+        for press in 1..=presses {
+            drop(state.update(Action::ToggleViewed(path("a.rs"))));
+            assert_eq!(state.files[0].viewed, press % 2 == 1);
+            assert_eq!(state.files[0].sync, ViewedSync::Pending);
+        }
+        let case = format!("{presses} presses, {outcome:?}");
+        let answer = |viewed, outcome| Action::ViewedApplied {
+            authority_revision: state.authority_revision,
+            generation: state.generation,
+            results: vec![(path("a.rs"), viewed, outcome)],
+        };
+        let (first, second) = (answer(true, outcome), answer(false, applied()));
+        drop(state.update(first));
+        assert_eq!(state.files[0].viewed, presses % 2 == 1, "{case}");
+        assert_eq!(state.files[0].sync, sync, "{case}");
+        assert!(state.notice.is_none(), "{case}");
+        if sync == ViewedSync::Pending {
+            drop(state.update(second));
+            assert!(!state.files[0].viewed, "{case}");
+            assert_eq!(state.files[0].sync, ViewedSync::Settled, "{case}");
+        }
+    }
 }
 
 #[test]

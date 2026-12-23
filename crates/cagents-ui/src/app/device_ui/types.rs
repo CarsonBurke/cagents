@@ -86,6 +86,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::NewChannel { .. }
         | SidebarAction::RenameChannel(_)
         | SidebarAction::MarkChannelRead(_)
+        | SidebarAction::MarkDone(_)
         | SidebarAction::DeleteChannel { .. }
         | SidebarAction::RetryChannelDeletion { .. }
         | SidebarAction::DismissChannelDeletion { .. }
@@ -132,6 +133,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::AmendChanged { .. }
         | SidebarAction::Commit { .. }
         | SidebarAction::Push { .. }
+        | SidebarAction::CancelMutation { .. }
+        | SidebarAction::ToggleGitOutput { .. }
+        | SidebarAction::CopyGitOutput { .. }
         | SidebarAction::OpenPublish { .. }
         | SidebarAction::PublishRemoteChanged { .. }
         | SidebarAction::PublishBranchChanged { .. }

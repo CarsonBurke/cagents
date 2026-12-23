@@ -1,0 +1,608 @@
+#!/usr/bin/python3
+"""Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
+
+  scripts/rust-ci plan LANE --event pull_request
+  scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
+        print `true` when LANE has to run, else `false`. A pull request needs
+        the lanes its merge result changes something in, judged as
+        scripts/land-pr judges them, of those every pull request runs; one that
+        changes how the lanes run needs all of those. A dispatch needs the lanes
+        it names, and is refused unless it runs on a branch at exactly SHA
+  scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
+        start that dispatch, for the `ui` and `host` lanes unless --lanes says
+        otherwise, and print the run's address. It tests the head the pull request or
+        branch has now, not its merge with main, and the head must have this
+        command's version of the workflow. A lane that already ran at that head,
+        or is going to, as a request or for the pull request, is named and not
+        started again. While a merge train's lane or a check of a pull request
+        that is not a draft waits for a runner, this waits too, half an hour at
+        most, unless the branch is a merge train's or its own. Requests for the
+        branch's older heads that have not started are cancelled if this one has
+        all their lanes. Nothing that lands a pull request looks at a requested run, so
+        read its verdict
+  scripts/rust-ci hide-scripts LANE
+        take the files under scripts/ that LANE is not known to use out of this
+        checkout, which must be a throwaway one. A pull request that changes
+        only those does not run the lane, so it must not come to need one unseen
+  scripts/rust-ci build LANE
+  scripts/rust-ci test LANE
+        what `mise run test:LANE` runs, in two steps and with this machine's
+        Cargo in place of the build gate: compile every target through Clippy,
+        then run the tests. A warning from the workspace's crates fails the
+        second step, once the tests have run
+  scripts/rust-ci verdict LANE
+        write verdict.json from what the two steps left, and the same as the
+        job's summary. Exits 0 whatever the verdict
+
+Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
+
+  sha, lane      the commit checked out, and the lane
+  result         `passed`, `failed` or `none`. `none` means the lane was not
+                 judged, as when setup failed, the job was cancelled, or the
+                 machine killed the compiler or linker or filled its disk
+                 while building: run it again, and blame no change
+  step           the step that decided it: null, `setup`, `build`, `tests`,
+                 or `lint` when only warnings failed the lane
+  diagnostics    [{level, message, path, line}] from the compiler
+  failed_tests   [{target, test}]; `target` is Cargo's selection of the
+                 harness, or null when the log does not settle which it was
+  failed_targets Cargo's selection of each harness that failed, including one
+                 that crashed without naming a test
+  skipped_tests  [{test, says}]: each test that passed without checking what it is
+                 for, by what it printed, as when a tool it needs is missing.
+                 A lane may still pass, but these tests need the build host
+  hidden_scripts what `hide-scripts` took away and a failed lane's log names
+
+Only the lanes in LANES run here. The rest still need the build host.
+"""
+import argparse
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import subprocess
+import sys
+import time
+from urllib.parse import quote, urlencode
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+sys.dont_write_bytecode = True
+import lane_manifest
+import script_reads
+
+# Those a pull request runs whenever its change needs them, and those too long
+# for that, which run when asked for: before a merge train or a review.
+PULL_REQUEST_LANES = ("cli", "editor")
+REQUESTED_LANES = ("ui", "host")
+LANES = (*PULL_REQUEST_LANES, *REQUESTED_LANES)
+# What a lane's mise task adds to its selection when it tests every target.
+FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
+# Compilers at once, for a lane whose largest crates would not fit in the
+# machine's memory together, one to a core.
+JOBS = {"ui": 3}
+REPOSITORY = "CarsonBurke/cagents"
+# Branches with a merge train's union, whose requests are never held back.
+MERGE_TRAIN = "merge-train/"
+# How GitHub calls a run or job that no runner has taken up.
+WAITING = ("queued", "pending", "requested", "waiting")
+# The step that decides whether a lane has to run, and refuses a bad request.
+PLAN_STEP = "Decide whether the lane has to run"
+# Seconds a new job takes to start where a runner is free, those between looks at
+# what holds requests back, the longest one is held, the longest GitHub gets, and
+# the longest it is given to list a run it has started.
+SETTLING, HOLD_INTERVAL, HOLD, GITHUB_TIMEOUT, LISTING = 60, 120, 1800, 60, 30
+# Tests bind sockets below this, so it is short; it is private and on disk.
+TEMPORARY = Path("/var/tmp/ct/t")
+# The daemon the `host` lane's tests start, which the build gate builds for them
+# before it runs any, and names to them in this variable.
+HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
+# The tests run in a unit of the user's own systemd manager, as the build gate
+# runs them. One moves a process between cgroups, which its user may do only
+# below a cgroup it holds.
+USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
+
+
+class Refused(Exception):
+    """The request is not one this can plan or run."""
+
+
+def git(root, *arguments):
+    return subprocess.run(["git", "-C", str(root), *arguments], check=True, capture_output=True, text=True).stdout
+
+
+def landing():
+    """scripts/land-pr, whose rule for what touches a lane this follows."""
+    import script_loader
+    return script_loader.load_sibling(__file__, "land_pr", "land-pr", register=False)
+
+
+def changed_lanes(root):
+    """The lanes of every pull request that this one's merge result changes, against main.
+    scripts/land-pr refuses a head one of these never ran on, so its
+    `lanes_needed` has to follow the same rule."""
+    land = landing()
+    changed = git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD").split("\0")
+    if land.RUST_CI_FILES & set(changed):
+        return set(PULL_REQUEST_LANES)
+    return land.touched_lanes(root, "HEAD^1", "HEAD") & set(PULL_REQUEST_LANES)
+
+
+def dispatched_lanes(names, sha, environment):
+    lanes = {name.strip() for name in names.split(",") if name.strip()}
+    if not lanes or lanes - set(LANES):
+        raise Refused(f"name one or more of the lanes covered here, {', '.join(LANES)}; got {names!r}")
+    if not environment["GITHUB_REF"].startswith("refs/heads/"):
+        raise Refused(f"only a branch may be dispatched, not {environment['GITHUB_REF']}")
+    if sha != environment["GITHUB_SHA"]:
+        raise Refused(f"asked to test {sha!r}, but this run is at {environment['GITHUB_SHA']}")
+    return lanes
+
+
+def needed(root, lane, event, names, sha, environment):
+    """Whether the event calls for LANE."""
+    if event == "pull_request":
+        return lane in changed_lanes(root)
+    if event == "workflow_dispatch":
+        return lane in dispatched_lanes(names, sha, environment)
+    raise Refused(f"no plan for the event {event!r}")
+
+
+def hide_scripts(root, lane):
+    """Takes the scripts LANE is not known to use out of the checkout at ROOT,
+    which Git still counts as unchanged, and returns them."""
+    land = landing()
+    packages, lock = land.workspace(root, "HEAD")
+    reached = land.lane_reach(packages, lock, land.SENTINEL_LANES[lane])
+    readers = script_reads.readers(root, "HEAD")
+    tracked = git(root, "ls-files", "-z", "--", "scripts/").split("\0")
+    # What this needs itself once the lane is planned is among the lanes' own.
+    own = {"scripts/rust-ci", "scripts/script_reads.py", *script_reads.LANE_SCRIPTS}
+    hidden = sorted(script for script in tracked if script and script not in own
+                    and not land.affected(packages, script, readers) & reached)
+    git(root, "sparse-checkout", "set", "--no-cone", "/*", *(f"!/{script}" for script in hidden))
+    return hidden
+
+
+class Unread(Refused):
+    """GitHub did not answer a read; RETRY_AT is when it said to ask again, or 0."""
+
+    def __init__(self, message, retry_at=0):
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+class Requests:
+    """What GitHub says of the Rust workflow's runs, for `request`."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def github(self, *arguments):
+        try:
+            result = subprocess.run(["gh", *arguments], cwd=self.root, capture_output=True, text=True, timeout=GITHUB_TIMEOUT)
+        except subprocess.TimeoutExpired as error:
+            raise Unread(f"gh {arguments[0]} did not answer in {GITHUB_TIMEOUT} seconds") from error
+        if result.returncode:
+            headers = dict(re.findall(r"^([\w-]+): *(.*?)\r?$", result.stdout.lower(), re.MULTILINE))
+            retry_at = 0
+            if (after := headers.get("retry-after", "")).isdecimal():
+                retry_at = time.time() + int(after)
+            elif headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset", "").isdecimal():
+                retry_at = int(headers["x-ratelimit-reset"])
+            raise Unread(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}", retry_at)
+        return result.stdout
+
+    def read(self, path):
+        # With its headers, which say when to ask again after a refusal.
+        _, _, body = self.github("api", "--include", f"repos/{REPOSITORY}/{path}").replace("\r\n", "\n").partition("\n\n")
+        return json.loads(body)
+
+    def head(self, target):
+        """The branch TARGET names, itself or by its pull request, and the commit it has."""
+        branch = target
+        if target.isdecimal():
+            pull = self.read(f"pulls/{target}")
+            if (pull["head"]["repo"] or {}).get("full_name") != REPOSITORY:
+                raise Refused(f"#{target} is from a fork, whose branch cannot be dispatched here")
+            branch = pull["head"]["ref"]
+        return branch, self.read(f"git/ref/heads/{quote(branch)}")["object"]["sha"]
+
+    def runs(self, **query):
+        return self.read(f"actions/workflows/rust.yml/runs?per_page=100&{urlencode(query)}")["workflow_runs"]
+
+    def jobs(self, run):
+        """RUN's latest jobs, by lane."""
+        jobs = self.read(f"actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+        return {job["name"].removeprefix("Rust "): job for job in jobs}
+
+    def judged(self, sha):
+        """The lanes that have run at SHA, or are going to, each with its run and job.
+        One that was refused, or found nothing to do, has not run."""
+        found, both = {}, landing().RUST_STEPS
+        for run in self.runs(head_sha=sha):
+            for lane, job in self.jobs(run).items():
+                passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
+                ran = passed >= both if job["conclusion"] == "success" else PLAN_STEP in passed
+                if job["status"] != "completed" or job["conclusion"] not in ("cancelled", "skipped") and ran:
+                    found.setdefault(lane, (run, job))
+        return found
+
+    def wait_until_listed(self, sha, address):
+        """Until GitHub lists the run at ADDRESS among SHA's, which takes it some
+        seconds. A request made sooner would neither find that run nor replace it."""
+        deadline = time.time() + LISTING
+        try:
+            while all(run["html_url"] != address for run in self.runs(head_sha=sha)) and time.time() < deadline:
+                time.sleep(2)
+        except (Unread, ValueError, KeyError):
+            pass  # It has started, and that is what was asked.
+
+    def landing_waits(self):
+        """What is about to land and has waited for a runner, each with its
+        branch: a merge train's lanes, and the workflows of pull requests that
+        are ready, where no job has started."""
+        def waits(entry):
+            return entry["status"] in WAITING and time.time() - timestamp(entry["created_at"]) > SETTLING
+
+        waiting = [(f"{run['head_branch']}'s {lane} lane", run["head_branch"])
+                   for status in ("queued", "in_progress") for run in self.runs(event="workflow_dispatch", status=status)
+                   if run["head_branch"].startswith(MERGE_TRAIN)
+                   for lane, job in self.jobs(run).items() if waits(job)]
+        queued = self.read("actions/runs?per_page=100&event=pull_request&status=queued")["workflow_runs"]
+        if queued := [run for run in queued if waits(run)]:
+            ready = {pull["head"]["sha"]: pull["number"] for pull in self.read("pulls?state=open&per_page=100")
+                     if not pull["draft"]}
+            waiting += [(f"a check of #{ready[run['head_sha']]}, which is ready to land,", run["head_branch"])
+                        for run in queued if run["head_sha"] in ready]
+        return waiting
+
+    def look(self):
+        """`landing_waits`, or None where GitHub did not say, and when to look again."""
+        try:
+            waiting, again = self.landing_waits(), 0
+        except Unread as error:
+            waiting, again = None, error.retry_at
+        return waiting, max(again, time.time() + HOLD_INTERVAL)
+
+    def shared_waits(self, deadline):
+        """A `look` that every request held on this machine shares, or None at
+        DEADLINE if another has not finished it by then."""
+        folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "cagents-rust-ci")
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open(folder / "landing-waits.json", "a+") as shared:
+                while True:
+                    try:
+                        fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.time() >= deadline:
+                            return None, deadline
+                        time.sleep(1)
+                shared.seek(0)
+                now = time.time()
+                try:
+                    seen = json.loads(shared.read())
+                    waiting = seen["waiting"] and [(what, whose) for what, whose in seen["waiting"]]
+                    # A look is later than that only if the clock was set back, and a refusal if GitHub said so.
+                    if now < seen["again"] and (waiting is None or seen["again"] <= now + HOLD_INTERVAL):
+                        return waiting, seen["again"]
+                except (ValueError, KeyError, TypeError):
+                    pass  # New, or cut short.
+                waiting, again = self.look()
+                shared.truncate(0)
+                shared.write(json.dumps({"waiting": waiting, "again": again}))
+                return waiting, again
+        except OSError:
+            return self.look()  # Nowhere to share it.
+
+    def unstarted(self, branch, sha, lanes):
+        """BRANCH's requests for a commit other than SHA that no runner has
+        taken up, where LANES has all they ask for."""
+        return [run for run in self.runs(event="workflow_dispatch", status="queued", branch=branch)
+                if run["head_branch"] == branch and run["head_sha"] != sha
+                and (jobs := self.jobs(run)) and set(jobs) <= set(lanes)
+                and all(job["status"] in WAITING for job in jobs.values())]
+
+
+def timestamp(text):
+    return datetime.fromisoformat(text).timestamp()
+
+
+def hold(ask, branch, lanes, deadline):
+    """Waits until nothing about to land, but for BRANCH's own, waits for a
+    runner, or until DEADLINE."""
+    said = None
+    while time.time() < deadline:
+        waiting, again = ask.shared_waits(deadline)
+        if waiting is None:
+            reason = "GitHub did not say whether something about to land is waiting for a runner"
+        elif others := [what for what, whose in waiting if whose != branch]:
+            reason = f"{others[0]} is waiting for a runner"
+        else:
+            return
+        if said is None:
+            print(f"holding {','.join(lanes)} for {branch}, with nothing started yet: {reason}. This command starts them "
+                  f"once nothing is, by {time.strftime('%H:%M', time.localtime(deadline))} at the latest, so leave it "
+                  "running, in the background if your shell stops long commands", file=sys.stderr, flush=True)
+        elif reason != said:
+            print(f"still holding: {reason}", file=sys.stderr, flush=True)
+        said = reason
+        time.sleep(max(1, min(again, deadline) - time.time()))
+
+
+def request(root, target, names):
+    """Starts the lanes NAMES at the head of a pull request or branch, but for
+    those that already ran there, once nothing about to land waits for a runner."""
+    lanes = list(dict.fromkeys(names.split(",")))
+    if unknown := set(lanes) - set(LANES):
+        raise Refused(f"these lanes do not run here: {', '.join(sorted(unknown))}; name some of {', '.join(LANES)}")
+    ask, older = Requests(root), []
+    branch, sha = ask.head(target)
+    judged = ask.judged(sha)
+    if not judged.keys() >= set(lanes) and not branch.startswith(MERGE_TRAIN):
+        hold(ask, branch, [lane for lane in lanes if lane not in judged], time.time() + HOLD)
+    try:
+        # What to cancel is listed while SHA is still the head, so that none of it is newer. A
+        # branch that moved, during the hold or since, has its new head tested.
+        while True:
+            older = ask.unstarted(branch, sha, lanes)
+            judged = ask.judged(sha)
+            if (latest := ask.head(target)) == (branch, sha):
+                break
+            (branch, sha), judged = latest, {}
+    except Unread as error:
+        print(f"starting without another look at GitHub: {error}", file=sys.stderr)
+        older = []
+    wanted = [lane for lane in lanes if lane not in judged]
+    for lane in lanes:
+        if lane in judged:
+            run, job = judged[lane]
+            state = {None: "is already running or queued", "success": "already passed"}.get(
+                job["conclusion"], f"already ended in {job['conclusion']}; to repeat it, "
+                                   f"gh run rerun {run['id']} --failed -R {REPOSITORY}")
+            by = "for its pull request" if run["event"] == "pull_request" else "as requested"
+            print(f"{lane} at {sha} ({branch}): {run['html_url']} {state}, {by}")
+    if not wanted:
+        return
+    chosen = ",".join(wanted)
+    shown = ask.github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    # gh may follow the address with advice.
+    run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
+    print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}", flush=True)
+    for old in older:
+        what = f"{old['html_url']}, this branch's request at {old['head_sha'][:12]}"
+        try:
+            if all(job["status"] in WAITING for job in ask.jobs(old).values()):
+                ask.github("api", "-X", "POST", f"repos/{REPOSITORY}/actions/runs/{old['id']}/cancel")
+                print(f"cancelled {what}, which had not started")
+        except Unread as error:
+            print(f"could not cancel {what}, so it will run too: {error}")
+    if run:
+        ask.wait_until_listed(sha, run)
+
+
+def lane_command(root, lane, *options):
+    if lane not in LANES:
+        raise Refused(f"{lane} is not covered here; it needs the build host")
+    selection = lane_manifest.load_lanes(root)[lane].raw_args
+    gate = [str(root / "scripts/cargo-lane"), *options, "--gate", "cargo", "test"]
+    features = ["--features", FEATURES[lane]] if lane in FEATURES else []
+    return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
+
+
+def lane_environment(lane):
+    """What the build gate gives a lane's tests: Clippy as the workspace's
+    compiler, every core that memory allows, and nothing incremental, which a
+    fresh machine could never reuse. Nothing here reads debug information, which
+    takes memory to compile and link. The crates are downloaded by now, so a
+    network fault cannot look like a build failure."""
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
+    driver = Path(sysroot, "bin/clippy-driver")
+    if not os.access(driver, os.X_OK):
+        raise Refused(f"{driver} is missing, so nothing would be linted")
+    return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
+            "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
+            **({"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"} if lane in REQUESTED_LANES else {}),
+            "TMPDIR": str(TEMPORARY)}
+
+
+def run(command, log, environment, answer=None):
+    """Runs COMMAND, copying its output to LOG; returns its exit status, which
+    it leaves beside LOG for the verdict. With ANSWER, that file gets what the
+    command answers, and LOG, after what it holds, the rest."""
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    with open(log, "ab" if answer else "wb") as copy, open(answer or os.devnull, "wb") as answered, subprocess.Popen(
+            command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=answered if answer else subprocess.PIPE,
+            stderr=subprocess.PIPE if answer else subprocess.STDOUT,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))) as process:
+        for line in process.stderr if answer else process.stdout:
+            copy.write(line)
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+    log.with_suffix(".exit").write_text(f"{process.returncode}\n")
+    return process.returncode
+
+
+DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
+# A harness ends with its failed tests' names, then its result.
+FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
+# Cargo ends with every harness that failed, in the order they ran.
+TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
+# Cargo says this of a harness that ended other than by reporting failed tests.
+CRASHED = "process didn't exit successfully"
+# How Cargo ends when a compile or a test failed.
+CARGO_FAILED = 101
+# How cargo-lane ends when only the workspace's own warnings failed the lane.
+WARNED = re.compile(r"^cargo-lane: \d+ warnings? from the workspace's crates", re.MULTILINE)
+# Cargo reports these, the machine's failures, like code that does not compile:
+# a compiler or linker killed for its memory, and a full disk. A line of source
+# the compiler quotes or suggests, after its number and a sign, may say the same.
+EXHAUSTED = re.compile(r"^(?!\s*\d*\s*[|~+-]).*(?:signal:? 9\b|No space left on device)", re.MULTILINE)
+
+
+# What a test prints when it passes without checking what it is for.
+SKIPPED = re.compile(r"\bskipp(?:ed|ing)\b|\bunqualified\b|\bUNEXECUTED\b|\bfixture (?:unavailable|requires)\b|"
+                     r"\bproof unavailable\b", re.IGNORECASE)
+# Heads what one test printed, in its harness's closing report.
+PRINTED = re.compile(r"^---- (\S+) stdout ----$")
+
+
+def read(path):
+    try:
+        text = path.read_text(errors="replace")
+    except FileNotFoundError:
+        return ""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def diagnostics(log):
+    found = dict.fromkeys(DIAGNOSTIC.findall(log))
+    return [{"level": level, "message": message, "path": path, "line": int(line)}
+            for level, message, path, line in found]
+
+
+def failures(log):
+    """The failed tests, each with its harness, and the failed harnesses."""
+    listed = TARGETS.findall(log)
+    targets = [line.strip().strip("`") for line in listed[-1].splitlines()] if listed else []
+    blocks = [[name.strip() for name in block.splitlines()] for block in FAILURES.findall(log)]
+    # Cargo and the harnesses write to different streams, so only their order
+    # pairs them; a harness that crashed, or one whose test printed another
+    # harness's result, leaves the pairing unknown.
+    paired = len(targets) == len(blocks) and CRASHED not in log
+    owners = targets if paired else [None] * len(blocks)
+    return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
+
+
+def skips(log):
+    """The tests that say they skipped what they are for, each with its first such line."""
+    found, test = {}, None
+    for line in log.splitlines():
+        if heading := PRINTED.match(line):
+            test = heading[1]
+        elif test and not line.startswith("test ") and SKIPPED.search(line):
+            found.setdefault(test, line.strip())
+    return [{"test": test, "says": says} for test, says in found.items()]
+
+
+def ended(out, step):
+    """STEP's exit status, or None when it never ran to its end."""
+    try:
+        return int((out / f"{step}.exit").read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def judge(build, test, build_log, test_log):
+    """The lane's result, and the step that decided it."""
+    if build is None:
+        return "none", "build" if build_log else "setup"
+    if build:
+        rejected = build == CARGO_FAILED and not EXHAUSTED.search(build_log)
+        return ("failed" if rejected else "none"), "build"
+    if test == 0:
+        return "passed", None
+    if test == 1 and WARNED.search(test_log):
+        return "failed", "lint"
+    return ("failed" if test == CARGO_FAILED else "none"), "tests"
+
+
+def missed_scripts(hidden, log):
+    """The scripts taken out of the checkout that LOG names or could not import."""
+    return [script for script in hidden
+            if re.search(rf"{re.escape(script)}(?![\w-])|No module named '{re.escape(Path(script).stem)}'", log)]
+
+
+def verdict(sha, lane, out):
+    build_log, test_log = read(out / "build.log"), read(out / "test.log")
+    result, step = judge(ended(out, "build"), ended(out, "test"), build_log, test_log)
+    tests, targets = failures(test_log)
+    return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
+            "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
+            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
+            if result == "failed" else []}
+
+
+def summary(found):
+    lines = [f"### {found['lane']}: {found['result']}" + (f" ({found['step']})" if found["step"] else ""), "",
+             f"Tested {found['sha']}", ""]
+    lines += [f"- {entry['level']}: {entry['path']}:{entry['line']}: {entry['message']}" for entry in found["diagnostics"]]
+    lines += [f"- test `{entry['test']}`" + (f" in `{entry['target']}`" if entry["target"] else "")
+              for entry in found["failed_tests"]]
+    named = {entry["target"] for entry in found["failed_tests"]}
+    lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
+    lines += [f"- skipped `{entry['test']}`, which still needs the build host: {entry['says']}"
+              for entry in found["skipped_tests"]]
+    lines += [f"- the log names `{script}`, which this checkout lacks because the lane was not known to use it; if a "
+              "test needs it, see scripts/script_reads.py" for script in found["hidden_scripts"]]
+    return "\n".join(lines) + "\n"
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("plan", "hide-scripts", "build", "test", "verdict"):
+        command = commands.add_parser(name)
+        command.add_argument("lane", choices=LANES)
+        if name == "plan":
+            command.add_argument("--event", required=True)
+            command.add_argument("--lanes", default="")
+            command.add_argument("--sha", default="")
+    command = commands.add_parser("request")
+    command.add_argument("target")
+    command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
+    options = parser.parse_args(arguments)
+    try:
+        if options.command == "request":
+            request(ROOT, options.target, options.lanes)
+            return 0
+        if options.command == "plan":
+            wanted = needed(ROOT, options.lane, options.event, options.lanes, options.sha, os.environ)
+            print("true" if wanted else "false")
+            return 0
+        out = Path(os.environ["RUST_CI_OUT"])
+        out.mkdir(parents=True, exist_ok=True)
+        if options.command == "hide-scripts":
+            hidden = hide_scripts(ROOT, options.lane)
+            (out / "hidden-scripts").write_text("".join(f"{script}\n" for script in hidden))
+            print(f"took {len(hidden)} scripts this lane is not known to use out of the checkout")
+            return 0
+        if options.command == "build":
+            # Warnings show here and fail the test step, so the tests still run.
+            command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
+            environment = lane_environment(options.lane)
+            status = run(command, out / "build.log", environment)
+            if status or options.lane != "host":
+                return status
+            helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
+            return run(helper, out / "build.log", environment, answer=out / "host-helper")
+        if options.command == "test":
+            environment = lane_environment(options.lane)
+            if options.lane == "host":
+                environment[HOST_HELPER] = helper = (out / "host-helper").read_text().strip()
+                if not os.access(helper, os.X_OK):
+                    raise Refused(f"no daemon for the tests to start: {helper!r}")
+            # A passing test that skipped what it is for says so only in its own output.
+            command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
+            return run(command, out / "test.log", environment)
+        found = verdict(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
+        (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
+        print(json.dumps(found))
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
+                page.write(summary(found))
+        return 0
+    except Refused as error:
+        print(f"rust-ci: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

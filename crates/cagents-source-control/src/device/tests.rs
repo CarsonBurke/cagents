@@ -462,6 +462,20 @@ fn a_device_github_request_runs_under_a_deadline() {
         },
     };
     assert!(DeadlineExecutor::for_request(&create).is_some());
+    // A commit's hooks end soon enough for the window to hear what they said.
+    let commit = RepositoryRequest::Commit {
+        request: cagents::repository::CommitRequest {
+            worktree: "/srv".into(),
+            message: "subject".into(),
+        },
+        amend: false,
+    };
+    let commit = DeadlineExecutor::for_request(&commit).unwrap();
+    let budget = commit
+        .deadline
+        .saturating_duration_since(std::time::Instant::now());
+    assert!(budget < cagents::control::DEVICE_OPERATION_DEADLINE);
+    assert!(commit.per_command < budget);
 
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
@@ -543,8 +557,8 @@ fn a_device_github_read_runs_gh_through_the_requests_executor() {
 #[test]
 fn a_device_answers_a_pull_request_reviews_git() {
     use cagents::repository::{
-        Oid, RepositoryReply, RepositoryRequest, ReviewAnswer, ReviewFailure, ReviewOperation,
-        ValidatedBranchName,
+        Oid, PullRequestFetch, RepositoryReply, RepositoryRequest, ReviewAnswer, ReviewFailure,
+        ReviewOperation, ValidatedBranchName,
     };
     use std::{fs, os::unix::fs::symlink};
 
@@ -575,12 +589,19 @@ fn a_device_answers_a_pull_request_reviews_git() {
     commit("Run");
     git_output(&upstream, &["update-ref", "refs/pull/7/head", "feature"]);
     git_output(&upstream, &["checkout", "-q", "main"]);
-    let head = Oid::parse(
-        String::from_utf8(git_output(&upstream, &["rev-parse", "feature"]))
-            .unwrap()
-            .trim(),
-    )
-    .unwrap();
+    let commit_at = |revision: &str| {
+        Oid::parse(
+            String::from_utf8(git_output(&upstream, &["rev-parse", revision]))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap()
+    };
+    let head = commit_at("feature");
+    // GitHub recorded this base before the branch moved on.
+    let base = commit_at("main");
+    fs::write(upstream.join("lib.rs"), "fn main() { start(); }\n").unwrap();
+    commit("Move on");
     let checkout = root.join("checkout");
     git_output(
         &root,
@@ -614,15 +635,18 @@ fn a_device_answers_a_pull_request_reviews_git() {
         panic!("the checkout's remotes are read");
     };
     assert_eq!(remotes[0].name, "origin");
-    let Ok(ReviewAnswer::Range(range)) = ask(ReviewOperation::FetchRange {
+    let fetch = PullRequestFetch {
         remote: "origin".into(),
         number: 7,
         base_branch: ValidatedBranchName::parse("main").unwrap(),
-        head: head.clone(),
-    }) else {
+        base: Some(base.clone()),
+        head,
+    };
+    let Ok(ReviewAnswer::Range(range)) = ask(ReviewOperation::FetchRange(fetch.clone())) else {
         panic!("the range is fetched");
     };
-    assert_eq!(range.head, head);
+    assert_eq!(range.head, fetch.head);
+    assert_eq!(range.base_tip, base);
     let Ok(ReviewAnswer::Entries(entries)) = ask(ReviewOperation::RangeEntries {
         old: range.merge_base.clone(),
         new: range.head.clone(),
@@ -664,12 +688,10 @@ fn a_device_answers_a_pull_request_reviews_git() {
         &["update-ref", "refs/pull/7/head", "origin/feature"],
     );
     for remote in ["--upload-pack=touch owned", "../upstream", "upstream"] {
-        let refused = ask(ReviewOperation::FetchRange {
+        let refused = ask(ReviewOperation::FetchRange(PullRequestFetch {
             remote: remote.into(),
-            number: 7,
-            base_branch: ValidatedBranchName::parse("main").unwrap(),
-            head: head.clone(),
-        });
+            ..fetch.clone()
+        }));
         assert!(
             matches!(&refused, Err(ReviewFailure::Refused(_))),
             "{remote}: {refused:?}"

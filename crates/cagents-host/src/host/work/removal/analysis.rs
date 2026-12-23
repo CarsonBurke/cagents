@@ -39,8 +39,12 @@ pub(super) enum ContentError {
     Cancelled,
 }
 
-/// `merge-tree --merge-base` arrived in 2.40.
-const MINIMUM_GIT: (u32, u32) = (2, 40);
+/// What cagents itself needs; see `docs/installation.md`.
+const MINIMUM_GIT: (u32, u32) = (2, 36);
+/// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
+/// Before it no merge proves that content landed, so only ancestry, a clean
+/// worktree and an exact merged head do; what else landed counts as unsaved.
+const MERGE_PROOF_GIT: (u32, u32) = (2, 40);
 /// Content an analysis hashes or compares beyond what is committed. Past this
 /// the worktree needs a human.
 const CONTENT_LIMIT: u64 = 1 << 30;
@@ -96,7 +100,18 @@ pub(super) fn inspect(
     request: &Request,
     cancellation: &CancellationToken,
 ) -> Result<Inspection, ContentError> {
-    Ok(analyze(request, Objects::Quarantine, cancellation)?.inspection)
+    Ok(analyze(request, Objects::Quarantine, None, cancellation)?.inspection)
+}
+
+/// [`inspect`] once more after this removal stored `taken`, which would
+/// otherwise count as something else that holds the worktree's commits.
+pub(super) fn inspect_again(
+    request: &Request,
+    taken: Option<&Snapshot>,
+    cancellation: &CancellationToken,
+) -> Result<Inspection, ContentError> {
+    let taken = taken.map(|snapshot| snapshot.refname.as_str());
+    Ok(analyze(request, Objects::Quarantine, taken, cancellation)?.inspection)
 }
 
 /// Stores the worktree's uncommitted content as a [`Snapshot`], provided it
@@ -106,7 +121,7 @@ pub(super) fn snapshot(
     token: &str,
     cancellation: &CancellationToken,
 ) -> Result<Snapshot, ContentError> {
-    let analysis = analyze(request, Objects::Repository, cancellation)?;
+    let analysis = analyze(request, Objects::Repository, None, cancellation)?;
     if let Verdict::Blocked(blocker) = analysis.inspection.verdict {
         return Err(ContentError::Blocked(blocker));
     }
@@ -411,14 +426,14 @@ fn oid(output: Vec<u8>) -> String {
     display(output.trim_ascii_end())
 }
 
-pub(super) fn supported(version: &str) -> bool {
+fn at_least(version: &str, minimum: (u32, u32)) -> bool {
     let mut numbers = version
         .strip_prefix("git version ")
         .unwrap_or(version)
         .split(|character: char| !character.is_ascii_digit())
         .map(str::parse::<u32>);
     match (numbers.next(), numbers.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= MINIMUM_GIT,
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= minimum,
         _ => false,
     }
 }
@@ -493,8 +508,31 @@ struct Walk {
     /// Repositories anywhere below the top level, bare ones and those in
     /// ignored directories included.
     nested: Vec<String>,
+    /// The path, size and times of everything in them, which no tree of the
+    /// worktree covers.
+    nested_content: Sha256,
     /// A directory removal could not empty, or a tree too large to walk.
     blocker: Option<Blocker>,
+}
+
+/// Adds the file at `relative` as a stat tells it apart from a changed one.
+fn hash_entry(hasher: &mut Sha256, root: &Path, relative: &Path) -> std::io::Result<()> {
+    let name = relative.as_os_str().as_bytes();
+    hasher.update((name.len() as u64).to_le_bytes());
+    hasher.update(name);
+    match root.join(relative).symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => hasher.update([0]),
+        Ok(metadata) => {
+            hasher.update([1]);
+            hasher.update(metadata.len().to_le_bytes());
+            hasher.update(metadata.mode().to_le_bytes());
+            hasher.update(metadata.mtime().to_le_bytes());
+            hasher.update(metadata.mtime_nsec().to_le_bytes());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => hasher.update([2]),
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 fn walk(root: &Path, cancellation: &CancellationToken) -> Result<Walk, ContentError> {
@@ -525,6 +563,7 @@ fn walk(root: &Path, cancellation: &CancellationToken) -> Result<Walk, ContentEr
             Err(error) => return Err(error.into()),
         };
         let mut directories = Vec::new();
+        let mut names = Vec::new();
         let (mut dot_git, mut head, mut objects, mut refs) = (false, false, false, false);
         for entry in entries {
             let entry = entry?;
@@ -555,6 +594,8 @@ fn walk(root: &Path, cancellation: &CancellationToken) -> Result<Walk, ContentEr
                     }
                     Some(_) => directories.push(child),
                 }
+            } else {
+                names.push(name);
             }
         }
         // A nested repository is reported once, not again for its own git
@@ -564,10 +605,74 @@ fn walk(root: &Path, cancellation: &CancellationToken) -> Result<Walk, ContentEr
             walk.nested.push(format!("{}/", relative.display()));
             reported.push(relative.clone());
         }
+        if reported.iter().any(|outer| relative.starts_with(outer)) {
+            // The order entries are listed in says nothing about them.
+            directories.sort_unstable();
+            names.sort_unstable();
+            for path in directories
+                .iter()
+                .cloned()
+                .chain(names.iter().map(|name| relative.join(name)))
+            {
+                hash_entry(&mut walk.nested_content, root, &path)?;
+            }
+        }
         pending.extend(directories);
     }
     walk.nested.sort();
     Ok(walk)
+}
+
+/// The submodule repositories Git keeps in `admin` for a worktree whose folder
+/// no longer has them checked out. They go with the worktree, and `nested`,
+/// what the folder itself holds, doesn't show them.
+fn hidden_submodules(
+    root: &Path,
+    admin: &Path,
+    nested: &[String],
+) -> Result<Vec<String>, ContentError> {
+    let modules = admin.join("modules");
+    let mut found = Vec::new();
+    // A submodule's name, by default its path, may have several components.
+    let mut pending = vec![PathBuf::new()];
+    while let Some(name) = pending.pop() {
+        let directory = modules.join(&name);
+        if directory.join("HEAD").symlink_metadata().is_ok() {
+            // Its own submodules are inside, and go or stay with it.
+            found.push(name);
+            continue;
+        }
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(name.join(entry.file_name()));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shown = nested
+        .iter()
+        .filter_map(|nested| {
+            let checkout = root.join(nested);
+            let link = std::fs::read(checkout.join(".git")).ok()?;
+            let target = link.strip_prefix(b"gitdir: ")?.trim_ascii_end();
+            checkout.join(OsStr::from_bytes(target)).canonicalize().ok()
+        })
+        .collect::<Vec<_>>();
+    let mut hidden = Vec::new();
+    for name in found {
+        if !shown.contains(&modules.join(&name).canonicalize()?) {
+            hidden.push(format!("{}/", name.display()));
+        }
+    }
+    Ok(hidden)
 }
 
 /// The device and mount a directory is on, or `None` once it is gone or is
@@ -888,7 +993,7 @@ fn class(verdict: &Verdict) -> &'static str {
     }
 }
 
-fn token(parts: &[&[u8]]) -> String {
+pub(super) fn token(parts: &[&[u8]]) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update((part.len() as u64).to_le_bytes());
@@ -897,9 +1002,104 @@ fn token(parts: &[&[u8]]) -> String {
     hex(&hasher.finalize())
 }
 
+/// What retiring the record of a worktree whose folder is gone would lose:
+/// Git keeps a worktree's index, unfinished operation, private refs and
+/// submodule repositories in `admin`, not in the folder.
+pub(super) fn record_loss(
+    admin: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, ContentError> {
+    for (name, operation) in OPERATIONS {
+        if admin.join(name).symlink_metadata().is_ok() {
+            return Ok(Some(format!("an unfinished {operation}")));
+        }
+    }
+    let git = Git {
+        worktree: admin,
+        index: None,
+        quarantine: None,
+        cancellation,
+    };
+    let mut directory = OsString::from("--git-dir=");
+    directory.push(admin);
+    let own_ref = git.read([
+        directory.as_os_str(),
+        OsStr::new("for-each-ref"),
+        OsStr::new("--count=1"),
+        OsStr::new("--format=%(refname)"),
+        OsStr::new("refs/worktree/"),
+        OsStr::new("refs/bisect/"),
+        OsStr::new("refs/rewritten/"),
+    ])?;
+    if !own_ref.is_empty() {
+        return Ok(Some(format!("the ref {}", oid(own_ref))));
+    }
+    match std::fs::read_dir(admin.join("modules")) {
+        Ok(mut modules) => {
+            if modules.next().is_some() {
+                return Ok(Some("the repositories of its submodules".into()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // `git worktree add --no-checkout` leaves no index, so nothing staged.
+    let index = admin.join("index").try_exists()?;
+    let has_commit = git
+        .answer([
+            directory.as_os_str(),
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new("HEAD"),
+        ])?
+        .is_some();
+    // Without a commit to compare with, everything in the index is staged.
+    if index && !has_commit {
+        let staged = git.read([
+            directory.as_os_str(),
+            OsStr::new("ls-files"),
+            OsStr::new("--cached"),
+        ])?;
+        return Ok((!staged.is_empty()).then(|| "staged changes".into()));
+    }
+    if index
+        && git
+            .answer([
+                directory.as_os_str(),
+                OsStr::new("diff-index"),
+                OsStr::new("--cached"),
+                OsStr::new("--quiet"),
+                OsStr::new("HEAD"),
+            ])?
+            .is_none()
+    {
+        return Ok(Some("staged changes".into()));
+    }
+    Ok(None)
+}
+
 fn analyze(
     request: &Request,
     objects: Objects,
+    taken: Option<&str>,
+    cancellation: &CancellationToken,
+) -> Result<Analysis, ContentError> {
+    let version = Git {
+        worktree: &request.path,
+        index: None,
+        quarantine: None,
+        cancellation,
+    }
+    .line(["version"])?;
+    analyze_with(&version, request, objects, taken, cancellation)
+}
+
+fn analyze_with(
+    version: &str,
+    request: &Request,
+    objects: Objects,
+    taken: Option<&str>,
     cancellation: &CancellationToken,
 ) -> Result<Analysis, ContentError> {
     let path = request.path.as_path();
@@ -912,10 +1112,15 @@ fn analyze(
         quarantine: None,
         cancellation,
     };
-    let version = plain.line(["version"])?;
-    if !supported(&version) {
-        return Ok(blocked(path, Blocker::GitTooOld { version }));
+    if !at_least(version, MINIMUM_GIT) {
+        return Ok(blocked(
+            path,
+            Blocker::GitTooOld {
+                version: version.to_owned(),
+            },
+        ));
     }
+    let merge_proofs = at_least(version, MERGE_PROOF_GIT);
     let top_level = plain.line(["rev-parse", "--show-toplevel"])?;
     if Path::new(&top_level) != path {
         return Err(ContentError::NotTopLevel(path.to_owned()));
@@ -1000,7 +1205,10 @@ fn analyze(
         }
         let file = path.join(OsStr::from_bytes(entry));
         // Git sees nothing inside a gitlink's directory, checked out or not.
+        // A checked-out submodule is a nested repository, which the walk
+        // reports; other files there have no repository to answer for them.
         if mode == Some(b"160000")
+            && file.join(".git").symlink_metadata().is_err()
             && std::fs::read_dir(&file).is_ok_and(|mut entries| entries.next().is_some())
         {
             return Ok(blocked(path, Blocker::Submodule(display(entry))));
@@ -1024,10 +1232,13 @@ fn analyze(
             Blocker::NestedWorktree(format!("{}/", inner.display())),
         ));
     }
-    let walk = walk(path, cancellation)?;
+    let mut walk = walk(path, cancellation)?;
     if let Some(blocker) = walk.blocker {
         return Ok(blocked(path, blocker));
     }
+    let hidden = hidden_submodules(path, &admin, &walk.nested)?;
+    walk.nested.extend(hidden);
+    walk.nested.sort();
 
     prune_scratch(&common);
     let scratch = tempfile::Builder::new()
@@ -1090,6 +1301,17 @@ fn analyze(
         })
         .collect();
 
+    // The review names these files, so a changed one is a different loss. An
+    // ignored directory holds build output that changes all the time.
+    let mut ignored_content = Sha256::new();
+    for entry in fields(&ignored_listing).filter(|entry| !entry.ends_with(b"/")) {
+        hash_entry(
+            &mut ignored_content,
+            path,
+            Path::new(OsStr::from_bytes(entry)),
+        )?;
+    }
+
     // `--sparse` keeps absent skip-worktree entries and still adds untracked
     // files outside the sparse cone.
     let index_tree = git.line(["write-tree"])?;
@@ -1125,23 +1347,27 @@ fn analyze(
 
     // A remote-tracking ref disappears with a pruning fetch once its branch
     // is deleted, so it never keeps commits alive.
-    let reachable = !git
-        .read([
-            "for-each-ref",
-            "--count=1",
-            "--format=%(refname)",
-            "--contains",
-            &head,
-            "refs/heads/",
-            "refs/tags/",
-            SNAPSHOT_REFS,
-        ])?
-        .is_empty();
+    let holders = git.read([
+        "for-each-ref",
+        // One more than `taken`, which may come first.
+        "--count=2",
+        "--format=%(refname)",
+        "--contains",
+        &head,
+        "refs/heads/",
+        "refs/tags/",
+        SNAPSHOT_REFS,
+    ])?;
+    let reachable = holders
+        .split(|byte| *byte == b'\n')
+        .any(|name| !name.is_empty() && taken.is_none_or(|taken| name != taken.as_bytes()));
 
     let mut targets = crate::repository::RepositoryService::system("git")
         .default_branch_ref(path, cancellation)
         .map_err(|error| ContentError::Git(error.to_string()))?
         .into_iter()
+        // A branch is no proof that its own commits landed.
+        .filter(|target| Some(target) != symref.as_ref())
         .collect::<Vec<_>>();
     for target in &request.targets {
         if !targets.contains(target) {
@@ -1198,7 +1424,8 @@ fn analyze(
         let merge_base = format!("--merge-base={head}");
         let mut here = true;
         for (_, probe, paths) in &probes {
-            here = !drivers.any(&git, paths, &target_oid)?
+            here = merge_proofs
+                && !drivers.any(&git, paths, &target_oid)?
                 && git
                     .merged_tree(&[&merge_base, &target_oid, probe])?
                     .is_some_and(|tree| tree == target_tree);
@@ -1210,13 +1437,17 @@ fn analyze(
         if !here || landed_in.is_some() {
             continue;
         }
-        let commits = request.merged_head.as_deref() == Some(head.as_str())
+        // The pull request merged this head into its own base, which says
+        // nothing about the default branch when that is another one.
+        let commits = (request.merged_head.as_deref() == Some(head.as_str())
+            && request.targets.contains(&target))
             || git
                 .answer(["merge-base", "--is-ancestor", &head, &target_oid])?
                 .is_some()
             // Every path either side could have changed, merge commits'
             // resolutions included.
-            || (!drivers.any(&git, &git.changed(&target_oid, &head)?, &target_oid)?
+            || (merge_proofs
+                && !drivers.any(&git, &git.changed(&target_oid, &head)?, &target_oid)?
                 && git
                     .merged_tree(&[&target_oid, &head])?
                     .is_some_and(|tree| tree == target_tree));
@@ -1250,7 +1481,9 @@ fn analyze(
         full_tree.as_bytes(),
         &nul_joined(&lossy),
         walk.nested.join("\0").as_bytes(),
+        &walk.nested_content.finalize(),
         &ignored_listing,
+        &ignored_content.finalize(),
         class(&verdict).as_bytes(),
     ]);
     let branch = symref

@@ -52,6 +52,8 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -108,6 +110,7 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.DecisionKind
 import dev.cagents.mobile.client.FieldValue
 import dev.cagents.mobile.client.Material
+import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
 import dev.cagents.mobile.client.type
@@ -120,7 +123,7 @@ import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 
 /** How long a decision waits before taking a tap, so one meant for what was there before can't answer it. */
-private val ARM_DELAY = 500.milliseconds
+internal val ARM_DELAY = 500.milliseconds
 
 /** The widest a decision reads at, on a tablet or a phone on its side. */
 private val SHEET_MEASURE = 720.dp
@@ -253,8 +256,12 @@ fun DecisionSheet(
     onAnswer: DecisionAnswer,
     onReply: (() -> Unit)?,
     onStop: (() -> Unit)?,
+    /** Shows again over the whole request, which covers the screen's own. */
+    snackbar: SnackbarHostState,
     modifier: Modifier = Modifier,
     above: () -> Dp = { Dp.Unspecified },
+    /** What the sheet starts with, above the request, such as which agent asks. */
+    leading: @Composable () -> Unit = {},
     trailing: @Composable () -> Unit = {},
 ) {
     LaunchedEffect(requests) { state.keepOnly(requests) }
@@ -277,6 +284,7 @@ fun DecisionSheet(
                             room = null,
                         )
                     }
+                    SnackbarHost(snackbar)
                 }
             }
         }
@@ -302,6 +310,7 @@ fun DecisionSheet(
                 screen = screen,
             )
             Column(Modifier.widthIn(max = if (room.fit == Fit.Beside) maxWidth else SHEET_MEASURE)) {
+                leading()
                 DecisionPanel(
                     requests, request, decision, state, features, enabled, onAnswer,
                     onReply = onReply,
@@ -759,7 +768,7 @@ private fun Header(
             IconButton(onClick = it) { Icon(Icons.Outlined.OpenInFull, "Show the whole request") }
         }
         onClose?.let {
-            IconButton(onClick = it) { Icon(Icons.Outlined.Close, "Back to the conversation") }
+            IconButton(onClick = it) { Icon(Icons.Outlined.Close, "Show less") }
         }
     }
     if (!enabled) {
@@ -1162,26 +1171,26 @@ private fun Actions(
                     }
                 }
                 val secondary = (if (keep != null) listOfNotNull(primary) else emptyList()) + decision.alternatives + (decision.refusals - setOfNotNull(keep))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    maxItemsInEachRow = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    secondary.forEach { action ->
-                        val takesNote = features.notes && action.note
-                        SecondaryButton(
-                            label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
-                            enabled = live && !(revised && (action == primary || action in decision.alternatives)),
-                            sending = sending == action.id,
-                            modifier = Modifier.weight(1f).fillMaxRowHeight(),
-                        ) {
-                            if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
+                buttonRows(secondary).forEach { row ->
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        row.forEach { action ->
+                            val takesNote = features.notes && action.note
+                            SecondaryButton(
+                                label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
+                                enabled = live && !(revised && (action == primary || action in decision.alternatives)),
+                                sending = sending == action.id,
+                                modifier = Modifier.weight(1f).fillMaxRowHeight(),
+                            ) {
+                                if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
+                            }
                         }
                     }
                 }
-                // What a scoped grant would allow, so "Always allow" is never a blind choice.
-                decision.alternatives.filter { it.description.isNotBlank() }.forEach { action ->
+                decision.described.forEach { action ->
                     Text(
                         "${action.label.ifBlank { action.id }}: ${action.description}",
                         style = MaterialTheme.typography.bodySmall,

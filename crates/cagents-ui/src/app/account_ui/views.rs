@@ -53,10 +53,10 @@ impl Cagents {
     }
 
     /// The account a provider's chip reports, and how many more the popover
-    /// lists: the one new conversations use. That is the chosen default, or,
-    /// in Automatic mode while the default cannot take work, the signed-in
-    /// plan new work switches to. An account that is only still being
-    /// checked leads as itself; failing that, the first listed.
+    /// lists: the one new conversations use. That is the default, or while
+    /// it cannot take work, the signed-in plan new work goes to. An account
+    /// that is only still being checked leads as itself; failing that, the
+    /// first listed.
     pub(super) fn chip_lead(&self, provider: Provider) -> Option<(&AccountState, usize)> {
         let state = &self.account_ui;
         if !state.uses(provider) {
@@ -236,6 +236,10 @@ impl Cagents {
             .filter(|account| state.shown_in_switcher(account))
             .map(|account| {
                 let selected = &account.id == shown;
+                let chosen_automatically = selected
+                    && starts
+                        .as_ref()
+                        .is_some_and(|starts| starts.chose(&account.id));
                 let conflict = state.login_conflict(account);
                 let mut items: Vec<Element<'a, Message>> = Vec::new();
                 let summary = choice_chip(account, now, mode);
@@ -279,7 +283,8 @@ impl Cagents {
                 // account new work starts on, and choosing a row makes it the
                 // default, so a checked row says only how it was chosen; the
                 // full tag is for a row the check is not on, as while a
-                // provider's or a conflicting login is inspected.
+                // provider's or a conflicting login is inspected, or the
+                // default is out and another stands in for it.
                 let mut tags = Vec::new();
                 if let Some((label, why)) = starts.as_ref().and_then(|starts| {
                     if selected {
@@ -350,18 +355,15 @@ impl Cagents {
                 )
                 .name(if account.account.is_brokered() || conflict.is_some() {
                     format!("View {} usage", state.display_name(account))
-                } else if selected && starts.as_ref().is_some_and(|starts| starts.automatic) {
+                } else if chosen_automatically {
                     // Checked because cagents chose it, not because it is
-                    // the default: no default is set while it chooses.
+                    // the default.
                     format!("{}, chosen automatically", state.display_name(account))
                 } else {
                     format!("Use {} by default", state.display_name(account))
                 })
                 .description(
-                    if selected
-                        && conflict.is_none()
-                        && !account.account.is_brokered()
-                        && starts.as_ref().is_some_and(|starts| starts.automatic)
+                    if chosen_automatically && conflict.is_none() && !account.account.is_brokered()
                     {
                         "Press to use it by default"
                     } else {
@@ -679,19 +681,17 @@ impl Cagents {
         label: &str,
     ) -> Element<'a, Message> {
         let id = account.id.clone();
-        crate::interaction::tooltip(
-            crate::ui_controls::field::checkbox(included)
-                .label(label.to_owned())
-                .width(Length::Fill)
-                .on_toggle(move |included| {
-                    Message::AccountUi(Action::PreviewRow {
-                        id: id.clone(),
-                        key: key.clone(),
-                        included,
-                    })
-                }),
-            format!("Show {label} in the status bar"),
-        )
+        crate::ui_controls::field::checkbox(included)
+            .label(label.to_owned())
+            .width(Length::Fill)
+            .on_toggle(move |included| {
+                Message::AccountUi(Action::PreviewRow {
+                    id: id.clone(),
+                    key: key.clone(),
+                    included,
+                })
+            })
+            .tip(format!("Show {label} in the status bar"))
     }
 
     pub(super) fn account_header<'a>(

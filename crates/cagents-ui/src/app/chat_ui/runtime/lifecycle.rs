@@ -184,6 +184,56 @@ impl Runtime {
         result
     }
 
+    /// Take in what the agent reports to be doing: the body of a hidden chat
+    /// is held while it waits on the person, and read when it stops to.
+    pub(in crate::app) fn follow_waiting(&mut self, state: crate::agent::ActivityState) {
+        if !state.waits_on_user() {
+            self.stop_waiting();
+            return;
+        }
+        self.awaits_answer.get_or_insert_with(warm::stamp);
+        if self.visible.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(error) = self.present() {
+            self.error = Some(error);
+        } else if let Some(handle) = self.handle() {
+            // A connection lost meanwhile is reported as that, by itself.
+            let _ = handle.read_ahead();
+        }
+    }
+
+    /// Take in what a newer snapshot says of that. For a hidden chat it only
+    /// ends the wait, as each begins with a report of its own: one released
+    /// for [`warm::WAITING`] newer ones is not held and read again for
+    /// whatever else it publishes.
+    pub(in crate::app) fn follow_snapshot(&mut self, state: crate::agent::ActivityState) {
+        if self.visible.load(Ordering::Relaxed) || !state.waits_on_user() {
+            self.follow_waiting(state);
+        }
+    }
+
+    /// Hold the chat's body no longer than any other's.
+    pub(in crate::app) fn stop_waiting(&mut self) {
+        if self.awaits_answer.take().is_some()
+            && !self.visible.load(Ordering::Relaxed)
+            && let Err(error) = self.present()
+        {
+            self.error = Some(error);
+        }
+    }
+
+    /// Since when this hidden chat has been waiting on the person, while its
+    /// body is held for that alone.
+    pub(in crate::app) fn waiting_stamp(&self) -> Option<u64> {
+        self.awaits_answer.filter(|_| !self.presents())
+    }
+
+    /// Whether something here acts on the chat's metadata while it is hidden.
+    pub(in crate::app) fn sends_while_hidden(&self) -> bool {
+        self.queued.is_some() || !self.followups.is_empty()
+    }
+
     /// Whether this chat's presentation stays in place while it is hidden.
     pub(in crate::app) fn presents(&self) -> bool {
         self.visible.load(Ordering::Relaxed) || self.warm.is_some()
@@ -378,13 +428,15 @@ impl Runtime {
     ///
     /// A warm hidden chat keeps its body without reading further: what it
     /// missed arrives as one change, or nothing, when it is shown again.
+    ///
+    /// A hidden chat whose agent waits on the person keeps its body the same
+    /// way, so opening it to answer waits for nothing; see
+    /// [`Self::follow_waiting`].
     pub(in crate::app) fn present(&self) -> Result<(), String> {
         let frozen = self.retains_source_body();
-        let retain_body = !frozen && self.presents();
-        let interested = !frozen
-            && (self.visible.load(Ordering::Relaxed)
-                || self.queued.is_some()
-                || !self.followups.is_empty());
+        let retain_body = !frozen && (self.presents() || self.awaits_answer.is_some());
+        let interested =
+            !frozen && (self.visible.load(Ordering::Relaxed) || self.sends_while_hidden());
         match self.handle() {
             Some(handle) if frozen || handle.is_connected() => {
                 let result = if frozen {

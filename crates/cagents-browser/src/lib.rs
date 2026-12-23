@@ -28,7 +28,10 @@ pub mod profile_state;
 pub mod protocol;
 #[cfg(all(feature = "engine", target_os = "linux"))]
 pub mod sandbox;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+pub mod self_test;
 pub mod snapshot;
 pub mod touch;
 #[cfg(target_os = "linux")]
 pub mod transport;
+pub mod zoom;

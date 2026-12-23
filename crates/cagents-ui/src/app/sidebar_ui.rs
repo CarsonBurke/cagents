@@ -480,6 +480,10 @@ impl Cagents {
                     .map(|channel| channel.cards.clone()).unwrap_or_default();
                 self.mark_cards_read(cards)
             }
+            SidebarAction::MarkDone(row) => {
+                self.mark_row_done(row);
+                Task::none()
+            }
             SidebarAction::ScrollProjects(y) => iced::widget::operation::scroll_by(
                 widget::Id::new("sidebar.projects.scroll"),
                 iced::widget::operation::AbsoluteOffset { x: 0.0, y },
@@ -637,7 +641,7 @@ impl Cagents {
                 self.retry_shared_checkout(&repository)
             }
             SidebarAction::RemoveUnavailableProject(repository) => {
-                self.ask_unavailable_project_removal(&repository, None)
+                self.remove_unavailable_project(&repository)
             }
             SidebarAction::CreatePullRequest {
                 project_id,
@@ -799,14 +803,12 @@ impl Cagents {
             | SidebarAction::CancelGitConfirmation => Task::none(),
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. } => {
-                if self.sidebar_state.pending_git_confirmation().is_some() {
-                    dialog_ui::Question::ConfirmGitCommand.focus(
-                        sidebar::git_confirmation_cancel_id(),
-                        sidebar::git_confirmation_confirm_id(),
-                    )
-                } else {
-                    Task::none()
-                }
+                self.sidebar_state
+                    .pending_git_confirmation()
+                    .map_or_else(Task::none, |pending| {
+                        iced::widget::operation::focus(pending.initial_focus())
+                            .map(cosmic::Action::App)
+                    })
             }
             SidebarAction::RequestDiscard { .. } => {
                 if self.sidebar_state.pending_discard().is_some() {
@@ -859,7 +861,7 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     selection,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::MarkResolved,
@@ -884,7 +886,7 @@ impl Cagents {
                     kind,
                 };
                 let action = MutationOperation::Abort(Some(kind));
-                Self::mutation_task(key, operation, action, request, move |reply| {
+                self.mutation_task(key, operation, action, request, move |reply| {
                     (
                         mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
                         false,
@@ -911,7 +913,7 @@ impl Cagents {
                     message,
                 };
                 let action = MutationOperation::Continue(Some(kind));
-                Self::mutation_task(key, operation, action, request, move |reply| {
+                self.mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
                     let applied = matches!(
                         outcome,
@@ -936,7 +938,7 @@ impl Cagents {
                     kind,
                 };
                 let action = MutationOperation::Skip;
-                Self::mutation_task(key, operation, action, request, move |reply| {
+                self.mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
                     let applied = matches!(
                         outcome,
@@ -953,7 +955,7 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     selection,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Unstage,
@@ -978,7 +980,7 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Discard, None) else {
                     return ControlFlow::Break(Task::none());
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Discard,
@@ -1003,7 +1005,7 @@ impl Cagents {
                     worktree: key.canonical_path.clone(),
                     message,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
@@ -1024,13 +1026,28 @@ impl Cagents {
                     branch,
                     target,
                 };
-                Self::mutation_task(
+                self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Push,
                     RepositoryRequest::Push(request),
                     |reply| (push_report(reply.and_then(RepositoryReply::into_push)), false),
                 )
+            }
+            SidebarAction::CancelMutation { key } => {
+                self.cancel_mutation(&key);
+                Task::none()
+            }
+            SidebarAction::ToggleGitOutput { .. } => Task::none(),
+            SidebarAction::CopyGitOutput { key } => {
+                let output = self
+                    .source_control_model(&key)
+                    .and_then(|source| source.error.as_ref())
+                    .and_then(|problem| problem.output.clone());
+                match output {
+                    Some(output) => iced::clipboard::write(output).map(cosmic::Action::App),
+                    None => Task::none(),
+                }
             }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.

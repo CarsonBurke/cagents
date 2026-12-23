@@ -35,9 +35,10 @@ use cagents_browser::{
 use cef::{args::Args, *};
 
 fn main() -> ExitCode {
-    // Chromium starts its subprocesses with `--type`, so a lone `--version`
-    // or `--help` is a person's, or a release check's. Answering it shows
-    // that the loader found libcef, which this executable links.
+    // Chromium starts its subprocesses with `--type`, so a lone
+    // `--version`, `--help` or `--self-test` is a person's, or a release
+    // check's. Answering any shows that the loader found libcef, which this
+    // executable links.
     let mut arguments = std::env::args_os().skip(1);
     if let (Some(argument), None) = (arguments.next(), arguments.next()) {
         match argument.to_str() {
@@ -50,11 +51,26 @@ fn main() -> ExitCode {
                     "cagents-browser {} ({})\n\n\
                      The browser host cagents starts for its CEF browser panes and page\n\
                      previews. It is started by cagents, not by hand.\n\n\
-                     Options:\n  --version  Print the version\n  --help     Print this help",
+                     Options:\n  --version    Print the version\n  --help       Print this help\n  \
+                     --self-test  Draw a page, to check the installation",
                     version(),
                     host::engine_version()
                 );
                 return ExitCode::SUCCESS;
+            }
+            // Before CEF, which this process never starts: the host it
+            // starts does.
+            Some("--self-test") => {
+                return match cagents_browser::self_test::run() {
+                    Ok(()) => {
+                        println!("cagents-browser {} drew a page", version());
+                        ExitCode::SUCCESS
+                    }
+                    Err(message) => {
+                        eprintln!("cagents-browser: {message}");
+                        ExitCode::FAILURE
+                    }
+                };
             }
             _ => {}
         }
