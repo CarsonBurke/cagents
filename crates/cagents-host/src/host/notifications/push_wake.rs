@@ -125,13 +125,6 @@ impl Wake {
             Self::Done | Self::Clear => 6 * HOUR,
         }
     }
-
-    fn coalesce(self) -> Duration {
-        match self {
-            Self::Needs => URGENT_COALESCE,
-            Self::Done | Self::Clear => QUIET_COALESCE,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,7 +539,10 @@ fn cap_set(notices: &mut BTreeSet<i64>) {
 struct Pending {
     /// How long a `Needs` wake is tried.
     until: Instant,
-    due: Instant,
+    /// When the notices that want a `Needs` wake are due, while there are any.
+    needs_due: Option<Instant>,
+    /// When the rest, which gather for longer, is due, while there is any.
+    quiet_due: Option<Instant>,
     attempts: u32,
     /// The notices this wake is for.
     notices: BTreeMap<i64, Unwoken>,
@@ -567,9 +563,11 @@ impl Pending {
             .filter_map(|notice| notice.remaining(wall))
             .max()
             .unwrap_or_default();
+        let due = Some(now + QUIET_COALESCE);
         let pending = Self {
             until: now + remaining,
-            due: now + QUIET_COALESCE,
+            needs_due: due,
+            quiet_due: due,
             attempts: 0,
             notices,
             clear: owed.clear,
@@ -583,6 +581,26 @@ impl Pending {
             .map(|notice| notice.wake)
             .max()
             .or(self.clear.then_some(Wake::Clear))
+    }
+
+    fn wants(&self, wake: Wake) -> bool {
+        self.notices.values().any(|notice| notice.wake == wake)
+    }
+
+    /// When the wake goes: once anything it is still for is due.
+    fn due(&self) -> Option<Instant> {
+        self.needs_due.into_iter().chain(self.quiet_due).min()
+    }
+
+    /// Leaves out the notices no longer `unread`, and when they were due.
+    fn forget_read(&mut self, unread: &BTreeSet<i64>) {
+        self.notices.retain(|ordinal, _| unread.contains(ordinal));
+        if !self.wants(Wake::Needs) {
+            self.needs_due = None;
+        }
+        if !self.clear && !self.wants(Wake::Done) {
+            self.quiet_due = None;
+        }
     }
 
     /// Whether to stop trying `wake` after an attempt that failed.
@@ -739,6 +757,10 @@ impl Wakes {
             lane.shown.retain(|ordinal| unread.contains(ordinal));
             lane.seen_live.retain(|ordinal, _| unread.contains(ordinal));
             let read = lane.shown.len() < shown;
+            lane.pending.take_if(|pending| {
+                pending.forget_read(&unread);
+                pending.wake().is_none()
+            });
             let fresh = news
                 .iter()
                 .filter(|(ordinal, _)| unread.contains(ordinal))
@@ -746,12 +768,7 @@ impl Wakes {
             if watching.is_watching(&enrolment.phone) {
                 // It sees these live, and withdraws what is read meanwhile.
                 if let Some(pending) = lane.pending.take() {
-                    lane.seen_live.extend(
-                        pending
-                            .notices
-                            .into_iter()
-                            .filter(|(ordinal, _)| unread.contains(ordinal)),
-                    );
+                    lane.seen_live.extend(pending.notices);
                 }
                 lane.seen_live.extend(fresh);
                 cap(&mut lane.seen_live);
@@ -764,41 +781,42 @@ impl Wakes {
             }
             // A notice read while the phone watched was withdrawn there.
             let cleared = read && !watching.watched_since(&enrolment.phone, since);
-            let incoming = notices
-                .values()
-                .map(|notice| notice.wake)
-                .max()
-                .or(cleared.then_some(Wake::Clear));
-            if let Some(incoming) = incoming {
-                let due = now + incoming.coalesce();
+            let needs = notices.values().any(|notice| notice.wake == Wake::Needs);
+            let quiet = cleared || notices.values().any(|notice| notice.wake == Wake::Done);
+            if needs || quiet {
                 let pending = lane.pending.get_or_insert_with(|| Pending {
                     until: now + Wake::Needs.ttl(),
-                    due,
+                    needs_due: None,
+                    quiet_due: None,
                     attempts: 0,
                     notices: BTreeMap::new(),
                     clear: false,
                 });
-                if incoming == Wake::Needs && pending.wake() != Some(Wake::Needs) {
-                    // An urgent wake gets its own retry window, not the
-                    // remainder of a quieter one it joins.
+                if needs {
+                    // Each notice is tried for as long as if it had come
+                    // alone, whatever wake it joins.
                     pending.until = now + Wake::Needs.ttl();
-                    pending.attempts = 0;
+                    if pending.needs_due.is_none() {
+                        pending.attempts = 0;
+                    }
+                    let due = now + URGENT_COALESCE;
+                    pending.needs_due = Some(pending.needs_due.map_or(due, |at| at.min(due)));
                 }
-                pending.due = pending.due.min(due);
+                if quiet {
+                    pending.quiet_due.get_or_insert(now + QUIET_COALESCE);
+                }
                 pending.notices.extend(notices);
                 pending.clear |= cleared;
             }
             let Some(pending) = &mut lane.pending else {
                 continue;
             };
-            if now < pending.due || lane.ready_at.is_some_and(|ready| now < ready) {
+            if pending.due().is_some_and(|due| now < due)
+                || lane.ready_at.is_some_and(|ready| now < ready)
+            {
                 continue;
             }
-            pending
-                .notices
-                .retain(|ordinal, _| unread.contains(ordinal));
             let Some(wake) = pending.wake() else {
-                lane.pending = None;
                 continue;
             };
             while lane

@@ -540,6 +540,43 @@ fn a_pass_that_fails_partway_loses_no_wake() {
 }
 
 #[test]
+fn a_pass_that_fails_while_a_wake_waits_keeps_it_and_the_news() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let first = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let second = fixture.record(Kind::Waiting);
+    let due = start + URGENT_COALESCE;
+    assert!(
+        wakes
+            .poll(
+                due,
+                BEGAN,
+                &mut UnreadChecksFail(&mut fixture.journal),
+                std::slice::from_ref(&fixture.phone),
+                false,
+                &Watching::default(),
+                |_, _, _| panic!("nothing is sent from a failed pass"),
+            )
+            .is_err()
+    );
+    assert_eq!(fixture.poll(&mut wakes, due, false, ok).0, [Wake::Needs]);
+
+    // That wake was for both: reading either has something to clear.
+    for notice in [first, second] {
+        fixture.journal.acknowledge(notice.id).unwrap();
+    }
+    let read = due + MIN_INTERVAL;
+    fixture.poll(&mut wakes, read, false, ok);
+    assert_eq!(
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
+        [Wake::Clear]
+    );
+}
+
+#[test]
 fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
     use crate::mobile::{pairing::PublicKey, push::enrol};
 
@@ -787,6 +824,81 @@ fn an_agent_asking_soon_after_a_close_carries_its_clear() {
             .0,
         []
     );
+}
+
+#[test]
+fn a_request_answered_in_time_leaves_the_quiet_wake_it_joined_its_own_time() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, true, ok);
+    fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, start, true, ok);
+    let asked = start + Duration::from_secs(5);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, asked, true, ok);
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, asked + URGENT_COALESCE, true, ok)
+            .0,
+        []
+    );
+
+    // The next request gathers its own burst, and takes the other along.
+    let again = asked + Duration::from_secs(10);
+    fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, again, true, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, again + URGENT_COALESCE, true, ok)
+            .0,
+        [Wake::Needs]
+    );
+
+    // With no further request, the finished agent's goes at its own time.
+    let later = again + HOUR;
+    fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, later, true, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, later, true, ok);
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    let early = later + QUIET_COALESCE - Duration::from_secs(1);
+    assert_eq!(fixture.poll(&mut wakes, early, true, ok).0, []);
+    assert_eq!(
+        fixture.poll(&mut wakes, later + QUIET_COALESCE, true, ok).0,
+        [Wake::Done]
+    );
+}
+
+/// The push service has been unreachable for most of an hour when another
+/// agent asks, whether or not the first request was answered meanwhile.
+#[test]
+fn a_request_joining_a_failing_wake_is_tried_for_its_own_hour() {
+    for answered in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut wakes = Wakes::default();
+        let start = Instant::now();
+        fixture.poll(&mut wakes, start, false, ok);
+        let first = fixture.record(Kind::Waiting);
+        fixture.poll(&mut wakes, start, false, ok);
+        let down = |_| Err(Failure::Retry);
+        let tried = fixture.poll(&mut wakes, start + URGENT_COALESCE, false, down);
+        assert_eq!(tried.0, [Wake::Needs]);
+
+        if answered {
+            fixture.journal.acknowledge(first.id).unwrap();
+        }
+        fixture.record(Kind::Waiting);
+        let joined = start + HOUR - Duration::from_secs(60);
+        fixture.poll(&mut wakes, joined, false, down);
+        let attempts = fail_for_two_hours(&mut fixture, &mut wakes, joined, false);
+        let last = *attempts.last().unwrap();
+        assert!(
+            last > HOUR / 2 && last < HOUR,
+            "answered {answered}: {attempts:?}"
+        );
+    }
 }
 
 const PHONE: &str = "SHA256:phone";
