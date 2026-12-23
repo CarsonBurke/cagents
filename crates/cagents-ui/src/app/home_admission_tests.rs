@@ -3,7 +3,7 @@ use crate::{
     app::workspace_model_sync::test_server::connected,
     model::{ChannelId, ProjectChannel, WorktreeId},
     workspace_model::{
-        ModelChannel, ModelProject, WorkspaceModel,
+        ModelChannel, ModelEdit, ModelProject, WorkspaceModel,
         views::{Pane, Scope, View},
     },
 };
@@ -144,9 +144,22 @@ fn home_admits_retained_worktree_and_channel_views_without_navigation() {
         expected.keys().cloned().collect()
     );
     assert_eq!(app.shared_views_startup_hold(), None);
-    assert!(
-        requests.try_recv().is_err(),
-        "admission creates no model edits"
+    // It only opens each project to ask which channel takes the panes its
+    // strip still lists, and the daemon moves those itself.
+    let mut asked = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        match request.edit {
+            ModelEdit::OpenProject { .. } => {}
+            ModelEdit::CreateChannel { repository, .. } if request.strip_channel => {
+                asked.push(repository);
+            }
+            edit => panic!("admission creates no model edits, not {edit:?}"),
+        }
+    }
+    asked.sort();
+    assert_eq!(
+        asked,
+        ["alpha", "beta"].map(|name| directory.path().join(name).join(".git"))
     );
     assert_eq!(app.active_workspace, None);
     assert_eq!(app.durable.active_channel, None);
