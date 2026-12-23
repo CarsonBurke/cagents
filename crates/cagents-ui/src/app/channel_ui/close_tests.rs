@@ -434,8 +434,8 @@ fn a_conversation_that_would_not_close_where_it_went_is_not_closed() {
     let socket = directory.path().join("daemon.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let source = &source;
     let closed = std::thread::scope(|scope| {
-        let source = &source;
         scope.spawn(|| answer_with(peer, source, before));
         scope.spawn(|| {
             // The close leaves a connection only once the next one answered.
