@@ -1471,7 +1471,7 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     ),
     (
         326,
-        "the intermediate protocol from #9289 has no release qualified for live update",
+        "the intermediate protocol from #9231 has no release qualified for live update",
     ),
 ];
 
