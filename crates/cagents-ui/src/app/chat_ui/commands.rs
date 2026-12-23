@@ -773,6 +773,13 @@ impl Commands {
         self.in_flight.is_none() && self.ahead.is_none() && self.waiting.is_empty()
     }
 
+    /// Whether all that is on its way, if anything, moves the reader through
+    /// the conversation. Nothing is lost by connecting without its answer.
+    pub(super) fn only_reads_history(&self) -> bool {
+        self.iter()
+            .all(|pending| pending.page.is_some() || pending.seeks())
+    }
+
     /// Whether a draft's first message is with the daemon, which has yet to
     /// answer for it.
     pub(super) fn first_prompt_awaits_receipt(&self) -> bool {

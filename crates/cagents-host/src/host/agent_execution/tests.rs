@@ -244,6 +244,11 @@ while IFS= read -r frame; do
             while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
           fi
           ;;
+        # Ends the subagent COURIER_BACKGROUND left at work.
+        *'"subtype":"stop_task"'*'"courier-agent"'*|*'"courier-agent"'*'"subtype":"stop_task"'*)
+          printf 'stopped\n' >> "$HOME/../stopped-tasks"
+          printf '{"type":"system","subtype":"task_notification","uuid":"courier-child-stopped","task_id":"courier-agent","tool_use_id":"courier-child","status":"stopped","summary":"Stopped"}\n'
+          ;;
         # Records each permission mode it is given.
         *'"subtype":"set_permission_mode"'*)
           mode=${frame#*'"mode":"'}
@@ -6001,6 +6006,65 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
             .unwrap(),
         "the owner keeps the agent"
     );
+}
+
+/// Its run has ended, so there is no turn to interrupt, but the subagent it
+/// left at work can still be stopped, and only when that is asked for.
+#[test]
+fn an_owner_stops_the_subagents_a_finished_run_left_running() {
+    if isolated("an_owner_stops_the_subagents_a_finished_run_left_running").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let owner = Authority::default();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    request.prompt = "COURIER_BACKGROUND".into();
+    let accepted = submit(&host, &owner, request).unwrap();
+    let agent = accepted.agent.id;
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let session = chat_of(&host, agent);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    let interrupt = |including_subagents| {
+        process(
+            &host,
+            owner.clone(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents,
+                },
+            },
+        )
+    };
+    eventually(
+        || !handle.background_stops().turn,
+        "the turn never came to rest",
+    );
+    assert_eq!(handle.background_stops().subagents, ["courier-child"]);
+
+    let error = interrupt(false).unwrap_err();
+    assert!(
+        error.contains("no active run")
+            && error.contains("is still running")
+            && error.contains("--including-subagents"),
+        "{error}"
+    );
+    assert!(!root.join("stopped-tasks").exists());
+
+    interrupt(true).unwrap();
+    eventually(
+        || handle.background_stops().subagents.is_empty(),
+        "the subagent went on",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("stopped-tasks")).unwrap(),
+        "stopped\n"
+    );
+    assert!(!root.join("interrupts").exists(), "no turn was interrupted");
+    // Nothing is left to stop.
+    let error = interrupt(true).unwrap_err();
+    assert!(error.contains("no active run"), "{error}");
 }
 
 #[test]
