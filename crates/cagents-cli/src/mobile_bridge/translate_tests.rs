@@ -431,6 +431,7 @@ fn delegated_sessions_show_their_owners() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let translated = session(&member, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -447,6 +448,46 @@ fn delegated_sessions_show_their_owners() {
         })
     );
     assert_eq!(translated.title.as_deref(), Some("Fix the build"));
+}
+
+/// The phone's few states stand, so an older app reads them: an agent whose
+/// work waits for its build works, one that finished and left a server up is
+/// idle. What goes on is said beside them.
+#[test]
+fn what_an_agent_left_running_is_said_beside_a_state_every_phone_knows() {
+    use cagents::agent::background::{Task, Tasks};
+    let mut snapshot = chat::Snapshot {
+        ready: true,
+        left_running: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    };
+    let says = |snapshot: &chat::Snapshot| {
+        let state = conversation_state(snapshot);
+        (state.activity, state.background)
+    };
+    assert_eq!(
+        says(&snapshot),
+        (
+            api::Activity::Idle,
+            Some("A background command is still running: npm run dev".into())
+        )
+    );
+    snapshot.busy = true;
+    snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    assert_eq!(
+        says(&snapshot),
+        (
+            api::Activity::Working,
+            Some("Waiting for a background command: npm run dev".into())
+        )
+    );
+    snapshot.detail = "Working".into();
+    assert_eq!(says(&snapshot), (api::Activity::Working, None));
+    snapshot = chat::Snapshot {
+        ready: true,
+        ..Default::default()
+    };
+    assert_eq!(says(&snapshot), (api::Activity::Idle, None));
 }
 
 #[test]
@@ -480,6 +521,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         cache: None,
         context: None,
         request: None,
+        background: None,
     };
     let translated = session(&member, &mut by_directory);
     assert_eq!(

@@ -100,6 +100,31 @@ pub enum Action {
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
     AccountPicker(Target, bool),
+    /// Opens or closes a new chat's project or device choice.
+    ScopePicker(Target, ScopeKind, bool),
+    /// What is typed into that choice's search.
+    ScopeQuery(Target, String),
+    /// Moves a new chat to another project of this window's device.
+    ChooseProject(Target, ProjectId),
+    /// Opens a folder as a project, for a new chat to move to.
+    OpenProjectFolder(Target),
+    /// Puts a new chat on another device.
+    ChooseDevice(Target, String),
+    /// Saves another device, for a new chat to go to.
+    ConnectDevice(Target),
+    /// The window a new chat is going to is up, or couldn't be opened.
+    DeviceWindowOpened(Target, String, DeviceWindow),
+    /// What that window answered, and the chat it was offered.
+    ChatHandedOver(
+        Target,
+        String,
+        Box<crate::instance::new_chat::NewChat>,
+        Result<crate::instance::new_chat::Answer, String>,
+    ),
+    /// Keeps a new chat here that is on its way to another device.
+    KeepChatHere(Target),
+    /// Looks again at a new chat another window left for this one.
+    ReceiveNewChat,
     /// Takes the next step of sending a draft's first message.
     DispatchQueued(Target),
     /// Whether saved history shows restored prompts sent; none when the
@@ -815,6 +840,16 @@ impl Action {
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
             Self::RefreshDraftPermissions => "RefreshDraftPermissions",
             Self::AccountPicker(..) => "AccountPicker",
+            Self::ScopePicker(..) => "ScopePicker",
+            Self::ScopeQuery(..) => "ScopeQuery",
+            Self::ChooseProject(..) => "ChooseProject",
+            Self::OpenProjectFolder(..) => "OpenProjectFolder",
+            Self::ChooseDevice(..) => "ChooseDevice",
+            Self::ConnectDevice(..) => "ConnectDevice",
+            Self::DeviceWindowOpened(..) => "DeviceWindowOpened",
+            Self::ChatHandedOver(..) => "ChatHandedOver",
+            Self::KeepChatHere(..) => "KeepChatHere",
+            Self::ReceiveNewChat => "ReceiveNewChat",
             Self::DispatchQueued(..) => "DispatchQueued",
             Self::RestoredPromptHistory(..) => "RestoredPromptHistory",
             Self::CancelQueued(..) => "CancelQueued",
@@ -1175,6 +1210,10 @@ impl Action {
                 | Self::Files(..)
                 | Self::Tick
                 | Self::AccountPicker(_, false)
+                | Self::ScopePicker(_, _, false)
+                | Self::DeviceWindowOpened(..)
+                | Self::ChatHandedOver(..)
+                | Self::ReceiveNewChat
                 | Self::DismissPicker(..)
                 // The dialog's own controls; a pane's viewer sits under a
                 // dialog like the rest of its pane.
@@ -1228,6 +1267,12 @@ impl Action {
             | Self::ChooseAccount(target, _)
             | Self::NewChatOnAvailableAccount(target)
             | Self::AccountPicker(target, _)
+            | Self::ScopePicker(target, _, _)
+            | Self::ScopeQuery(target, _)
+            | Self::ChooseProject(target, _)
+            | Self::OpenProjectFolder(target)
+            | Self::ChooseDevice(target, _)
+            | Self::ConnectDevice(target)
             | Self::Reconnect(target)
             | Self::ResumeSaved(target)
             | Self::SignIn(target, _)

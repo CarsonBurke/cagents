@@ -663,6 +663,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         provider: Some(Provider::Claude),
         title: None,
         state: ActivityState::Question,
+        background: None,
     }];
     let asking = name(&item);
     assert!(
@@ -1541,6 +1542,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         provider: Some(Provider::Claude),
         title: None,
         state: ActivityState::Working,
+        background: None,
     }];
     let mut board = two_projects();
     board.items.push(opened);

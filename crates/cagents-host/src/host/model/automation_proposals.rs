@@ -62,6 +62,8 @@ impl Registry {
         read(&self.db, id, owner)
     }
 
+    /// Oldest first, a page at a time: `after` is the last proposal of the
+    /// page before, which may have been resolved since.
     pub(crate) fn pending_automation_proposals(
         &self,
         repository: &std::path::Path,
@@ -72,7 +74,11 @@ impl Registry {
             .db
             .prepare(
                 "SELECT summary FROM automation_proposals
-            WHERE pending=1 AND repository=?1 AND (?2 IS NULL OR id>?2) ORDER BY id LIMIT ?3",
+            WHERE pending=1 AND repository=?1 AND (?2 IS NULL OR
+                (json_extract(record,'$.created_ms'),id)>
+                (SELECT json_extract(record,'$.created_ms'),id
+                    FROM automation_proposals WHERE id=?2))
+            ORDER BY json_extract(record,'$.created_ms'),id LIMIT ?3",
             )
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -427,6 +433,54 @@ mod tests {
             )
             .unwrap();
         (root, registry, proposal)
+    }
+
+    #[test]
+    fn pending_proposals_page_from_oldest_to_newest_whatever_their_ids() {
+        let (_root, mut registry, first) = fixture();
+        let repository = first.definition.agent.target.repository.clone();
+        // IDs that sort against the order they were proposed in, and two
+        // proposed at once.
+        let mut proposals = vec![first.clone()];
+        for (id, now_ms) in [(4, 200), (3, 300), (1, 400), (2, 400)] {
+            let proposal = registry
+                .propose_automation(
+                    Uuid::from_u128(id),
+                    first.owner.clone(),
+                    first.requested.clone(),
+                    first.definition.clone(),
+                    first.target_identity.clone(),
+                    first.channel_title.clone(),
+                    now_ms,
+                )
+                .unwrap();
+            proposals.push(proposal);
+        }
+        let expected: Vec<_> = proposals.iter().map(|proposal| proposal.id).collect();
+        let page = |registry: &Registry, after, limit| {
+            registry
+                .pending_automation_proposals(&repository, after, limit)
+                .unwrap()
+                .into_iter()
+                .map(|proposal| proposal.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page(&registry, None, 10), expected);
+        let mut paged = page(&registry, None, 2);
+        while let Some(last) = paged.last().copied() {
+            let next = page(&registry, Some(last), 2);
+            if next.is_empty() {
+                break;
+            }
+            paged.extend(next);
+        }
+        assert_eq!(paged, expected);
+
+        // A page still continues after a proposal declined since it was read.
+        registry
+            .resolve_automation_proposal(&proposals[1], None, 500)
+            .unwrap();
+        assert_eq!(page(&registry, Some(expected[1]), 10), expected[2..]);
     }
 
     fn approval(

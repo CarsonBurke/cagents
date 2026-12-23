@@ -993,6 +993,15 @@ impl Cagents {
         })
     }
 
+    /// Folds the projects pane to its rail, or unfolds it. The caller saves
+    /// it.
+    pub(super) fn set_projects_collapsed(&mut self, collapsed: bool) {
+        self.chrome_ui.projects_collapsed = collapsed;
+        // The list is drawn afresh in its other form, which holds rows of
+        // its own once the pointer is over it.
+        self.sidebar_state.release_list_hold();
+    }
+
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
         // hovered would otherwise leave it drawn hovered once it closes. Nor
@@ -1210,10 +1219,7 @@ impl Cagents {
             // Whether the projects sidebar is folded belongs to the window's
             // view, saved with its settings, not to the workspace.
             Action::ToggleProjects => {
-                self.chrome_ui.projects_collapsed = !self.chrome_ui.projects_collapsed;
-                // The list is drawn afresh in its other form, which holds
-                // rows of its own once the pointer is over it.
-                self.sidebar_state.release_list_hold();
+                self.set_projects_collapsed(!self.chrome_ui.projects_collapsed);
                 self.save_settings_task(false)
             }
             Action::MergedWorktreeNoticeVisible(id) => {

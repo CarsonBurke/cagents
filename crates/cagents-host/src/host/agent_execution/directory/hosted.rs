@@ -6,9 +6,10 @@ use super::SharedHost;
 use crate::host::{
     chat::Availability,
     model::{Registry, chat_names::SavedNames},
+    sandbox_approvals::SandboxApprovals,
 };
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{ActivityState, Provider, background::Background},
     agent_execution::directory::Surface,
     chat::runtime::Handle,
     model::TerminalId,
@@ -28,6 +29,8 @@ pub(in crate::host) struct Live {
     /// nor its channel names.
     pub(in crate::host) terminal_title: Option<String>,
     pub(in crate::host) state: ActivityState,
+    /// What goes on for an agent that does nothing itself.
+    pub(in crate::host) background: Option<Background>,
     /// When pending mail needs another attention check if its terminal
     /// has not reported another step or an idle transition.
     pub(in crate::host) hook_work_expires_at: Option<u64>,
@@ -54,6 +57,12 @@ impl Live {
             SavedNames::default()
         });
         self.name(&saved).or_else(|| self.terminal_title.clone())
+    }
+
+    /// Whether closing the session now would end or abandon something it was
+    /// asked for: a turn, a question to the user, or a subagent's work.
+    pub(in crate::host) fn holds_work(&self) -> bool {
+        self.state.is_unfinished()
     }
 }
 
@@ -115,7 +124,12 @@ impl Hosted {
         sessions
     }
 
-    fn project(self, include_stopped: bool, now: u64) -> Option<Live> {
+    fn project(
+        self,
+        approvals: &SandboxApprovals,
+        include_stopped: bool,
+        now: u64,
+    ) -> Option<Live> {
         match self.worker {
             Worker::Chat {
                 provider,
@@ -127,16 +141,23 @@ impl Hosted {
                 if exited && !include_stopped {
                     return None;
                 }
+                let (state, background) = match availability {
+                    // What a sandboxed command asks of the user is asked
+                    // outside its provider, which reports the turn at work.
+                    Availability::Running if approvals.has_pending(self.id) => {
+                        (ActivityState::Approval, None)
+                    }
+                    Availability::Running => handle.status(),
+                    _ => (ActivityState::Idle, None),
+                };
                 Some(Live {
                     id: self.id,
                     surface: Surface::Chat,
                     provider: Some(provider),
                     title: handle.title(),
                     terminal_title: None,
-                    state: match availability {
-                        Availability::Running => handle.activity(),
-                        _ => ActivityState::Idle,
-                    },
+                    state,
+                    background,
                     hook_work_expires_at: None,
                     directory: self.directory,
                     exited,
@@ -180,6 +201,7 @@ impl Hosted {
                     title,
                     terminal_title,
                     state,
+                    background: None,
                     hook_work_expires_at: hook
                         .and_then(super::super::mailbox::TerminalHookProof::work_expires_at)
                         .filter(|&deadline| deadline > now),
@@ -197,6 +219,20 @@ impl Hosted {
 /// shells matter.
 pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
     hosted_sessions(host, false)
+}
+
+/// How many hosted agents are working, and how many are waiting on the
+/// user, as every listing counts them.
+pub(in crate::host) fn tally(host: &SharedHost) -> crate::tray::AgentTally {
+    let mut tally = crate::tray::AgentTally::default();
+    for live in live_sessions(host) {
+        if live.state.waits_on_user() {
+            tally.waiting += 1;
+        } else if live.state == ActivityState::Working {
+            tally.working += 1;
+        }
+    }
+    tally
 }
 
 pub(in crate::host) fn live_session(host: &SharedHost, id: TerminalId) -> Option<Live> {
@@ -225,14 +261,19 @@ pub(in crate::host) fn live_session(host: &SharedHost, id: TerminalId) -> Option
             },
         }
     };
-    session.project(false, super::super::now())
+    session.project(
+        &host.services().sandbox_approvals(),
+        false,
+        super::super::now(),
+    )
 }
 
 pub(super) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {
     let now = super::super::now();
+    let approvals = host.services().sandbox_approvals();
     Hosted::capture(host)
         .into_iter()
-        .filter_map(|session| session.project(include_stopped, now))
+        .filter_map(|session| session.project(&approvals, include_stopped, now))
         .collect()
 }
 
@@ -304,7 +345,7 @@ mod tests {
             .into_iter()
             .find(|session| session.id == stopped)
             .unwrap()
-            .project(true, 0)
+            .project(&host.services().sandbox_approvals(), true, 0)
             .unwrap();
         assert!(stopped.exited);
         assert_eq!(stopped.state, ActivityState::Idle);

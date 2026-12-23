@@ -273,7 +273,15 @@ pub(super) fn icon_action<'a>(
 /// reports pointer motion only while the pointer is inside its own bounds: a
 /// handle this narrow would lose the gesture on the first pixel of travel. A
 /// widget sees every event, so the grab survives the pointer leaving it.
-pub(super) fn resize_handle(width: f32, modal_open: bool) -> Splitter<'static, SidebarAction> {
+///
+/// Dragging it well inside the narrowest pane folds the pane to its rail,
+/// which keeps the handle, so it can be dragged out again. `width` is how
+/// wide the pane is while it isn't `compact`.
+pub(super) fn resize_handle(
+    width: f32,
+    compact: bool,
+    modal_open: bool,
+) -> Splitter<'static, SidebarAction> {
     Splitter::new(
         resize_handle_id(),
         RESIZE_HANDLE_NAME,
@@ -284,6 +292,13 @@ pub(super) fn resize_handle(width: f32, modal_open: bool) -> Splitter<'static, S
         modal_open,
         |width| SidebarAction::Resize { width },
         || SidebarAction::ResizeFinished,
+    )
+    .default_width(DEFAULT_EXPANDED_WIDTH)
+    .closes(
+        compact,
+        COMPACT_WIDTH,
+        (EXPANDED_WIDTH_MIN + COMPACT_WIDTH) / 2.0,
+        SidebarAction::SetProjectsCollapsed,
     )
     .quiet()
 }
@@ -1136,7 +1151,7 @@ pub(super) fn in_progress_rows<'a>(
         rows.extend(
             channels_in_display_order(project.channels.iter().filter(|channel| {
                 channel.deletion != Some(RowDeletion::Deleting)
-                    && channel.attention.only_working()
+                    && channel.attention.only_in_progress()
                     && !nav.lists_channel(channel)
                     && matches(&channel.folded_title)
             }))
@@ -1151,7 +1166,7 @@ pub(super) fn in_progress_rows<'a>(
                 project,
                 nav.worktree_sort,
                 project.panes.iter().filter(|card| {
-                    card.attention.only_working()
+                    card.attention.only_in_progress()
                         && !nav.lists_card(card)
                         && (project_matches || card.search_rank(project, query.as_ref()).is_some())
                 }),

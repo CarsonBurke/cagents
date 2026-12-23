@@ -188,7 +188,7 @@ impl Arrival {
                 Some(Taken::Unconfirmed) | None => Arrival::Handed,
             },
             (_, Reach::Conversation, _) if sent.message.state == MessageState::Delivered => {
-                if recipient == Some(crate::agent::ActivityState::Working) {
+                if recipient.is_some_and(crate::agent::ActivityState::goes_on) {
                     Arrival::Steered
                 } else {
                     Arrival::Prompted

@@ -10,7 +10,7 @@
 # evidence" in docs/development.md):
 #
 #   scripts/native-evidence start after --width 1500
-#   tests/fixtures/candidates-triage-scene.sh live [--leftovers N]   # each session
+#   tests/fixtures/candidates-triage-scene.sh live [--leftovers N] [--more N]   # each session
 #   tests/fixtures/candidates-triage-scene.sh open    # opens the list
 #
 # `live` makes the projects and seeds the forge (once per fixture), opens the

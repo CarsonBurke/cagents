@@ -514,13 +514,19 @@ impl Runtime {
             {
                 Some((glyph, label))
             }
-            // The turn stays open on its background commands alone.
-            Some(Icon::AgentBackground) if snapshot.busy => Some((Icon::AgentBackground, label)),
+            // Commands go on in the background, with the turn open for them
+            // or beside the finished stamp, which alone would read as all
+            // being done.
+            Some(Icon::AgentBackground) => Some((Icon::AgentBackground, label)),
             // A recent failed task stays actionable even after the lead finishes.
             Some(Icon::Error) if children.failed > 0 => Some((Icon::Error, label)),
             // Nothing is asked of the reader, but the finished stamp alone
             // would read as everything being done.
             _ if children.on_background_work > 0 => Some((Icon::AgentBackground, label)),
+            // The turn's own failure is told by its notice.
+            Some(Icon::Error | Icon::UsageLimit) => self
+                .status_background()
+                .map(|background| (Icon::AgentBackground, background)),
             _ => None,
         }
     }
@@ -730,7 +736,7 @@ impl Runtime {
             None if plain == "Working"
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
-                && self.snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
+                && !self.snapshot.waits_on_background_work()
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())
@@ -1166,7 +1172,8 @@ impl Runtime {
     /// Whether the newest turn has ended with nothing sent since.
     pub(in crate::app::chat_ui) fn settled(&self) -> bool {
         let snapshot = &self.snapshot;
-        let idle = snapshot.activity() == crate::agent::ActivityState::Idle
+        // What a finished agent left running is said beside this.
+        let idle = snapshot.has_finished()
             || (self.silently_parked()
                 && !snapshot.busy
                 && !snapshot.waiting
@@ -3038,6 +3045,28 @@ impl Runtime {
         // siblings but does not move their trees to new indices.
         // Only the transcript layer spans the pane; everything around it
         // keeps the reading column.
+        // A new chat with nothing said yet is the composer and where it
+        // starts, in the middle of the pane. An image opened from the draft
+        // needs the transcript's room, so the composer stands below it.
+        let mut place = place;
+        let scope = place.scope.take().filter(|_| selected.is_none());
+        let centred = scope.is_some()
+            && show_transcript
+            && self.nothing_said()
+            && self.image_viewer.is_none();
+        if let Some(scope) = scope {
+            content.push(self.new_chat_row(scope, transitioning));
+        }
+        let transcript_slot = if centred {
+            widget::Space::new().into()
+        } else {
+            transcript_slot
+        };
+        let body_height = if centred {
+            Length::Shrink
+        } else {
+            Length::Fill
+        };
         let transcript_last = content.is_empty();
         let above_slot: Element<'_, Message> =
             widget::column::with_children(above.into_iter().enumerate().map(|(index, child)| {
@@ -3079,7 +3108,7 @@ impl Runtime {
         let mut content = vec![
             widget::column![above_slot, transcript_slot, below_slot]
                 .align_x(Alignment::Center)
-                .height(Length::Fill)
+                .height(body_height)
                 .into(),
         ];
         let has_draft = self.composer_has_draft();
@@ -3316,6 +3345,7 @@ impl Runtime {
                     }
                     let picking = self.model_picker.is_some()
                         || self.account_picker
+                        || self.scope_picker.is_some()
                         || self.permission_picker;
                     // While dictating, Escape stops listening and keeps what
                     // was said, ahead of closing an image or interrupting
@@ -3829,7 +3859,12 @@ impl Runtime {
                 .map(|control| card_control_id(target.card, control)),
             ),
         );
-        let pane = widget::container(super::super::layout::pane(
+        let arrange = if centred {
+            super::super::layout::centred_pane
+        } else {
+            super::super::layout::pane
+        };
+        let pane = widget::container(arrange(
             // The first block holds the transcript, which runs on down to
             // the next block when it ends that one: see `transcript` above.
             widget::column::with_children(content.into_iter().enumerate().map(|(index, child)| {
@@ -3850,7 +3885,7 @@ impl Runtime {
                 }
             }))
             .align_x(Alignment::Center)
-            .height(Length::Fill)
+            .height(body_height)
             .width(Length::Fill)
             .into(),
             // Drawn a control's inset further out than the composer's glyphs,

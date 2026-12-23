@@ -357,14 +357,27 @@ impl Cagents {
         &mut self,
         take: impl FnOnce(&mut crate::pull_request_observations::Observations) -> bool,
     ) {
+        if self.observe_pull_requests_beside_work(take) {
+            self.work_ui
+                .show_pull_requests(&self.pull_request_observations);
+            self.show_candidates_board();
+        }
+    }
+
+    /// [`Self::observe_pull_requests`] for everything but the Work pane, which
+    /// takes the reads together with the board they came on. Whether any of
+    /// them was newer.
+    pub(super) fn observe_pull_requests_beside_work(
+        &mut self,
+        take: impl FnOnce(&mut crate::pull_request_observations::Observations) -> bool,
+    ) -> bool {
         if !take(Arc::make_mut(&mut self.pull_request_observations)) {
-            return;
+            return false;
         }
         let seen = &self.pull_request_observations;
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }
-        self.work_ui.show_pull_requests(seen);
         let relisted: HashSet<TerminalId> = self
             .pull_request_inspector
             .conversations
@@ -382,7 +395,7 @@ impl Cagents {
                 _ => {}
             }
         }
-        self.show_candidates_board();
+        true
     }
 
     /// Shows the pull requests a poll just listed for `project` as the newest
@@ -1423,6 +1436,27 @@ pub(super) mod tests {
                 worktrees,
             }),
             first,
+        })
+    }
+
+    /// GitHub's first answer about `conversation`: these pull requests.
+    pub(in crate::app) fn listed_rows(
+        conversation: TerminalId,
+        pull_requests: Vec<crate::work::ConversationPullRequest>,
+    ) -> Action {
+        Action::Conversation(conversation::Watch::Listed {
+            conversation,
+            revision: 1,
+            list: Arc::new(crate::work::ConversationPullRequests {
+                issues: Vec::new(),
+                generated_at_unix_ms: 0,
+                repository: pull_requests.first().map(|row| row.repository.clone()),
+                pull_requests,
+                transcript: crate::work::TranscriptCoverage::Complete,
+                forge_error: None,
+                worktrees: Vec::new(),
+            }),
+            first: true,
         })
     }
 

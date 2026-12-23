@@ -1,6 +1,6 @@
 //! Structured native-agent conversations. Provider JSON stays behind adapters;
 //! the UI and daemon exchange bounded, typed messages rather than terminal text.
-use crate::agent::{ActivityState, Provider};
+use crate::agent::{ActivityState, Provider, background::Background};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
@@ -18,6 +18,8 @@ pub mod failure;
 pub mod fresh;
 pub mod managed_permission;
 pub mod notification;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod omp_rpc;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
@@ -1325,6 +1327,14 @@ pub struct Snapshot {
     /// plan is recorded or an older daemon did not report it.
     #[serde(default, skip_serializing_if = "crate::terminal_ipc::before_plan_turn")]
     pub plan_turn: Option<u64>,
+    /// The commands and other tasks the agent left running, as its provider
+    /// last reported them, without its subagents, which `subagents` holds.
+    /// They belong to the provider process, so none outlives it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_background_work"
+    )]
+    pub left_running: crate::agent::background::Tasks,
 }
 
 impl Serialize for Snapshot {
@@ -1336,33 +1346,36 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, COMPACTION_STATUS, HISTORY_EXTENTS, PLAN_TURN,
-            PROVIDER_PARKING, READER_STOP_ATTRIBUTION, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing,
-            decoding_before,
+            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
+            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, SCHEDULES, SEND_QUEUED_NOW,
+            WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(PLAN_TURN) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(BACKGROUND_WORK) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -1861,11 +1874,57 @@ impl Snapshot {
                 .any(|agent| agent.waiting && agent.is_running())
         {
             ActivityState::Waiting
-        } else if self.is_working() {
+        } else if self.model_at_work() {
             ActivityState::Working
+        } else if self.is_working() {
+            ActivityState::Background
+        } else if !self.left_running.is_empty() {
+            ActivityState::LeftRunning
+        } else if !self.schedule.paused && self.schedule.pending_until().is_some() {
+            ActivityState::Scheduled
         } else {
             ActivityState::Idle
         }
+    }
+
+    /// Whether the agent is done with what it was asked, whatever it left
+    /// running or scheduled: no turn is open, nothing is asked of the user,
+    /// and no subagent goes on.
+    pub fn has_finished(&self) -> bool {
+        let activity = self.activity();
+        activity.at_rest() && !activity.is_unfinished()
+    }
+
+    /// Whether the agent or a subagent of it works itself, rather than
+    /// waiting for what it left running.
+    fn model_at_work(&self) -> bool {
+        (self.busy && !self.waits_on_background_work())
+            || self
+                .subagents
+                .iter()
+                .any(|agent| agent.phase() == SubagentPhase::Working)
+    }
+
+    /// Whether the running turn is held open only by tasks the agent left in
+    /// the background; see [`WAITING_ON_BACKGROUND_WORK`].
+    pub fn waits_on_background_work(&self) -> bool {
+        self.busy && self.detail == WAITING_ON_BACKGROUND_WORK
+    }
+
+    /// What goes on for an agent that does nothing itself, in the states
+    /// that say so: [`ActivityState::Background`],
+    /// [`ActivityState::LeftRunning`] and [`ActivityState::Scheduled`].
+    pub fn background(&self) -> Option<Background> {
+        matches!(
+            self.activity(),
+            ActivityState::Background | ActivityState::LeftRunning | ActivityState::Scheduled
+        )
+        .then(|| Background {
+            tasks: self.left_running.clone(),
+            subagents: u32::try_from(self.subagent_activity().on_background_work)
+                .unwrap_or(u32::MAX),
+            wakes_at: self.schedule.next_run(0),
+        })
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3993,6 +4052,9 @@ pub enum Event {
     /// How many background tasks the provider now reports live; see
     /// [`Snapshot::background_tasks`].
     BackgroundTasks(usize),
+    /// The tasks the agent left running, apart from its subagents, replacing
+    /// the last; see [`Snapshot::left_running`].
+    LeftRunning(crate::agent::background::Tasks),
     /// The commands the provider now reports running in the background; see
     /// [`Snapshot::background_commands`].
     BackgroundCommands(Vec<String>),

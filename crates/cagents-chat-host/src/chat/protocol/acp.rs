@@ -29,6 +29,7 @@
 //! Antigravity's subagents are listed apart from the parent, with the steps
 //! of theirs that reach its session; see [`subagents`].
 use super::{Adapter, MetadataWake, ProcessSpec, QueuedInput, Step};
+use crate::agent::background::Tasks;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
@@ -685,6 +686,8 @@ struct Acp {
     asking_settings: Option<std::sync::Arc<antigravity::SettingsDocument>>,
     calls: tools::Calls,
     subagents: subagents::Subagents,
+    /// The commands last reported as what the turn waits on.
+    published_background: Tasks,
     segment: Option<Segment>,
     /// How many items each message identifier has opened, so a message the
     /// agent resumes after a tool call continues below it in a new item.
@@ -772,6 +775,7 @@ impl Acp {
             asking_settings: None,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
+            published_background: Tasks::default(),
             segment: None,
             segment_ids: HashMap::new(),
             next_item: 0,
@@ -1835,6 +1839,26 @@ impl Acp {
         {
             turn.phase = TurnPhase::WaitingOnBackground;
             events.push(self.activity.status(chat::WAITING_ON_BACKGROUND_WORK));
+        }
+    }
+
+    /// Reports which commands the turn waits on, once they change.
+    fn publish_background(&mut self, events: &mut Vec<Event>) {
+        let waits = self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.phase == TurnPhase::WaitingOnBackground);
+        if !waits && self.published_background.is_empty() {
+            return;
+        }
+        let running = if waits {
+            self.calls.in_background()
+        } else {
+            Tasks::default()
+        };
+        if running != self.published_background {
+            events.push(Event::LeftRunning(running.clone()));
+            self.published_background = running;
         }
     }
 

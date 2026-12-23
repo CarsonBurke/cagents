@@ -642,7 +642,7 @@ mod tests {
                 FrameCodec, MAX_FRAME_BYTES,
                 named::{
                     ChatPendingRequests, ChatPendingRequestsReply, Frame, MobileSession,
-                    MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
+                    MobileSessions, NamedEnvelope, Operation, PendingRequestLine, Recorded,
                 },
             },
         };
@@ -674,6 +674,7 @@ mod tests {
             cache: None,
             context: None,
             request,
+            background: None,
         };
         let line = |summary: &str| RequestSummary {
             kind: RequestKind::Approval,
@@ -739,6 +740,7 @@ mod tests {
                     };
                     assert_eq!(list.capability(), Some(MobileSessions::CAPABILITY));
                     let fallback = sessions.is_none();
+                    let sessions: <MobileSessions as Operation>::Reply = Recorded(sessions);
                     let reply = NamedEnvelope::new(
                         PROTOCOL_VERSION,
                         list.request_id,

@@ -64,12 +64,20 @@ fn changed() -> ProtocolError {
     )
 }
 
+/// Whether a window is shown the terminal `id`. What is left of a held agent's
+/// console is not: a window that took it for its pane's terminal would save the
+/// pane under this daemon's proof, which its agent never had, and lose Retry.
+fn is_listed(state: &HostState, id: TerminalId) -> bool {
+    state.awaiting_console(id).is_none()
+}
+
 pub(in crate::host) fn list(host: &SharedHost, client: ClientId) -> Vec<TerminalDescriptor> {
     let captured = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
             .terminals
             .iter()
+            .filter(|&(&id, _)| is_listed(&state, id))
             .map(|(&id, terminal)| {
                 state.capture_terminal(
                     terminal,
@@ -94,7 +102,8 @@ fn capture_batch(
 ) -> (Vec<DescriptorProjection>, bool) {
     let mut following = state
         .terminals
-        .range((after.map_or(Unbounded, Excluded), Unbounded));
+        .range((after.map_or(Unbounded, Excluded), Unbounded))
+        .filter(|&(&id, _)| is_listed(state, id));
     let mut batch = Vec::new();
     let mut recipe_bytes = 0;
     while batch.len() < CAPTURE_BATCH {

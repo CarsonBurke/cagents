@@ -54,6 +54,14 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
+    /// The draft's account doesn't list `model`, which the draft keeps, or
+    /// has given up for the account's default. Choosing another model or
+    /// account ends it, as does a newer list that has the model.
+    Unlisted {
+        account: AccountId,
+        model: String,
+        kept: bool,
+    },
 }
 
 impl Runtime {
@@ -187,6 +195,50 @@ impl Runtime {
         notes.dismissed.retain(|dismissed| dismissed != state);
     }
 
+    /// The model this draft showed when it was moved to `account`, while the
+    /// account's default stands in for it.
+    pub(super) fn replaced_model(&self, account: &AccountId) -> Option<&String> {
+        let (moved_to, model) = self.moved_with_model.as_ref()?;
+        (moved_to == account
+            && !self.draft_model_chosen
+            && self.snapshot.selected_model.is_none()
+            && self
+                .unlisted_preference
+                .as_ref()
+                .is_some_and(|(_, wanted, _)| wanted == model))
+        .then_some(model)
+    }
+
+    /// Says that the draft's account doesn't list its model, or that it no
+    /// longer lacks it. What else holds of the pane is told first.
+    pub(super) fn note_unlisted_model(&mut self, unlisted: Option<(Standing, String)>) {
+        let is_unlisted = |state: &Standing| matches!(state, Standing::Unlisted { .. });
+        let notes = &mut self.composer_notes;
+        match unlisted {
+            Some((state, note)) => {
+                let told = notes.standing.take();
+                if let Some((held, _)) = &told
+                    && !is_unlisted(held)
+                    && self.still(held)
+                {
+                    self.composer_notes.standing = told;
+                } else {
+                    self.note_standing(state, note);
+                }
+            }
+            None => {
+                if notes
+                    .standing
+                    .as_ref()
+                    .is_some_and(|(held, _)| is_unlisted(held))
+                {
+                    notes.standing = None;
+                }
+                notes.dismissed.retain(|state| !is_unlisted(state));
+            }
+        }
+    }
+
     /// Puts away the note shown, without what it said happening again for
     /// the same state.
     pub(super) fn dismiss_composer_note(&mut self) {
@@ -229,6 +281,18 @@ impl Runtime {
             // A draft taken away, such as by a side question asked from it,
             // leaves nothing to send again.
             Standing::SendAgain => self.composer_has_draft(),
+            Standing::Unlisted {
+                account,
+                model,
+                kept,
+            } => {
+                self.is_draft()
+                    && if *kept {
+                        self.snapshot.selected_model.as_ref() == Some(model)
+                    } else {
+                        self.replaced_model(account) == Some(model)
+                    }
+            }
         }
     }
 }
