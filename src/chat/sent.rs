@@ -7,8 +7,8 @@ use crate::model::HostSessionProof;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub key: DeliveryKey,
-    /// The daemon the message was sent to. Only that one can say that it
-    /// never got the message.
+    /// The daemon the message was first sent to. Only that one can say that
+    /// it never got the message: named another, it would answer for itself.
     pub service: HostSessionProof,
 }
 
@@ -17,8 +17,9 @@ pub struct Question {
 pub enum Became {
     /// The conversation has it.
     Taken,
-    /// The conversation never got it, and from now on the daemon refuses it
-    /// under this key, so the person can safely send it again.
+    /// The conversation never got it, and for as long as this daemon runs it
+    /// refuses it under this key, so the person can safely send it again. A
+    /// request still on its way ends with the daemon it was made to.
     NotSent,
     /// It was given to the provider, which has yet to answer.
     Pending,

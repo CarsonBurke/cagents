@@ -27421,10 +27421,19 @@ fn a_refused_first_message_returns_the_card_to_its_draft() {
     assert_eq!(saved, &started, "a restore reopens it as a draft");
 }
 
+/// A connection lost with a draft's first message on its way leaves the
+/// conversation, with the message not confirmed: the agent may be at work on
+/// it, and returned to a draft it would be sent twice.
 #[test]
-fn an_omp_first_prompt_disconnect_waits_for_its_uncertain_reply() {
+fn a_first_prompt_disconnect_waits_for_its_uncertain_reply() {
+    for provider in [Provider::Omp, Provider::Codex, Provider::Claude] {
+        first_prompt_disconnect_waits_for_its_uncertain_reply(provider);
+    }
+}
+
+fn first_prompt_disconnect_waits_for_its_uncertain_reply(provider: Provider) {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, opening) = starting_chat_in(&mut app, Provider::Omp, Path::new(FIXTURE_DIRECTORY));
+    let (card, opening) = starting_chat_in(&mut app, provider, Path::new(FIXTURE_DIRECTORY));
     let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
     answer_start(&mut app, opening, Ok(handle));
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
@@ -40994,7 +41003,6 @@ fn queued_followups_waiting_commands_and_unconfirmed_retries_off_primary_do_not_
         // off the primary and keeps the unconfirmed entry intact.
         let (mut app, card, target) = live_app(Some("retry-unconfirmed-elsewhere"));
         let runtime = app.chat_runtime_mut(target).unwrap();
-        let handle = runtime.handle().unwrap().clone();
         let outgoing = commands::Outgoing::new(
             "Unconfirmed with image".into(),
             vec![image.clone()],
@@ -41009,9 +41017,9 @@ fn queued_followups_waiting_commands_and_unconfirmed_retries_off_primary_do_not_
                 attachments: vec![image.clone()],
                 mode: PromptMode::Send,
             },
-            true,
-            Some(&handle),
         );
+        // It names no daemon to ask, so nobody can say what became of it.
+        assert!(runtime.commands.ask_unconfirmed().is_empty());
         crate::app::device_keys::place_card_on(&mut app, card, studio);
 
         drop(app.handle_chat_ui(Action::RetryUnconfirmed(target, key)));

@@ -60,8 +60,13 @@ pub(super) fn sent(
     let ChatSent(question) = payload::<ChatSent>(frame)?;
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // Only the person's windows, which sent it, settle what became of it.
-    admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+    // The answer can close the key, so it is for the person's windows, which
+    // send messages under keys.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::AcknowledgeNotification { id: question.key },
+    )?;
     let became = host
         .services()
         .chat_deliveries()

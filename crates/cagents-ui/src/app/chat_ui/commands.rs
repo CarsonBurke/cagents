@@ -19,9 +19,12 @@
 //!
 //! A message whose outcome the provider never confirmed may still arrive, so
 //! it does not go back to the composer, where sending it again would deliver
-//! it twice. It stays where it was going, as not confirmed, until the
-//! conversation shows it, and the reader may send it again under the same
-//! key, which delivers it at most once, take it back, or let it go.
+//! it twice. It stays where it was going, as not confirmed, and the daemon it
+//! was sent to is asked what became of it by its key. One that never arrived,
+//! and now never can, is the reader's again; one that did is let go of. Where
+//! nobody can say, the row says so until the conversation shows the message
+//! or the reader sends a copy, knowing it could arrive twice, or lets it go.
+//! Nothing here sends one again by itself.
 //!
 //! A message sent starts a turn, but only once the provider says so. What
 //! acts on that turn - steering it, queueing behind it, stopping it - waits
@@ -43,6 +46,10 @@ const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
 /// show of it. Until then a report of the conversation working may still
 /// be on its way.
 pub(super) const TURN_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How often the daemon is asked again about a message the provider was
+/// given and has yet to answer for.
+pub(super) const ASK_DELIVERING_EVERY: Duration = Duration::from_secs(5);
 
 /// One command to the provider, with what this window shows of it until the
 /// provider answers.
@@ -80,7 +87,8 @@ pub(super) struct PendingCommand {
     pub(super) outgoing: Option<Outgoing>,
     /// The held follow-ups this command carries, as the one message they
     /// make. Their own rows show them on their way; accepted, they show as
-    /// this message until the conversation does.
+    /// this message until the conversation does. Or the draft's first
+    /// message, which `Queued` shows.
     carried: Option<Outgoing>,
     /// The command as it went, kept where it carries a message, so that one
     /// whose outcome is unknown can be sent again as it was.
@@ -150,14 +158,10 @@ impl PendingCommand {
         }
     }
 
-    /// The first prompt can have an uncertain reply even though it was sent
-    /// without a delivery key. Keep its exact request for a copyable receipt.
-    pub(super) fn keep_first_receipted_prompt(&mut self, command: &Command) {
-        self.message = Some(command.clone());
-    }
-
-    pub(super) fn take_first_receipted_prompt(&mut self) -> Option<Command> {
-        self.message.take()
+    /// Has this command carry a draft's first message, which `Queued` shows
+    /// until the provider answers for it.
+    pub(super) fn carry_first_prompt(&mut self, message: Outgoing) {
+        self.carried = Some(message);
     }
 
     /// Whether this command stops something scheduled.
@@ -205,19 +209,19 @@ impl PendingCommand {
             .is_some_and(|outgoing| outgoing.again.is_some())
     }
 
+    fn message(&self) -> Option<&Outgoing> {
+        self.outgoing.as_ref().or(self.carried.as_ref())
+    }
+
     pub(super) fn has_fresh_unsent_prompt(&self) -> bool {
         self.outgoing
             .as_ref()
             .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_none())
     }
 
-    /// The key the message this command carries is sent under, which stays
-    /// the same each time it is sent.
+    /// The key the message this command carries is sent under.
     fn delivery(&self) -> Option<chat::DeliveryKey> {
-        self.outgoing
-            .as_ref()
-            .or(self.carried.as_ref())
-            .map(|outgoing| outgoing.delivery)
+        self.message().map(|outgoing| outgoing.delivery)
     }
 
     /// The same kind of request as `command`, for telling whether `command`
@@ -335,20 +339,23 @@ pub(super) struct Outgoing {
     /// began, so that a turn which never comes gives it back rather than
     /// letting it go.
     stopped: bool,
-    /// What the provider is told this message is called, the same each time
-    /// it is sent, so that it is delivered at most once.
+    /// What this message is called, so that the daemon delivers it at most
+    /// once and can say what became of it.
     pub(super) delivery: chat::DeliveryKey,
-    /// Where this message was sent again from not confirmed, which it goes
-    /// back to, not to the composer, if it is withdrawn or abandoned before
-    /// the provider answers: its first sending may still arrive.
+    /// The daemon it was sent to, once it was: only that one can say that it
+    /// never arrived.
+    service: Option<HostSessionProof>,
+    /// What this is a copy of, sent again by the reader from not confirmed.
+    /// It goes back there, not to the composer, unless the copy is taken:
+    /// the first may still have arrived.
     again: Option<Again>,
 }
 
-/// What a message sent again had been, not confirmed: whether it could be
-/// sent again, and over which connection.
+/// The first sending of a message sent again: its key, and the daemon it
+/// went to.
 struct Again {
-    retry: bool,
-    connection: std::sync::Weak<ClientHandle>,
+    delivery: chat::DeliveryKey,
+    service: Option<HostSessionProof>,
 }
 
 impl Outgoing {
@@ -373,6 +380,7 @@ impl Outgoing {
             written: 0,
             stopped: false,
             delivery: chat::DeliveryKey::new_v4(),
+            service: None,
             again: None,
         };
         // Taken again as it goes, by [`Commands::next`], which knows whether
@@ -603,17 +611,35 @@ pub(super) struct Commands {
     unconfirmed: Vec<Unconfirmed>,
 }
 
+/// Where a message not confirmed stands, as its row says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Standing {
+    /// The daemon is being asked what became of it.
+    Checking,
+    /// The provider was given it, and has yet to answer.
+    Delivering,
+    /// It may have arrived, and whether it can be sent again.
+    Unknown(bool),
+}
+
 /// A message the provider may or may not have taken.
 pub(super) struct Unconfirmed {
     pub(super) outgoing: Outgoing,
     command: Command,
-    /// Whether the conversation can still be asked again: an outcome that
-    /// describes the conversation, such as its process stopping, leaves
-    /// nothing to ask.
-    pub(super) retry: bool,
-    /// The connection it went over. Only the daemon that sent it remembers
-    /// its key, so it is sent again over that connection alone.
-    connection: std::sync::Weak<ClientHandle>,
+    doubt: Doubt,
+}
+
+/// What this window knows of a message whose outcome was never confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Doubt {
+    /// The daemon is to be asked what became of it.
+    ToAsk,
+    /// It has been asked.
+    Asked,
+    /// The provider was given it, and has yet to answer.
+    Delivering,
+    /// Nobody can say: only the reader can tell, from the conversation.
+    Unknown,
 }
 
 /// What withdrawing blocked waiting prompts returned or left in place.
@@ -643,10 +669,39 @@ impl Commands {
         self.in_flight.is_none() && self.ahead.is_none() && self.waiting.is_empty()
     }
 
+    /// Whether a draft's first message is with the daemon, which has yet to
+    /// answer for it.
     pub(super) fn first_prompt_awaits_receipt(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|pending| {
-            pending.queued == Some(QueuedStep::Prompt) && pending.message.is_some()
+            pending.queued == Some(QueuedStep::Prompt)
+                && pending
+                    .message()
+                    .is_some_and(|message| message.service.is_some())
         })
+    }
+
+    /// Notes that the message in flight as `id` goes to the daemon at
+    /// `service`.
+    pub(super) fn goes_to(&mut self, id: u64, service: HostSessionProof) {
+        if let Some(pending) = self.in_flight.as_mut().filter(|pending| pending.id == id)
+            && let Some(message) = pending.outgoing.as_mut().or(pending.carried.as_mut())
+        {
+            message.service = Some(service);
+        }
+    }
+
+    /// Keeps the message in flight as not confirmed, now that the connection
+    /// it went over is gone, which leaves nobody to answer for it. Returns
+    /// its command. `None` where none went, or the conversation shows it.
+    pub(super) fn doubt_in_flight(&mut self) -> Option<PendingCommand> {
+        let pending = self.in_flight.as_mut()?;
+        pending
+            .message()
+            .filter(|message| message.service.is_some())?;
+        let (outgoing, command) = pending.take_message()?;
+        let pending = self.in_flight.take();
+        self.hold_unconfirmed(outgoing, command);
+        pending
     }
 
     pub(super) fn in_flight(&self) -> Option<&PendingCommand> {
@@ -758,20 +813,6 @@ impl Commands {
         [&mut self.in_flight, &mut self.ahead]
             .into_iter()
             .find_map(|sent| sent.take_if(|pending| pending.id == id))
-    }
-
-    /// Nothing sent under the key of the message in flight as `id` reached
-    /// the provider, so a refusal returns it to the composer even where it
-    /// was sent again from not confirmed.
-    pub(super) fn never_delivered(&mut self, id: u64) {
-        if let Some(outgoing) = self
-            .in_flight
-            .as_mut()
-            .filter(|pending| pending.id == id)
-            .and_then(|pending| pending.outgoing.as_mut())
-        {
-            outgoing.again = None;
-        }
     }
 
     /// The window could not anchor the dispatch `id` to the live transcript.
@@ -1052,13 +1093,25 @@ impl Commands {
     /// Puts `outgoing`, sent again by `command`, back among the messages
     /// not confirmed, as it was before it was sent again.
     pub(super) fn return_unconfirmed(&mut self, mut outgoing: Outgoing, command: Command) {
-        let again = outgoing.again.take();
-        self.unconfirmed.push(Unconfirmed {
-            outgoing,
-            command,
-            retry: again.as_ref().is_some_and(|again| again.retry),
-            connection: again.map(|again| again.connection).unwrap_or_default(),
-        });
+        if let Some(first) = outgoing.again.take() {
+            outgoing.delivery = first.delivery;
+            outgoing.service = first.service;
+        }
+        self.keep_unconfirmed(outgoing, command, Doubt::Unknown);
+    }
+
+    fn keep_unconfirmed(&mut self, outgoing: Outgoing, command: Command, doubt: Doubt) {
+        let at = self
+            .unconfirmed
+            .partition_point(|kept| kept.outgoing.written <= outgoing.written);
+        self.unconfirmed.insert(
+            at,
+            Unconfirmed {
+                outgoing,
+                command,
+                doubt,
+            },
+        );
     }
 
     /// Forgets every command, as when the connection they went over is
@@ -1066,8 +1119,7 @@ impl Commands {
     ///
     /// A message never confirmed stays as it is: returned to the composer,
     /// it could be sent twice, and forgotten, one that never arrived would
-    /// be lost. The conversation lets go of it once it shows it, and it can
-    /// no longer be sent again over another connection.
+    /// be lost. The conversation lets go of it once it shows it.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
         self.settling.clear();
         self.ahead = None;
@@ -1171,21 +1223,80 @@ impl Commands {
     }
 
     /// Keeps `outgoing`, sent by `command`, shown as not confirmed until the
-    /// conversation shows it, as [`Self::unconfirmed`] says.
-    pub(super) fn hold_unconfirmed(
+    /// conversation shows it, as [`Self::unconfirmed`] says, or the daemon
+    /// says what became of it.
+    pub(super) fn hold_unconfirmed(&mut self, outgoing: Outgoing, command: Command) {
+        self.keep_unconfirmed(outgoing, command, Doubt::ToAsk);
+    }
+
+    /// The questions to ask the daemon about the messages not confirmed that
+    /// it has yet to be asked about, now taken as asked.
+    pub(super) fn ask_unconfirmed(&mut self) -> Vec<chat::sent::Question> {
+        self.unconfirmed
+            .iter_mut()
+            .filter(|unconfirmed| unconfirmed.doubt == Doubt::ToAsk)
+            .filter_map(|unconfirmed| {
+                let outgoing = &unconfirmed.outgoing;
+                let Some(service) = outgoing.service.clone() else {
+                    unconfirmed.doubt = Doubt::Unknown;
+                    return None;
+                };
+                unconfirmed.doubt = Doubt::Asked;
+                Some(chat::sent::Question {
+                    key: outgoing.delivery,
+                    service,
+                })
+            })
+            .collect()
+    }
+
+    /// Has the daemon asked anew about every message not confirmed, as when
+    /// this window reaches it again.
+    pub(super) fn ask_all_unconfirmed_again(&mut self) {
+        for unconfirmed in &mut self.unconfirmed {
+            unconfirmed.doubt = Doubt::ToAsk;
+        }
+    }
+
+    /// Has the daemon asked again about the messages still being delivered.
+    pub(super) fn ask_delivering_again(&mut self) {
+        for unconfirmed in &mut self.unconfirmed {
+            if unconfirmed.doubt == Doubt::Delivering {
+                unconfirmed.doubt = Doubt::ToAsk;
+            }
+        }
+    }
+
+    /// Takes the daemon's answer about the message sent under `key`. Returns
+    /// it where it never arrived, and never can: it is the reader's again.
+    /// A copy of one that may have arrived gives way to that one instead.
+    pub(super) fn became(
         &mut self,
-        mut outgoing: Outgoing,
-        command: Command,
-        retry: bool,
-        connection: Option<&Arc<ClientHandle>>,
-    ) {
-        outgoing.again = None;
-        self.unconfirmed.push(Unconfirmed {
-            outgoing,
-            command,
-            retry: retry && connection.is_some(),
-            connection: connection.map(Arc::downgrade).unwrap_or_default(),
-        });
+        key: chat::DeliveryKey,
+        became: chat::sent::Became,
+    ) -> Option<Outgoing> {
+        use chat::sent::Became;
+        let index = self
+            .unconfirmed
+            .iter()
+            .position(|unconfirmed| unconfirmed.outgoing.delivery == key)?;
+        match became {
+            Became::Pending => self.unconfirmed[index].doubt = Doubt::Delivering,
+            Became::Unknown => self.unconfirmed[index].doubt = Doubt::Unknown,
+            Became::Taken => {
+                self.unconfirmed.remove(index);
+            }
+            Became::NotSent => {
+                let Unconfirmed {
+                    outgoing, command, ..
+                } = self.unconfirmed.remove(index);
+                if outgoing.again.is_none() {
+                    return Some(outgoing);
+                }
+                self.return_unconfirmed(outgoing, command);
+            }
+        }
+        None
     }
 
     /// Forgets the messages never confirmed, as when the conversation they
@@ -1211,9 +1322,9 @@ impl Commands {
             .find(|unconfirmed| unconfirmed.outgoing.delivery == key)
     }
 
-    /// Takes the unconfirmed message sent under `key`, with its command.
-    /// Sent again, it remembers where it came from until the provider
-    /// answers, as [`Outgoing::again`] says.
+    /// Takes the unconfirmed message sent under `key`, with its command, as
+    /// a copy to send under a key of its own. It remembers what it is a copy
+    /// of, as [`Outgoing::again`] says.
     pub(super) fn take_unconfirmed(
         &mut self,
         key: chat::DeliveryKey,
@@ -1225,10 +1336,11 @@ impl Commands {
         let Unconfirmed {
             mut outgoing,
             command,
-            retry,
-            connection,
+            ..
         } = self.unconfirmed.remove(index);
-        outgoing.again = Some(Again { retry, connection });
+        let delivery = std::mem::replace(&mut outgoing.delivery, chat::DeliveryKey::new_v4());
+        let service = outgoing.service.take();
+        outgoing.again.get_or_insert(Again { delivery, service });
         Some((outgoing, command))
     }
 
@@ -1344,19 +1456,54 @@ impl Runtime {
             || self.commands.carrying_followups()
     }
 
-    /// Whether `unconfirmed` can be sent again now: its outcome leaves the
-    /// conversation able to take it, the conversation still takes messages,
-    /// and it is connected to the daemon that sent it, which alone
-    /// remembers its key.
+    /// What the row of `unconfirmed` says of it.
+    pub(super) fn standing(&self, unconfirmed: &Unconfirmed) -> Standing {
+        match unconfirmed.doubt {
+            Doubt::ToAsk | Doubt::Asked => Standing::Checking,
+            Doubt::Delivering => Standing::Delivering,
+            Doubt::Unknown => Standing::Unknown(self.can_retry(unconfirmed)),
+        }
+    }
+
+    /// Keeps a message that went with `pending`, and is now among those not
+    /// confirmed, from being sent by itself: the follow-ups it carried are
+    /// in it, and so is a draft's first message. The reader can still recall
+    /// it to write again, whatever becomes of it here. Returns whether
+    /// follow-ups went.
+    pub(super) fn let_go_as_unconfirmed(&mut self, pending: &mut PendingCommand) -> bool {
+        let before = self.followups.len();
+        self.followups
+            .retain(|followup| !pending.followups.contains(&followup.id));
+        let went = self.followups.len() != before;
+        let first = match pending.queued {
+            Some(QueuedStep::Prompt) => self.queued.take(),
+            _ => None,
+        };
+        if went || first.is_some() {
+            let _ = self.present();
+        }
+        if let Some(first) = first {
+            self.remember_with_attachments(
+                first.prompt.text().to_owned(),
+                first.prompt.attachments,
+            );
+        }
+        if let Some(sent) = pending.sent.take() {
+            self.remember_with_attachments(sent, std::mem::take(&mut pending.sent_attachments));
+        }
+        self.prepare_local_prompt();
+        went
+    }
+
+    /// Whether `unconfirmed` can be sent again now: nobody can say what
+    /// became of it, and the conversation takes messages.
     pub(super) fn can_retry(&self, unconfirmed: &Unconfirmed) -> bool {
-        unconfirmed.retry
+        unconfirmed.doubt == Doubt::Unknown
             && !self.disconnected
             && self.queued.is_none()
             && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
-            && self.handle().is_some_and(|handle| {
-                std::ptr::eq(Arc::as_ptr(handle), unconfirmed.connection.as_ptr())
-            })
+            && self.handle().is_some()
     }
 
     /// Whether the conversation runs a turn that a message could steer or
@@ -2225,10 +2372,11 @@ mod tests {
     /// A message whose outcome the provider never confirmed may still
     /// arrive, so it stays where it was going rather than returning to the
     /// composer to be sent twice, and holds nothing written after it up.
-    /// Sent again, it goes under the key it went with first; once the
-    /// conversation shows it, even behind a later message, it is let go.
+    /// Sent again by the reader, it goes as a copy under a key of its own;
+    /// once the conversation shows it, even behind a later message, it is
+    /// let go.
     #[test]
-    fn an_unconfirmed_message_stays_out_of_the_composer_and_goes_again_under_its_key() {
+    fn an_unconfirmed_message_stays_out_of_the_composer_and_goes_again_as_a_copy() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
         publish(&mut app, card, |snapshot| {
@@ -2263,6 +2411,16 @@ mod tests {
         assert_ne!(second.delivery(), Some(key));
         let text = visible_text(&app, card);
         assert!(text.iter().any(|line| line == "First thought"), "{text:?}");
+        assert!(text.iter().any(|line| line == "Checking…"), "{text:?}");
+        assert!(
+            !text.iter().any(|line| line == view::UNCONFIRMED_LABEL),
+            "{text:?}"
+        );
+        // Not offered again while the daemon is asked.
+        drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+        assert_eq!(chat_runtime(&app, card).commands.unconfirmed().len(), 1);
+        nobody_knows(&mut app, card);
+        let text = visible_text(&app, card);
         assert!(
             text.iter().any(|line| line == view::UNCONFIRMED_LABEL),
             "{text:?}"
@@ -2282,7 +2440,8 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.unconfirmed().is_empty());
         let again = runtime.commands.in_flight().expect("sent again");
-        assert_eq!(again.delivery(), Some(key));
+        let copy = again.delivery().expect("the copy goes under a key");
+        assert_ne!(copy, key);
         assert!(matches!(
             &again.message,
             Some(Command::Prompt { text, .. }) if text == "First thought"
@@ -2294,25 +2453,29 @@ mod tests {
         );
         assert_eq!(chat_runtime(&app, card).commands.unconfirmed().len(), 1);
 
-        // Sent again and failed for a reason that says nothing of the first
-        // sending, it is still not confirmed, not back in the composer.
+        // The copy never arrived, which says nothing of the first one: it
+        // is still not confirmed, not back in the composer.
+        drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+            target,
+            vec![(copy, chat::sent::Became::NotSent)],
+        ))));
+        assert!(
+            chat_runtime(&app, card)
+                .commands
+                .find_unconfirmed(key)
+                .is_some()
+        );
+        // Nor does a copy that was refused.
         drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
         assert!(chat_runtime(&app, card).commands.in_flight().is_some());
-        settle(
-            &mut app,
-            card,
-            Err("Chat request acknowledgement timed out; do not retry blindly".into()),
-        );
+        settle(&mut app, card, Err("Codex RPC error: not now".into()));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.composer.text().trim().is_empty());
         let [unconfirmed] = runtime.commands.unconfirmed() else {
             panic!("still not confirmed");
         };
         assert_eq!(unconfirmed.outgoing.delivery, key);
-        assert!(
-            runtime.can_retry(unconfirmed),
-            "the same connection can ask again"
-        );
+        assert!(runtime.can_retry(unconfirmed));
 
         let mut published = (*chat_runtime(&app, card).snapshot).clone();
         published.generation += 1;
@@ -2322,6 +2485,108 @@ mod tests {
         show_chat_snapshot_for_test(&mut app, card, published);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.unconfirmed().is_empty());
+        assert!(runtime.composer.text().trim().is_empty());
+    }
+
+    /// Answers for the daemon, asked about `card`'s messages not confirmed,
+    /// that it can't say what became of them.
+    fn nobody_knows(app: &mut Cagents, card: CardId) {
+        let runtime = chat_runtime(app, card);
+        let target = runtime.target;
+        let answers = runtime
+            .commands
+            .unconfirmed()
+            .iter()
+            .map(|message| (message.outgoing.delivery, chat::sent::Became::Unknown))
+            .collect();
+        drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(target, answers))));
+    }
+
+    /// The daemon that was sent a message is asked what became of it, and
+    /// each answer ends it where the reader can act on it. Nothing here
+    /// sends it again.
+    #[test]
+    fn the_daemon_says_what_became_of_an_unanswered_message() {
+        use chat::sent::Became;
+        for became in [
+            Became::Taken,
+            Became::NotSent,
+            Became::Pending,
+            Became::Unknown,
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            let target = sending(&mut app, card, "Only once");
+            let service = chat_runtime(&app, card).handle().unwrap().proof();
+            settle(
+                &mut app,
+                card,
+                Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+            );
+            let [asked] = chat_runtime(&app, card).commands.unconfirmed() else {
+                panic!("it is not confirmed");
+            };
+            assert_eq!(asked.doubt, Doubt::Asked);
+            assert_eq!(asked.outgoing.service, service);
+            let key = asked.outgoing.delivery;
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text("Written since"));
+            drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(
+                target,
+                vec![(key, became)],
+            ))));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "{became:?}");
+            let composer = runtime.composer.text();
+            match became {
+                Became::Taken => {
+                    assert!(runtime.commands.unconfirmed().is_empty());
+                    assert_eq!(composer.trim_end(), "Written since");
+                }
+                Became::NotSent => {
+                    assert!(runtime.commands.unconfirmed().is_empty());
+                    assert!(composer.starts_with("Only once"), "{composer:?}");
+                    assert!(composer.trim_end().ends_with("Written since"));
+                    assert!(runtime.composer_note().is_some());
+                }
+                Became::Pending | Became::Unknown => {
+                    let [kept] = runtime.commands.unconfirmed() else {
+                        panic!("it is kept");
+                    };
+                    assert_eq!(runtime.can_retry(kept), became == Became::Unknown);
+                    assert_eq!(composer.trim_end(), "Written since");
+                }
+            }
+        }
+    }
+
+    /// A connection lost with a message on its way leaves the message not
+    /// confirmed, with what waited behind it the reader's again. Held
+    /// follow-ups it carried are in it, not held to be sent once more.
+    #[test]
+    fn a_message_on_its_way_when_the_connection_goes_is_not_confirmed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("followup"));
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).busy = true;
+        Arc::make_mut(&mut runtime.snapshot).capabilities.queue = false;
+        runtime.replace_draft(text_editor::Content::with_text("Held"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        drop(app.dispatch_queued(target));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(!runtime.commands.in_flight().unwrap().followups.is_empty());
+
+        let mut pending = runtime.commands.doubt_in_flight().expect("it went");
+        assert!(runtime.let_go_as_unconfirmed(&mut pending));
+        assert!(runtime.followups.is_empty());
+        assert!(runtime.commands.abandon().is_empty());
+        let [kept] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        assert_eq!(kept.outgoing.prompt.text(), "Held");
+        assert_eq!(kept.doubt, Doubt::ToAsk);
         assert!(runtime.composer.text().trim().is_empty());
     }
 
@@ -2379,8 +2644,8 @@ mod tests {
 
     /// A message never confirmed outlives the connection it went over, as
     /// it may still arrive or never have: it is neither returned to the
-    /// composer nor lost, and it cannot go again over another connection.
-    /// It is forgotten with the conversation.
+    /// composer nor lost. The daemon is asked anew once it is reached
+    /// again, and it is forgotten with the conversation.
     #[test]
     fn an_unconfirmed_message_outlives_its_connection() {
         let mut commands = Commands::default();
@@ -2391,15 +2656,21 @@ mod tests {
             attachments: Vec::new(),
             mode: PromptMode::Send,
         };
-        commands.hold_unconfirmed(outgoing, command, true, None);
+        commands.hold_unconfirmed(outgoing, command);
         assert!(commands.abandon().is_empty());
-        let [unconfirmed] = commands.unconfirmed() else {
-            panic!("the unconfirmed message is kept");
-        };
-        assert!(
-            !unconfirmed.retry,
-            "no connection it went over to ask again"
-        );
+        let key = commands.unconfirmed()[0].outgoing.delivery;
+        assert!(commands.ask_unconfirmed().is_empty(), "it went nowhere");
+        assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Unknown);
+        commands.unconfirmed[0].outgoing.service = Some(HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        });
+        commands.ask_all_unconfirmed_again();
+        let questions = commands.ask_unconfirmed();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].key, key);
+        assert!(commands.ask_unconfirmed().is_empty(), "asked once");
         commands.forget_unconfirmed();
         assert!(commands.unconfirmed().is_empty());
     }
@@ -2426,14 +2697,15 @@ mod tests {
         let unconfirmed = |commands: &mut Commands| {
             let first = outgoing("Only once");
             let key = first.delivery;
-            commands.hold_unconfirmed(first, prompt("Only once"), false, None);
-            commands.take_unconfirmed(key).unwrap()
+            commands.hold_unconfirmed(first, prompt("Only once"));
+            let (copy, command) = commands.take_unconfirmed(key).unwrap();
+            assert_ne!(copy.delivery, key);
+            (key, copy, command)
         };
 
         // Waiting behind another message the provider then refuses.
         let mut commands = Commands::default();
-        let (again, command) = unconfirmed(&mut commands);
-        let key = again.delivery;
+        let (key, again, command) = unconfirmed(&mut commands);
         assert!(send(&mut commands, 1, outgoing("Later"), prompt("Later")).is_some());
         assert!(send(&mut commands, 2, again, command).is_none());
         let withdrawn = commands.withdraw_messages();
@@ -2450,7 +2722,7 @@ mod tests {
         // In flight, or waiting, when the connection is lost.
         for waiting in [false, true] {
             let mut commands = Commands::default();
-            let (again, command) = unconfirmed(&mut commands);
+            let (key, again, command) = unconfirmed(&mut commands);
             if waiting {
                 assert!(send(&mut commands, 1, outgoing("Later"), prompt("Later")).is_some());
             }
@@ -2479,7 +2751,7 @@ mod tests {
                 &back.command,
                 Command::Prompt { text, .. } if text == "Only once"
             ));
-            assert!(!back.retry);
+            assert_eq!(back.outgoing.delivery, key);
         }
     }
 
@@ -2621,10 +2893,10 @@ mod tests {
 
             let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
             let error = "Codex RPC error: not now";
-            drop(app.update(Message::ChatUi(Action::MessageRefused(
+            drop(app.update(Message::ChatUi(Action::CommandFinished(
                 target,
                 id,
-                error.into(),
+                Err(error.into()),
             ))));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.composer.text().trim_end(), "And the docs");
@@ -2646,11 +2918,10 @@ mod tests {
 
     /// One the provider never answered may still arrive, so it stays where
     /// it was going, not confirmed, and holds nothing else up. Sent again
-    /// after its turn it goes as a message of its own under its key, and
-    /// where the daemon says that nothing sent under that key arrived, it
-    /// goes back to the composer.
+    /// after its turn it goes as a message of its own, and refused then, it
+    /// is not confirmed as before: the first may have arrived.
     #[test]
-    fn an_unanswered_steer_or_queued_message_ends_sent_or_in_the_composer() {
+    fn an_unanswered_steer_or_queued_message_ends_sent_or_not_confirmed() {
         for (mode, sent) in [
             (PromptMode::Steer, true),
             (PromptMode::Steer, false),
@@ -2672,6 +2943,7 @@ mod tests {
             let runtime = chat_runtime(&app, card);
             assert!(runtime.composer.text().trim().is_empty(), "{mode:?}");
             assert_eq!(runtime.commands.unconfirmed().len(), 1, "{mode:?}");
+            nobody_knows(&mut app, card);
             let text = visible_text(&app, card);
             assert!(
                 text.iter().any(|line| line == view::UNCONFIRMED_LABEL),
@@ -2702,19 +2974,21 @@ mod tests {
                 ("And the docs", PromptMode::Send)
             );
             let again = chat_runtime(&app, card).commands.in_flight().unwrap();
-            assert_eq!(again.delivery(), Some(key));
             let id = again.id;
-            let (answer, back) = if sent {
-                (Action::CommandFinished(target, id, Ok(())), "")
+            let answer = if sent {
+                Ok(())
             } else {
-                let error = "Codex RPC error: not now".into();
-                (Action::MessageRefused(target, id, error), "And the docs")
+                Err("Codex RPC error: not now".into())
             };
-            drop(app.update(Message::ChatUi(answer)));
+            drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, answer))));
             let runtime = chat_runtime(&app, card);
-            assert!(runtime.commands.unconfirmed().is_empty(), "{mode:?} {sent}");
+            assert_eq!(
+                runtime.commands.find_unconfirmed(key).is_some(),
+                !sent,
+                "{mode:?} {sent}"
+            );
             assert!(runtime.commands.is_idle(), "{mode:?} {sent}");
-            assert_eq!(runtime.composer.text().trim_end(), back);
+            assert!(runtime.composer.text().trim().is_empty());
         }
     }
 
@@ -2756,7 +3030,7 @@ mod tests {
                     (Action::CommandFinished(target, message, Ok(())), "")
                 } else {
                     let error = "Codex RPC error: no active turn".into();
-                    let refused = Action::MessageRefused(target, message, error);
+                    let refused = Action::CommandFinished(target, message, Err(error));
                     (refused, "And the docs")
                 };
                 drop(app.update(Message::ChatUi(answer)));

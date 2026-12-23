@@ -3366,8 +3366,8 @@ fn commands_due(target: Target) -> Task<Message> {
 
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
-/// sent. A message goes under its key, so that sending it again delivers it
-/// at most once. Commands reach the conversation in the order this is called:
+/// sent. A message goes under its key, so that the daemon can be asked what
+/// became of it. Commands reach the conversation in the order this is called:
 /// Stop goes ahead of a message's answer, never of the message.
 fn run_chat_command(
     target: Target,
@@ -3393,8 +3393,15 @@ fn run_chat_command(
             Some((place, handle)) => {
                 tokio::task::spawn_blocking(move || handle.send_from(place, command, delivery))
                     .await
-                    .map_err(|error| chat::StartFailure::from(error.to_string()))
-                    .and_then(|result| result)
+                    .unwrap_or_else(|error| {
+                        // It may have gone before the thread sending it broke.
+                        Err(if delivery.is_some() {
+                            tracing::error!(%error, "sending a message broke off");
+                            chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()
+                        } else {
+                            error.to_string().into()
+                        })
+                    })
             }
             None => Err("The conversation disconnected before this was sent.".into()),
         };
@@ -3404,15 +3411,53 @@ fn run_chat_command(
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
             Action::ProviderParkedBeforeSend(target, id)
-        } else if delivery.is_some()
-            && let Err(failure) = &result
-            && failure.recovery == chat::Recovery::NotAdmitted
-        {
-            Action::MessageRefused(target, id, failure.message.clone())
         } else {
             Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
         };
         Message::ChatUi(action)
+    })
+}
+
+/// Asks the daemon at `endpoint` what became of messages it never answered
+/// for. One it cannot be asked about may have arrived.
+fn ask_what_became(
+    target: Target,
+    endpoint: super::device_keys::PaneEndpoint,
+    questions: Vec<chat::sent::Question>,
+) -> Task<Message> {
+    use chat::sent::Became;
+    let keys: Vec<_> = questions.iter().map(|question| question.key).collect();
+    cosmic::task::future(async move {
+        let answers = tokio::task::spawn_blocking(move || {
+            let mut client = endpoint
+                .map_err(|unavailable| unavailable.to_string())
+                .and_then(|endpoint| {
+                    endpoint
+                        .existing_socket_path()
+                        .map_err(|error| error.to_string())
+                })
+                .and_then(|socket| {
+                    crate::control::ControlClient::connect(&socket)
+                        .map_err(|error| error.to_string())
+                })?;
+            questions
+                .into_iter()
+                .map(|question| {
+                    let key = question.key;
+                    client
+                        .chat_sent(question)
+                        .map(|became| (key, became))
+                        .map_err(|error| error.to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot ask what became of a message");
+            keys.into_iter().map(|key| (key, Became::Unknown)).collect()
+        });
+        Message::ChatUi(Action::UnconfirmedBecame(target, answers))
     })
 }
 

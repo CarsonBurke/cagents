@@ -106,7 +106,8 @@ impl Cagents {
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
             | Action::ProviderParkedBeforeSend(target, _)
-            | Action::MessageRefused(target, ..) => Some(*target),
+            | Action::UnconfirmedBecame(target, _)
+            | Action::AskDeliveringAgain(target) => Some(*target),
             _ => mutation,
         };
         let insertion_before = mutation.filter(|target| {
@@ -2652,12 +2653,41 @@ impl Cagents {
                 };
                 return Task::batch([restored, submit]);
             }
-            Action::MessageRefused(target, id, error) => {
+            Action::UnconfirmedBecame(target, answers) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                runtime.commands.never_delivered(id);
-                return self.handle_chat_ui_inner(Action::CommandFinished(target, id, Err(error)));
+                let again = answers
+                    .iter()
+                    .any(|(_, became)| *became == chat::sent::Became::Pending);
+                let returned: Vec<_> = answers
+                    .into_iter()
+                    .filter_map(|(key, became)| runtime.commands.became(key, became))
+                    .collect();
+                let came_back = !returned.is_empty();
+                if came_back {
+                    runtime.note(match returned.len() {
+                        1 => "Your message wasn't sent. It's back in the composer.",
+                        _ => "Your messages weren't sent. They're back in the composer.",
+                    });
+                    runtime.take_back_lined_up(returned);
+                }
+                runtime.prepare_local_prompt();
+                if came_back {
+                    self.persist();
+                }
+                if again {
+                    return cosmic::task::future(async move {
+                        tokio::time::sleep(commands::ASK_DELIVERING_EVERY).await;
+                        Message::ChatUi(Action::AskDeliveringAgain(target))
+                    });
+                }
+            }
+            Action::AskDeliveringAgain(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.commands.ask_delivering_again();
+                    return self.ask_unconfirmed(target);
+                }
             }
             Action::CommandFinished(target, id, result) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2729,10 +2759,9 @@ impl Cagents {
                 let mut followups_sent = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
-                // provider said of it, where it said anything. One sent
-                // again stays unknown whatever went wrong this time, as its
-                // first sending may still arrive, unless the daemon says
-                // that was refused too: see [`Action::MessageRefused`].
+                // provider said of it, where it said anything. A copy of
+                // one stays unknown whatever went wrong this time: the
+                // first may have arrived.
                 let unconfirmed = match &result {
                     Err(error) => {
                         let outcome = chat::failure::DeliveryOutcome::parse(error)
@@ -2824,30 +2853,8 @@ impl Cagents {
                         // going, as not confirmed, and what was written
                         // after it still goes. Held follow-ups it carried
                         // are in it now.
-                        if !pending.followups.is_empty() {
-                            let before = runtime.followups.len();
-                            runtime
-                                .followups
-                                .retain(|followup| !pending.followups.contains(&followup.id));
-                            followups_sent = runtime.followups.len() != before;
-                            let _ = runtime.present();
-                        }
-                        // The reader can still find it to write again,
-                        // whatever becomes of it here.
-                        if let Some(sent) = pending.sent.take() {
-                            runtime.remember_with_attachments(
-                                sent,
-                                std::mem::take(&mut pending.sent_attachments),
-                            );
-                        }
-                        let connection = runtime.handle().cloned();
-                        runtime.commands.hold_unconfirmed(
-                            outgoing,
-                            command,
-                            outcome.notice,
-                            connection.as_ref(),
-                        );
-                        runtime.prepare_local_prompt();
+                        runtime.commands.hold_unconfirmed(outgoing, command);
+                        followups_sent = runtime.let_go_as_unconfirmed(&mut pending);
                         // An outcome about the conversation is its state too.
                         if !outcome.notice {
                             runtime.note(error.clone());
@@ -3012,6 +3019,7 @@ impl Cagents {
                 return Task::batch([
                     remember,
                     due,
+                    self.ask_unconfirmed(target),
                     self.next_chat_command(target),
                     self.dispatch_queued(target),
                     self.resume_history_navigation(target),

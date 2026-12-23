@@ -303,10 +303,17 @@ impl Deliveries {
         // The ledger is only ever locked inside the claims here, so a send
         // under this key either is seen or finds it closed.
         let mut claims = self.claims();
+        // Under two chats, the one still under way speaks for both.
         let pending = claims
             .pending
             .iter()
-            .find_map(|(pending, state)| (pending.1 == key).then_some(state));
+            .filter_map(|(pending, state)| (pending.1 == key).then_some(state))
+            .min_by_key(|state| match state {
+                Pending::Sending | Pending::Waiting(..) | Pending::Saving => 0,
+                Pending::Settled(Err(Rejection::Unacknowledged(_))) => 1,
+                Pending::Settled(Ok(())) => 2,
+                Pending::Settled(Err(Rejection::Refused(_))) => 3,
+            });
         match pending {
             Some(Pending::Settled(Ok(()))) => return Became::Taken,
             Some(Pending::Settled(Err(Rejection::Unacknowledged(_)))) => return Became::Unknown,
@@ -365,7 +372,12 @@ impl Deliveries {
                 (Err(Rejection::Refused(DELIVERY_NOT_SENT.into())), retry)
             }
         };
-        let pending = &mut self.claims().pending;
+        let mut claims = self.claims();
+        // The file may forget it before this daemon is asked after it.
+        if !matches!(result, Err(Rejection::Refused(_))) {
+            claims.known.insert(key.1, Known::Settled(result.clone()));
+        }
+        let pending = &mut claims.pending;
         if retry_settlement {
             // The old attempt was refused. Release its existing reservation
             // once the ledger can be written again.

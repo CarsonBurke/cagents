@@ -2198,12 +2198,22 @@ impl Cagents {
                 let arrived = runtime
                     .handle()
                     .is_some_and(|handle| handle.has_accepted_user_input());
-                if !arrived
-                    && !(provider == Provider::Omp
-                        && chat::failure::DeliveryOutcome::parse(&error)
-                            .is_some_and(|outcome| outcome.unknown))
-                {
+                let unknown = chat::failure::DeliveryOutcome::parse(&error)
+                    .is_some_and(|outcome| outcome.unknown);
+                if !arrived && !unknown {
                     return self.revert_chat_draft(target, Some(error));
+                }
+                // The agent may be at work on it, so the conversation stays,
+                // with the message shown as not confirmed.
+                if unknown
+                    && (!arrived || provider == Provider::Omp)
+                    && let Some((outgoing, command)) = pending.take_message()
+                {
+                    runtime.commands.hold_unconfirmed(outgoing, command);
+                    runtime.let_go_as_unconfirmed(&mut pending);
+                    runtime.refresh();
+                    self.persist();
+                    return self.ask_unconfirmed(target);
                 }
                 Some(Some(error))
             }
@@ -2219,45 +2229,20 @@ impl Cagents {
             .take()
             .map(|queued| (queued.prompt.text().to_owned(), queued.prompt.attachments));
         let _ = runtime.present();
-        let unconfirmed = provider == Provider::Omp
-            && error.as_deref().is_some_and(|error| {
-                chat::failure::DeliveryOutcome::parse(error).is_some_and(|outcome| outcome.unknown)
-            });
         // A delivery report about a message that arrived anyway says
         // nothing more the reader can act on.
-        if let Some(error) = error {
-            match chat::failure::DeliveryOutcome::parse(&error) {
-                Some(outcome) if outcome.unknown && provider == Provider::Omp => {
-                    runtime.note(error);
-                }
-                None => runtime.note(format!(
-                    "The first message arrived, but its sending reported: {error}"
-                )),
-                Some(_) => {}
-            }
+        if let Some(error) = error
+            && chat::failure::DeliveryOutcome::parse(&error).is_none()
+        {
+            runtime.note(format!(
+                "The first message arrived, but its sending reported: {error}"
+            ));
         }
         if let Some((text, attachments)) = text {
-            if unconfirmed {
-                if let Some(command) = pending.take_first_receipted_prompt() {
-                    let mut outgoing = commands::Outgoing::new(
-                        text,
-                        attachments,
-                        PromptMode::Send,
-                        &runtime.snapshot,
-                    );
-                    outgoing.written = runtime.next_written;
-                    runtime.next_written += 1;
-                    runtime
-                        .commands
-                        .hold_unconfirmed(outgoing, command, false, None);
-                    runtime.prepare_local_prompt();
-                }
-            } else {
-                runtime.remember_with_attachments(text, attachments);
-            }
+            runtime.remember_with_attachments(text, attachments);
         }
         runtime.refresh();
-        if !unconfirmed && let Some((prompt, has_image)) = pending.first_prompt {
+        if let Some((prompt, has_image)) = pending.first_prompt {
             self.name_channel_from_prompt(target, &prompt, has_image);
         }
         Task::none()
@@ -3062,9 +3047,19 @@ impl Cagents {
                 &source,
                 source.launch.session_id.as_deref(),
             ));
-            if step == Some(QueuedStep::Prompt) && command.awaits_prompt_receipt(Provider::Omp) {
-                pending.keep_first_receipted_prompt(&command);
-            }
+        }
+        if step == Some(QueuedStep::Prompt)
+            && let Some(queued) = &runtime.queued
+        {
+            let mut message = commands::Outgoing::new(
+                queued.prompt.text().to_owned(),
+                queued.prompt.attachments.clone(),
+                PromptMode::Send,
+                &runtime.snapshot,
+            );
+            message.written = runtime.next_written;
+            runtime.next_written += 1;
+            pending.carry_first_prompt(message);
         }
         match command {
             Command::Seek { .. } => runtime.window_held = true,
@@ -3204,7 +3199,23 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }
+        if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
+            runtime.commands.goes_to(dispatch.id, service);
+        }
         run_chat_command(target, dispatch, handle)
+    }
+
+    /// Asks the daemon what became of `target`'s messages that it has yet to
+    /// be asked about, instead of ever sending one again by itself.
+    pub(super) fn ask_unconfirmed(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let questions = runtime.commands.ask_unconfirmed();
+        if questions.is_empty() {
+            return Task::none();
+        }
+        ask_what_became(target, self.card_endpoint(target.card), questions)
     }
 }
 

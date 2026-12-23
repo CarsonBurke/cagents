@@ -435,12 +435,15 @@ struct Wire {
 }
 struct PendingCommand {
     prompt: bool,
-    awaits_prompt_receipt: bool,
+    /// Whether, once written, this request's outcome is unknown until the
+    /// daemon answers, rather than failed: a message, which the conversation
+    /// may have all the same.
+    uncertain: bool,
     reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, StartFailure>>,
 }
 impl PendingCommand {
     fn disconnected(self, detail: &str) {
-        let error = if self.awaits_prompt_receipt {
+        let error = if self.uncertain {
             super::failure::delivery::LOST_DELIVERY_OUTCOME
         } else {
             detail
@@ -3079,9 +3082,9 @@ impl ClientHandle {
         if !self.is_connected() {
             return Err(disconnected.into());
         }
-        let awaits_prompt_receipt = match &request {
-            ClientRequest::ChatCommand { command, .. }
-            | ClientRequest::ChatDeliver { command, .. } => {
+        let uncertain = match &request {
+            ClientRequest::ChatDeliver { .. } => true,
+            ClientRequest::ChatCommand { command, .. } => {
                 command.awaits_prompt_receipt(self.inner.session.launch.provider)
             }
             _ => false,
@@ -3096,7 +3099,7 @@ impl ClientHandle {
             pending.insert(
                 id,
                 PendingCommand {
-                    awaits_prompt_receipt,
+                    uncertain,
                     prompt: matches!(
                         &request,
                         ClientRequest::ChatCommand {
@@ -3115,7 +3118,7 @@ impl ClientHandle {
         drop(place);
         let result = sent
             .map_err(|error| {
-                if awaits_prompt_receipt {
+                if uncertain {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
                 } else {
                     StartFailure::from(error)
@@ -3125,7 +3128,7 @@ impl ClientHandle {
                 response
                     .recv_timeout(Duration::from_secs(40))
                     .map_err(|_| {
-                        if awaits_prompt_receipt {
+                        if uncertain {
                             super::failure::delivery::LOST_DELIVERY_OUTCOME
                         } else {
                             "Chat request acknowledgement timed out; do not retry blindly"
@@ -3327,7 +3330,9 @@ impl ClientHandle {
 
     /// Sends `command` from `place`, after everything given before it, and
     /// once under `key` where it has one, as [`Self::send_once`] does. Keeps
-    /// the daemon's admission classification with a refused delivery.
+    /// the daemon's admission classification with a refused delivery. A keyed
+    /// one that was written and not answered fails as an unknown
+    /// [`super::failure::DeliveryOutcome`], and only then.
     pub fn send_from(
         &self,
         place: Place,

@@ -975,7 +975,7 @@ impl Runtime {
             .filter(|unconfirmed| unconfirmed.outgoing.in_transcript())
         {
             hash_local_prompt(&unconfirmed.outgoing.prompt, &mut local_hasher);
-            self.can_retry(unconfirmed).hash(&mut local_hasher);
+            self.standing(unconfirmed).hash(&mut local_hasher);
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
@@ -1922,7 +1922,7 @@ impl Runtime {
                         &unconfirmed.outgoing.prompt,
                         LocalStatus::Unconfirmed(
                             unconfirmed.outgoing.delivery,
-                            self.can_retry(unconfirmed),
+                            self.standing(unconfirmed),
                         ),
                         None,
                     )

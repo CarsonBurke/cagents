@@ -247,7 +247,11 @@ pub(super) fn begin_chat_command(
         // A key is tried again only once every earlier sending under it was
         // refused, so one tried and refused now has delivered nothing.
         let undelivered = parked_before_input.get() || (delivery.is_some() && tried.get());
-        command_failure(error, undelivered, awaits_prompt_receipt)
+        command_failure(
+            error,
+            undelivered,
+            awaits_prompt_receipt || delivery.is_some(),
+        )
     })?;
     if let Some((model, reasoning)) = set_model {
         super::super::agent_execution::settings::sync_session_model_settings(
@@ -259,18 +263,24 @@ pub(super) fn begin_chat_command(
 
 /// How a command's failure reads to the window that gave it. `undelivered`
 /// says that a refusal is of everything sent under the command's key, which
-/// lets the window return the message to its composer.
+/// lets the window return the message to its composer. `message` says that
+/// the command gave one, whose unknown outcome is said in words the window
+/// knows: taken for a refusal, the message would be sent twice.
 pub(super) fn command_failure(
     rejection: chat::runtime::Rejection,
     undelivered: bool,
-    awaits_prompt_receipt: bool,
+    message: bool,
 ) -> ProtocolError {
     use chat::runtime::Rejection;
     match rejection {
         Rejection::Refused(reason) if undelivered => {
             error_with(ProtocolErrorCode::NotAdmitted, reason)
         }
-        Rejection::Unacknowledged(_) if awaits_prompt_receipt => {
+        Rejection::Unacknowledged(reason)
+            if message
+                && !chat::failure::DeliveryOutcome::parse(&reason)
+                    .is_some_and(|outcome| outcome.unknown) =>
+        {
             unavailable(chat::failure::delivery::LOST_DELIVERY_OUTCOME)
         }
         rejection => unavailable(String::from(rejection)),
