@@ -3042,6 +3042,18 @@ pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents up
 /// without an answer, which only the conversation itself can tell.
 pub const CONTINUE_ON_ACCOUNT: &str = "cagents moved this conversation to another account because the one it was using ran out of usage, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again. If a message above has no answer yet, answer it.";
 
+/// The same, where the account it was on has to sign in again. The person asked
+/// for that move: no conversation leaves such an account by itself.
+pub const CONTINUE_SIGNED_OUT: &str = "The user moved this conversation to another account because the one it was using was signed out, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it stopped for the same reason: have it continue, or start it again. If a message above has no answer yet, answer it.";
+
+/// Why a conversation left the account it was on.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftAccount {
+    OutOfUsage,
+    SignedOut,
+}
+
 /// What the daemon asks an agent whose turn a usage limit stopped, once that
 /// limit has lifted where the agent is.
 ///
@@ -3075,13 +3087,17 @@ pub const CARRY_ON: &str =
 /// account. `notice` is one line and says what happened to a reader; `ended`
 /// is how many background commands ended with the account's process.
 #[cfg(feature = "host")]
-pub fn continue_on_account(notice: &str, ended: usize) -> String {
+pub fn continue_on_account(notice: &str, left: LeftAccount, ended: usize) -> String {
+    let words = match left {
+        LeftAccount::OutOfUsage => CONTINUE_ON_ACCOUNT,
+        LeftAccount::SignedOut => CONTINUE_SIGNED_OUT,
+    };
     let ended = match ended {
         0 => String::new(),
         1 => "\n\nThe move ended a command you had running in the background. Start it again if you still need it.".into(),
         ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
     };
-    format!("{notice}\n\n{CONTINUE_ON_ACCOUNT}{ended}")
+    format!("{notice}\n\n{words}{ended}")
 }
 
 /// The line a reader sees for a prompt of cagents' own, and the words it
@@ -3100,7 +3116,10 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
         return Some((CONTINUED_AFTER_CUT_NOTICE, text));
     }
     let (notice, words) = text.split_once("\n\n")?;
-    (!notice.contains('\n') && words.starts_with(CONTINUE_ON_ACCOUNT)).then_some((notice, words))
+    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT]
+        .iter()
+        .any(|asked| words.starts_with(asked));
+    (!notice.contains('\n') && moved).then_some((notice, words))
 }
 
 /// A prompt cagents itself sent a conversation, as the notice a reader sees

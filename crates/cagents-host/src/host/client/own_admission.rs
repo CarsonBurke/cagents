@@ -128,6 +128,7 @@ pub(super) fn switch_account(
             shared: Some(shared),
             until,
             withdrawn: &withdrawn,
+            chosen: false,
         }),
         execution_environment.clone(),
     )
