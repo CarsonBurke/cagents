@@ -1,6 +1,34 @@
 use super::*;
 use crate::account::routing::Hold;
 
+impl Session {
+    /// This conversation under a new identity, for the caller to bind to
+    /// another account. It resumes the saved conversation, and carries over
+    /// nothing that belongs to the process it leaves.
+    pub fn account_successor(&self) -> Self {
+        let mut successor = self.clone();
+        successor.native_continuity = NativeContinuity::ReconnectOnly;
+        // While the old identity still names the listener it allocated.
+        successor.reset_owned_codex_listener();
+        successor.id = crate::model::TerminalId::new();
+        successor.proof = None;
+        successor.terminal = None;
+        successor
+    }
+}
+
+/// Another process in `live` than `session` that runs the same conversation.
+/// It can be where the conversation went by itself, which only the daemon that
+/// moved it can say.
+pub fn runs_elsewhere<'a>(session: &Session, live: &'a [Session]) -> Option<&'a Session> {
+    let conversation = session.launch.session_id.as_deref()?;
+    live.iter().find(|other| {
+        other.id != session.id
+            && other.launch.provider == session.launch.provider
+            && other.launch.session_id.as_deref() == Some(conversation)
+    })
+}
+
 /// Account recovery changes only account selection. It never changes the
 /// provider, conversation, executable, working directory, or launch options.
 /// Runtime identities and daemon-allocated listener paths may be refreshed,
