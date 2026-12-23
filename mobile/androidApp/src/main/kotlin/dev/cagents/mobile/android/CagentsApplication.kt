@@ -98,6 +98,7 @@ class AppGraph(private val app: Application) {
         storeOf = { computers.byId(it)?.pushStore },
         nameOf = { id -> settings.computers.value.names[id] ?: computers.byId(id)?.name },
         several = { settings.computers.value.all.size > 1 },
+        inApp = { inForeground },
     ) { LockScreenContent.of(lock.enabled.value) }
 
     /** The app's connection to each saved computer. */

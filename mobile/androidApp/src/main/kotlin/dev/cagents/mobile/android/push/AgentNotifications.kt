@@ -39,6 +39,8 @@ class AgentNotifications(
     private val nameOf: (computer: String) -> String?,
     /** Whether the phone has several, so each notification says which. */
     private val several: () -> Boolean,
+    /** Whether the app is open, where the person sees what waits. */
+    private val inApp: () -> Boolean,
     /** How they show on a secure lock screen; see [LockScreenContent]. */
     private val lockScreen: () -> LockScreenContent = { LockScreenContent.AsSystemDecides },
 ) {
@@ -194,7 +196,7 @@ class AgentNotifications(
                     },
                 )
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .setContentIntent(openApp())
+                .setContentIntent(ConversationLinks.attentionIntent(context, computer))
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .build(),
@@ -228,7 +230,7 @@ class AgentNotifications(
             if (posted.id !in AGENTS_IDS && posted.id !in CHROME) continue
             val computer = tag.substringBefore('/')
             if (posted.id == LOCKED_NOTICE) {
-                showLockedNotice(computer, agentsShowing(active)[computer].orEmpty(), active)
+                showLockedNotice(computer, unseen(computer, agentsShowing(active)[computer].orEmpty(), active), active)
                 continue
             }
             if (posted.notification.extras.getString(Notification.EXTRA_SUB_TEXT) == labelOf(computer)) continue
@@ -462,6 +464,10 @@ class AgentNotifications(
         val showing = agentsShowing(active)
         val computers = showing.keys + active.filter { it.id in CHROME }.mapNotNull { it.tag }
         computers.forEach { reconcile(it, showing[it].orEmpty(), content) }
+        // Under the app lock this too is a plain card, which opening the app is all it asks for.
+        if (content == LockScreenContent.NeedsYouOnly && inApp()) {
+            active.filter { it.id == UNKNOWN }.forEach { manager.cancel(it.tag, UNKNOWN) }
+        }
     }
 
     /**
@@ -568,11 +574,13 @@ class AgentNotifications(
     /**
      * Shows [computer]'s summary and notice as [AgentsChrome] says for the
      * agents [showing], posting only what changed: this runs on every update
-     * the app sees while open.
+     * the app sees while open, which leaves no notice and none due for them.
      */
     private fun reconcile(computer: String, showing: Set<String>, content: LockScreenContent) {
-        val chrome = AgentsChrome.of(showing.size, content)
         val active = manager.activeNotifications
+        if (inApp()) storeOf(computer)?.seen = alertKeys(computer, showing, active).values.toSet()
+        val unseen = unseen(computer, showing, active)
+        val chrome = AgentsChrome.of(showing.size, unseen.size, content)
         val title = chrome.summary
         val label = labelOf(computer)
         if (title == null) {
@@ -602,7 +610,7 @@ class AgentNotifications(
         if (!chrome.notice) {
             manager.cancel(computer, LOCKED_NOTICE)
         } else {
-            showLockedNotice(computer, showing, active)
+            showLockedNotice(computer, unseen, active)
         }
     }
 
@@ -610,6 +618,23 @@ class AgentNotifications(
         extras.getString(Notification.EXTRA_TITLE) == title &&
             extras.getString(Notification.EXTRA_SUB_TEXT) == label &&
             visibility == content.visibility
+
+    /** What each of [computer]'s agents [showing] was posted for, by session. */
+    private fun alertKeys(computer: String, showing: Set<String>, active: Array<StatusBarNotification>): Map<String, String> {
+        val listed = active.filter { it.id in AGENTS_IDS }.associate { it.tag to it.notification.extras.getString(KEY) }
+        // Android may still list what one posted moments ago replaced.
+        val posted = settling.current()
+        return showing.mapNotNull { session ->
+            val tag = tag(computer, session)
+            (posted[tag]?.key ?: listed[tag])?.let { session to it }
+        }.toMap()
+    }
+
+    /** Those of [computer]'s agents [showing] whose notification came since the app was last open. */
+    private fun unseen(computer: String, showing: Set<String>, active: Array<StatusBarNotification>): Set<String> {
+        val seen = storeOf(computer)?.seen.orEmpty()
+        return alertKeys(computer, showing, active).filterValues { it !in seen }.keys
+    }
 
     /** Whether any of [computer]'s agents [showing] waits for an answer, rather than having failed. */
     private fun anyAsks(computer: String, showing: Set<String>, active: Array<StatusBarNotification>): Boolean {
@@ -636,15 +661,15 @@ class AgentNotifications(
     }
 
     /**
-     * Shows the [LockedNotice] of [computer]'s agents [showing], unless it
+     * Shows the [LockedNotice] of [computer]'s agents [unseen], unless it
      * is among the [active] notifications already. Android hides a group
      * on a secure lock screen when its notifications are secret, summary
      * and all, even with a public one among them, so this stands apart in a
      * group of its own, where a child doesn't alert: the agents'
      * notifications do.
      */
-    private fun showLockedNotice(computer: String, showing: Set<String>, active: Array<StatusBarNotification>) {
-        val notice = LockedNotice.of(nameOf(computer), anyAsks(computer, showing, active))
+    private fun showLockedNotice(computer: String, unseen: Set<String>, active: Array<StatusBarNotification>) {
+        val notice = LockedNotice.of(nameOf(computer), anyAsks(computer, unseen, active))
         val shown = active.any {
             it.tag == computer && it.id == LOCKED_NOTICE &&
                 it.notification.extras.getString(Notification.EXTRA_TITLE) == notice.title &&
@@ -661,10 +686,9 @@ class AgentNotifications(
                 .setGroup("locked/$computer")
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 .setOnlyAlertOnce(true)
-                .setContentIntent(openApp())
-                // It goes with the agents' notifications, not when tapped:
-                // the app coming to the foreground would only post it again.
-                .setAutoCancel(false)
+                .setContentIntent(ConversationLinks.attentionIntent(context, computer))
+                // The app opening takes it down, also when not from here.
+                .setAutoCancel(true)
                 .build(),
         )
     }

@@ -43,19 +43,19 @@ data class LockedNotice(val title: String, val text: String?) {
 /**
  * What goes with a computer's agents' notifications: the summary a bundle
  * of them collapses to, titled [summary], and under the app lock the public
- * notice a secure lock screen shows instead of them. Neither outlives the
- * agents' notifications.
+ * notice a secure lock screen shows instead of them, until the app is
+ * opened. Neither outlives the agents' notifications.
  */
 data class AgentsChrome(val summary: String?, val notice: Boolean) {
     companion object {
         const val NEEDS_YOU = "An agent needs you"
 
-        /** For [showing] agents' notifications under [content]. */
-        fun of(showing: Int, content: LockScreenContent): AgentsChrome = when {
+        /** For [showing] agents' notifications under [content], [unseen] of them posted since the app was last open. */
+        fun of(showing: Int, unseen: Int, content: LockScreenContent): AgentsChrome = when {
             showing <= 0 -> AgentsChrome(summary = null, notice = false)
             else -> AgentsChrome(
                 summary = if (showing == 1) NEEDS_YOU else "$showing agents need you",
-                notice = content == LockScreenContent.NeedsYouOnly,
+                notice = unseen > 0 && content == LockScreenContent.NeedsYouOnly,
             )
         }
     }
