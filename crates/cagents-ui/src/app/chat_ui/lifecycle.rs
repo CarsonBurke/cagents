@@ -193,7 +193,7 @@ impl Cagents {
     /// The provider a new conversation starts on when no open conversation
     /// names one: Codex, else the first other available provider with native
     /// chat. It depends only on Accounts, so every window of a device agrees.
-    pub(super) fn default_chat_provider(&self) -> Option<Provider> {
+    pub(in crate::app) fn default_chat_provider(&self) -> Option<Provider> {
         std::iter::once(Provider::Codex)
             .chain(crate::account::Account::REPORTED)
             .find(|provider| provider.has_native_chat() && self.chat_provider_available(*provider))

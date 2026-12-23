@@ -534,11 +534,7 @@ impl Cagents {
         match message {
             Message::ChromeUi(_) => true,
             Message::AccountUi(action) => {
-                action.sent_by_popover()
-                    && matches!(
-                        self.chrome_ui.open_popup(),
-                        Some(chrome_ui::Popup::Account(_))
-                    )
+                action.sent_by_popover() && self.accounts_popup_is_open()
             }
             _ => false,
         }

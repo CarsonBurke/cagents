@@ -19,6 +19,8 @@ mod fade_text;
 pub use fade_text::{FadeEdge, FadeText, Stretch, fade_text, file_label};
 pub mod field;
 mod find_options;
+mod first_fit;
+pub use first_fit::first_fit;
 pub mod gallery;
 pub mod search_toggle;
 pub use find_options::{FindOption, find_options};

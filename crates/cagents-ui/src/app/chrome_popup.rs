@@ -690,7 +690,7 @@ impl Cagents {
             Shows::Popup(Popup::Phone) => {
                 super::phone_ui::phone_popover_width() + 2.0 * crate::ui_controls::SCROLLING_FRAME
             }
-            Shows::Popup(Popup::Account(_)) => {
+            Shows::Popup(Popup::Accounts) => {
                 super::account_ui::account_popover_width()
                     + 2.0 * crate::ui_controls::SCROLLING_FRAME
             }
@@ -2063,7 +2063,7 @@ pub(super) mod tests {
         for popup in [
             Popup::Device,
             Popup::Phone,
-            Popup::Account(crate::agent::Provider::Claude),
+            Popup::Accounts,
         ] {
             let positioner = positioner(Shows::Popup(popup), control, 1.0, Some((320, 240)));
             assert_eq!(positioner.anchor, Anchor::Top, "{popup:?}");

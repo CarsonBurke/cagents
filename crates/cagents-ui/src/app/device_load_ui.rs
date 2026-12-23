@@ -164,17 +164,37 @@ impl Gauge {
         }
     }
 
-    /// The ring's tone: the default accent unless the figure is high.
-    fn tone(&self) -> Option<design::Tone> {
+    /// Whether the figure asks for attention, having done so or not when it
+    /// was last laid out. One near the line keeps its answer, so a figure
+    /// that wavers there doesn't come and go.
+    fn is_high(&self, was: bool) -> bool {
+        self.percent
+            .is_some_and(|percent| percent >= if was { CALM_PERCENT } else { WARNING_PERCENT })
+    }
+
+    /// The ink of the ring and the words of a figure that asks for
+    /// attention, or None for one that doesn't. `high` is what the layout
+    /// made of it.
+    fn alert(&self, high: bool) -> Option<fn(&cosmic::Theme) -> iced::Color> {
         match self.level() {
-            Level::Critical => Some(design::Tone::Themed(design::destructive_color)),
-            Level::Warning => Some(design::Tone::Themed(design::warning_color)),
+            Level::Critical => Some(design::destructive_color),
+            Level::Warning => Some(design::warning_color),
+            Level::Normal if high => Some(design::warning_color),
             Level::Normal | Level::Unknown => None,
         }
     }
 }
 
+/// Where a high figure is no longer one: a little under
+/// [`WARNING_PERCENT`], where it became one.
+const CALM_PERCENT: u8 = WARNING_PERCENT - 5;
+/// The narrowest window whose bar always shows every figure. In a narrower
+/// one only a high figure is shown; the device popup always has them all.
+const ALL_GAUGES_WIDTH: f32 = 1200.0;
+
 const GAUGE_LABELS: [&str; 3] = ["CPU", "RAM", "Disk"];
+/// Which figures fill up, and so read "92% full" once they are high.
+const FILLS: [bool; 3] = [false, true, true];
 const ITEM_GAP: f32 = space::XXS * 2.0;
 const GROUP_GAP: f32 = space::S + space::XXS;
 
@@ -217,7 +237,7 @@ fn size(bytes: u64) -> String {
 /// name.
 pub(super) fn detail(load: &DeviceLoad, device: &str) -> RichTip<'static> {
     let (title, device) = match device {
-        "This device" => ("This computer".to_owned(), "this computer"),
+        "This computer" => (device.to_owned(), "this computer"),
         device => (device.to_owned(), device),
     };
     let stats = match load {
@@ -274,9 +294,22 @@ impl Cagents {
     }
 
     /// The device's load for the status bar: read-only, beside the device
-    /// chooser it describes. In a compact window the labels drop and the
-    /// rings keep their order.
-    pub(super) fn device_load_status(&self, compact: bool) -> Element<'_, Message> {
+    /// chooser it describes. The figures are quiet until one is high, and
+    /// in a narrower window only that one is shown.
+    pub(super) fn device_load_status(&self) -> Element<'_, Message> {
+        self.device_load(if self.window_geometry.width < ALL_GAUGES_WIDTH {
+            Figures::High
+        } else {
+            Figures::All
+        })
+    }
+
+    /// Every figure of the device's load, for the device popup.
+    pub(super) fn device_load_figures(&self) -> Element<'_, Message> {
+        self.device_load(Figures::Plain)
+    }
+
+    fn device_load(&self, figures: Figures) -> Element<'_, Message> {
         let selected = crate::device::selected()
             .map(|device| device.name.as_str())
             .unwrap_or("local");
@@ -289,12 +322,23 @@ impl Cagents {
             Element::new(DeviceLoadStatus {
                 load,
                 device,
-                compact,
+                figures,
             }),
             move || gen_load.generation(),
             move || detail(&tip_load.get(), &tip_device).into(),
         )
     }
+}
+
+/// Which figures a [`DeviceLoadStatus`] draws, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Figures {
+    /// Every one; a high memory or disk says it is full.
+    All,
+    /// Only the high ones. With none, it takes no room.
+    High,
+    /// Every one in the same words, whatever they read.
+    Plain,
 }
 
 type CaptionParagraph = <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph;
@@ -328,9 +372,11 @@ fn font_system_version() -> iced::advanced::graphics::text::Version {
 /// Retained widget state for [`DeviceLoadStatus`]: keeps a stable a11y node
 /// identity, cached ring geometry, static label paragraphs, and generation-
 /// keyed value paragraphs so live readings redraw without rebuilding or
-/// re-laying out the window.
+/// re-laying out the window, unless a figure becomes high or stops being so.
 struct DeviceLoadWidgetState {
     a11y_id: iced_accessibility::Id,
+    /// Which figures were high when the widget was last laid out.
+    high: [bool; 3],
     rings: [crate::ui_controls::RadialGaugeCache; 3],
     text: RefCell<TextCache>,
 }
@@ -339,6 +385,7 @@ impl Default for DeviceLoadWidgetState {
     fn default() -> Self {
         Self {
             a11y_id: iced_accessibility::Id::unique(),
+            high: [false; 3],
             rings: Default::default(),
             text: RefCell::new(TextCache::default()),
         }
@@ -352,8 +399,9 @@ struct TextCache {
     metrics_builds: usize,
     drawn_generation: Option<u64>,
     values: [Option<CaptionParagraph>; 3],
-    value_levels: [Level; 3],
-    ring_specs: [(f32, Option<design::Tone>); 3],
+    alerts: [Option<fn(&cosmic::Theme) -> iced::Color>; 3],
+    known: [bool; 3],
+    fractions: [f32; 3],
 }
 
 struct CaptionMetrics {
@@ -362,6 +410,8 @@ struct CaptionMetrics {
     labels: [CaptionParagraph; 3],
     label_widths: [f32; 3],
     value_slot_width: f32,
+    full: CaptionParagraph,
+    full_width: f32,
     line_height: f32,
 }
 
@@ -381,12 +431,16 @@ impl CaptionMetrics {
         let dash = shape_caption("—", font).min_bounds();
         let value_slot_width = full.width.max(dash.width).ceil();
         let line_height = full.height.max(dash.height).max(design::LINE_CAPTION);
+        let full = shape_caption("full", font);
+        let full_width = full.min_bounds().width.ceil();
         Self {
             font_version,
             font,
             labels,
             label_widths,
             value_slot_width,
+            full,
+            full_width,
             line_height,
         }
     }
@@ -411,7 +465,7 @@ impl TextCache {
         self.metrics.as_ref().expect("caption metrics initialized")
     }
 
-    fn sync_values(&mut self, load: &SharedDeviceLoad) {
+    fn sync_values(&mut self, load: &SharedDeviceLoad, high: [bool; 3]) {
         let generation = load.generation();
         if self.drawn_generation == Some(generation) && self.values[0].is_some() {
             return;
@@ -426,11 +480,11 @@ impl TextCache {
                 .percent
                 .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
             self.values[slot] = Some(shape_caption(&value, font));
-            self.value_levels[slot] = gauge.level();
-            self.ring_specs[slot] = match gauge.percent {
-                Some(percent) => (f32::from(percent) / 100.0, gauge.tone()),
-                None => (0.0, None),
-            };
+            self.alerts[slot] = gauge.alert(high[slot]);
+            self.known[slot] = gauge.percent.is_some();
+            self.fractions[slot] = gauge
+                .percent
+                .map_or(0.0, |percent| f32::from(percent) / 100.0);
         }
         self.drawn_generation = Some(generation);
     }
@@ -440,12 +494,43 @@ impl TextCache {
 /// percentages directly from [`SharedDeviceLoad`].
 ///
 /// Each value occupies a fixed slot wide enough for `"100%"` (and `"—"`), so
-/// live readings never change the widget's bounds, never shift adjacent status
-/// controls, and update cleanly on a draw-only frame.
+/// live readings leave the widget's bounds and the controls beside it alone,
+/// and update cleanly on a draw-only frame. Only a figure that becomes high,
+/// or stops being so, asks for a layout.
 struct DeviceLoadStatus {
     load: SharedDeviceLoad,
     device: String,
-    compact: bool,
+    figures: Figures,
+}
+
+impl DeviceLoadStatus {
+    fn high(&self, was: [bool; 3]) -> [bool; 3] {
+        let gauges = gauges(&self.load.get());
+        std::array::from_fn(|slot| gauges[slot].is_high(was[slot]))
+    }
+
+    fn shows(&self, slot: usize, high: [bool; 3]) -> bool {
+        self.figures != Figures::High || high[slot]
+    }
+
+    fn says_full(&self, slot: usize, high: [bool; 3]) -> bool {
+        self.figures != Figures::Plain && FILLS[slot] && high[slot]
+    }
+
+    /// How wide figure `slot` is drawn.
+    fn slot_width(&self, slot: usize, high: [bool; 3], metrics: &CaptionMetrics) -> f32 {
+        let full = if self.says_full(slot, high) {
+            ITEM_GAP + metrics.full_width
+        } else {
+            0.0
+        };
+        design::RADIAL_GAUGE_SIZE
+            + ITEM_GAP
+            + metrics.label_widths[slot]
+            + ITEM_GAP
+            + metrics.value_slot_width
+            + full
+    }
 }
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
@@ -469,24 +554,50 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         _renderer: &cosmic::Renderer,
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
-        let state = tree.state.downcast_ref::<DeviceLoadWidgetState>();
-        let mut text = state.text.borrow_mut();
+        let state = tree.state.downcast_mut::<DeviceLoadWidgetState>();
+        let high = self.high(state.high);
+        let text = state.text.get_mut();
+        if std::mem::replace(&mut state.high, high) != high {
+            // A figure's ink follows whether it is high.
+            text.drawn_generation = None;
+        }
         // Reuse caption metrics while the font system version and default font
         // are unchanged so unrelated window layouts do zero text shaping.
         let metrics = text.ensure_metrics();
-        let gauges_width: f32 = (0..3)
-            .map(|slot| {
-                let label = if self.compact {
-                    0.0
-                } else {
-                    metrics.label_widths[slot] + ITEM_GAP
-                };
-                design::RADIAL_GAUGE_SIZE + ITEM_GAP + label + metrics.value_slot_width
-            })
-            .sum();
-        let width = 2.0 * space::S + gauges_width + 2.0 * GROUP_GAP;
+        let shown = (0..3).filter(|slot| self.shows(*slot, high));
+        let (count, gauges_width) = shown.fold((0_u8, 0.0), |(count, width), slot| {
+            (count + 1, width + self.slot_width(slot, high, metrics))
+        });
+        if count == 0 {
+            return iced::advanced::layout::Node::new(iced::Size::ZERO);
+        }
+        let width = 2.0 * space::S + gauges_width + f32::from(count - 1) * GROUP_GAP;
         let height = design::RADIAL_GAUGE_SIZE.max(metrics.line_height);
         iced::advanced::layout::atomic(limits, width.ceil(), height.ceil())
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        _layout: iced::advanced::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _renderer: &cosmic::Renderer,
+        _clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        _viewport: &iced::Rectangle,
+    ) {
+        // A live reading asks only for a redraw, so the widget itself notices
+        // when one changes how much room it needs.
+        if matches!(
+            event,
+            iced::Event::Window(iced::window::Event::RedrawRequested(_))
+        ) {
+            let laid_out = tree.state.downcast_ref::<DeviceLoadWidgetState>().high;
+            if self.high(laid_out) != laid_out {
+                shell.invalidate_layout();
+            }
+        }
     }
 
     fn draw(
@@ -499,7 +610,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         _cursor: iced::mouse::Cursor,
         viewport: &iced::Rectangle,
     ) {
-        use iced::advanced::text::Renderer as _;
+        use iced::advanced::text::{Paragraph as _, Renderer as _};
 
         let bounds = layout.bounds();
         let Some(clip) = bounds.intersection(viewport) else {
@@ -508,41 +619,58 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         let state = tree.state.downcast_ref::<DeviceLoadWidgetState>();
         let mut text = state.text.borrow_mut();
         text.ensure_metrics();
-        text.sync_values(&self.load);
+        let high = state.high;
+        text.sync_values(&self.load, high);
         let metrics = text.metrics.as_ref().expect("caption metrics initialized");
 
         let muted = design::muted_text(theme).color.unwrap_or(style.text_color);
         let ring_y = bounds.y + (bounds.height - design::RADIAL_GAUGE_SIZE) / 2.0;
         let text_y = bounds.y + (bounds.height - metrics.line_height) / 2.0;
 
-        let mut x = bounds.x + space::S;
-        for slot in 0..3 {
-            let (fraction, tone) = text.ring_specs[slot];
+        let mut left = bounds.x + space::S;
+        for slot in (0..3).filter(|slot| self.shows(*slot, high)) {
+            let mut x = left;
+            left += self.slot_width(slot, high, metrics) + GROUP_GAP;
+            let alert = text.alerts[slot];
+            // A figure that is fine is grey, so that one that isn't stands
+            // out.
+            let tone = alert.unwrap_or(design::muted_color);
             let ring_bounds = iced::Rectangle::new(
                 iced::Point::new(x, ring_y),
                 iced::Size::new(design::RADIAL_GAUGE_SIZE, design::RADIAL_GAUGE_SIZE),
             );
-            state.rings[slot].draw(renderer, theme, ring_bounds, &clip, fraction, tone);
+            state.rings[slot].draw(
+                renderer,
+                theme,
+                ring_bounds,
+                &clip,
+                text.fractions[slot],
+                Some(design::Tone::Themed(tone)),
+            );
             x += design::RADIAL_GAUGE_SIZE + ITEM_GAP;
 
-            if !self.compact {
-                renderer.fill_paragraph(
-                    &metrics.labels[slot],
-                    iced::Point::new(x, text_y),
-                    muted,
-                    clip,
-                );
-                x += metrics.label_widths[slot] + ITEM_GAP;
-            }
+            let alert = alert.map(|alert| alert(theme));
+            renderer.fill_paragraph(
+                &metrics.labels[slot],
+                iced::Point::new(x, text_y),
+                alert.unwrap_or(muted),
+                clip,
+            );
+            x += metrics.label_widths[slot] + ITEM_GAP;
 
-            let value_color = match text.value_levels[slot] {
-                Level::Unknown => muted,
-                Level::Normal | Level::Warning | Level::Critical => style.text_color,
+            let Some(value) = &text.values[slot] else {
+                continue;
             };
-            if let Some(paragraph) = &text.values[slot] {
-                renderer.fill_paragraph(paragraph, iced::Point::new(x, text_y), value_color, clip);
+            let ink = alert.unwrap_or(if text.known[slot] {
+                style.text_color
+            } else {
+                muted
+            });
+            renderer.fill_paragraph(value, iced::Point::new(x, text_y), ink, clip);
+            if self.says_full(slot, high) {
+                x += value.min_bounds().width + ITEM_GAP;
+                renderer.fill_paragraph(&metrics.full, iced::Point::new(x, text_y), ink, clip);
             }
-            x += metrics.value_slot_width + GROUP_GAP;
         }
     }
 
@@ -555,6 +683,10 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         use iced_accessibility::accesskit::{Node, Rect, Role};
 
         let bounds = layout.bounds() - layout.virtual_offset();
+        if bounds.width <= 0.0 {
+            // Nothing is high, so nothing is shown.
+            return iced_accessibility::A11yTree::default();
+        }
         let mut node = Node::new(Role::Image);
         node.set_label(detail(&self.load.get(), &self.device).plain());
         node.set_bounds(Rect::new(
@@ -962,12 +1094,12 @@ mod tests {
             total: 1_982_200_000_000,
         });
         assert_eq!(
-            detail(&DeviceLoad::Live(stats), "This device").plain(),
+            detail(&DeviceLoad::Live(stats), "This computer").plain(),
             "This computer\nCPU: 12%, 16 cores · load average 1.9\n\
              Memory: 9.3 GB of 16.0 GB, swap 0.4 GB\nHome disk: 238 GB of 1.98 TB"
         );
         assert_eq!(
-            detail(&DeviceLoad::Waiting, "This device").plain(),
+            detail(&DeviceLoad::Waiting, "This computer").plain(),
             "Reading this computer's load…"
         );
     }
@@ -1035,11 +1167,11 @@ mod tests {
         let mut element: Element<'_, Message> = crate::interaction::tooltip_above_live(
             Element::new(DeviceLoadStatus {
                 load: shared.clone(),
-                device: "This device".to_owned(),
-                compact: false,
+                device: "This computer".to_owned(),
+                figures: Figures::All,
             }),
             move || gen_load.generation(),
-            move || detail(&tip_load.get(), "This device").into(),
+            move || detail(&tip_load.get(), "This computer").into(),
         );
         let mut tree = Tree::new(element.as_widget());
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -1165,11 +1297,10 @@ mod tests {
         let text = inner_state.text.borrow();
         assert_eq!(text.drawn_generation, Some(shared.generation()));
         assert_eq!(
-            text.value_levels,
-            [Level::Critical, Level::Warning, Level::Normal]
+            text.alerts.map(|alert| alert.is_some()),
+            [true, true, false]
         );
-        assert!((text.ring_specs[0].0 - 1.0).abs() < f32::EPSILON);
-        assert!(text.ring_specs[0].1.is_some());
+        assert!((text.fractions[0] - 1.0).abs() < f32::EPSILON);
         drop(text);
 
         // Verify a11y label updated live with the exact same stable identity.
@@ -1219,48 +1350,43 @@ mod tests {
         }
         assert!(messages.is_empty());
 
-        // Verify layout bounds stay identical even if re-measured across Waiting, 9%, and 100%,
-        // and that repeated layouts with unchanged font version reuse cached CaptionMetrics
-        // and drawn_generation without reshaping.
-        let drawn_before = tree.children[0]
-            .state
-            .downcast_ref::<DeviceLoadWidgetState>()
-            .text
-            .borrow()
-            .drawn_generation;
-        let builds_before = tree.children[0]
-            .state
-            .downcast_ref::<DeviceLoadWidgetState>()
-            .text
-            .borrow()
-            .metrics_builds;
-        assert_eq!(builds_before, 1);
-
-        let after_node = element
+        // The memory became high, which takes room to say, so the next
+        // redraw asks for one layout; the readings after it ask for none.
+        let relayout = |element: &mut Element<'_, Message>, tree: &mut Tree| {
+            let mut messages: Vec<Message> = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                tree,
+                &Event::Window(window::Event::RedrawRequested(
+                    t0 + Duration::from_secs(3),
+                )),
+                Layout::new(&initial_node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            shell.is_layout_invalid()
+        };
+        assert!(relayout(&mut element, &mut tree));
+        let high_node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        assert_eq!(initial_node.size(), after_node.size());
-        {
-            let text = tree.children[0]
-                .state
-                .downcast_ref::<DeviceLoadWidgetState>()
-                .text
-                .borrow();
-            assert_eq!(
-                text.metrics_builds, 1,
-                "layout must reuse cached CaptionMetrics when font version is unchanged"
-            );
-            assert_eq!(
-                text.drawn_generation, drawn_before,
-                "layout must preserve drawn_generation when metrics did not change"
-            );
+        assert!(high_node.size().width > initial_node.size().width);
+        shared.set(reading(12, 91, 25));
+        assert!(!relayout(&mut element, &mut tree));
+
+        // Back in quiet figures, and with none at all, the widget is as wide
+        // as it was, whatever they read. The caption metrics are measured
+        // once.
+        for load in [reading(100, 40, 25), reading(9, 9, 9), DeviceLoad::Waiting] {
+            shared.set(load);
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            assert_eq!(node.size(), initial_node.size());
         }
-
-        shared.set(DeviceLoad::Waiting);
-        let waiting_node = element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert_eq!(initial_node.size(), waiting_node.size());
         assert_eq!(
             tree.children[0]
                 .state
@@ -1270,6 +1396,57 @@ mod tests {
                 .metrics_builds,
             1
         );
+    }
+
+    #[test]
+    fn a_figure_is_high_from_eighty_until_it_is_under_seventy_five() {
+        let high = |percent, was| {
+            Gauge {
+                percent: Some(percent),
+            }
+            .is_high(was)
+        };
+        assert!(!high(79, false));
+        assert!(high(80, false));
+        assert!(high(75, true));
+        assert!(!high(74, true));
+        assert!(!Gauge { percent: None }.is_high(true));
+    }
+
+    #[test]
+    fn a_narrow_bar_shows_only_the_figures_that_are_high() {
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        use cosmic::iced::Size;
+
+        let shared = SharedDeviceLoad::new(reading(9, 40, 25));
+        let mut element: Element<'_, Message> = Element::new(DeviceLoadStatus {
+            load: shared.clone(),
+            device: "This computer".to_owned(),
+            figures: Figures::High,
+        });
+        let mut tree = Tree::new(element.as_widget());
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0));
+        let mut measure = || {
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            (node.size().width, nodes.root().len())
+        };
+        assert_eq!(measure(), (0.0, 0));
+        shared.set(reading(9, 40, 92));
+        let (disk, named) = measure();
+        assert!(disk > 0.0);
+        assert_eq!(named, 1);
+        shared.set(reading(95, 40, 92));
+        assert!(measure().0 > disk);
+        shared.set(DeviceLoad::Waiting);
+        assert_eq!(measure(), (0.0, 0));
     }
 
     #[test]

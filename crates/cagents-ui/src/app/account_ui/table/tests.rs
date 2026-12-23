@@ -1577,12 +1577,12 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         "Check failed: Codex did not answer · showing the last figures"
     );
 
-    // Used up says when it is back.
+    // Out of usage says until when.
     let mut account = account_with(Provider::Codex, 1, Some((1.0, resets_at)));
     account.usage_for_test().snapshot.as_mut().unwrap().status = UsageStatus::Limited;
     let used_up = problem_of(&account).unwrap();
     assert!(
-        used_up.text.starts_with("Used up · back "),
+        used_up.text.starts_with("Out of usage until "),
         "{}",
         used_up.text
     );

@@ -2547,6 +2547,7 @@ impl Application for Cagents {
         };
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
+        self.note_agent_in_front();
         #[cfg(target_os = "linux")]
         let task = self.reconcile_browser_menu(task);
         #[cfg(target_os = "linux")]
