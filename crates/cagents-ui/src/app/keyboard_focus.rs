@@ -23,6 +23,9 @@ pub(super) struct State {
     /// The pane focus-follows-mouse gave focus to, and the pane the person
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     pub(super) hover_focus: Option<HoverFocus>,
+    /// The comparison last opened from the source control panel with the
+    /// keyboard; see [`Cagents::return_to_review_row`].
+    pub(super) reviewed: Option<Reviewed>,
     /// The agent panes last in front, the latest first: the status bar goes
     /// on naming the account of the last one while a file or a page is; see
     /// [`Cagents::note_agent_in_front`].
@@ -33,6 +36,15 @@ pub(super) struct State {
     /// The pane whose commit box takes the keyboard once its changes are
     /// read, and since when; see [`Cagents::commit_box_due`].
     pub(super) commit_box: Option<(CardId, Instant)>,
+}
+
+/// A file's comparison and the pane whose inspector it was opened from. It
+/// says nothing about the pane once that shows something else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Reviewed {
+    pub(super) card: CardId,
+    pub(super) path: RepoPath,
+    pub(super) opener: CardId,
 }
 
 impl State {
@@ -752,6 +764,9 @@ impl Cagents {
             // Last, behind everything drawn in front of the pane.
             if let Some(dismiss) = self.pane_escape() {
                 return (self.dispatch(dismiss), Projection::Full);
+            }
+            if let Some(task) = self.return_to_review_row() {
+                return (task, Projection::Full);
             }
         }
         if let Some(backwards) = is_tab_press(&event)

@@ -879,10 +879,14 @@ impl<T: Application> Cosmic<T> {
 
             Action::KeyboardNav(message) => match message {
                 keyboard_nav::Action::FocusNext => {
-                    return iced::widget::operation::focus_next().map(crate::Action::Cosmic);
+                    return iced::widget::operation::focus_next()
+                        .map(crate::Action::Cosmic)
+                        .chain(self.app.on_focus_step());
                 }
                 keyboard_nav::Action::FocusPrevious => {
-                    return iced::widget::operation::focus_previous().map(crate::Action::Cosmic);
+                    return iced::widget::operation::focus_previous()
+                        .map(crate::Action::Cosmic)
+                        .chain(self.app.on_focus_step());
                 }
                 keyboard_nav::Action::Escape => return self.app.on_escape(),
                 keyboard_nav::Action::Search => return self.app.on_search(),

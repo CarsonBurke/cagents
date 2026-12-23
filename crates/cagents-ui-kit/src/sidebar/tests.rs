@@ -7072,6 +7072,150 @@ fn the_keyboard_returns_from_a_dialog_to_the_file_or_the_one_after_it() {
     assert_eq!(panel.space(&source), Some(("stage", "b.rs".into())));
 }
 
+/// A comparison gives the keyboard back to the row it was opened from, in
+/// each list, scrolled into view, and only in the panel it was opened in.
+#[test]
+fn a_comparisons_row_takes_the_keyboard_back_in_view() {
+    use cosmic::iced::advanced::widget::operation::Outcome;
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+
+    let names = (0..40)
+        .map(|index| format!("src/f{index:02}.rs"))
+        .collect::<Vec<_>>();
+    let entries = || {
+        names
+            .iter()
+            .map(|path| crate::repository::DiffEntry {
+                path: repo_path(path),
+                old_path: None,
+                kind: ChangeKind::Modified,
+                added_lines: Some(1),
+                removed_lines: Some(0),
+            })
+            .collect::<Vec<_>>()
+    };
+    let author = CommitIdentity {
+        name: "Author".into(),
+        email: "author@example.com".into(),
+        timestamp: 0,
+        offset_minutes: 0,
+    };
+    let mut source = changed_files(&[], &names.iter().map(String::as_str).collect::<Vec<_>>());
+    source.branch_changes =
+        BranchChanges::Ready(Arc::new(BranchChangesModel::new(BranchComparison {
+            base_ref: ref_name("refs/heads/trunk"),
+            base_oid: oid_of(0x22),
+            head: oid_of(0x11),
+            merge_base: oid_of(0x22),
+            entries: entries(),
+        })));
+    source.commit_changes = Some(CommitChanges {
+        commit: CommitRow::new(
+            &CommitSummary {
+                oid: oid_of(1),
+                parents: vec![],
+                author: author.clone(),
+                committer: author,
+                subject: "Change every file".into(),
+                body: String::new(),
+            },
+            &crate::ui_controls::Calendar::now(),
+        ),
+        visible_files: 200,
+        result: Some(Ok(entries())),
+    });
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+    let renderer = headless_renderer();
+    let panel = Id::new("inspector");
+    let back = |state: &SidebarState, within: &Id, scope: &ReviewScope, path: &str| {
+        let mut element: Element<'_, SidebarAction> =
+            widget::scrollable(git_inspector_panel(&model, state, false).body)
+                .id(panel.clone())
+                .height(300.0)
+                .into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(380.0, 300.0)),
+        );
+        let task: cosmic::iced::Task<()> =
+            focus_review_row(within.clone(), &main_key(), scope, &repo_path(path));
+        let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+        let Some(Some(cosmic::iced::runtime::Action::Widget(mut walk))) =
+            actions.next().now_or_never()
+        else {
+            panic!("it asks the widgets");
+        };
+        loop {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                walk.as_mut(),
+            );
+            match walk.finish() {
+                Outcome::Chain(next) => walk = next,
+                _ => break,
+            }
+        }
+        let mut found = MarkedControls::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        found.focused.map(|index| found.controls[index])
+    };
+    let unstaged = ReviewScope::Changes(ChangeArea::Unstaged);
+    let lists = [
+        (ChangesTab::Changes, unstaged.clone()),
+        (ChangesTab::Branch, ReviewScope::Branch),
+        (ChangesTab::History, ReviewScope::Commit(oid_of(1))),
+    ];
+    for (tab, scope) in &lists {
+        state.changes_tab = *tab;
+        for path in [&names[0], &names[30], &names[39]] {
+            let row = back(&state, &panel, scope, path)
+                .unwrap_or_else(|| panic!("{tab:?}: {path} takes the keyboard"));
+            assert_eq!(
+                row.mark,
+                back(&state, &panel, scope, path).unwrap().mark,
+                "the row has a name of its own"
+            );
+            assert_eq!(row.mark.kind, crate::interaction::RowKind::Item);
+            assert!(
+                row.top >= -0.5 && row.bottom <= row.view + 0.5,
+                "{tab:?}: {path} is in view: {row:?}"
+            );
+        }
+        assert_ne!(
+            back(&state, &panel, scope, &names[0]).unwrap().mark,
+            back(&state, &panel, scope, &names[30]).unwrap().mark
+        );
+        assert!(
+            back(&state, &Id::new("another"), scope, &names[30]).is_none(),
+            "{tab:?}: another pane's copy of the list is left alone"
+        );
+    }
+
+    // What isn't drawn hands over to the folder it is collapsed in, and
+    // failing that to its list's heading.
+    state.changes_tab = ChangesTab::Changes;
+    state.apply(&SidebarAction::ToggleChangeDirectory {
+        key: main_key(),
+        scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
+        path: repo_path("src"),
+    });
+    let kind = |path: &str| back(&state, &panel, &unstaged, path).map(|row| row.mark.kind);
+    assert_eq!(kind(&names[30]), Some(crate::interaction::RowKind::Folder));
+    assert_eq!(kind("gone.rs"), Some(crate::interaction::RowKind::Heading));
+}
+
 #[test]
 fn the_focused_file_stays_in_view_as_the_staged_list_grows() {
     let names = (0..40)
@@ -9403,6 +9547,7 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
                 Some(row_interaction::RevealInset::Enter(height)) => {
                     self.member_insets.push(*height)
                 }
+                Some(row_interaction::RevealInset::Pinned) => self.member_insets.push(0.0),
                 Some(row_interaction::RevealInset::Exit) => {
                     self.member_insets.pop();
                 }
