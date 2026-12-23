@@ -135,8 +135,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
-    /// What is at `address` under the name of `destination`. An address and
-    /// what its server said may hold credentials, so neither is logged.
+    /// What is at `address` under the name of `destination`, without asking
+    /// the person at the computer to sign in there. An address and what its
+    /// server said may hold credentials, so neither is logged.
     fn branch_at(
         &self,
         worktree: &Path,
@@ -150,10 +151,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         else {
             return RemoteBranch::Unanswered;
         };
-        match self
-            .executor
-            .execute(&command.timeout(REMOTE_ANSWERS), cancellation)
-        {
+        match self.executor.execute(
+            &asking_nobody(command).timeout(REMOTE_ANSWERS),
+            cancellation,
+        ) {
             // How `--exit-code` says that it has no such branch.
             Ok(output) if output.exit_code == Some(2) => RemoteBranch::Absent,
             Ok(output) if output.success => {
@@ -253,6 +254,35 @@ fn same_place(one: &OsStr, other: &OsStr) -> bool {
             .is_some_and(|(one, other)| one.same_repository(&other))
 }
 
+/// `command`, which asks a remote something, failing where it would have a
+/// person sign in. `GIT_TERMINAL_PROMPT` keeps Git from the terminal, but
+/// neither it nor SSH from a window, which nobody at the computer expects of
+/// a phone's look.
+fn asking_nobody(command: CommandSpec) -> CommandSpec {
+    // Git keeps the count of its settings in the environment beside them.
+    let settings = command
+        .environment
+        .get(OsStr::new("GIT_CONFIG_COUNT"))
+        .and_then(|count| count.to_str()?.parse::<u32>().ok())
+        .unwrap_or_default();
+    command
+        // A program that fails answers in place of one that asks.
+        .env("GIT_ASKPASS", "false")
+        .env("SSH_ASKPASS", "false")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        // Credential helpers go on giving what they have kept.
+        .env("GCM_INTERACTIVE", "never")
+        .env(
+            format!("GIT_CONFIG_KEY_{settings}"),
+            "credential.interactive",
+        )
+        .env(format!("GIT_CONFIG_VALUE_{settings}"), "false")
+        .env("GIT_CONFIG_COUNT", (settings + 1).to_string())
+        // A helper that asks all the same has no screen to do it on.
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+}
+
 /// Whether one of a remote's `fetched` refspecs keeps what it has as
 /// `reference` in a tracking branch.
 fn tracks(fetched: &[String], reference: &str) -> bool {
@@ -347,6 +377,38 @@ mod tests {
             "git@github.com:ada/shop.git"
         ));
         assert!(!same("/srv/shop.git", "/srv/fork.git"));
+    }
+
+    #[test]
+    fn a_remote_is_asked_without_a_window() {
+        let asked = asking_nobody(
+            CommandSpec::new("git")
+                .env("GIT_CONFIG_COUNT", "3")
+                .env("GIT_CONFIG_KEY_2", "url.there.insteadOf"),
+        );
+        for (name, value) in [
+            ("GIT_ASKPASS", "false"),
+            ("SSH_ASKPASS_REQUIRE", "never"),
+            ("GCM_INTERACTIVE", "never"),
+            ("GIT_CONFIG_COUNT", "4"),
+            ("GIT_CONFIG_KEY_2", "url.there.insteadOf"),
+            ("GIT_CONFIG_KEY_3", "credential.interactive"),
+            ("GIT_CONFIG_VALUE_3", "false"),
+        ] {
+            assert_eq!(
+                asked.environment.get(OsStr::new(name)),
+                Some(&OsString::from(value)),
+                "{name}"
+            );
+        }
+        for display in ["DISPLAY", "WAYLAND_DISPLAY"] {
+            assert!(
+                asked
+                    .removed_environment
+                    .iter()
+                    .any(|removed| removed == display)
+            );
+        }
     }
 
     #[test]
