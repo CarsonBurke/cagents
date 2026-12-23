@@ -16,6 +16,7 @@ import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.TerminalScreen
 import dev.cagents.mobile.protocol.Welcome
 import dev.cagents.mobile.protocol.WorkOptions
@@ -143,6 +144,8 @@ data class TerminalView(
     val session: String,
     /** The latest screen the computer sent; null until the first arrives. */
     val screen: TerminalScreen? = null,
+    /** Whether the computer follows it now, and so can read what is above [screen]. */
+    val followed: Boolean = false,
     /** Why it can no longer be followed, once it can't; the last screen stays beside it. */
     val ended: String? = null,
 )
@@ -445,6 +448,17 @@ class RemoteController(
         _state.update { state -> if (state.terminal?.session == session) state.copy(terminal = null) else state }
     }
 
+    /**
+     * Reads what the terminal the app follows printed: its newest rows, its
+     * screen's included, or those [above] a page read before. Only while the
+     * terminal is [followed][TerminalView.followed].
+     */
+    suspend fun readTerminalHistory(session: String, above: String?): TerminalHistory {
+        val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
+        return bridge.call(Call.ReadTerminalHistory(session, above)).history
+            ?: throw RequestFailed(RemoteError(ErrorCode.Internal, "The computer sent no terminal output."))
+    }
+
     private fun sync(session: String, kind: SyncKind) {
         syncs?.trySend(Sync(session, kind))
     }
@@ -744,6 +758,7 @@ class RemoteController(
                 if (wanted == watching) return@collectLatest
                 val previous = watching
                 watching = wanted
+                terminalLetGo()
                 try {
                     when {
                         wanted != null -> bridge.call(Call.WatchTerminal(wanted.session))
@@ -756,7 +771,13 @@ class RemoteController(
             }
         } catch (_: ConnectionLost) {
             // The next connection watches it again.
+        } finally {
+            terminalLetGo()
         }
+    }
+
+    private fun terminalLetGo() = _state.update { state ->
+        if (state.terminal?.followed == true) state.copy(terminal = state.terminal.copy(followed = false)) else state
     }
 
     /**
@@ -766,7 +787,7 @@ class RemoteController(
     private fun terminalEnded(session: String, message: String) {
         _state.update { state ->
             val held = state.terminal?.takeIf { it.session == session } ?: return@update state
-            state.copy(terminal = held.copy(ended = message))
+            state.copy(terminal = held.copy(ended = message, followed = false))
         }
         terminalWanted.update { wanted -> wanted?.takeIf { it.session != session } }
     }
@@ -1038,7 +1059,7 @@ class RemoteController(
             // A screen from a watch since replaced is no longer wanted.
             is Event.TerminalScreenUpdated -> _state.update { state ->
                 val held = state.terminal?.takeIf { it.session == event.screen.session && it.ended == null } ?: return@update state
-                state.copy(terminal = held.copy(screen = event.screen))
+                state.copy(terminal = held.copy(screen = event.screen, followed = true))
             }
             is Event.TerminalWatchEnded -> terminalEnded(event.ending.session, event.ending.message)
             is Event.Closing, is Event.Unknown -> Unit
