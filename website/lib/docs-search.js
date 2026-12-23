@@ -3,6 +3,7 @@
 // to the answer rather than to the page that has it somewhere. Pagefind builds
 // and searches the index; src/docs-search.js asks it.
 import { createIndex } from "pagefind";
+import { ELSEWHERE } from "./docs-tasks.js";
 import { docPages } from "./docs.js";
 
 const LANGUAGE = "en";
@@ -16,7 +17,7 @@ export function searchRecords({ pages, tasks, words }) {
   const ask = ({ path, id }, text) => asked.set(`/${path}#${id}`, [asked.get(`/${path}#${id}`), text].filter(Boolean).join(" "));
   for (const { tasks: list } of tasks) for (const task of list) ask(task, `${task.title} ${task.words}`);
   for (const entry of words) ask(entry, entry.words);
-  return Object.keys(docPages).flatMap((slug) => {
+  const guides = Object.keys(docPages).flatMap((slug) => {
     const { path, title, summary, parts } = pages[slug];
     return parts.map((part) => ({
       url: `/${path}${part.id ? `#${part.id}` : ""}`,
@@ -31,6 +32,8 @@ export function searchRecords({ pages, tasks, words }) {
       },
     }));
   });
+  const others = ELSEWHERE.map(({ url, title, text, words: ask }) => ({ url, language: LANGUAGE, content: text, meta: { title, ask } }));
+  return [...guides, ...others];
 }
 
 // The index's files, as { path, content } with paths under /pagefind/.

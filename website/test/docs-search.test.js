@@ -15,8 +15,8 @@ const QUESTIONS = {
   "how do I add a project": "/docs/workspace/#open-a-project-or-folder",
   "open a folder": "/docs/workspace/#open-a-project-or-folder",
   "start a new chat": "/docs/chat/",
-  "sign in to claude": "/docs/accounts/",
-  "add another account": "/docs/accounts/",
+  "sign in to claude": "/docs/accounts/#add-an-account-or-sign-in",
+  "add another account": "/docs/accounts/#add-an-account-or-sign-in",
   "resume a conversation": "/docs/resume/",
   "where are my old conversations": "/docs/resume/",
   "how do i create a worktree": "/docs/worktrees/",
@@ -39,6 +39,28 @@ const QUESTIONS = {
   "macos install blocked": "/docs/installation/#install-on-apple-silicon-macos",
   "dictation": "/docs/chat/#dictation",
   "copy .env to worktree": "/docs/worktree-setup/",
+  "find text in a finished terminal": "/docs/terminals/#search-a-finished-terminal",
+  "push to github": "/docs/source-control/#stage-commit-and-push",
+  "undo changes": "/docs/source-control/#stage-commit-and-push",
+  "rename a tab": "/docs/workspace/#open-terminals-chats-and-other-panes",
+  "two agents at once": "/docs/worktrees/",
+  "android": "/mobile/",
+  "make the font bigger": "/docs/settings/",
+  "turn off notifications": "/docs/notifications/",
+  "not logged in": "/docs/accounts/#add-an-account-or-sign-in",
+  "where are the logs": "/docs/diagnostics/",
+  "app crashes on startup": "/docs/diagnostics/",
+  "does it work on windows": "/docs/installation/#requirements",
+};
+
+// Questions in words lib/docs-tasks.js doesn't have for their answer, so they
+// find it by what the guides say. It must be among the first three results.
+const UNPROMPTED = {
+  "worktree location": "/docs/worktrees/#names-and-locations-for-new-worktrees",
+  "import cookies": "/docs/browser-logins/",
+  "linear tickets": "/docs/linear/",
+  "ntfy topic": "/docs/notifications/#phone-alerts-through-ntfy",
+  "systemd service": "/docs/daemon/#starting-at-boot",
 };
 
 const docs = renderDocs(new URL("../", import.meta.url));
@@ -73,6 +95,12 @@ test("a question finds its answer first", async (t) => {
   };
   for (const [question, url] of Object.entries(QUESTIONS)) {
     await t.test(question, async () => assert.equal((await ask(question))[0]?.url, url));
+  }
+  for (const [question, url] of Object.entries(UNPROMPTED)) {
+    await t.test(`unprompted: ${question}`, async () => {
+      const found = (await ask(question)).map((hit) => hit.url);
+      assert.ok(found.includes(url), found.join(", "));
+    });
   }
   for (const { title, path, id } of docs.tasks.flatMap(({ tasks }) => tasks)) {
     await t.test(`task: ${title}`, async () => {

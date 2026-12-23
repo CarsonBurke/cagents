@@ -109,12 +109,14 @@ If the agent you want isn't offered, see [If something goes wrong](#if-something
 
 ## Check the changes and commit them
 
-1. Press `Alt+I`, or `Cmd+Option+I` on a Mac, to show the inspector beside the
-   conversation, and open **Source control** in it.
-2. Under **Changes**, click a file to see what changed in it. If something isn't
-   right, tell the agent in the conversation.
-3. Point at the heading above the files and choose its **Stage all** button, or
-   stage only the files you want.
+1. Find the line in the inspector, the column beside the conversation, that counts
+   what changed, such as **1 file changed**. If you don't see the inspector, press
+   `Alt+I`, or `Cmd+Option+I` on a Mac.
+2. Click that line to list the files, then click a file to see what changed in it.
+   If something isn't right, tell the agent in the conversation.
+3. Click **+** beside **Unstaged** to stage those files for the commit, and beside
+   **Untracked** if the agent made new ones. A file's own **+** stages only that
+   file.
 4. Write a line in **Commit subject** and choose **Commit**.
 
 That is a finished piece of work. If the project has a remote, such as GitHub, the
@@ -152,7 +154,7 @@ accounts…** and sign in from the Accounts pane.
 
 **cagents doesn't open.** On Linux, check that you are in a Wayland session. Then
 run `cagents ui` in a terminal, which says why it stopped, and see
-[Diagnostics](diagnostics.md).
+[Crash reports and logs](diagnostics.md).
 
 **The Mac app says to move it to Applications.** Open the copy in Applications
 rather than the one in the disk image.

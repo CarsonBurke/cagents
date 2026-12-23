@@ -9,7 +9,7 @@
 // A link the site can't resolve fails the build.
 //
 // The guides describe main and people run the latest release, so a build that
-// can read that release's guides marks what changed after it (see `since`).
+// can read that release's guides marks what is newer than it (see `markNewer`).
 import { readFileSync, statSync } from "node:fs";
 import GithubSlugger from "github-slugger";
 import MarkdownIt from "markdown-it";
@@ -334,7 +334,7 @@ export const DOC_GROUPS = [
         },
       },
       diagnostics: {
-        title: "Diagnostics",
+        title: "Crash reports and logs",
         file: "diagnostics.md",
         intro: true,
         sections: [],
@@ -408,12 +408,14 @@ markdown.renderer.rules.table_close = (tokens, index, options, env) => {
   env.table = false;
   return `</table></div>\n`;
 };
-// In a table, a setting's name may wrap after an underscore or a dot, and a
-// shortcut after a plus, so the column needn't be as wide as the longest.
+// In a table, a setting's name may wrap after an underscore or a dot, and a long
+// shortcut after a plus, so the column needn't be as wide as the longest. A
+// short one stays whole, rather than leave its last key alone on a line.
+const LONG_CHORD = "Ctrl+Shift+Space".length;
 const CHORD = /^(?:Ctrl|Cmd|Alt|Option|Shift|F\d+)(?:\+|$)/;
 markdown.renderer.rules.code_inline = (tokens, index, options, env) => {
   const text = escapeHtml(tokens[index].content);
-  if (env.table && CHORD.test(text)) return `<code class="chord">${text.replace(/\+(?=.)/g, "+<wbr>")}</code>`;
+  if (env.table && CHORD.test(text)) return `<code class="chord">${text.length > LONG_CHORD ? text.replace(/\+(?=.)/g, "+<wbr>") : text}</code>`;
   return `<code>${env.table ? text.replace(/([_./])(?=\w)/g, "$1<wbr>") : text}</code>`;
 };
 markdown.renderer.rules.heading_open = (tokens, index) => {
@@ -464,7 +466,7 @@ const headingText = (inline) => inline.children.map((child) => (child.type === "
 
 // One guide, parsed once: its tokens, its title, the text before its first
 // section and its sections by heading, each heading with GitHub's id.
-function parseGuide(file, source) {
+export function parseGuide(file, source) {
   const tokens = markdown.parse(source, {});
   const slugger = new GithubSlugger();
   for (let index = 0; index < tokens.length; index++) {
@@ -614,23 +616,29 @@ const partText = (tokens) => tokens.flatMap((token) => {
 // the release doesn't have. Text that only moved is not new. Returns what is
 // newer: "parts" of the page, the whole "page" when its guide was written since
 // (the line under the title says so, once), or null.
+//
+// New text is not always about a new feature, so the notes say when the text
+// is from and what it means if something isn't there, not that the app changed.
 function markNewer(page, tokens, released) {
   const version = escapeHtml(released.version);
   const note = (html) => ({ type: "html_block", content: `<p class="docs-since">${html}</p>\n` });
-  const known = new Set(Object.values(released.guides).filter(Boolean)
-    .flatMap(({ intro, sections }) => partBlocks([...intro, ...sections.flatMap((section) => section.tokens)])));
+  // Where the release's guides say each thing: the guide and its heading.
+  const known = new Map();
+  for (const { file, intro, sections } of Object.values(released.guides).filter(Boolean)) {
+    for (const { id, tokens: part } of pageParts([...intro, ...sections.flatMap((section) => section.tokens)])) {
+      for (const text of partBlocks(part)) if (!known.has(text)) known.set(text, { file, id });
+    }
+  }
   const guide = released.guides[page.file];
   if (!guide) return "page";
   const releasedIds = guideIds(guide);
   const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(text)));
   for (const { at, id, tokens: part } of newer.reverse()) {
-    if (!partBlocks(part).some((text) => known.has(text))) {
-      tokens.splice(at, 0, note(`Written after ${version}, the latest release, so your copy may differ.`));
-      continue;
-    }
-    const hash = id && releasedIds.has(id) ? `#${id}` : "";
-    const then = `${REPOSITORY}/blob/${released.tag}/docs/${page.file}${hash}`;
-    tokens.splice(at, 0, note(`Changed after ${version}, the latest release, so your copy may differ. <a href="${escapeHtml(then)}">Read it as of ${version}</a>`));
+    // The same heading, or the one that had some of this text then.
+    const then = id && releasedIds.has(id) ? { file: page.file, id } : known.get(partBlocks(part).find((text) => known.has(text)));
+    tokens.splice(at, 0, note(then
+      ? `Updated since ${version}. If your copy looks different, <a href="${escapeHtml(`${REPOSITORY}/blob/${released.tag}/docs/${then.file}${then.id ? `#${then.id}` : ""}`)}">read this part as of ${version}</a>.`
+      : `Written since ${version}. If your copy doesn't have this, it comes with the next release.`));
   }
   return newer.length ? "parts" : null;
 }
@@ -748,8 +756,8 @@ export function renderDocsSidebar(current) {
 function renderVersion({ release }) {
   if (!release) return `<p class="docs-version">This page follows the newest code, which can be ahead of the latest release.</p>`;
   const version = escapeHtml(release.version);
-  if (release.newer === "page") return `<p class="docs-version">Written after cagents ${version}, the latest release, so some of it may look different in your copy.</p>`;
-  return `<p class="docs-version">For cagents ${version}, the latest release.${release.newer ? " What changed after it is marked." : ""} <a href="/${docPages.installation.path}#updating">Update yours</a></p>`;
+  if (release.newer === "page") return `<p class="docs-version">Written since cagents ${version}, the latest release. If your copy doesn't have something here, it comes with the next one.</p>`;
+  return `<p class="docs-version">For cagents ${version}, the latest release.${release.newer ? " Parts updated since are marked." : ""} <a href="/${docPages.installation.path}#updating">Update yours</a></p>`;
 }
 
 // One page: the sidebar, the article and its contents.

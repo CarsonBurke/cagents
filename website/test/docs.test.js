@@ -160,7 +160,7 @@ test("a section that changed after the release is marked, with the release's own
   const { pages: all } = renderDocs(root, undefined, released("devices.md", (text) => text.replace("## Agents on a device\n", "## Agents on a device\n\nThis said something else.\n").replace(/(## Updating a device\n\n)[^\n]+/, "$1Older words")));
   const { html, release } = all.devices;
   assert.equal(release.newer, "parts");
-  assert.deepEqual(notes(html), ['Changed after 9.9.9, the latest release, so your copy may differ. <a href="https://github.com/CarsonBurke/cagents/blob/v9.9.9/docs/devices.md#updating-a-device">Read it as of 9.9.9</a>'],
+  assert.deepEqual(notes(html), ['Updated since 9.9.9. If your copy looks different, <a href="https://github.com/CarsonBurke/cagents/blob/v9.9.9/docs/devices.md#updating-a-device">read this part as of 9.9.9</a>.'],
     "text the release has and main doesn't is not new here");
   assert.ok(html.indexOf('id="updating-a-device"') < html.indexOf("docs-since"));
   assert.equal(all.accounts.release.newer, null);
@@ -168,12 +168,16 @@ test("a section that changed after the release is marked, with the release's own
 
 test("a section or guide written after the release says so, and one that only moved doesn't", () => {
   const cut = (text) => text.replace(/### Dictation\n[\s\S]*?(?=\n## )|## Dictation\n[\s\S]*?(?=\n## )/, "");
-  assert.deepEqual(notes(renderDocs(root, undefined, released("user-guide.md", cut)).pages.chat.html), ["Written after 9.9.9, the latest release, so your copy may differ."]);
+  assert.deepEqual(notes(renderDocs(root, undefined, released("user-guide.md", cut)).pages.chat.html), ["Written since 9.9.9. If your copy doesn't have this, it comes with the next release."]);
   const reordered = (text) => text.replace(/(## Editor\n[\s\S]*?)(## Browser panes\n[\s\S]*?)(?=\n## )/, "$2\n\n$1");
   assert.deepEqual(notes(renderDocs(root, undefined, released("user-guide.md", reordered)).pages.editor.html), []);
+  // A new heading over text the release had under another one leads to that one.
+  const renamed = (text) => text.replace("## Updating a device\n\n", "## Keeping a device current\n\nOlder words.\n\n");
+  const split = renderDocs(root, (name) => (name === "devices.md" ? guide(name).replace("## Updating a device\n\n", "## Updating a device\n\nNewer words.\n\n") : guide(name)), released("devices.md", renamed)).pages.devices.html;
+  assert.match(notes(split)[0], /docs\/devices\.md#keeping-a-device-current">/);
   const page = renderDocs(root, undefined, released("getting-started.md", () => null)).pages["getting-started"];
   assert.deepEqual(notes(page.html), [], "the line under the title covers the whole page");
-  assert.match(renderDocPage(page), /<p class="docs-version">Written after cagents 9\.9\.9, the latest release, so some of it may look different in your copy\.<\/p>/);
+  assert.match(renderDocPage(page), /<p class="docs-version">Written since cagents 9\.9\.9, the latest release\. If your copy doesn't have something here, it comes with the next one\.<\/p>/);
 });
 
 test("the release's guides are read from its tag, and a failure leaves the build without them", async () => {
@@ -190,5 +194,10 @@ test("the release's guides are read from its tag, and a failure leaves the build
   const warnings = [];
   assert.equal(await fetchReleasedGuides({ tag_name: "v1.2.3" }, { fetch: answer(500), log: (message) => warnings.push(message) }), null);
   assert.match(warnings[0], /GitHub answered 500/);
+  const reply = (body, status = 200) => fetchReleasedGuides({ tag_name: "v1.2.3" }, { fetch: async () => new Response(body, { status }), log: (message) => warnings.push(message) });
+  assert.equal(await reply(""), null, "an empty answer isn't a guide");
+  assert.match(warnings[1], /must start with its # title/);
+  assert.equal(await reply("", 404), null, "a tag GitHub doesn't serve yet isn't a release without guides");
+  assert.match(warnings[2], /none of its guides/);
   assert.equal(await fetchReleasedGuides(null, { fetch: () => assert.fail("nothing to read") }), null);
 });

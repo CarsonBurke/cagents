@@ -1,13 +1,17 @@
 # Notifications
 
 cagents alerts you when an agent finishes, fails or needs an answer in the
-background, even with every window closed. Click an alert to open its
+background, even with every window closed. On Linux, click an alert to open its
 conversation. Opening a request never approves it.
 
 Choose what you are alerted to under **Settings → Notifications**, and use
 **Send test notification** there to check that your desktop shows them. For
 alerts on your phone, use [ntfy](#phone-alerts-through-ntfy) or
 [the cagents app](#phone-alerts-through-the-cagents-app).
+
+On a Mac, alerts come from Script Editor, and clicking one opens Script Editor
+rather than the conversation. If none appear, allow Script Editor under
+**System Settings → Notifications**.
 
 ## What desktop notifications show
 

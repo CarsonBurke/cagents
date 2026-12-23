@@ -75,7 +75,7 @@ if (search) {
   const escape = (text) => text.replace(/[&<>"]/g, (character) => `&${{ "&": "amp", "<": "lt", ">": "gt", '"': "quot" }[character]};`);
   // Pagefind marks the matched words with <mark> in excerpts it escaped itself.
   const result = ({ url, meta, excerpt }) =>
-    `<li><a href="${escape(url)}">${meta.page ? `<span class="result-page">${escape(meta.page)}</span>` : ""}<span class="result-title">${escape(meta.title)}</span><span class="result-excerpt">${excerpt.replace(/^[^\p{L}\p{N}<`"“(]+/u, "")}</span></a></li>`;
+    `<li><a href="${escape(url)}">${meta.page ? `<span class="result-page">${escape(meta.page)}</span>` : ""}<span class="result-title">${escape(meta.title)}</span><span class="result-excerpt">${excerpt.replace(/^(?:[,;:!?)\]…–—→]|\.(?=\s)|\s)+/u, "")}</span></a></li>`;
 
   const show = (html, message) => {
     list.innerHTML = html;
@@ -136,6 +136,9 @@ if (search) {
     list.hidden = true;
     input.blur();
   });
+  // Safari doesn't focus a link that's clicked, so pressing one would close the
+  // results before the click arrives; the box keeps the focus instead.
+  list.addEventListener("mousedown", (event) => event.preventDefault());
   // Results close when focus or a click leaves the search.
   search.addEventListener("focusout", (event) => {
     if (!search.contains(event.relatedTarget)) list.hidden = true;

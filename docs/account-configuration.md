@@ -1,5 +1,19 @@
 # Configuration for additional accounts
 
+cagents uses the accounts you are already signed in to in `claude`, `codex` and
+other agents. You can add more and choose one for each conversation.
+
+## Add an account or sign in
+
+1. Open **Settings → Accounts** and choose **Open Accounts**, or choose **Manage
+   accounts…** in the account menu under a chat's message box.
+2. Choose **Add account**, then the agent, and finish signing in the way it asks.
+   To add a login that already has its own folder, choose **Existing Claude
+   home** or the one for your agent.
+
+An account that needs it says **Signed out** in the same list, with **Sign in
+again** beside it.
+
 The Accounts pane creates a separate provider home for every added login.
 Existing system and linked homes are left unchanged.
 

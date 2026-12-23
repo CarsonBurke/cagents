@@ -69,6 +69,7 @@ window to a first finished piece of work.
   terminals launch a separate process, native chats start a separate
   conversation, and browser and repository panes open at the same location.
   Clones never share the original process or conversation.
+- **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and native chats
   use their provider's mark. Antigravity (`agy`) and Muse run as native chats
   too.
@@ -326,15 +327,20 @@ remembers the order and which sections are expanded.
 
 ### Stage, commit and push
 
+To commit, click the line that counts the changed files, click **+** beside
+**Unstaged** or beside one file to stage it, write a **Commit subject** and choose
+**Commit**. To undo a file's changes instead, use its **Discard** button, which
+asks first: Git can't bring back what you discard.
+
 The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names.
 - **Source control** provides diffs, staging, commits, push/publish, and history. Its
-  views are **Changes** (staged, unstaged, and untracked files), **Branch**
+  views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first
-  parent, or the empty tree for an initial commit). Changes and Branch show
+  parent, or the empty tree for an initial commit). Uncommitted and Branch show
   their file counts.
   The commit form has separate subject and optional description fields.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the
@@ -495,8 +501,9 @@ one and its agent can work without touching the files of another.
 
 To create one, right-click the project and choose **New worktree**, or open the
 Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
-**Create worktree**, and start a chat or terminal there. To delete one,
-right-click its row, or see [Removing a worktree](#removing-a-worktree).
+**Create worktree**, and start a chat or terminal there. To delete one, open the
+**⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
+[Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
 
 ### Names and locations for new worktrees
 
@@ -1320,16 +1327,6 @@ settings cover font family and size, line spacing, padding, cursor shape
 appears on the focused terminal when it has scrollback. The file format and
 every key are documented in [Configuration](configuration.md).
 
-### Search a finished terminal
-
-Press Ctrl+F in a terminal to search its output, including scrollback. Completed
-terminals keep read-only search, scrolling, selection and copying without keeping
-their process alive. Completed history is bounded to 8 MiB per terminal, including
-text, cell coordinates, colors and links. If older rows exceed this limit, a
-notice identifies how many rows were omitted. Closing the terminal releases its
-retained history. Resizing a completed terminal changes its viewport height while
-preserving the original line wrapping and column coordinates.
-
 ### Account usage in the window
 
 Account usage keeps itself current, so the Accounts pane and the status bar's
@@ -1498,7 +1495,8 @@ rest until it loads again. Closing the pane doesn't ask.
 
 A chat shows an agent's messages, tool activity and questions in the window,
 instead of the agent's own terminal screen. To start one, select a project,
-worktree or channel and choose **New conversation**, or press `Ctrl+T`. Choose
+worktree or channel and press `Ctrl+T` (`Cmd+T` on a Mac), or choose **New
+conversation** when nothing is open there. Choose
 the account, model and permission mode under the message box, type what you want
 done, and press **Enter**. The agent works in the folder you selected.
 
@@ -2145,6 +2143,16 @@ it, and provider session storage remains the source for resumed history.
   text. Hold Alt to send a drag to the agent, or Shift to select text in other
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
+
+### Search a finished terminal
+
+Press Ctrl+F in a terminal to search its output, including scrollback. Completed
+terminals keep read-only search, scrolling, selection and copying without keeping
+their process alive. Completed history is bounded to 8 MiB per terminal, including
+text, cell coordinates, colors and links. If older rows exceed this limit, a
+notice identifies how many rows were omitted. Closing the terminal releases its
+retained history. Resizing a completed terminal changes its viewport height while
+preserving the original line wrapping and column coordinates.
 
 ### Open links and files from a terminal
 

@@ -1,7 +1,7 @@
 // The latest release's guides, read from its tag when the site builds. The
 // site shows main's guides; these say which of their parts are newer than what
 // people have installed.
-import { guideFiles } from "./docs.js";
+import { guideFiles, parseGuide } from "./docs.js";
 import { releaseTag, releaseVersion } from "./release.js";
 
 const RAW = "https://raw.githubusercontent.com/CarsonBurke/cagents";
@@ -22,8 +22,11 @@ export async function fetchReleasedGuides(release, {
       const response = await fetch(`${RAW}/${tag}/docs/${file}`, { headers: { "User-Agent": "cagents-website-build" }, signal });
       if (response.status === 404) return [file, null];
       if (!response.ok) throw new Error(`GitHub answered ${response.status} for docs/${file}`);
-      return [file, await response.text()];
+      const text = await response.text();
+      parseGuide(file, text); // Throws here, not in the build, if it isn't a guide.
+      return [file, text];
     }));
+    if (guides.every(([, text]) => text === null)) throw new Error("GitHub has none of its guides");
     return { version: releaseVersion(release), tag, guides: Object.fromEntries(guides) };
   } catch (error) {
     log(`cagents website: not marking what is newer than ${tag} in the docs (${error.message})`);

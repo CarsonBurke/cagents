@@ -4846,6 +4846,12 @@ main:has(> .closing:last-child) + .footer {
 }
 
 @media (max-width: 30rem) {
+  .table-scroll td .chord {
+    padding-inline: 0.2em;
+    font-size: 0.75rem;
+    letter-spacing: -0.02em;
+  }
+
   .table-scroll :is(th, td) {
     padding-inline: 0.625rem;
   }
