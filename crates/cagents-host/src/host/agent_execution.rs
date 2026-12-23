@@ -3780,14 +3780,14 @@ pub(super) fn answers_grant(
     provider: crate::agent::Provider,
     command: &Command,
 ) -> bool {
-    let Command::Answer { request_id, .. } = command else {
+    let Some(request_id) = command.answered_request() else {
         return false;
     };
     refresh_retained_requests(handle);
     handle
         .requests()
         .iter()
-        .any(|request| request.id == *request_id && answer_grants(provider, request.kind))
+        .any(|request| request.id == request_id && answer_grants(provider, request.kind))
 }
 
 /// A retained provider reports its run Waiting through the durable outbox,
@@ -4359,6 +4359,7 @@ fn console(
             if !matches!(
                 command,
                 Command::Answer { .. }
+                    | Command::RevisePlan { .. }
                     | Command::SetModel { .. }
                     | Command::SetPermissionMode { .. }
             ) {

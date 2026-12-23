@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod acp;
+mod change_description;
 pub mod claude;
 mod claude_edits;
 mod claude_permissions;

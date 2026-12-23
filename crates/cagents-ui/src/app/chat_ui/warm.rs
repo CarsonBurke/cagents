@@ -189,6 +189,7 @@ mod tests {
                 description: String::new(),
                 fields: Vec::new(),
                 actions: Vec::new(),
+                subject: None,
             }],
             ..Snapshot::default()
         }

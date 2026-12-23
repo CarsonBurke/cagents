@@ -126,10 +126,7 @@ impl PendingCommand {
             followups: Vec::new(),
             recall: None,
             id,
-            request: match command {
-                Command::Answer { request_id, .. } => Some(request_id.clone()),
-                _ => None,
-            },
+            request: command.answered_request().map(str::to_owned),
             first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
@@ -163,6 +160,14 @@ impl PendingCommand {
     /// until the provider answers for it.
     pub(super) fn carry_first_prompt(&mut self, message: Outgoing) {
         self.carried = Some(message);
+    }
+
+    /// The answer to a request this command gives.
+    #[cfg(test)]
+    pub(super) fn answer(&self) -> Option<&Command> {
+        self.repeat
+            .as_ref()
+            .filter(|command| command.answered_request().is_some())
     }
 
     /// Whether this command stops something scheduled.
@@ -210,7 +215,13 @@ impl PendingCommand {
             .is_some_and(|outgoing| !outgoing.again.is_empty())
     }
 
+    /// The message this command carries. The changes to a plan are none of
+    /// their own: they go with its answer, and a request takes one answer, so
+    /// they can't arrive twice.
     fn message(&self) -> Option<&Outgoing> {
+        if self.request.is_some() {
+            return None;
+        }
         self.outgoing.as_ref().or(self.carried.as_ref())
     }
 
@@ -225,9 +236,11 @@ impl PendingCommand {
     }
 
     pub(super) fn has_fresh_unsent_prompt(&self) -> bool {
-        self.outgoing
-            .as_ref()
-            .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_empty())
+        self.request.is_none()
+            && self
+                .outgoing
+                .as_ref()
+                .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_empty())
     }
 
     /// The key the message this command carries is sent under.
@@ -773,6 +786,7 @@ impl Commands {
     /// `service`.
     pub(super) fn goes_to(&mut self, id: u64, service: HostSessionProof) {
         if let Some(pending) = self.in_flight.as_mut().filter(|pending| pending.id == id)
+            && pending.request.is_none()
             && let Some(message) = pending.outgoing.as_mut().or(pending.carried.as_mut())
         {
             message.service = Some(service);
@@ -836,17 +850,21 @@ impl Commands {
     /// of its kind asks the same. A model chosen, another, then the first
     /// again is a change of mind, and the last of them goes.
     pub(super) fn repeats(&self, command: &Command) -> bool {
-        if let Command::Answer { request_id, .. } = command {
+        if let Some(request) = command.answered_request() {
             // A request takes one answer; a second click, whichever choice it
             // was on, comes too late.
-            return self
-                .iter()
-                .any(|pending| pending.request.as_ref() == Some(request_id));
+            return self.answering(request);
         }
         self.iter()
             .filter(|pending| pending.same_kind(command))
             .last()
             .is_some_and(|pending| pending.repeat.as_ref() == Some(command))
+    }
+
+    /// Whether an answer to `request` is on its way.
+    pub(super) fn answering(&self, request: &str) -> bool {
+        self.iter()
+            .any(|pending| pending.request.as_deref() == Some(request))
     }
 
     /// Whether a command is carrying held follow-ups to the provider.
@@ -952,7 +970,7 @@ impl Commands {
         self.waiting
             .iter()
             .position(|(pending, command)| match command {
-                Command::Answer { .. } => true,
+                command if command.answered_request().is_some() => true,
                 Command::Interrupt => snapshot.busy && (pending.at_once || !coming),
                 _ => false,
             })
@@ -1098,10 +1116,7 @@ impl Commands {
                     continue;
                 }
             }
-            return matches!(
-                command,
-                Command::Prompt { attachments, .. } if !attachments.is_empty()
-            );
+            return command.carries_attachments();
         }
         false
     }
@@ -1127,10 +1142,7 @@ impl Commands {
                 followups = true;
                 return false;
             }
-            !matches!(
-                command,
-                Command::Prompt { attachments, .. } if !attachments.is_empty()
-            )
+            !command.carries_attachments()
         });
         let unconfirmed = !again.is_empty();
         for (message, command) in again {
@@ -1204,22 +1216,23 @@ impl Commands {
     }
 
     /// Forgets every command, as when the connection they went over is
-    /// gone. Returns the messages that had not been accepted, in order.
+    /// gone. Returns the messages that had not been accepted, in order, with
+    /// the changes to a plan an answer carried.
     ///
     /// A message never confirmed stays as it is: returned to the composer,
     /// it could be sent twice, and forgotten, one that never arrived would
     /// be lost. The conversation lets go of it once it shows it.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
         self.settling.clear();
-        self.ahead = None;
         let pending = self
             .in_flight
             .take()
+            .into_iter()
+            .chain(self.ahead.take())
             .map(|mut pending| {
                 let command = pending.message.take();
                 (pending, command)
             })
-            .into_iter()
             .chain(
                 std::mem::take(&mut self.waiting)
                     .into_iter()
@@ -1251,7 +1264,11 @@ impl Commands {
             accepted: Instant::now(),
         };
         let message = match pending.outgoing.take() {
-            Some(outgoing) => Some(outgoing).filter(|outgoing| !outgoing.arrived),
+            // Changes to a plan went with its answer, and the plan leaving is
+            // all the conversation shows of them.
+            Some(outgoing) => {
+                Some(outgoing).filter(|outgoing| !outgoing.arrived && pending.request.is_none())
+            }
             None => pending.carried.take(),
         };
         if let Some(outgoing) = message {
@@ -3251,6 +3268,52 @@ mod tests {
             );
             assert!(runtime.commands.is_idle(), "{mode:?} {sent}");
             assert!(runtime.composer.text().trim().is_empty());
+        }
+    }
+
+    /// An answer with changes to a plan goes ahead of a message not yet
+    /// answered for, with files or without. The connection lost then, what
+    /// was written comes back.
+    #[test]
+    fn plan_changes_that_went_ahead_come_back_when_the_connection_is_lost() {
+        let changes = "Smaller steps";
+        for command in [
+            Command::Answer {
+                request_id: "plan".into(),
+                action: "deny".into(),
+                answers: Vec::new(),
+            },
+            Command::RevisePlan {
+                request_id: "plan".into(),
+                text: changes.into(),
+                attachments: vec![Attachment::file("sketch.png")],
+            },
+        ] {
+            let (mut app, card, target) = sending_mid_turn(PromptMode::Steer, "And the docs");
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let snapshot = runtime.snapshot.clone();
+            let mut pending = PendingCommand::new(u64::MAX, &command);
+            pending.outgoing = Some(Outgoing::new(
+                changes.to_owned(),
+                Vec::new(),
+                PromptMode::Send,
+                &snapshot,
+            ));
+            runtime.commands.waiting.push_back((pending, command));
+            assert!(runtime.commands.next(&snapshot, true).is_some());
+            assert!(runtime.commands.ahead.is_some());
+            let unsent = runtime.commands.abandon();
+            assert!(
+                unsent
+                    .iter()
+                    .any(|outgoing| outgoing.prompt.text() == changes),
+                "{:?}",
+                unsent
+                    .iter()
+                    .map(|outgoing| outgoing.prompt.text())
+                    .collect::<Vec<_>>()
+            );
+            assert!(chat_runtime(&app, card).commands.is_idle());
         }
     }
 

@@ -56,6 +56,17 @@ struct Limited {
     courier: Option<Courier>,
 }
 
+/// Whether a limit stopped the turn. The failure is on record before the turn
+/// has ended, and until then no limit stops the conversation. One with a
+/// subagent at work has no end until that is done.
+fn ran_out(handle: &runtime::Handle) -> bool {
+    handle
+        .failure()
+        .is_some_and(|failure| failure.contains("limit"))
+        && !handle.turn_accepted()
+        && (handle.finished_at().is_some() || !handle.background_subagents().is_empty())
+}
+
 impl Drop for Limited {
     fn drop(&mut self) {
         self.courier = None;
@@ -176,11 +187,7 @@ impl Limited {
         std::fs::create_dir_all(history.parent().unwrap()).unwrap();
         std::fs::write(history, TOOL_RAN).unwrap();
         self.prompt(self.chat.id, prompt);
-        eventually("the account running out", || {
-            handle
-                .failure()
-                .is_some_and(|failure| failure.contains("limit"))
-        });
+        eventually("the account running out", || ran_out(&handle));
     }
 
     /// The conversation's transcript under `account`.
@@ -637,11 +644,7 @@ fn a_limited_conversation_goes_on_under_an_account_with_room_once() {
         .keep(&chat.accounts.default, UsageStatus::Ok, 0.0);
     chat.show(successor);
     chat.prompt(successor, "USAGE_LIMIT");
-    eventually("the second account running out", || {
-        handle
-            .failure()
-            .is_some_and(|failure| failure.contains("limit"))
-    });
+    eventually("the second account running out", || ran_out(&handle));
     for _ in 0..3 {
         chat.scan();
     }
@@ -1309,6 +1312,28 @@ fn a_move_waits_for_a_subagent_that_still_works() {
         handle.background_subagents().is_empty()
     });
     // It looks again within seconds.
+    chat.assert_moved();
+}
+
+/// A first turn can be seen to run out before it confirms its conversation.
+#[test]
+fn a_conversation_confirmed_after_its_limit_goes_on() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_conversation_confirmed_after_its_limit_goes_on",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::new();
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEFORE_SESSION");
+    let handle = chat.handle(chat.chat.id);
+    assert_eq!(handle.confirmed_session_id(), None);
+    chat.assert_stays(1);
+    std::fs::write(chat.root.join("name-session"), "").unwrap();
+    eventually("the conversation being confirmed", || {
+        handle.confirmed_session_id().is_some()
+    });
     chat.assert_moved();
 }
 
