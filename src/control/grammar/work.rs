@@ -51,10 +51,50 @@ pub enum WorkCommand {
         #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
         limit: Option<usize>,
     },
+    /// List or change the comments you keep on branches and pull requests.
+    #[command(
+        after_help = "Alone, `cagents work comments` lists every branch and pull request with \
+            comments that no agent was given yet, also once it is finished and off the board. A \
+            comment goes to no agent on its own, and not to GitHub. Only you can add, edit or remove one; agents can read them."
+    )]
+    Comments {
+        #[command(subcommand)]
+        command: Option<WorkCommentsCommand>,
+    },
     /// Inspect, initialize, trust, untrust, prepare, or run a repository's `.cagents/worktree.toml` setup.
     Setup {
         #[command(subcommand)]
         command: WorkSetupCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkCommentsCommand {
+    /// Keep a comment on a card's work.
+    #[command(group(clap::ArgGroup::new("body").required(true).args(["text", "file"])))]
+    Add {
+        /// The card's branch, its worktree's path, or its pull request's
+        /// number or address.
+        item: String,
+        #[command(flatten)]
+        message: super::messages::MessageArgs,
+        /// The open project the card belongs to, by name or path. The
+        /// default is the project containing the current directory.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Change what a comment that waits says.
+    #[command(group(clap::ArgGroup::new("body").required(true).args(["text", "file"])))]
+    Edit {
+        /// The comment's ID, or the start of it, from `cagents work comments`.
+        id: String,
+        #[command(flatten)]
+        message: super::messages::MessageArgs,
+    },
+    /// Remove a comment that waits.
+    Remove {
+        /// The comment's ID, or the start of it, from `cagents work comments`.
+        id: String,
     },
 }
 

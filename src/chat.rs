@@ -8,6 +8,8 @@ pub mod command_reading;
 pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
+#[cfg(any(test, feature = "ui", feature = "host"))]
+pub mod cut_markdown;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
 pub mod edit_preview;

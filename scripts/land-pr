@@ -28,7 +28,10 @@ two minutes; the sentinel, through scripts/gh-test-sentinel, the same way. Once
 every check it lists has passed, the head's workflow runs are read too, since
 one that hasn't started a job lists no check. A PR is refused when merging it
 into main now would change what a Rust lane CI covers builds, and CI has not run
-that lane on its head, as when it was last pushed before CI covered it.
+that lane on its head, as when it was last pushed before CI covered it. The
+same goes for the script contract workflows, whose path filters leave no trace
+of a run they did not start: main's scripts/script-contracts says which of them
+the merge needs.
 
 Once it lands, the build host's side of this machine's native-evidence tasks
 for the PR is cleaned, as `scripts/native-evidence --remote HOST --task DIR
@@ -85,6 +88,13 @@ RUST_WORKFLOW = ".github/workflows/rust.yml"
 RUST_CI_FILES = {RUST_WORKFLOW, "scripts/rust-ci", "scripts/script_reads.py"}
 RUST_LANES = re.compile(r"^        lane: \[(.+)\]$", re.MULTILINE)
 RUST_STEPS = {"Build and lint", "Test"}
+# Plans the script contract suites and says which workflows run them, from
+# recorded durations. Such a run's title ends with the branch it was planned to
+# merge into. A title without one is from when the first workflow ran every job.
+SCRIPT_PLANNER = "scripts/script-contracts"
+SCRIPT_DURATIONS = "scripts/script-contracts-durations.json"
+SCRIPT_WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows/script-contracts-more.yml")
+RUN_BASE = re.compile(r" \(into (\S+)\)\Z")
 BASE = "main"
 REFRESH = 120  # gh-pr-status shares one read per PR in this interval.
 MINIMUM_WAIT = 15
@@ -1152,6 +1162,12 @@ def read_actions(repository, path, key):
     return body[key]
 
 
+def workflow_file(run):
+    """The file of the workflow RUN is of. Its `name` is the run's title when
+    the workflow gives runs one."""
+    return run["path"].partition("@")[0]
+
+
 def assess_runs(root, repository, number, branch, head):
     """`assess`'s verdict on HEAD's workflow runs, once its checks have passed.
 
@@ -1164,34 +1180,36 @@ def assess_runs(root, repository, number, branch, head):
     for run in sorted(runs, key=lambda run: run["run_number"]):
         latest[run["workflow_id"], run["head_branch"]] = run
     # A run has a conclusion only once it has ended.
-    waiting = [run["name"] for run in latest.values() if not run["conclusion"]]
-    broken = [run["name"] for run in latest.values() if run["conclusion"] not in (None, "success", "neutral", "skipped")]
+    waiting = [workflow_file(run) for run in latest.values() if not run["conclusion"]]
+    broken = [workflow_file(run) for run in latest.values() if run["conclusion"] not in (None, "success", "neutral", "skipped")]
     if broken:
         return "failed", ", ".join(broken)
     if waiting:
         return "wait", f"waiting for {', '.join(waiting)}"
-    needed = lanes_needed(root, head)
-    if needed:
-        needed -= lanes_run(repository, [run for (_, at), run in latest.items() if at == branch])
-    if needed:
-        plural = "s" if len(needed) > 1 else ""
-        return "unrun", (f"CI has not run the {lane_list(sorted(needed))} lane{plural} this change needs. "
-                         f"Closing and reopening the pull request starts {'them' if plural else 'it'} at the same head; "
-                         "land again once the run is listed, a few seconds later: "
+    fetch_main(root)  # It may have moved while CI ran.
+    tree, _ = merged_tree(root, head)
+    if tree is None:
+        return "green", "checks passed"  # In conflict with main, which landing looks at next.
+    own = [run for (_, at), run in latest.items() if at == branch]
+    lanes = lanes_needed(root, tree)
+    if lanes:
+        lanes -= lanes_run(repository, own)
+    unrun = [f"the {lane_list(sorted(lanes))} lane{'s' if len(lanes) > 1 else ''}"] if lanes else []
+    unrun += sorted(script_workflows_needed(root, tree) - script_workflows_run(own))
+    if unrun:
+        return "unrun", (f"CI has not run {lane_list(unrun)}, which this change needs. "
+                         "Closing and reopening the pull request starts what it needs at the same head; "
+                         "land again once the new runs are listed, a few seconds later: "
                          f"gh pr close {number} -R {repository} && gh pr reopen {number} -R {repository}")
     return "green", "checks passed"
 
 
-def lanes_needed(root, head):
-    """The Rust lanes CI covers that HEAD's merge with the current main changes.
+def lanes_needed(root, tree):
+    """The Rust lanes CI covers that TREE, a head's merge with the current main, changes.
 
     The workflow plans by the same rule on the merge it was given, so a head it
     last saw before main moved, was retargeted or covered another lane may need
     one it did not run; a new run plans on the merge judged here."""
-    fetch_main(root)  # It may have moved while CI ran.
-    tree, _ = merged_tree(root, head)
-    if tree is None:
-        return set()  # In conflict with main, which landing looks at next.
     workflow = git(root, "show", f"{tree}:{RUST_WORKFLOW}", check=False)
     if workflow.returncode:
         return set()  # The merge has no such workflow to run them.
@@ -1209,12 +1227,46 @@ def lanes_run(repository, runs):
     """The lanes RUNS built and tested, rather than found nothing to do for."""
     ran = set()
     for run in runs:
-        if run["path"].partition("@")[0] != RUST_WORKFLOW:
+        if workflow_file(run) != RUST_WORKFLOW:
             continue
         for job in read_actions(repository, f"runs/{run['id']}/jobs?per_page=100", "jobs"):
             passed_steps = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
             if passed_steps >= RUST_STEPS:
                 ran.add(job["name"].removeprefix("Rust "))
+    return ran
+
+
+def script_workflows_needed(root, tree):
+    """The script contract workflows that have to run for TREE, a head's merge
+    with the current main.
+
+    Main's own planner says so, whatever this checkout's age, and not the pull
+    request's: one that changes the planner needs every workflow it leaves."""
+    main = f"refs/remotes/origin/{BASE}"
+    present = set(git(root, "ls-tree", "--name-only", tree, "--", *SCRIPT_WORKFLOWS).stdout.splitlines())
+    changed = [path for path in git(root, "diff", "--no-renames", "--name-only", "-z", main, tree)
+               .stdout.split("\0") if path]
+    if not present or not changed or SCRIPT_PLANNER in changed:
+        return present if changed else set()
+    with tempfile.TemporaryDirectory(prefix="land-pr-planner-") as copy:
+        for revision, path in ((main, SCRIPT_PLANNER), (tree, SCRIPT_DURATIONS)):
+            target = Path(copy, path)
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(git(root, "show", f"{revision}:{path}").stdout)
+        planner = script_loader.load_repo_script(copy, SCRIPT_PLANNER, name="main_script_contracts")
+        return planner.required_workflows(changed) & present
+
+
+def script_workflows_run(runs):
+    """The script contract workflows among RUNS, which have passed, but for one
+    planned to merge into another branch, before the pull request was retargeted."""
+    ran = set()
+    for run in runs:
+        base = RUN_BASE.search(run["display_title"])
+        if base is None and workflow_file(run) == SCRIPT_WORKFLOWS[0]:
+            ran |= set(SCRIPT_WORKFLOWS)
+        elif base is not None and base[1] == BASE:
+            ran.add(workflow_file(run))
     return ran
 
 

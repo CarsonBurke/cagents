@@ -1386,6 +1386,20 @@ fn record_height(
     }
 }
 
+/// Whether `event` is a button or finger going down or up.
+fn is_press_or_release(event: &Event) -> bool {
+    use iced::touch;
+    matches!(
+        event,
+        Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))
+            | Event::Touch(
+                touch::Event::FingerPressed { .. }
+                    | touch::Event::FingerLifted { .. }
+                    | touch::Event::FingerLost { .. }
+            )
+    )
+}
+
 impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
     for Column<'a, Message>
 {
@@ -1963,6 +1977,17 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
             (redraw.before)();
         }
         let state = tree.state.downcast_mut::<State>();
+        // A row out of view has only a press or its release to hear of, by
+        // which its controls give up the keyboard and the press they were
+        // held by. It is never the pointer's, wherever its place falls.
+        let reaches_all = is_press_or_release(event);
+        let cursor_over = |shown: bool| {
+            if shown {
+                Some(cursor)
+            } else {
+                reaches_all.then_some(mouse::Cursor::Unavailable)
+            }
+        };
         if self.rows.is_tree_mounted() {
             if let Some(elements) = state
                 .mounted_elements
@@ -1974,7 +1999,8 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                     .zip(&mut tree.children)
                     .zip(layout.children())
                 {
-                    if child_layout.bounds().intersection(viewport).is_some() {
+                    let shown = child_layout.bounds().intersection(viewport).is_some();
+                    if let Some(cursor) = cursor_over(shown) {
                         elem.as_widget_mut().update(
                             child,
                             event,
@@ -1995,7 +2021,8 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 .zip(&mut tree.children)
                 .zip(layout.children())
             {
-                if child_layout.bounds().intersection(viewport).is_some() {
+                let shown = child_layout.bounds().intersection(viewport).is_some();
+                if let Some(cursor) = cursor_over(shown) {
                     self.rows[*index]
                         .content
                         .as_mut()

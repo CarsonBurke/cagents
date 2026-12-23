@@ -1122,12 +1122,14 @@ Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
 after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
-it uses the newest checked commit. Once a main fetch is due, the test pass
+it uses the newest checked commit. If main has moved by the time a check ends,
+the next tick checks the new tip before any evidence build or test lane runs.
+Once a main fetch is due, a running pass likewise
 yields after its current lane and saves completed results for that revision.
-The next tick checks main before resuming that pass. Two hours after its first
-attempt to run a lane, the pass stops giving way: it joins the ordinary build
-queue and runs its remaining lanes in one tick, and an evidence build of a
-newer tip waits for it. Main is then checked again when the pass ends, so on a
+The next tick checks main before resuming that pass. Two hours after it could
+first run a lane, the pass stops giving way: it joins the ordinary build
+queue and runs its remaining lanes in one tick, and an evidence build
+waits for it. Main is then checked again when the pass ends, so on a
 busy host a steady run of merges can't put off a test verdict all day, and a
 compile break waits at most one pass to be reported. A release that asks for
 another commit's tests meanwhile also waits for the pass to end. A release can request an
@@ -1176,7 +1178,9 @@ Once the checks are done, the sentinel bisects any check failures and reports
 a test verdict still waiting to be sent. If the tip compiled, it then builds
 the three executables [native evidence](#native-evidence) uses, before that
 tip's tests: a test pass runs a lane per tick over hours, and Before sides
-near main's tip would otherwise compile main themselves meanwhile. While a
+near main's tip would otherwise compile main themselves meanwhile. It gives
+way to newer tips for at most two hours, counted until a build finishes, and
+then builds the newest checked commit. While a
 pass of another commit is running, it builds at most one tip each half hour.
 It keeps the executables under `builds/` for the six newest built commits,
 about 0.6 GiB each. This build joins the ordinary queue and uses the shared
@@ -2613,24 +2617,50 @@ for integration targets, broader suites and explicit ignored-test workflows.
 
 #### Rust lanes in CI
 
-`.github/workflows/rust.yml` builds, lints and tests the `cli` and `editor`
-lanes on GitHub's hosted runners, taking no build slot on fw16. The `host`,
-`ui`, `dictate` and `cef` lanes, native evidence and every measurement still
-need fw16.
+`.github/workflows/rust.yml` builds, lints and tests the `cli`, `editor`, `ui`
+and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
+`dictate` and `cef` lanes, native evidence and every measurement still need
+fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
+runs, so it also fails on a warning from the workspace's crates.
 
-A pull request runs the covered lanes its merge result changes something in, by
-the rule `scripts/land-pr` uses, or both when it changes how the lanes run in CI.
-A file under `scripts/` counts only for lanes that build Rust which uses it:
-`scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
-such as `"scripts/cef-dist"`, with what they import. Each lane runs without the
-scripts it isn't known to use, so a test that needs one of those fails.
-Write the path as one literal, or name it in that file's `OTHERS`.
-Each lane is one job and one check, `Rust cli` or `Rust editor`, that runs what
-`mise run test:LANE` runs, so it also fails on a warning from the workspace's
-crates. A lane the change can't affect builds nothing: its job passes seconds
-after it starts, and its log says `needed=false`. A newer push cancels the older
-run. `scripts/land-pr` also waits for a run that has listed no check yet, as one
-does while the run it supersedes is ending.
+A pull request runs `cli` and `editor`, each when its merge result changes
+something in that lane by the rule `scripts/land-pr` uses, and both when it
+changes how lanes run in CI. A file under `scripts/` counts only for lanes that
+build Rust which uses it: `scripts/script_reads.py` finds the scripts Rust names
+as a whole string literal, such as `"scripts/cef-dist"`, with what they import.
+Each lane runs without the scripts it isn't known to use, so a test that needs
+one of those fails. Write the path as one literal, or name it in that file's
+`OTHERS`.
+
+A lane the change can't affect builds nothing: its job passes seconds after it
+starts, and its log says `needed=false`. A newer push cancels the older run.
+`scripts/land-pr` also waits for a run that has listed no check yet, as one does
+while the run it supersedes is ending.
+
+The `ui` and `host` lanes hold a runner for much longer, so they run only when
+asked for: once for the head that goes to review, or for a merge train's union.
+Ask with a pull request's number, or a branch:
+
+```sh
+scripts/rust-ci request NUMBER
+scripts/rust-ci request NUMBER --lanes host
+scripts/rust-ci request merge-train/NAME --lanes cli,editor,ui,host
+```
+
+It prints the run, which tests the exact head the pull request or branch had,
+without merging `main` into it, and runs every lane you name whether or not the
+change affects it. The branch must already contain this version of the workflow,
+and can't be a fork's.
+
+Read the result from the run. `scripts/gh-pr-status` and `scripts/land-pr` don't
+look at requested runs, so a pull request can show green and land while its
+requested `ui` or `host` lane is failing or still running.
+
+Some tests pass without checking anything when a tool they need is missing. The
+workflow installs those the lanes are known to need, including fish as the login
+shell. The job's summary and `verdict.json` name each test that still skipped,
+found by what it printed, and those need fw16. When you write such a test, have it
+print `skipped: ` and the reason, and add its tool to the workflow.
 
 `scripts/land-pr` refuses a pull request when its merge with the current `main`
 needs a lane CI has not run on its head: the head was last pushed before CI
@@ -2647,29 +2677,30 @@ A failed job's summary names the compiler errors and failed tests. Its
 read-only token, no secrets and no cache. They wait only for a runner, which they
 share with releases, Pages and the script contracts.
 
-To test a commit that isn't a pull request, such as a merge train's union, push
-it to a branch under `merge-train/` and name it when starting the workflow:
-
-```sh
-gh workflow run rust.yml -R CarsonBurke/cagents --ref merge-train/NAME -f lanes=cli,editor -f sha=SHA
-```
-
-It is refused unless that branch is at exactly SHA, and the branch must contain
-the workflow. The job of a lane you didn't name passes without running anything,
-so take each lane's result from its own `verdict.json`.
-
 #### Script contracts
 
 GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts`. Every job checks out the event's own commit: a pull
 request's merge result, which is also where GitHub reads the workflow from, so
-the suite list and the files it tests always come from the same tree. The
-workflow is four jobs, since every pull request of the account shares its 20
-hosted runners. Each job works out the same plan and runs its own part, five
-suites at once. The first also makes the source checks: it refuses missing,
-symlinked or unlisted suites and shell syntax errors, then checks formatting
-and the protocol contract, before its suites start. When a change needs fewer
-than four jobs, the rest end as soon as they have planned.
+the suite list and the files it tests always come from the same tree. There are
+at most four jobs, since every pull request of the account shares its 20 hosted
+runners. Each job works out the same plan and runs its own part, five suites at
+once. The first, in `script-contracts.yml`, also makes the source checks: it
+refuses missing, symlinked or unlisted suites and shell syntax errors, then
+checks formatting and the protocol contract, before its suites start. The other
+three are in `script-contracts-more.yml`. When a change needs fewer jobs than
+it started, the rest end as soon as they have planned.
+
+Each workflow's `paths` filter keeps it from starting, and from waiting for a
+runner, for a pull request that can't need it: the first when only the website,
+the mobile clients or guides change, the second also when only Rust sources do.
+`tests/script_contracts.py` holds the filters to the plan. GitHub shows nothing
+for a workflow it did not start, so `scripts/land-pr` works out from the merge
+with the current `main` which of the two are needed, by `main`'s own copy of the
+planner, and refuses a pull request whose head has no run of one. A run also
+doesn't count when its title says it was planned to merge into another branch,
+as a stacked pull request's was before it was retargeted. Closing and reopening
+the pull request starts what is missing at the same head, as for the Rust lanes.
 
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than
@@ -2679,21 +2710,28 @@ suite shares its runner with four others, which may be its own shards, so its
 tests must keep files, ports and home directories in places of their own, and
 must not count processes or files that they did not make.
 
-A pull request whose change is only Rust sources (`.rs` files under `src/`,
-`crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
-`tests/fixtures/`, runs only the suites that test or read one of them;
-formatting and the protocol checks always run. No suite compiles Rust or
-renders documentation, so most suites cannot be affected by such a change. A
-suite reads one of these files when it is among the suite's `sources`, or
-matches one of its `reads` globs, which scanning suites such as the
-credential guard declare. Any other changed path or event runs every suite,
-and every `main` push runs them all, so a dependency the manifest misses is
-caught as soon as it merges. A pull request whose change Git cannot say is
-refused, since each of its jobs has to plan the same suites. When a
-suite starts reading Rust sources or Markdown from the checkout, directly or
-through Git, list them in its `sources` or `reads`; `verify` refuses a `reads`
-glob that matches no file. The first job always runs the planner's own suite,
-`tests/script_contracts.py`, since the selection could skip it.
+A pull request runs the suites that its change can affect: those whose own file
+it changes, and those that declare a changed file. A suite declares the files it
+tests or reads as `sources`, or as `reads` globs when there are too many to
+list. A check that only looks through the whole tree, such as the credential
+guard, gives it as `scans`, which select the suite but don't count as declaring
+the file. A pull request runs every suite when it changes what runs them (the
+script, the workflow or its setup action), or a file that no suite declares and
+that isn't in `UNREAD`: the Rust, mobile and website trees, `tests/fixtures/`
+and Markdown, which suites read only where they say so. The source checks run
+whenever the first workflow does, among them the planner's own suite,
+`tests/script_contracts.py`, which the selection could skip. A pull request whose change Git cannot say is
+refused, since each of its jobs has to plan the same suites.
+
+Declarations stay complete because a suite fails when it opens, imports, links
+to or starts a tracked file that it doesn't declare, wherever it runs, and names
+the file. What this can't see is a file that a program started by the suite
+reads, one that Git reads from the repository's history, one the suite only
+lists or checks for, and a script it starts by a relative path other than as the
+program or its first operand, or without `subprocess`. A change to such a file alone
+would not run the suite on its pull request; the `main` push after it runs
+every suite and would fail. When a suite starts a script that loads another,
+declare both. `verify` refuses a glob that matches no file.
 
 Run the same steps locally:
 
