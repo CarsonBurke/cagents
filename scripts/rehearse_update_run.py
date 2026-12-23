@@ -3013,7 +3013,8 @@ class Rehearsal:
             # The in-app update downloads and installs NEW itself.
             if not args.fail_new_daemon and not args.feed:
                 self.call('stage',args.new_dir,args.new_version,args.new_installer,timeout=180)
-            self.call('desktop','start','--limit','900', timeout=None)
+            # Going back installs and opens the windows twice more.
+            self.call('desktop','start','--limit','1500' if args.go_back else '900', timeout=None)
             self.open_windows(['main','second'])
             code, _ = self.call('seed', *seed_flags(args), timeout=180+6*args.scale_chats, check=False)
             if code:
