@@ -2638,7 +2638,12 @@ one of those fails. Write the path as one literal, or name it in that file's
 `OTHERS`.
 
 A lane the change can't affect builds nothing: its job passes seconds after it
-starts, and its log says `needed=false`. A newer push cancels the older run.
+starts, and its log says `needed=false`. When a pull request changes only paths
+that neither lane builds or reads, such as `crates/cagents-ui` or most scripts,
+the workflow's `paths` filter keeps both jobs from starting, so they wait for no
+runner. `tests/lane_reads.py` holds the filter to the same rule, and fails when a
+path would start no workflow at all, since `scripts/land-pr` waits for a first
+check. A newer push cancels the older run.
 `scripts/land-pr` also waits for a run that has listed no check yet, as one does
 while the run it supersedes is ending.
 
@@ -2667,6 +2672,28 @@ It prints the run, which tests the exact head the pull request or branch had,
 without merging `main` into it, and runs every lane you name whether or not the
 change affects it. The branch must already contain this version of the workflow,
 and can't be a fork's.
+
+Every branch and pull request shares the 20 runners, so a request asks for no
+more than it needs:
+
+- A lane that already ran at that head, or is running or queued, isn't started
+  again, whether it was requested or the pull request runs it. The command names
+  the run and how it ended, with the `gh run rerun` command for a failed one. A
+  pull request's lane tests its merge with `main` rather than the head alone,
+  and one still queued may yet find that the change needs nothing from it.
+- While a merge train's lane waits for a runner, or a check of a pull request
+  that isn't a draft does, the command says what it is waiting for and keeps
+  running. It starts the lanes at the head the branch has then, after 30 minutes
+  at the latest, so run it in the background if your shell stops long commands.
+  The branch's own checks don't hold it back, and a `merge-train/` branch's
+  request never waits.
+- Requests waiting on one machine share one look at GitHub every two minutes,
+  kept in `~/.cache/cagents-rust-ci`. If GitHub refuses one, they look again when
+  it says to, or after two minutes, and still try to start at the same limit.
+  If GitHub refuses that too, the command fails and has started nothing.
+- Once the new run is started, the branch's requests for older heads are
+  cancelled if none of their lanes had started and the new request names them all.
+  One that can't be cancelled is named, and runs too.
 
 Read the result from the run. `scripts/gh-pr-status` and `scripts/land-pr` don't
 look at requested runs, so a pull request can show green and land while its
@@ -2734,10 +2761,13 @@ guard, gives it as `scans`, which select the suite but don't count as declaring
 the file. A pull request runs every suite when it changes what runs them (the
 script, the workflow or its setup action), or a file that no suite declares and
 that isn't in `UNREAD`: the Rust, mobile and website trees, `tests/fixtures/`
-and Markdown, which suites read only where they say so. The source checks run
-whenever the first workflow does, among them the planner's own suite,
-`tests/script_contracts.py`, which the selection could skip. A pull request whose change Git cannot say is
-refused, since each of its jobs has to plan the same suites.
+and Markdown, which suites read only where they say so, and `UNTESTED`, the
+scripts no suite runs. When only suites' entries change in the script, a pull
+request runs the suites with a new or edited entry, and those that read the
+script, instead. The source checks run whenever the first workflow does, among
+them the planner's own suite, `tests/script_contracts.py`, which the selection
+could skip. A pull request whose change Git cannot say is refused, since each of
+its jobs has to plan the same suites.
 
 Declarations stay complete because a suite fails when it opens, imports, links
 to or starts a tracked file that it doesn't declare, wherever it runs, and names

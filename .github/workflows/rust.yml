@@ -8,6 +8,52 @@ run-name: ${{ github.base_ref && format('{0} (into {1})', github.event.pull_requ
 # and every measurement, still run on the build host.
 on:
   pull_request:
+    # What neither lane of a pull request builds or reads. GitHub decides this
+    # without a runner, where a lane that plans to do nothing first waits for
+    # one. A path left out here costs only that wait: tests/lane_reads.py fails
+    # when one is listed that a lane needs, by scripts/land-pr's own rule, which
+    # also refuses a pull request that needs a lane that did not run.
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!website/**"
+      - "!mobile/**"
+      - "!.github/**"
+      - "!tests/*.py"
+      - "!crates/browser-import/**"
+      - "!crates/cagents-browser/**"
+      - "!crates/cagents-chat-host/**"
+      - "!crates/cagents-conversation-history/**"
+      - "!crates/cagents-fixture-workspace/**"
+      - "!crates/cagents-git-watch/**"
+      - "!crates/cagents-host/**"
+      - "!crates/cagents-terminal-host/**"
+      - "!crates/cagents-ui/**"
+      - "!crates/cagents-ui-accounts/**"
+      - "!crates/cagents-ui-composer/**"
+      - "!crates/cagents-ui-settings/**"
+      - "!crates/cagents-ui-terminal/**"
+      - "!crates/cagents-ui-transcript/**"
+      - "!crates/cosmic-text-contracts/**"
+      - "!crates/ghostty-vt/**"
+      - "!crates/ghostty-vt-sys/**"
+      - "!crates/iced-contracts/**"
+      - "!scripts/**"
+      # The scripts these lanes run or their tests read.
+      - ".github/workflows/rust.yml"
+      - "scripts/build-ceditor-product"
+      - "scripts/cargo-lane"
+      - "scripts/cargo_artifacts.py"
+      - "scripts/cargo_warnings.py"
+      - "scripts/fixture_home.py"
+      - "scripts/git_ancestry.py"
+      - "scripts/install-ceditor"
+      - "scripts/lane_manifest.py"
+      - "scripts/rust-ci"
+      - "scripts/script_reads.py"
+      # No other workflow starts for these, and scripts/land-pr waits for a
+      # pull request's first check.
+      - "docs/*/**.md"
   # `scripts/rust-ci request` asks for lanes at a branch's exact head: a pull
   # request's, or the union a merge train pushed to a merge-train/ branch. Only
   # someone who can write to the repository can.

@@ -1167,6 +1167,12 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
         browser_shortcut(card, &press(keyboard::Key::Character("l".into()), primary)),
         Some(Message::FocusBrowserAddress(_))
     ));
+    for (typed, step) in [("=", 1), ("+", 1), ("-", -1), ("0", 0)] {
+        assert!(matches!(
+            browser_shortcut(card, &press(keyboard::Key::Character(typed.into()), primary)),
+            Some(Message::BrowserView(_, browser_view::Action::Zoom(zoomed))) if zoomed == step
+        ));
+    }
     // Shift selects by word in the address field and is not a browser chord.
     assert!(browser_shortcut(card, &press(left, alt | keyboard::Modifiers::SHIFT)).is_none());
 }
@@ -2315,9 +2321,9 @@ fn a_checkouts_filter_beneath_the_palette_neither_opens_nor_takes_focus() {
     );
 }
 
+/// An app whose focused pane is a browser, laid out in the window's frame.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_browser_address_beneath_the_palette_takes_no_focus() {
+pub(super) fn app_showing_a_page() -> (Cagents, CardId) {
     let (mut app, card) = super::browser_menu::tests::app_with_page();
     let page = Url::parse("https://example.test/").unwrap();
     app.card_state_mut(card).unwrap().kind = CardKind::Browser(crate::model::BrowserSession {
@@ -2330,14 +2336,59 @@ fn the_browser_address_beneath_the_palette_takes_no_focus() {
         fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
     });
     drop(app.workspace.resize_viewport(1600.0));
+    (app, card)
+}
+
+/// Draws the window's frame with the keyboard in `control`, as a focus
+/// operation leaves it, and applies what the frame's widgets report.
+#[cfg(target_os = "linux")]
+pub(super) fn draw_focused(app: &mut Cagents, control: Option<&widget::Id>) {
+    use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, mouse, window};
+    let mut renderer = headless_renderer();
+    let mut published = Vec::new();
+    let mut ui = UserInterface::build(frame(app), CLICK_WINDOW, Cache::new(), &mut renderer);
+    if let Some(control) = control {
+        ui.operate(&renderer, &mut focusable::focus::<()>(control.clone()));
+    }
+    let _ = ui.update(
+        &[Event::Window(window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut published,
+    );
+    drop(ui);
+    for message in published {
+        if let cosmic::Action::App(message @ Message::BrowserTyping { .. }) = message {
+            drop(app.update(message));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_browser_address_beneath_the_palette_takes_no_focus() {
+    let (mut app, card) = app_showing_a_page();
     click_field_beneath_the_palette(
         &mut app,
         &card_control_id(card, "browser.address"),
-        |message| matches!(message, Message::BrowserAddressFocus { focused: true, .. }),
+        |message| {
+            matches!(
+                message,
+                Message::BrowserTyping {
+                    control: Some(ChromeControl::Address),
+                    ..
+                }
+            )
+        },
         |app| {
             assert!(matches!(
                 app.cards.get(&card),
-                Some(CardRuntime::Browser(browser)) if !browser.address_focused
+                Some(CardRuntime::Browser(browser)) if browser.typing.is_none()
             ));
         },
     );
@@ -8292,7 +8343,9 @@ fn an_agent_waits_out_its_worktrees_deletion_for_its_row_attach() {
     let _ = app.update(Message::ProjectUi(project_ui::Action::Deleted {
         capture: Box::new(app.capture_worktree_removal(&target)),
         target,
-        result: Err("the worktree has changes".into()),
+        result: Err(worktree_deletion::Failure::retry(
+            "the worktree has changes",
+        )),
     }));
     // The card is started, by the row attach or by the sweep hydrating it
     // outright, and no hibernated agent is left waiting on the deletion.
@@ -18066,6 +18119,8 @@ fn deleting_a_worktree_mounts_its_confirmation_and_confirming_starts_the_deletio
         "with nothing blocking it, the confirming button is offered: {labels:?}"
     );
 
+    app.project_ui
+        .answer_deletion_check(worktree_id, worktree_deletion::Answer::clean());
     let _ = app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete));
     assert!(
         app.project_ui
@@ -18098,9 +18153,13 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
     );
     let _ = app.open_candidates(None);
     let candidate = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(candidate, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        candidate,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
 
     let _ = app.delete_dismissed_worktrees(
         vec![candidate],
@@ -18156,9 +18215,13 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
         worktree_gone: false,
         session_ended: false,
     };
-    app.candidates_selection_ui
-        .confirmed
-        .insert(id, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        id,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     app.settings.set_candidates_enabled(false);
     let _ = app.sync_candidates_enabled();
     assert!(!app.candidates_ui.reading());
@@ -18252,9 +18315,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // One confirmed under another identity is kept, and the notice says so
     // after the dismissal's own summary.
-    app.candidates_selection_ui
-        .confirmed
-        .insert(named, (project, WorktreeId::new(), "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        named,
+        (
+            (project, WorktreeId::new(), "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(
@@ -18271,9 +18338,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Two candidates confirmed with the same checkout delete it once.
     for id in [named, unnamed] {
-        app.candidates_selection_ui
-            .confirmed
-            .insert(id, (project, worktree, "/repo/feature".into()));
+        app.candidates_selection_ui.confirmed.insert(
+            id,
+            (
+                (project, worktree, "/repo/feature".into()),
+                worktree_deletion::Answer::clean().consent(false).unwrap(),
+            ),
+        );
     }
     let _ = app.delete_dismissed_worktrees(
         vec![named, unnamed],
@@ -18289,9 +18360,13 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
 
     // Another batch's completion leaves this one's confirmation alone.
     let pending = crate::candidates::CandidateId::new_v4();
-    app.candidates_selection_ui
-        .confirmed
-        .insert(pending, (project, worktree, "/repo/feature".into()));
+    app.candidates_selection_ui.confirmed.insert(
+        pending,
+        (
+            (project, worktree, "/repo/feature".into()),
+            worktree_deletion::Answer::clean().consent(false).unwrap(),
+        ),
+    );
     let _ =
         app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), None, false);
     assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));

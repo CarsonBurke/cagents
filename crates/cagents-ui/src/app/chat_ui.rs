@@ -4944,7 +4944,7 @@ fn model_list_to_top(target: Target) -> Task<Message> {
 pub(in crate::app) mod tests;
 
 #[cfg(test)]
-mod test_support;
+pub(in crate::app) mod test_support;
 
 #[cfg(test)]
 #[path = "chat_ui/first_start_checkpoint_tests.rs"]
