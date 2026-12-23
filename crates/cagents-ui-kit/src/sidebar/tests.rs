@@ -16012,6 +16012,21 @@ fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
     );
 }
 
+/// A folder says what it holds with a dot, but a conflict in it with the
+/// letter a conflicted file has, which needs no color to be told apart.
+#[test]
+fn a_folder_with_a_conflict_has_its_letter() {
+    let texts = |status| {
+        drawn_texts(tree_git_mark(status, true), 100.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts(TreeGitStatus::Conflicted), ["U"]);
+    assert!(texts(TreeGitStatus::Modified).is_empty());
+    assert!(texts(TreeGitStatus::Untracked).is_empty());
+}
+
 #[test]
 fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
     use ChangeArea::{Conflict, Staged, Unstaged, Untracked};

@@ -1852,12 +1852,18 @@ fn files_section_parts<'a>(
 }
 
 /// A Files row's Git status: the mark and color Changes gives the file, or for
-/// a folder a dot in the color of what it holds. Changes tells an added file
+/// a folder a dot in the color of what it holds. A folder that holds a conflict
+/// has the conflict's letter instead: it is what has to be found, and a dot
+/// tells it apart by color alone. Changes tells an added file
 /// from an untracked one by the section it is in, which the tree lacks, so
 /// here the added one has its letter.
-fn tree_git_mark<'a>(status: TreeGitStatus, directory: bool) -> Element<'a, SidebarAction> {
+pub(super) fn tree_git_mark<'a>(
+    status: TreeGitStatus,
+    directory: bool,
+) -> Element<'a, SidebarAction> {
     let tone = status.tone();
-    let mark: Element<'a, SidebarAction> = if directory {
+    let dot = directory && status != TreeGitStatus::Conflicted;
+    let mark: Element<'a, SidebarAction> = if dot {
         widget::container(widget::Space::new())
             .width(FOLDER_MARK_SIZE)
             .height(FOLDER_MARK_SIZE)

@@ -374,7 +374,8 @@ The Source control and Files views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
-  folder has a dot when something in it changed; hover either to read it.
+  folder has a dot when something in it changed, or the U of a conflict in it;
+  hover either to read it.
 - **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
   history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
