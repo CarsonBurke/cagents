@@ -573,17 +573,20 @@ impl Connection {
 
     /// Send the phone what changed since it was last sent anything.
     fn publish(&self, followed: &mut Followed, refresh: Option<ReadCheckpoint>) {
+        // Finding the pictures reads the disk, which ending the watch must not
+        // wait for.
+        let update = self.current.active().then(|| {
+            followed
+                .mirror
+                .update(&followed.session, &followed.snapshot, refresh.is_some())
+        });
         let publication = self.current.send(|| {
             if let Some(refresh) = &refresh {
                 followed.read_checkpoint = uuid::Uuid::new_v4();
                 followed.read_notice = refresh.notice;
                 self.outbox.ok(refresh.id);
             }
-            if let Some(mut update) =
-                followed
-                    .mirror
-                    .update(&followed.session, &followed.snapshot, refresh.is_some())
-            {
+            if let Some(mut update) = update.flatten() {
                 if update.reset {
                     update.read_checkpoint = Some(followed.read_checkpoint.to_string());
                 }

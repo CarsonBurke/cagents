@@ -157,6 +157,18 @@ impl Known {
     /// The pictures `item` shows, as the phone is told of them: none, nor
     /// whether a file exists, to one that may not see the files.
     pub fn of(&mut self, item: &chat::Item, directory: &Path) -> Vec<api::Picture> {
+        self.with(item, directory, &[])
+    }
+
+    /// Like [`Self::of`], but looks only for the files `held` doesn't tell
+    /// of, so that text still arriving doesn't ask the disk for all of them
+    /// with every word.
+    pub fn with(
+        &mut self,
+        item: &chat::Item,
+        directory: &Path,
+        held: &[api::Picture],
+    ) -> Vec<api::Picture> {
         if !self.files {
             return Vec::new();
         }
@@ -169,6 +181,9 @@ impl Known {
         addresses(item)
             .into_iter()
             .filter_map(|address| {
+                if let Some(held) = held.iter().find(|held| held.address == address) {
+                    return Some(held.clone());
+                }
                 let path = located(&address, directory)?;
                 let (mut picture, modified) = self.picture(&path);
                 picture.id = id(&address);

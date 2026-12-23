@@ -87,7 +87,6 @@ import dev.cagents.mobile.client.diffHint
 import dev.cagents.mobile.client.fullOutputHint
 import dev.cagents.mobile.client.imageHint
 import dev.cagents.mobile.client.isBlankThinking
-import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.Item
@@ -273,7 +272,7 @@ internal fun StepDetail(item: Item, context: TimelineContext, hint: String?) {
                     OwnPicture(pictures, body.description, room = maxWidth.value, tallest = STEP_PICTURE)
                 }
             } else if (hint == null) {
-                Text("On the computer", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ImageRow(item.id, body, onDetail, null)
             }
         }
         else -> Unit
@@ -362,9 +361,9 @@ private fun AssistantText(item: Item, body: ItemBody.Text, context: TimelineCont
         color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
     )
-    context.updateForPictures?.let { computer ->
+    context.noPictures?.let { hint ->
         if (remember(body.text) { namesPicture(body.text) }) {
-            Box(Modifier.padding(horizontal = 16.dp)) { UpdateHint(pictureHint(computer)) }
+            Box(Modifier.padding(horizontal = 16.dp)) { UpdateHint(hint) }
         }
     }
 }

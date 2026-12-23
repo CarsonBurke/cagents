@@ -1514,3 +1514,71 @@ fn an_image_a_tool_returned_can_be_read() {
     ));
     assert_eq!(update.items[0].pictures[0].height, 3);
 }
+
+#[test]
+fn a_phone_shown_no_files_still_reads_the_images_the_computer_stored() {
+    let mut mirror = Mirror::new(Provider::Claude, place(), false);
+    let mut image = text("image", "");
+    image.role = chat::Role::User;
+    let mut told = |reference| {
+        image.content = chat::ItemContent::Image {
+            path: "shot.gif".into(),
+            description: "A photo".into(),
+            reference,
+            steered: false,
+        };
+        let update = mirror
+            .update("session", &snapshot(vec![image.clone()]), true)
+            .unwrap();
+        let api::ItemBody::Image { available, .. } = update.items[0].body else {
+            panic!("an image")
+        };
+        (available, update.items[0].pictures.len())
+    };
+    let stored = chat::ImageReference {
+        id: uuid::Uuid::nil(),
+        number: 1,
+        device: uuid::Uuid::nil(),
+        name: "shot".into(),
+        sha256: String::new(),
+        extension: "gif".into(),
+    };
+    assert_eq!(told(Some(stored)), (true, 0));
+    assert_eq!(told(None), (false, 0));
+}
+
+#[test]
+fn text_still_arriving_keeps_what_was_told_of_its_pictures() {
+    let folder = tempfile::tempdir().unwrap();
+    let shot = folder.path().join("shot.gif");
+    std::fs::write(&shot, b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let shows = |body: &str| snapshot(vec![text("answer", body)]);
+    mirror
+        .update("session", &shows("![After](shot.gif)"), true)
+        .unwrap();
+    std::fs::remove_file(&shot).unwrap();
+    let more = mirror
+        .update("session", &shows("![After](shot.gif) Say"), false)
+        .unwrap();
+    assert!(more.items.is_empty());
+    assert_eq!(more.appends.len(), 1);
+    // One named since is looked for.
+    let another = mirror
+        .update(
+            "session",
+            &shows("![After](shot.gif) Say ![B](b.gif)"),
+            false,
+        )
+        .unwrap();
+    let pictures = &another.items[0].pictures;
+    assert!(pictures[0].unavailable.is_none());
+    assert!(pictures[1].unavailable.is_some());
+}

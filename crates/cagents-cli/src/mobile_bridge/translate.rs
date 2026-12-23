@@ -721,10 +721,13 @@ pub fn item(item: &chat::Item, place: &Place) -> api::Item {
     }
 }
 
-/// Tells the phone of the pictures an item shows, and that an image item is
-/// one it can read.
+/// Tells the phone of the pictures an item shows, and whether the one an image
+/// item is can be read. An image of which nothing is told stays as it was: one
+/// the computer stored can be read by a phone that is shown no files.
 fn show_pictures(item: &mut api::Item, pictures: Vec<api::Picture>) {
-    if let api::ItemBody::Image { available, .. } = &mut item.body {
+    if let api::ItemBody::Image { available, .. } = &mut item.body
+        && !pictures.is_empty()
+    {
         *available = pictures.iter().any(|picture| picture.unavailable.is_none());
     }
     item.pictures = pictures;
@@ -1014,7 +1017,11 @@ impl Mirror {
                 continue;
             }
             let mut current = item(source, &self.place);
-            let pictures = self.pictures.of(source, &self.place.directory);
+            let known = match &held {
+                Some((_, held)) if !look_again => &held.pictures[..],
+                _ => &[],
+            };
+            let pictures = self.pictures.with(source, &self.place.directory, known);
             show_pictures(&mut current, pictures);
             if let (Some(login), api::ItemBody::Delivery { body, .. }) =
                 (refused_login(self.provider, source), &mut current.body)

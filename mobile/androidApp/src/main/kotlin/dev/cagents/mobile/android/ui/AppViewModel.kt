@@ -130,7 +130,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun unsent(computer: String): Int = byId(computer)?.unsent() ?: 0
 
     /** Takes [computer] off this phone, with everything kept for it. */
-    fun remove(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.removing(it.key) } ?: all }
+    fun remove(computer: String) {
+        graph.computers.update { all -> all.byId(computer)?.let { all.removing(it.key) } ?: all }
+        forgetPictures(computer)
+    }
 
     /**
      * Saves how a computer is reached, as typed by hand: [computer] in a new

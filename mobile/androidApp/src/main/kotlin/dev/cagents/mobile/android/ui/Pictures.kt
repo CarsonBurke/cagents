@@ -37,6 +37,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.ConnectionLost
@@ -66,6 +68,12 @@ private object KeptPictures {
     }
 }
 
+/** Lets go of the pictures of [computer]'s chats, which left this phone. */
+internal fun forgetPictures(computer: String) {
+    KeptPictures.files.snapshot().keys.filter { it.computer == computer }.forEach(KeptPictures.files::remove)
+    KeptPictures.drawn.snapshot().keys.filter { it.first.computer == computer }.forEach(KeptPictures.drawn::remove)
+}
+
 /** Pictures opened at full size: [figures] of one [item], the [first] in front. */
 internal data class OpenFigures(val item: String, val figures: List<Figure>, val first: Int)
 
@@ -87,7 +95,7 @@ internal class ChatPictures(private val vm: MainViewModel, private val session: 
     private suspend fun decode(item: String, picture: Picture, width: Int): Bitmap {
         val key = key(item, picture)
         val bytes = KeptPictures.files[key] ?: fetch(item, picture).also { KeptPictures.files.put(key, it) }
-        return withContext(Dispatchers.IO) { pictureBitmap(bytes, width) ?: throw UndrawablePicture() }
+        return withContext(Dispatchers.IO) { drawable(bytes, width) ?: throw UndrawablePicture() }
     }
 
     /** Waits for the computer while it is away, and starts over where a new connection ended the transfer. */
@@ -111,6 +119,13 @@ internal class ChatPictures(private val vm: MainViewModel, private val session: 
             }
         }
     }
+}
+
+/** The picture, or null when it can't be drawn, also for want of memory: one picture less is no reason to end the app. */
+private fun drawable(bytes: ByteArray, width: Int): Bitmap? = try {
+    pictureBitmap(bytes, width)
+} catch (_: OutOfMemoryError) {
+    null
 }
 
 private const val RETRY_MS = 1000L
@@ -217,6 +232,7 @@ internal fun PictureView(figure: Figure, of: ItemFigures, drawn: Drawn, modifier
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+            .semantics { if (bitmap == null) contentDescription = figure.caption.ifEmpty { "Picture" } }
             .clickable(onClickLabel = if (failure == null) "Show at full size" else "Try again") {
                 if (failure == null) {
                     of.chat.open(OpenFigures(of.item, of.figures, of.figures.indexOfFirst { it === figure }.coerceAtLeast(0)))
@@ -237,7 +253,7 @@ internal fun PictureView(figure: Figure, of: ItemFigures, drawn: Drawn, modifier
                 contentScale = if (drawn.cropped) ContentScale.Crop else ContentScale.Fit,
             )
             failed != null -> Text(
-                "$failed Tap to try again.",
+                if (failed.endsWith("ry again.")) failed else "$failed Tap to try again.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(12.dp),

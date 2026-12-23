@@ -908,7 +908,8 @@ from the text it holds: an address or path names nothing here. It sends only
 PNG, JPEG, GIF and WebP files, whatever the text names, up to 8 MiB. Images in
 the person's own text have no `pictures`, and neither have those on the web:
 nobody fetches them, since that would tell their host about the conversation.
-Files are looked at again when a watch begins and when a turn ends.
+Files are looked at when the text first names them, and again when a watch begins
+and when a turn ends.
 
 An agent can be led to name a file, by a page it read for one, so a phone that
 may only read is shown none: `pictures` is in its welcome's `withheld`, and it

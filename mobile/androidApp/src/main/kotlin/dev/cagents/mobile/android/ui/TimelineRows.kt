@@ -104,10 +104,10 @@ internal class TimelineContext(
     val onDetail: ((TranscriptDetail) -> Unit)?,
     val updateOn: String?,
     val streaming: String?,
-    /** Shows pictures where they are; null on a computer too old to say what they are. */
+    /** Shows pictures where they are; null where the computer doesn't tell this phone of them. */
     val pictures: ChatPictures? = null,
-    /** That computer, to name in the hint to update it. */
-    val updateForPictures: String? = null,
+    /** What the person can do about that, said beneath an answer that names some. */
+    val noPictures: String? = null,
 )
 
 /** One row of the timeline: prose in full, work as lines that open on a tap. */

@@ -80,7 +80,9 @@ import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
+import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.conversationTimeline
+import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.sendNowCaption
@@ -331,6 +333,7 @@ internal data class Capabilities(
     private val served: Set<Feature> = emptySet(),
     private val missing: Set<Feature> = emptySet(),
     val computer: String = "",
+    private val withheld: Set<Feature> = emptySet(),
 ) {
     /** Whether the computer serves [feature]. */
     fun can(feature: Feature): Boolean = feature in served
@@ -338,11 +341,14 @@ internal data class Capabilities(
     /** The computer to update for [feature], when it answered without it; else null. */
     fun updateFor(feature: Feature): String? = computer.takeIf { feature in missing }
 
+    /** The computer to allow this phone [feature] on, when it serves it to others; else null. */
+    fun allowOn(feature: Feature): String? = computer.takeIf { feature in withheld }
+
     /** Serves nothing and says nothing, as for a conversation that has ended. */
     fun none(): Capabilities = Capabilities(computer = computer)
 
     /** Serves what it does, without saying what an update would add. */
-    fun withoutHints(): Capabilities = copy(missing = emptySet())
+    fun withoutHints(): Capabilities = copy(missing = emptySet(), withheld = emptySet())
 
     companion object {
         fun of(remote: RemoteState, computer: String): Capabilities = Capabilities(
@@ -350,6 +356,7 @@ internal data class Capabilities(
             // An update wouldn't add what this phone isn't allowed.
             missing = Feature.entries.filterTo(mutableSetOf()) { remote.lacks(it) && !remote.withholds(it) },
             computer = computer,
+            withheld = Feature.entries.filterTo(mutableSetOf(), remote::withholds),
         )
     }
 }
@@ -377,7 +384,7 @@ private fun Transcript(
     var opened by remember(session) { mutableStateOf<OpenFigures?>(null) }
     val pictures = remember(vm, session) { ChatPictures(vm, session) { opened = it } }
     opened?.let { figures -> key(figures) { PictureViewer(figures, pictures) { opened = null } } }
-    val updateForPictures = caps.updateFor(Feature.Pictures)
+    val noPictures = caps.updateFor(Feature.Pictures)?.let(::pictureHint) ?: caps.allowOn(Feature.Pictures)?.let(::allowPicturesHint)
     // What this phone answered stays beneath the item it was answered after,
     // once its request is gone: the computer keeps no record of the answer.
     val allSettled by vm.settled.collectAsStateWithLifecycle()
@@ -393,10 +400,10 @@ private fun Transcript(
             ),
         ).asReversed()
     }
-    val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, updateForPictures) {
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, noPictures) {
         TimelineContext(
             if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId,
-            pictures.takeIf { updateForPictures == null }, updateForPictures,
+            pictures.takeIf { noPictures == null }, noPictures,
         )
     }
     val atEnd by remember {
