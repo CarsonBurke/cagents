@@ -143,6 +143,8 @@ fn page(
     let mut seen = HashSet::new();
     let mut pages = 0;
     let mut exhausted = false;
+    // What the item after this one says of a turn stopped before it.
+    let mut stopped_by = None;
     'pages: loop {
         let skipped = match query.before.as_deref() {
             Some(before) if !builder.found_cursor() => history.skip_before(before, &mut seen)?,
@@ -164,7 +166,18 @@ fn page(
                 if !seen.insert(item.id.clone()) {
                     continue;
                 }
-                let recognized = recognize(item);
+                let mut recognized = recognize(item);
+                if let Some(notice) = stopped_by
+                    && crate::chat::is_stopped_notice(&item.content)
+                {
+                    crate::chat::explain_stop(
+                        recognized.get_or_insert_with(|| item.clone()),
+                        notice,
+                    );
+                    stopped_by = None;
+                } else if item.role != crate::chat::Role::System {
+                    stopped_by = crate::chat::stop_explained_by(item);
+                }
                 if !builder.push(recognized.as_ref().unwrap_or(item)) {
                     break 'pages;
                 }
@@ -1348,6 +1361,43 @@ mod tests {
             tools: true,
             full: false,
         }
+    }
+
+    /// A saved transcript reads as the window shows it: a turn an update
+    /// stopped isn't the person's stop, and their own stop stays theirs.
+    #[test]
+    fn a_turn_an_update_stopped_is_not_read_as_the_persons_stop() {
+        let asked = |id: &str, text: &str| Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let items = Arc::new(vec![
+            chat::stopped_notice("theirs".into()),
+            asked("asked", "Try the other way"),
+            chat::stopped_notice("updated".into()),
+            asked("carried-on", chat::CONTINUE_AFTER_UPDATE),
+        ]);
+        let mut query = query(None);
+        query.limit = 10;
+        let (entries, _) = page(&mut Whole(items), &query, |_| None).unwrap();
+        let summary = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| match &entry.content {
+                    Content::Delivery { summary, .. } => Some(summary.as_str()),
+                    _ => None,
+                })
+        };
+        assert_eq!(summary("theirs"), Some(chat::STOPPED_NOTICE));
+        assert_eq!(summary("updated"), Some(chat::STOPPED_BY_UPDATE_NOTICE));
     }
 
     #[test]

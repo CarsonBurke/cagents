@@ -2968,6 +2968,13 @@ impl DeliveryKind {
 /// "Stopped" just above it nor reads as the agent giving up.
 pub const STOPPED_NOTICE: &str = "You stopped this turn";
 
+/// The summary of that notice where a cagents update stopped the turn.
+pub const STOPPED_BY_UPDATE_NOTICE: &str = "cagents stopped this turn to update";
+
+/// The summary of that notice where the turn ended with its process, because
+/// cagents or the computer stopped.
+pub const CUT_OFF_NOTICE: &str = "This turn was cut off";
+
 /// The status detail of a conversation whose last turn was stopped before it
 /// finished, whichever provider ran it.
 pub const TURN_INTERRUPTED: &str = "Turn interrupted";
@@ -3144,13 +3151,60 @@ pub fn recognize_internal_prompt(item: &mut Item) -> bool {
     }
 }
 
-/// Whether `content` is the marker [`stopped_notice`] makes.
+/// Whether `content` is the marker [`stopped_notice`] makes, whoever it says
+/// stopped the turn.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
     matches!(
         content,
         ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body }
-            if summary == STOPPED_NOTICE && body.is_empty() && from.is_empty() && sender.is_empty()
+            if matches!(
+                summary.as_str(),
+                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE
+            ) && body.is_empty() && from.is_empty() && sender.is_empty()
     )
+}
+
+/// What the marker of a stopped turn says when `next` is what the
+/// conversation was asked after it.
+///
+/// A provider records only that a turn was interrupted, so its marker reads
+/// as the person's own stop. The prompt with which cagents carries on a turn
+/// that an update stopped, or that was cut off, stays in the conversation
+/// right after the marker and tells those stops from theirs.
+pub fn stop_explained_by(next: &Item) -> Option<&'static str> {
+    if next.role != Role::User {
+        return None;
+    }
+    let recognized = internal_prompt(next);
+    match recognized.as_ref().unwrap_or(&next.content) {
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from,
+            sender,
+            summary,
+            ..
+        } if from.is_empty() && sender.is_empty() => match summary.as_str() {
+            CONTINUED_AFTER_UPDATE_NOTICE => Some(STOPPED_BY_UPDATE_NOTICE),
+            CONTINUED_AFTER_CUT_NOTICE => Some(CUT_OFF_NOTICE),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Has `item` say `notice` if it is the marker of a stopped turn. Whether
+/// that changed it.
+pub fn explain_stop(item: &mut Item, notice: &str) -> bool {
+    if !is_stopped_notice(&item.content) {
+        return false;
+    }
+    match &mut item.content {
+        ItemContent::Delivery { summary, .. } if summary != notice => {
+            *summary = notice.into();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Who sent a delivery, as one phrase: its name, or failing that its
