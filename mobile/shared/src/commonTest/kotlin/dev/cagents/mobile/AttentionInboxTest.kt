@@ -2,9 +2,19 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionInbox
+import dev.cagents.mobile.client.ConnectionLost
+import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.answerFailure
+import dev.cagents.mobile.client.toCall
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.NoticeKind
+import dev.cagents.mobile.protocol.QuickAnswer
+import dev.cagents.mobile.protocol.QuickFieldAnswer
+import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
@@ -62,6 +72,44 @@ class AttentionInboxTest {
         // A terminal agent has no summary, and its card keeps the plain ask.
         assertEquals(null, bySession.getValue("terminal").detail)
         assertEquals(Ask.Approval, bySession.getValue("terminal").ask)
+    }
+
+    @Test
+    fun aRequestShownWholeIsAnsweredFromItsCard() {
+        val allow = QuickAnswer("Allow once", "allow")
+        val deny = QuickAnswer("Deny", "deny", declines = true)
+        val runs = RequestSummary(RequestKind.Approval, "Bash: cargo test", "r1", "tok", listOf(allow, deny))
+        fun card(request: RequestSummary?, vararg notices: Notice, activity: Activity = Activity.Waiting) =
+            AttentionInbox.of(listOf(session("s", activity, 1, request = request)), notices.toList()).run { needsYou + finished }.single()
+
+        assertEquals(listOf(deny, allow), card(runs).answers)
+        // The computer offers none for what doesn't show whole, and an older one names no request.
+        assertEquals(emptyList(), card(runs.copy(quick = emptyList())).answers)
+        assertEquals(emptyList(), card(runs.copy(token = null)).answers)
+        assertEquals(runs.copy(quick = emptyList()), card(runs.copy(quick = emptyList())).request)
+        // A card without the request's own words answers nothing: the person can't read what they'd allow.
+        assertEquals(null, card(runs.copy(summary = "")).request)
+        // A message since doesn't take the request's place, or its answers.
+        val message = Notice(id = "m", kind = NoticeKind.MessageReceived, session = "s", preview = "Looking now")
+        assertEquals(listOf(deny, allow), card(runs, message).answers)
+        // Once it works again, its card is the message's.
+        val working = card(runs, message, activity = Activity.Working)
+        assertEquals(Ask.Messages, working.ask)
+        assertEquals(emptyList(), working.answers)
+    }
+
+    @Test
+    fun anAnswerThatMayHaveArrivedIsNotCalledLost() {
+        val request = RequestSummary(RequestKind.Question, "Which?", "r1", "tok")
+        val first = QuickAnswer("Staging", "answer", listOf(QuickFieldAnswer("which", listOf("staging"))))
+        assertEquals(
+            Call.AnswerRequest("s", "tok", "answer", listOf(FieldAnswer("which", listOf("staging")))),
+            first.toCall("s", request),
+        )
+        assertTrue("may have been answered" in answerFailure(ConnectionLost("gone"), "desk"))
+        assertTrue("Nothing was answered" in answerFailure(ConnectionLost("gone", unsent = true), "desk"))
+        assertEquals("Already answered.", answerFailure(RequestFailed(RemoteError(ErrorCode.NotFound, "Already answered.")), "desk"))
+        assertEquals("Update cagents on desk to do this.", answerFailure(RequestFailed(RemoteError(ErrorCode.UnknownOp, "?")), "desk"))
     }
 
     @Test

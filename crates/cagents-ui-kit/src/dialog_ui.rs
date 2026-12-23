@@ -20,6 +20,19 @@ pub fn surface<'a, M: 'a>(content: impl Into<Element<'a, M>>, max_width: f32) ->
     )
 }
 
+/// What scrolls a dialog's content or a list in it. The content lies against
+/// its sides, and it leaves the focus ring of a control there whole.
+fn scroller<'a, M: 'a>(
+    content: Element<'a, M>,
+) -> iced::widget::Scrollable<'a, M, cosmic::Theme, cosmic::Renderer> {
+    widget::scrollable(content)
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            design::scrollbar(),
+        ))
+        .overhang(crate::ui_controls::FOCUS_RING_REACH)
+        .width(Length::Fill)
+}
+
 /// A dialog's scrolled content, held off the scrollbar's rail by `padding`.
 /// It keeps the dialog's text color: cosmic's default container would set
 /// the window background's instead, dimming everything inside.
@@ -42,13 +55,7 @@ pub fn scrolled_region<'a, M: 'a>(
     max_height: f32,
 ) -> Element<'a, M> {
     widget::container(crate::interaction::overflow_fade_y(
-        crate::interaction::reveal_focus(
-            widget::scrollable(scrolled_body(content, Padding::ZERO))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .width(Length::Fill),
-        ),
+        crate::interaction::reveal_focus(scroller(scrolled_body(content, Padding::ZERO))),
         design::dialog_base,
     ))
     .width(Length::Fill)
@@ -75,7 +82,7 @@ pub fn scrolling_surface<'a, M: 'a>(
     let edge = space::L - design::BORDER_WIDTH;
     crate::interaction::opaque(
         widget::container(crate::interaction::overflow_fade_y(
-            widget::scrollable(scrolled_body(
+            scroller(scrolled_body(
                 content,
                 Padding {
                     top: edge,
@@ -83,10 +90,6 @@ pub fn scrolling_surface<'a, M: 'a>(
                     ..Padding::ZERO
                 },
             ))
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                design::scrollbar(),
-            ))
-            .width(Length::Fill)
             .height(height),
             design::dialog_base,
         ))
@@ -171,12 +174,7 @@ pub fn scrolling_with_actions<'a, M: 'a>(
         crate::interaction::overflow_fade_y(
             // Tab to a field below the fold brings it into view.
             crate::interaction::reveal_focus(
-                widget::scrollable(scrolled_body(content, padding))
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Shrink),
+                scroller(scrolled_body(content, padding)).height(Length::Shrink),
             ),
             fill,
         ),
@@ -245,4 +243,104 @@ pub fn confirmation_actions<'a, M: 'a>(
     ])
     .spacing(space::S)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_controls::{accessibility_probe::headless_renderer, field};
+    use cosmic::iced::{
+        Color, Rectangle, Size,
+        advanced::{
+            Layout, Renderer as _, layout, mouse,
+            renderer::{Headless, Style},
+            widget::{
+                Id, Tree,
+                operation::{focusable, scrollable},
+            },
+        },
+    };
+
+    /// A checkbox lies against the side of a dialog, and of a list in it, where
+    /// a view that scrolls cuts off whatever reaches outside.
+    #[test]
+    fn a_focused_checkbox_keeps_its_whole_ring_in_a_list_that_scrolls() {
+        const WINDOW: Size<u32> = Size::new(160, 140);
+        const INSET: f32 = 20.0;
+        let (list, first) = (Id::new("list"), Id::new("first"));
+        let rows = widget::column::with_children(vec![
+            field::checkbox(false)
+                .label("First")
+                .id(first.clone())
+                .on_toggle(|_| ())
+                .into(),
+            widget::Space::new().height(Length::Fixed(200.0)).into(),
+        ]);
+        let mut dialog: Element<'_, ()> = widget::container(
+            widget::container(scroller(scrolled_body(rows, Padding::ZERO)).id(list.clone()))
+                .max_height(80.0),
+        )
+        .padding(INSET)
+        .class(cosmic::theme::Container::custom(|_| Default::default()))
+        .into();
+
+        let window = Size::new(WINDOW.width as f32, WINDOW.height as f32);
+        let mut renderer = headless_renderer();
+        let mut tree = Tree::new(dialog.as_widget());
+        let node = dialog.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, window),
+        );
+        // The first column and the first row of the window the ring or the
+        // tile paints, short of the label.
+        let mut painted = |scrolled: f32| {
+            let widget = dialog.as_widget_mut();
+            let layout = Layout::new(&node);
+            widget.operate(
+                &mut tree,
+                layout,
+                &renderer,
+                &mut focusable::focus::<()>(first.clone()),
+            );
+            widget.operate(
+                &mut tree,
+                layout,
+                &renderer,
+                &mut scrollable::scroll_to::<()>(
+                    list.clone(),
+                    scrollable::AbsoluteOffset {
+                        x: None,
+                        y: Some(scrolled),
+                    },
+                ),
+            );
+            renderer.reset(Rectangle::with_size(window));
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &cosmic::Theme::dark(),
+                &Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(window),
+            );
+            let pixels = renderer.screenshot(WINDOW, 1.0, Color::BLACK);
+            let lit = |x: u32, y: u32| {
+                let at = 4 * (y * WINDOW.width + x) as usize;
+                pixels[at..at + 3] != [0, 0, 0]
+            };
+            let columns = 0..INSET as u32 + 20;
+            let row = (0..WINDOW.height).find(|y| columns.clone().any(|x| lit(x, *y)));
+            let column = columns
+                .clone()
+                .find(|x| (0..WINDOW.height).any(|y| lit(*x, y)));
+            (column, row)
+        };
+
+        // The tile is one pixel down in its line, and its ring two outside it.
+        assert_eq!(painted(0.0), (Some(18), Some(19)));
+        // What is scrolled away stays cut off, though the sides stay whole.
+        assert_eq!(painted(6.0), (Some(18), Some(20)));
+    }
 }

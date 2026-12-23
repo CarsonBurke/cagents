@@ -223,6 +223,11 @@ fn channel_with_answerers(
     // the small channel listing pays for it.
     for member in listing.caller.iter_mut().chain(&mut listing.sessions) {
         let saved = listing.saved.get(&member.session.id);
+        // A plain shell, though an agent may have left a conversation in it,
+        // is not at work on one.
+        if member.session.provider.is_none() {
+            continue;
+        }
         member.active_at = super::transcript::source(host, member.session.id, false, saved)
             .ok()
             .and_then(|source| source.modified());

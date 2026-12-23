@@ -1040,7 +1040,8 @@ pub(super) const POOL_CHART_HEIGHT: f32 = 184.0;
 
 /// What a provider's accounts have left this week together, how fast it
 /// drains and what runs out first, and the chart of both: shown above the
-/// accounts while the heading's history control is on.
+/// accounts while the heading's history control is on, as
+/// [`Cagents::shows_usage_history`] says.
 pub(super) fn pool_summary<'a>(
     app: &'a Cagents,
     provider: Provider,
@@ -1071,7 +1072,7 @@ pub(super) fn pool_summary<'a>(
     headline.push(iced::widget::Space::new().width(Length::Fill).into());
     // Older readings may fall within the other range, so the choice stays
     // wherever there are any.
-    if forecast.chart.is_some() || forecast.latest_reading.is_some() {
+    if forecast.has_history() {
         headline.push(chart_range(state.table.range));
     }
     let mut parts: Vec<Element<'a, Message>> = vec![

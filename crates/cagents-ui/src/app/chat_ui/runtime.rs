@@ -1652,6 +1652,7 @@ impl Runtime {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
+            unlisted_preference: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
@@ -1691,7 +1692,6 @@ impl Runtime {
             complete_exit_queue: false,
             resend: None,
             restored_waiting: None,
-            account_route_notice: None,
             queue_draft_position: QueueDraftPosition::Beginning,
             parked_queue: Vec::new(),
             composer_actions: false,
@@ -1829,6 +1829,7 @@ impl Runtime {
             sought: None,
             window_held: false,
             deferred_hold: false,
+            awaits_answer: None,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -2099,7 +2100,6 @@ impl Runtime {
     /// of anything written since, with its attachments.
     pub(in crate::app) fn unqueue(&mut self) -> Option<chat::Session> {
         let mut queued = self.queued.take()?;
-        self.account_route_notice = None;
         self.preparation.clear_local();
         // Nothing waits on the snapshot of a hidden card any more; a
         // connection that has gone has nothing to be told.
@@ -3376,6 +3376,7 @@ impl Runtime {
             id: item.id.clone(),
             item: owner.unwrap_or_default(),
             child: self.selected_subagent.clone(),
+            unique: !requires_row_identity(&self.colliding_row_ids, &item.id),
             #[cfg(test)]
             test_by_id: false,
         }

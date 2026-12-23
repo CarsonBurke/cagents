@@ -43,7 +43,7 @@ pub use list_navigation::{
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
 mod focus_fallback;
-pub use focus_fallback::{focus_fallbacks, region_focus_fallback};
+pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
 mod reveal_start;
 pub use reveal_start::reveal_start;
 mod keycap;
@@ -374,7 +374,8 @@ impl Operation for MoveListFocus {
     }
 }
 
-const HOVER_DURATION: Duration = Duration::from_millis(120);
+/// How long a control takes to answer the pointer.
+pub(crate) const HOVER_DURATION: Duration = Duration::from_millis(120);
 const TOOLTIP_DELAY: Duration = Duration::from_millis(300);
 
 /// The lowercase Latin letter or symbol a key press names, for matching
@@ -1031,6 +1032,18 @@ pub fn window_input<'a, Message: 'a>(
         on_focused_key: None,
     }
     .into()
+}
+
+/// Where `event` presses, by mouse or touch, for an overlay told `cursor`:
+/// `None` when it is no press, or one on something raised over the overlay.
+pub(crate) fn press_position(event: &Event, cursor: mouse::Cursor) -> Option<Point> {
+    let at = cursor.position()?;
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(at),
+        // A finger's place is its own, whatever the pointer's.
+        Event::Touch(cosmic::iced::touch::Event::FingerPressed { position, .. }) => Some(*position),
+        _ => None,
+    }
 }
 
 /// Whether the last press a [`notes_input`] surface saw was the pointer's
@@ -3622,9 +3635,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 && let Some(enter) = space_as_enter(event)
             {
                 // Buttons here answer only Enter. Space, which every
-                // toolkit also uses to press a focused button or tick a
-                // checkbox, reaches them as Enter once no focused control,
-                // such as a text field, has taken it as text.
+                // toolkit also uses to press a focused button, reaches them
+                // as Enter once no focused control has taken it for itself,
+                // as a text field and a checkbox do.
                 self.content.as_widget_mut().update(
                     &mut tree.children[0],
                     &enter,

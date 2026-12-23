@@ -378,3 +378,137 @@ fn amend_changes_the_message_without_requiring_staged_changes() {
         "{repeated:?}"
     );
 }
+
+/// A repository with a staged change and a `pre-commit` hook running
+/// `script`.
+#[cfg(unix)]
+fn staged_behind_hook(script: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    git(root, &["init", "-b", "main"]);
+    fs::write(root.join("file.txt"), "original\n").unwrap();
+    git(root, &["add", "file.txt"]);
+    git(root, &["commit", "-m", "original"]);
+    fs::write(root.join("file.txt"), "changed\n").unwrap();
+    git(root, &["add", "file.txt"]);
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    directory
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refusing_hook_is_reported_in_its_own_words_and_a_fixed_commit_goes_through() {
+    let directory = staged_behind_hook(
+        "echo 'lint: file.txt:1 trailing space' >&2; [ ! -e .git/refuse ] || exit 1",
+    );
+    let root = directory.path();
+    fs::write(root.join(".git/refuse"), "").unwrap();
+    let request = CommitRequest {
+        worktree: root.into(),
+        message: "subject".into(),
+    };
+    let service = service().waits_for_hooks();
+    let refused = HistoryMutations::new(&service)
+        .commit(&request, &CancellationToken::new())
+        .unwrap();
+    let CommitOutcome::NotCreated {
+        failure: MutationFailure::Process(failure),
+    } = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(failure.output_lines(), ["lint: file.txt:1 trailing space"]);
+    assert!(
+        failure.to_string().contains("trailing space"),
+        "{failure} must not be a bare exit status"
+    );
+
+    fs::remove_file(root.join(".git/refuse")).unwrap();
+    let retried = HistoryMutations::new(&service)
+        .commit(&request, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        matches!(retried, CommitOutcome::Created { .. }),
+        "{retried:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancelled_commit_stops_its_hook_and_leaves_the_index_unlocked() {
+    let directory = staged_behind_hook(
+        "echo $$ > .git/hook-pid.tmp; mv .git/hook-pid.tmp .git/hook-pid\nexec sleep 600",
+    );
+    let root = directory.path().to_path_buf();
+    let before = git_output(&root, &["rev-parse", "HEAD"]);
+    let cancellation = CancellationToken::new();
+    let committing = std::thread::spawn({
+        let (root, cancellation) = (root.clone(), cancellation.clone());
+        move || {
+            HistoryMutations::new(&service().waits_for_hooks()).commit(
+                &CommitRequest {
+                    worktree: root,
+                    message: "subject".into(),
+                },
+                &cancellation,
+            )
+        }
+    });
+    let started = std::time::Instant::now();
+    while !root.join(".git/hook-pid").exists() {
+        assert!(!committing.is_finished(), "the hook never ran");
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let hook: i32 = fs::read_to_string(root.join(".git/hook-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    cancellation.cancel();
+    let outcome = committing.join().unwrap().unwrap();
+    assert!(
+        matches!(outcome, CommitOutcome::NotCreated { .. }),
+        "{outcome:?}"
+    );
+    // Its parent is gone, so whoever adopted it may not have reaped it yet.
+    #[cfg(target_os = "linux")]
+    assert!(
+        fs::read_to_string(format!("/proc/{hook}/stat")).map_or(true, |stat| stat.contains(") Z ")),
+        "the hook outlived its commit"
+    );
+    #[cfg(not(target_os = "linux"))]
+    let _ = hook;
+    assert_eq!(git_output(&root, &["rev-parse", "HEAD"]), before);
+    assert!(!root.join(".git/index.lock").exists());
+}
+
+/// A window here waits for a hook as long as the user does; anything else
+/// asking keeps Git's usual limit.
+#[test]
+fn only_a_window_that_can_cancel_waits_for_hooks_without_a_limit() {
+    let request = CommitRequest {
+        worktree: PathBuf::from("/repo"),
+        message: "subject".into(),
+    };
+    let limited = fake_service(Vec::new());
+    assert!(
+        HistoryMutations::new(&limited)
+            .commit_command(&request)
+            .unwrap()
+            .timeout
+            .is_some()
+    );
+    let waiting = fake_service(Vec::new()).waits_for_hooks();
+    assert_eq!(
+        HistoryMutations::new(&waiting)
+            .commit_command(&request)
+            .unwrap()
+            .timeout,
+        None
+    );
+}

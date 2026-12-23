@@ -13,8 +13,10 @@
 //! Requests assemble a board from the latest facts without spawning a
 //! process unless they ask for a fresh one. A publisher thread sends windows
 //! that watch the board each changed board as soon as a scan, poll, pin or
-//! session changes it. Another thread reads what each session's conversation
-//! did to pull requests and branches, so a card can say who holds it.
+//! session changes it. One more thread measures how much each branch would
+//! land, which a board doesn't wait for, and another reads what each session's
+//! conversation did to pull requests and branches, so a card can say who holds
+//! it.
 mod board;
 mod census;
 mod conversations;
@@ -23,10 +25,13 @@ mod holders;
 mod items;
 pub(in crate::host) mod merged_notices;
 mod merges;
+mod own;
 pub(in crate::host) mod removal;
 mod scan;
+mod sizes;
 mod store;
 mod tickets;
+mod ties;
 mod transcript;
 
 use std::{
@@ -176,40 +181,65 @@ struct Job {
     sequence: u64,
 }
 
-#[derive(Default)]
-struct JobsState {
-    queue: VecDeque<Job>,
+struct JobsState<T> {
+    queue: VecDeque<T>,
     stopped: bool,
 }
 
-/// Scans waiting for a worker.
-#[derive(Default)]
-struct Jobs {
-    state: Mutex<JobsState>,
+/// What waits for a worker, such as scans.
+struct Jobs<T> {
+    state: Mutex<JobsState<T>>,
     ready: Condvar,
 }
 
-impl Jobs {
-    fn push(&self, jobs: Vec<Job>) {
+impl<T> Default for Jobs<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(JobsState {
+                queue: VecDeque::new(),
+                stopped: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+impl<T> Jobs<T> {
+    fn state(&self) -> MutexGuard<'_, JobsState<T>> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn push(&self, jobs: Vec<T>) {
         if jobs.is_empty() {
             return;
         }
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .queue
-            .extend(jobs);
+        self.state().queue.extend(jobs);
         self.ready.notify_all();
     }
 
+    /// Makes `jobs` all that waits, next to those `kept`, which come after.
+    fn replace(&self, jobs: Vec<T>, kept: impl FnMut(&T) -> bool) {
+        let mut state = self.state();
+        state.queue.retain(kept);
+        let others = std::mem::replace(&mut state.queue, jobs.into());
+        state.queue.extend(others);
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    /// The next job, if one waits.
+    fn pop(&self) -> Option<T> {
+        self.state().queue.pop_front()
+    }
+
     fn stop(&self) {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        self.state().stopped = true;
         self.ready.notify_all();
     }
 
     /// The next job, waiting for one; `None` once stopped.
-    fn next(&self) -> Option<Job> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+    fn next(&self) -> Option<T> {
+        let state = self.state();
         let mut state = self
             .ready
             .wait_while(state, |state| !state.stopped && state.queue.is_empty())
@@ -535,6 +565,8 @@ struct Shared {
     listings: forge::Listings,
     pins: BTreeMap<(PathBuf, String), Column>,
     session_activity: HashMap<PathBuf, u64>,
+    /// How much the branches measured so far would land.
+    sizes: Arc<sizes::Sizes>,
     /// Worktrees a live session runs in now, whose files are watched first.
     in_use: Arc<BTreeSet<PathBuf>>,
     /// Resolved Linear tickets by reference: a linked issue's id or a branch
@@ -914,7 +946,9 @@ struct Inner {
     /// Held while a board is assembled and sent, so watchers receive boards
     /// in the order their facts were read.
     publication: Mutex<Publication>,
-    jobs: Jobs,
+    jobs: Jobs<Job>,
+    /// The cards the last board assembled had no size for.
+    unmeasured: Jobs<sizes::Unmeasured>,
     /// `None` when the store could not be opened: the board still works, but
     /// pins and session history last only as long as the daemon.
     store: Mutex<Option<store::Store>>,
@@ -990,6 +1024,13 @@ impl Service {
                 .spawn(move || publisher.publish_loop())
                 .map_err(|error| error.to_string())?,
         );
+        let sizes = handle.clone();
+        service.threads.push(
+            std::thread::Builder::new()
+                .name("work-sizes".into())
+                .spawn(move || sizes.size_loop())
+                .map_err(|error| error.to_string())?,
+        );
         for _ in 0..SCAN_WORKERS {
             let worker = handle.clone();
             service.threads.push(
@@ -1025,6 +1066,7 @@ impl Drop for Service {
         self.handle.0.conversations.signal.stop();
         self.handle.0.holders.signal.stop();
         self.handle.0.jobs.stop();
+        self.handle.0.unmeasured.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -1271,6 +1313,7 @@ impl Handle {
             listings: forge::Listings::default(),
             pins: BTreeMap::new(),
             session_activity: HashMap::new(),
+            sizes: Arc::default(),
             in_use: Arc::default(),
             tickets: BTreeMap::new(),
             linear_unavailable: None,
@@ -1299,6 +1342,7 @@ impl Handle {
             publisher: Signal::default(),
             publication: Mutex::new(Publication::default()),
             jobs: Jobs::default(),
+            unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
@@ -1614,7 +1658,8 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner());
     }
 
-    /// The board of `selected` from the latest facts, without waiting.
+    /// The board of `selected` from the latest facts, without waiting. Cards
+    /// that lack a size are measured for a later one.
     fn assemble(&self, host: &SharedHost, selected: &[ModelProject]) -> Board {
         let shared = self.shared();
         // Take what the board needs and release the lock before reading the
@@ -1638,6 +1683,7 @@ impl Handle {
             .collect::<Vec<_>>();
         let pins = shared.pins.clone();
         let session_activity = shared.session_activity.clone();
+        let sizes = shared.sizes.clone();
         let tickets = shared.tickets.clone();
         let linear_unavailable = shared.linear_unavailable.clone();
         let stale_after_days = shared.stale_after_days;
@@ -1656,18 +1702,27 @@ impl Handle {
                 },
             )
             .collect::<Vec<_>>();
-        board::assemble(
+        let board = board::assemble(
             &views,
             &board::Context {
                 now_unix_ms: now_unix_ms(),
                 stale_after_days,
                 pins: &pins,
                 session_activity: &session_activity,
+                sizes: &sizes,
                 sessions: &sessions,
                 tickets: &tickets,
                 linear_unavailable: linear_unavailable.as_deref(),
             },
-        )
+        );
+        self.0
+            .unmeasured
+            .replace(sizes::unmeasured(&board, &views, &sizes), |waiting| {
+                views
+                    .iter()
+                    .all(|project| project.repository != waiting.repository)
+            });
+        board
     }
 
     /// Subscribes `client` to every board change and returns the whole board
@@ -2220,6 +2275,7 @@ impl Handle {
                 };
             let recovered = listing_recovered(&previous_forge, &tracked.forge);
             drop(shared);
+            self.tie_items(&target.repository);
             self.changed();
             if recovered {
                 self.listing_recovered();

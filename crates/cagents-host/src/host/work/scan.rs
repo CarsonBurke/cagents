@@ -23,7 +23,10 @@ use crate::{
     work::{Comparison, Dirty, Head, branch_identity, branch_name},
 };
 
-use super::census::{Census, Divergence, RefTip};
+use super::{
+    census::{Census, Divergence, RefTip},
+    own::{self, OwnCommits},
+};
 
 /// Dirty paths whose modification time is read per scan. A worktree with more
 /// changes than this is being worked on, and the newest of a sample still dates
@@ -86,6 +89,8 @@ pub(super) struct Local {
     pub branches: BTreeMap<String, Branch>,
     /// Every local branch name, for telling remote-only pull requests apart.
     pub branch_names: BTreeSet<String>,
+    /// What the commits those branches and worktrees add say about them.
+    pub own: Arc<OwnCommits>,
     /// Whether a pull request holds a local branch's commit, by (local
     /// commit, pull request head). Its head holds it when that head is the
     /// commit or a descendant of it. When Git lacks an open pull request's
@@ -552,6 +557,31 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         }
     }
 
+    // The words a card goes by come from the commits its branch adds. A
+    // detached checkout adds some too, but may only be a look at part of a
+    // branch, so no branch is said to be built on it.
+    let own = base.as_ref().map_or_else(Arc::default, |base| {
+        let adds = |comparison: &Option<Comparison>| {
+            comparison
+                .as_ref()
+                .is_some_and(|comparison| (1..=own::MOST_COMMITS).contains(&comparison.ahead))
+        };
+        let detached = worktrees
+            .iter()
+            .filter(|worktree| adds(&worktree.comparison))
+            .filter_map(|worktree| Some((worktree.head.as_ref()?.oid.as_str(), false)));
+        let named = branches
+            .values()
+            .filter(|branch| adds(&branch.comparison))
+            .map(|branch| (branch.oid.as_str(), true));
+        OwnCommits::read(
+            previous.map(|previous| &previous.own),
+            &base.oid,
+            detached.chain(named).collect(),
+            |heads| census.commits_beyond(repository, &base.oid, heads, cancellation),
+        )
+    });
+
     // Git's answers are kept by commit, so a rescan asks only about commits
     // that moved. A commit Git could not answer for, such as a pull request
     // head it was never sent, is asked about again once the refs move, as a
@@ -772,6 +802,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         worktrees,
         branches,
         branch_names: local_tips.into_keys().collect(),
+        own,
         ancestry,
         behind,
         reachable,
@@ -1069,6 +1100,62 @@ mod tests {
             cancellation: &CancellationToken::new(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_branch_goes_by_the_commits_it_adds_and_is_read_again_only_when_it_moves() {
+        let fixture = fixture();
+        let rev = |revision: &str| {
+            git(&fixture.root, &["rev-parse", revision])
+                .trim()
+                .to_owned()
+        };
+        let subject = |local: &Local, revision: &str| {
+            local
+                .own
+                .of(&rev(revision))
+                .and_then(|own| own.subject.clone())
+        };
+        let everything = git_watch::Change {
+            membership: true,
+            topology: true,
+            references: true,
+            ..Default::default()
+        };
+        let first = run(&fixture, None, &everything);
+        assert_eq!(subject(&first, "feature").as_deref(), Some("two"));
+        assert_eq!(subject(&first, "main"), None);
+        let again = run(&fixture, Some(&first), &everything);
+        assert!(Arc::ptr_eq(&first.own, &again.own));
+
+        // A checkout of an earlier commit is no branch, so the branch still
+        // goes by its first.
+        std::fs::write(fixture.linked.join("README"), "three\n").unwrap();
+        git(&fixture.linked, &["commit", "-q", "-am", "three"]);
+        let looking = fixture.root.with_file_name("looking");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                looking.to_str().unwrap(),
+                "feature^",
+            ],
+        );
+        // Its pull request's branches go too, or they would end where it was.
+        git(&fixture.root, &["branch", "-D", "mine", "theirs"]);
+        let moved = run(&fixture, Some(&again), &everything);
+        assert_eq!(subject(&moved, "feature").as_deref(), Some("two"));
+        assert_eq!(subject(&moved, "feature^").as_deref(), Some("two"));
+
+        // One built on it goes by what it adds.
+        git(&looking, &["switch", "-q", "-c", "stacked", "feature"]);
+        git(&looking, &["commit", "-q", "--allow-empty", "-m", "four"]);
+        let stacked = run(&fixture, Some(&moved), &everything);
+        assert_eq!(subject(&stacked, "stacked").as_deref(), Some("four"));
+        assert_eq!(subject(&stacked, "feature").as_deref(), Some("two"));
     }
 
     #[test]

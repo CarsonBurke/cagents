@@ -575,6 +575,10 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         text_selection::markdown_blocks::paragraph(settings, text, None, Self::on_link_click)
     }
 
+    fn task(&self, settings: markdown::Settings, done: bool) -> Element<'a, markdown::Uri> {
+        text_selection::markdown_blocks::task(settings, done)
+    }
+
     fn code_block(
         &self,
         settings: markdown::Settings,
@@ -856,6 +860,45 @@ mod tests {
             let text: String = palette.iter().map(|span| &*span.text).collect();
             assert_eq!(text, "fn a() {}\nfn b() {}");
         }
+    }
+
+    #[test]
+    fn a_task_is_announced_as_a_checkbox_that_only_reports_its_state() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        use iced_accessibility::accesskit::{Role, Toggled};
+
+        let items = parse("- [x] Written\n- [ ] Reviewed\n\n1. [x] Merged\n2. Announced\n");
+        let fences = Fences::default();
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_PROSE);
+        let mut document = view(&items, settings, &fences);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(document.as_widget());
+        let node = document.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 400.0)),
+        );
+        let nodes =
+            document
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let tasks: Vec<_> = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::CheckBox)
+            .map(|node| (node.toggled(), node.is_read_only(), node.is_disabled()))
+            .collect();
+        assert_eq!(
+            tasks,
+            [
+                (Some(Toggled::True), true, false),
+                (Some(Toggled::False), true, false),
+                (Some(Toggled::True), true, false),
+            ],
+            "a numbered task has its mark too, and a plain item none"
+        );
     }
 
     #[test]

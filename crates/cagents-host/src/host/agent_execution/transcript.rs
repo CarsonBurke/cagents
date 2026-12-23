@@ -68,14 +68,8 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         conversations.insert(id, conversation);
     }
     // A terminal's agent is named by the conversation it was last seen in.
-    for (id, hint) in host.presentation().resume_hints() {
-        if let Some(conversation) =
-            crate::model::agent_recovery::recipe_from_hint(&hint).and_then(|recipe| {
-                Provider::recognize_launch(&recipe)?
-                    .resume_id(&recipe.arguments)
-                    .map(str::to_owned)
-            })
-        {
+    for (id, hint) in host.presentation().last_agent_hints() {
+        if let Some((_, conversation)) = hinted_conversation(&hint) {
             conversations.entry(id).or_insert(conversation);
         }
     }
@@ -87,6 +81,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         // attaches a runtime while the read is in progress.
         Some(launch) => Source {
             launch: launch.clone(),
+            agent_seen: None,
         },
         None => source(host, id, true, saved)?,
     };
@@ -101,6 +96,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
             .or_else(|| recognizer.as_ref().and_then(|seal| seal.recognized(item)))
     })?;
     session.active_at = modified;
+    source.head(&mut session);
     Ok(Page {
         session,
         entries,
@@ -109,8 +105,13 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
 }
 
 /// Capture the newest visible transcript position without listing sessions.
+/// A terminal cagents sees no agent in has none: its last conversation is not
+/// that of whatever is running there now.
 pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     let source = source(host, id, true, None).ok()?;
+    if source.agent_seen == Some(false) {
+        return None;
+    }
     let rollouts = host.rollouts();
     let query = Query {
         session: id.to_string(),
@@ -121,6 +122,14 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     };
     let (_, (mut entries, _)) = source.page(rollouts, &query, |_| None).ok()?;
     entries.pop().map(|entry| entry.id)
+}
+
+/// The conversation a resume hint names, with its provider.
+fn hinted_conversation(hint: &str) -> Option<(Provider, String)> {
+    let recipe = crate::model::agent_recovery::recipe_from_hint(hint)?;
+    let provider = Provider::recognize_launch(&recipe)?;
+    let conversation = provider.resume_id(&recipe.arguments)?.to_owned();
+    Some((provider, conversation))
 }
 
 type Entries = (Vec<Entry>, Option<String>);
@@ -233,7 +242,8 @@ fn resolve(
         })
         .collect();
     // A relaunched session shares its lineage with the exited one it
-    // replaced; a session ID names one exactly, otherwise the live one wins.
+    // replaced, and a conversation left in one terminal may go on in another
+    // session; a session ID names one exactly, otherwise the live one wins.
     // A session prefix must not hide a stopped console whose agent shares
     // that prefix. A full session ID still names that session directly.
     let includes_durable_console = found
@@ -255,12 +265,22 @@ fn resolve(
         .copied()
         .filter(|member| !member.exited)
         .collect();
+    // Whether every match is on one conversation, whichever sessions it was in.
+    let one_conversation = found
+        .iter()
+        .map(|member| conversations.get(&member.session.id))
+        .reduce(|first, other| first.filter(|_| first == other))
+        .flatten()
+        .is_some();
     match (found.as_slice(), by_id.as_slice(), live.as_slice()) {
         ([only], _, _) | (_, [only], _) => Ok((*only).clone()),
+        // Naming more of it could not tell them apart, and each reads alike.
+        ([first, ..], _, []) if one_conversation => Ok((*first).clone()),
         (many, _, [only])
-            if many
-                .iter()
-                .all(|member| member.session.lineage == only.session.lineage) =>
+            if one_conversation
+                || many
+                    .iter()
+                    .all(|member| member.session.lineage == only.session.lineage) =>
         {
             Ok((**only).clone())
         }
@@ -412,18 +432,18 @@ fn add_saved_consoles(
 
 /// Add the terminals whose agent has exited, which the directory leaves out
 /// though the panes still show them, each named by the conversation its
-/// agent was last seen in, as an exited chat is by its own.
+/// agent was last seen in, as an exited chat is by its own. The agent may have
+/// been the terminal's own program, or typed into a shell that is still there.
 fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> Result<(), String> {
     let chat_ids = host.chat_presentation().chat_ids();
     let exited: Vec<_> = host
         .presentation()
-        .completed_non_console_terminals(&chat_ids)
+        .terminals_with_last_agent(&chat_ids)
         .into_iter()
-        .filter_map(|(id, hint, title, directory)| {
-            let recipe = crate::model::agent_recovery::recipe_from_hint(&hint)?;
-            let provider = Provider::recognize_launch(&recipe)?;
-            provider.resume_id(&recipe.arguments)?;
-            Some((id, provider, title, directory))
+        .filter(|last| last.handle.is_completed() || last.handle.agent_activity().is_none())
+        .filter_map(|last| {
+            let (provider, _) = hinted_conversation(&last.hint)?;
+            Some((last.id, provider, last.title, last.directory))
         })
         .collect();
     if exited.is_empty() {
@@ -436,7 +456,18 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> 
         .unwrap_or_else(|p| p.into_inner())
         .session_lineages(exited.iter().map(|(id, ..)| *id))?;
     for (id, provider, title, directory) in exited {
-        if listing.members().any(|member| member.session.id == id) {
+        let listed = listing
+            .caller
+            .iter_mut()
+            .chain(&mut listing.sessions)
+            .find(|member| member.session.id == id);
+        if let Some(member) = listed {
+            // The directory lists a shell without an agent as the caller, or
+            // as the owner of a listed one.
+            if member.session.provider.is_none() {
+                member.session.provider = Some(provider);
+                member.exited = true;
+            }
             continue;
         }
         listing.sessions.push(Member {
@@ -552,6 +583,9 @@ pub(in crate::host) fn sessions(
 /// What locates a session's saved provider history.
 pub(super) struct Source {
     launch: Launch,
+    /// Whether an agent was just seen running in the terminal; `None` for a
+    /// chat, or where no look was taken or answered.
+    agent_seen: Option<bool>,
 }
 
 /// The history of `id`, located from its launch. A terminal's provider
@@ -585,6 +619,7 @@ pub(super) fn source(
             None,
         ),
     };
+    let mut agent_seen = None;
     let mut launch = match found {
         Found::Chat(mut launch, confirmed) => {
             // The provider may have moved to another conversation, as after
@@ -596,7 +631,17 @@ pub(super) fn source(
         }
         Found::Terminal(handle, recorded) => {
             let hint = if observe {
-                handle.observe_agent().ok().flatten().or(recorded)
+                match handle.observe_conversation() {
+                    Ok(observation) => {
+                        agent_seen = Some(observation.agent.is_some());
+                        // Once the agent has left, only the conversation it
+                        // was last seen in is still here to read.
+                        observation
+                            .hint
+                            .or_else(|| recorded.filter(|hint| hinted_conversation(hint).is_some()))
+                    }
+                    Err(_) => recorded,
+                }
             } else {
                 recorded
             };
@@ -613,7 +658,7 @@ pub(super) fn source(
     {
         launch.recipe.environment.insert("HOME".into(), home);
     }
-    Ok(Source { launch })
+    Ok(Source { launch, agent_seen })
 }
 
 /// The launch that locates the conversation of the agent in `terminal`,
@@ -678,6 +723,15 @@ fn terminal_launch(
 }
 
 impl Source {
+    /// Heads the conversation as that of the agent just seen running it. The
+    /// listing goes by the agent last observed, and one may have started since.
+    fn head(&self, session: &mut Member) {
+        if self.agent_seen == Some(true) {
+            session.session.provider = Some(self.launch.provider);
+            session.exited = false;
+        }
+    }
+
     fn path(&self) -> Result<PathBuf, String> {
         let id = self.launch.session_id.as_deref().unwrap_or_default();
         let root = self
@@ -1265,7 +1319,13 @@ mod tests {
             },
             draft_model: None,
         };
-        (Source { launch }, path)
+        (
+            Source {
+                launch,
+                agent_seen: None,
+            },
+            path,
+        )
     }
 
     fn saved_message(id: &str, text: &str) -> String {
@@ -1711,6 +1771,72 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_left_in_one_terminal_is_read_where_it_goes_on() {
+        let conversation = "abcd1234-0000-4000-8000-000000000004";
+        let named = |ids: &[&str]| -> HashMap<TerminalId, String> {
+            ids.iter()
+                .map(|id| (id.parse().unwrap(), conversation.to_owned()))
+                .collect()
+        };
+        let sessions = listing(vec![
+            member(ORIGINAL, ORIGINAL, Relation::Peer, true),
+            member(RELAUNCH, RELAUNCH, Relation::Peer, false),
+        ]);
+        let resolved = |conversations: &HashMap<TerminalId, String>, handle| {
+            resolve(&sessions, conversations, &HashSet::new(), handle)
+                .map(|member| member.session.id.to_string())
+        };
+        // Left everywhere it was, it still reads, from any of them.
+        let left = listing(vec![
+            member(ORIGINAL, ORIGINAL, Relation::Peer, true),
+            member(RELAUNCH, RELAUNCH, Relation::Peer, true),
+        ]);
+        assert!(
+            resolve(
+                &left,
+                &named(&[ORIGINAL, RELAUNCH]),
+                &HashSet::new(),
+                "abcd"
+            )
+            .is_ok()
+        );
+        let shared = named(&[ORIGINAL, RELAUNCH]);
+        assert_eq!(resolved(&shared, "abcd").unwrap(), RELAUNCH);
+        assert_eq!(resolved(&shared, "1111").unwrap(), ORIGINAL);
+        // Another conversation that only starts alike is not the same one.
+        let mut alike = shared;
+        alike.insert(
+            ORIGINAL.parse().unwrap(),
+            "abcd5678-0000-4000-8000-000000000005".into(),
+        );
+        assert!(
+            resolved(&alike, "abcd")
+                .unwrap_err()
+                .contains("2 sessions match")
+        );
+    }
+
+    #[test]
+    fn only_an_agent_seen_running_corrects_a_listing_that_says_it_exited() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut source, _) = codex_source(root.path());
+        let id = "11111111-1111-4111-8111-111111111111";
+        let mut listed = member(id, id, Relation::Peer, true);
+        listed.session.provider = Some(Provider::Claude);
+        let mut headed = |agent_seen| {
+            source.agent_seen = agent_seen;
+            let mut session = listed.clone();
+            source.head(&mut session);
+            (session.exited, session.session.provider)
+        };
+        // One started since the listing was made, here of another provider.
+        assert_eq!(headed(Some(true)), (false, Some(Provider::Codex)));
+        // None was seen, or none was looked for: the listing stands.
+        assert_eq!(headed(Some(false)), (true, Some(Provider::Claude)));
+        assert_eq!(headed(None), (true, Some(Provider::Claude)));
+    }
+
+    #[test]
     fn a_saved_console_agent_prefix_can_collide_with_a_live_session_prefix() {
         let mut console = member(ORIGINAL, ORIGINAL, Relation::Child, true);
         console.session.surface = Surface::Terminal;
@@ -1891,6 +2017,7 @@ mod tests {
                 },
                 draft_model: None,
             },
+            agent_seen: None,
         };
         let rollouts = Rollouts::default();
         for tools in [true, false] {
@@ -1967,6 +2094,7 @@ mod tests {
                 },
                 draft_model: None,
             },
+            agent_seen: None,
         };
         let rollouts = Rollouts::default();
         let (modified, mut history) = open_codex(&source, &rollouts);

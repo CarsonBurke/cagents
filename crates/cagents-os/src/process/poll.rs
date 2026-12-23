@@ -94,20 +94,33 @@ impl Drop for PolledChild {
 struct PipeCapture<R> {
     pipe: Option<R>,
     captured: PipeRead,
+    /// Takes the output instead of `captured`, and never exceeds its limit.
+    ends: Option<output::Ends>,
     error: Option<String>,
     limit: usize,
 }
 
 impl<R: Read + AsFd> PipeCapture<R> {
-    fn new(pipe: R, limit: usize) -> Self {
+    fn new(pipe: R, limit: usize, keeps_ends: bool) -> Self {
         Self {
             pipe: Some(pipe),
             captured: PipeRead {
                 output: Vec::with_capacity(limit.min(8192)),
                 limit_exceeded: false,
             },
+            ends: keeps_ends.then(|| output::Ends::new(limit)),
             error: None,
             limit,
+        }
+    }
+
+    fn finish(self) -> PipeRead {
+        match self.ends {
+            Some(ends) => PipeRead {
+                output: ends.into_bytes(),
+                limit_exceeded: false,
+            },
+            None => self.captured,
         }
     }
 
@@ -131,6 +144,10 @@ impl<R: Read + AsFd> PipeCapture<R> {
                 }
                 Ok(read) => {
                     drained += read;
+                    if let Some(ends) = &mut self.ends {
+                        ends.push(&buffer[..read]);
+                        continue;
+                    }
                     let remaining = self.limit.saturating_sub(self.captured.output.len());
                     self.captured
                         .output
@@ -278,8 +295,8 @@ pub(super) fn execute(
     let mut child = PolledChild::new(child, identity);
     let _registration =
         cancellation.register_notifier(CancellationNotifier::Descriptor(Arc::clone(&wake.notify)));
-    let mut stdout = PipeCapture::new(stdout, spec.stdout_limit);
-    let mut stderr = PipeCapture::new(stderr, spec.stderr_limit);
+    let mut stdout = PipeCapture::new(stdout, spec.stdout_limit, spec.keeps_output_ends);
+    let mut stderr = PipeCapture::new(stderr, spec.stderr_limit, spec.keeps_output_ends);
     let input = spec.stdin.as_deref().unwrap_or_default();
     #[cfg(any(feature = "host", feature = "ui"))]
     let mut checkout_input = spec.checkout_input.as_ref();
@@ -297,6 +314,11 @@ pub(super) fn execute(
     let mut wait_error = None;
     loop {
         let now = Instant::now();
+        // What a hook left in the background can hold the output open for as
+        // long as it lives. The command itself is over.
+        if spec.keeps_output_ends && status.is_some() && !termination_started {
+            cleanup_deadline.get_or_insert(now + LINGERING_OUTPUT);
+        }
         if terminal_kind.is_none() {
             terminal_kind = if cancellation.is_cancelled() {
                 Some(ProcessFailureKind::Cancelled)
@@ -384,7 +406,7 @@ pub(super) fn execute(
         let next_deadline = if termination_started {
             term_deadline.or(cleanup_deadline)
         } else {
-            deadline
+            deadline.into_iter().chain(cleanup_deadline).min()
         };
         #[cfg(any(feature = "host", feature = "ui"))]
         let next_deadline = if checkout_input.is_some() && !termination_started && status.is_none()
@@ -452,14 +474,14 @@ pub(super) fn execute(
         wait_error = Some(error);
         terminal_kind.get_or_insert(ProcessFailureKind::Io);
     }
-    let pipe_error = match (stdout.error, stderr.error) {
+    let pipe_error = match (stdout.error.take(), stderr.error.take()) {
         (Some(out), Some(err)) => Some(format!("stdout: {out}; stderr: {err}")),
         (Some(error), None) => Some(format!("stdout: {error}")),
         (None, Some(error)) => Some(format!("stderr: {error}")),
         (None, None) => None,
     };
-    let stdout_read = stdout.captured;
-    let stderr_read = stderr.captured;
+    let stdout_read = stdout.finish();
+    let stderr_read = stderr.finish();
     if let Some(kind) = terminal_kind {
         let message = match kind {
             ProcessFailureKind::Cancelled => "operation was cancelled".into(),
@@ -923,6 +945,39 @@ mod tests {
             assert!(failure.stdout.iter().all(|byte| *byte == 0));
             assert!(failure.stderr.iter().all(|byte| *byte == 0));
         }
+    }
+
+    #[test]
+    fn a_command_keeping_its_ends_outprints_its_limit_and_finishes() {
+        let command = CommandSpec::new("/bin/sh")
+            .args([
+                "-c",
+                "echo first >&2; yes noise | head -c 1048576 >&2; echo; echo last >&2; exit 1",
+            ])
+            .keep_output_ends()
+            .without_timeout();
+        let output = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(output.exit_code, Some(1));
+        assert!(output.stderr.len() <= FAILURE_EXCERPT_LIMIT);
+        assert!(output.stderr.starts_with(b"first\nnoise\n"));
+        assert!(output.stderr.ends_with(b"last\n"));
+    }
+
+    #[test]
+    fn a_process_a_hook_left_running_does_not_hold_its_command() {
+        let command = CommandSpec::new("/bin/sh")
+            .args(["-c", "sleep 60 & echo done"])
+            .keep_output_ends()
+            .without_timeout();
+        let started = Instant::now();
+        let output = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, b"done\n");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use cosmic::{
     widget,
 };
 
-use super::Icon;
+use super::{CheckState, Checkbox, Icon};
 use crate::design::{self, space};
 
 /// The line box of a field's text, which with [`INSET_Y`] makes the field one
@@ -88,12 +88,10 @@ where
     super::select::select(options, selected, on_select)
 }
 
-/// A labelled yes/no choice. Add the label with `.label(..)`.
-pub fn checkbox<'a, Message>(checked: bool) -> widget::Checkbox<'a, Message, cosmic::Theme> {
-    widget::checkbox(checked)
-        .size(design::ROW_ICON_SIZE)
-        .text_size(design::TEXT_BODY)
-        .spacing(space::S)
+/// A yes/no choice. Add the label with `.label(..)`, or a `.name(..)` where
+/// what it belongs to is plain to see and only assistive technology needs it.
+pub fn checkbox<'a, Message>(state: impl Into<CheckState>) -> Checkbox<'a, Message> {
+    Checkbox::new(state)
 }
 
 /// A setting that is on or off and takes effect at once. Add the label with
