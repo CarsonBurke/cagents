@@ -1,6 +1,6 @@
-//! Pictures an answer shows together, such as a page before and after a
-//! change: beside each other where each is still large enough to judge, and
-//! one above the other where it isn't.
+//! Pictures shown together in an answer or a description, such as a page
+//! before and after a change: beside each other where each is still large
+//! enough to judge, and one above the other where it isn't.
 use cosmic::Element;
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
@@ -274,7 +274,7 @@ mod tests {
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
-            &crate::tests::headless_renderer(),
+            &crate::ui_controls::accessibility_probe::headless_renderer_in(cosmic::font::default()),
             &layout::Limits::new(Size::ZERO, Size::new(width, 4_000.0)),
         );
         let mut bounds: Vec<_> = node.children().iter().map(|node| node.bounds()).collect();

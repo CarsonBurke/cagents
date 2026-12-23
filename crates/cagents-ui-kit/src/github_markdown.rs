@@ -14,18 +14,31 @@ mod view;
 use crate::{
     code_fence::Fences, github::GitHubRepoKey, settings::SyntaxTheme, table_layout::Measure,
 };
+use cagents::chat_pictures::{self, CommittedPicture};
 use cosmic::{
-    iced,
+    iced::{self, futures::SinkExt as _, widget::image::Handle},
     widget::markdown::{Item, Uri},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Range,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+/// The pictures of a text that are shown, by the address it gives each.
+type Pictures = HashMap<String, Handle>;
+
+/// Reads a picture from the repository a checkout is in, or nothing where it
+/// isn't there. Called away from the interface's thread.
+pub type ReadPicture = Arc<dyn Fn(&Path, &CommittedPicture) -> Option<Handle> + Send + Sync>;
+
+/// How many pictures one text can have looked for, each with its own read of
+/// the repository.
+const MOST_PICTURES: usize = 32;
 
 /// A document as it is read, its parts naming their items by where they are
 /// in `items`.
@@ -33,6 +46,8 @@ use std::{
 struct Document {
     items: Vec<Item>,
     outline: Outline,
+    /// The addresses of every picture it names, shown or not.
+    pictures: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +77,8 @@ struct Section {
     line: String,
     /// Whether `line` is all of it.
     whole: bool,
+    /// Whether it holds a picture that is shown.
+    pictured: bool,
     items: Range<usize>,
 }
 
@@ -70,11 +87,27 @@ struct Table {
     measures: Box<[Measure]>,
     /// Whether any of its columns is named.
     headed: bool,
+    /// Whether it holds a picture that is shown.
+    pictured: bool,
 }
 
 impl Document {
-    fn read(text: &str, repository: Option<&GitHubRepoKey>) -> Self {
-        arrange::arrange(read::read(text, repository))
+    /// Reads `text`, in which the pictures among `shown` stay pictures.
+    fn read(text: &str, repository: Option<&GitHubRepoKey>, shown: &Pictures) -> Self {
+        arrange::arrange(read::read(text, repository, shown))
+    }
+
+    /// [`Self::read`] on a thread that may block.
+    async fn read_aside(
+        text: Arc<str>,
+        repository: Option<GitHubRepoKey>,
+        shown: Pictures,
+    ) -> Self {
+        let written = text.clone();
+        tokio::task::spawn_blocking(move || Self::read(&written, repository.as_ref(), &shown))
+            .await
+            // Whatever is wrong with the text, it can be read as written.
+            .unwrap_or_else(|_| arrange::arrange(read::unread(&text)))
     }
 }
 
@@ -89,11 +122,13 @@ pub struct Article {
     items: Arc<[Item]>,
     outline: Outline,
     fences: Fences,
-    /// Whether sections start open.
+    /// Has the pictures of its texts shown, where the repository has them.
+    read_picture: Option<ReadPicture>,
+    pictures: Pictures,
+    /// Whether sections start open. One that holds a picture always does.
     open: bool,
-    /// The sections opened or folded by hand, by where they are, against how
-    /// the rest are.
-    turned: HashSet<usize>,
+    /// Whether each section opened or folded by hand is open, by where it is.
+    turned: HashMap<usize, bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -115,8 +150,10 @@ impl Action {
 #[derive(Clone, Debug)]
 pub struct Reading {
     number: u64,
-    /// Taken by whichever article asked for it.
-    document: Arc<Mutex<Option<Document>>>,
+    /// Taken by whichever article asked for it, with the pictures it shows.
+    document: Arc<Mutex<Option<(Document, Pictures)>>>,
+    /// Whether the text is read again once its pictures are.
+    more: bool,
 }
 
 impl Article {
@@ -130,14 +167,27 @@ impl Article {
             items: Arc::from([]),
             outline: Outline::default(),
             fences: Fences::default(),
+            read_picture: None,
+            pictures: Pictures::new(),
             open,
-            turned: HashSet::new(),
+            turned: HashMap::new(),
         }
     }
 
-    /// Shows `text`, written about `repository`. What was shown before stays
-    /// until it has been read.
-    pub fn show(&mut self, text: &str, repository: Option<&GitHubRepoKey>) -> iced::Task<Action> {
+    /// Shows the pictures `read` finds, and links to the rest.
+    pub fn set_pictures(&mut self, read: ReadPicture) {
+        self.read_picture = Some(read);
+    }
+
+    /// Shows `text`, written about `repository`, which `checkout` is of. What
+    /// was shown before stays until it has been read, and its pictures follow
+    /// once they have been.
+    pub fn show(
+        &mut self,
+        text: &str,
+        repository: Option<&GitHubRepoKey>,
+        checkout: &Path,
+    ) -> iced::Task<Action> {
         static READINGS: AtomicU64 = AtomicU64::new(0);
 
         if self
@@ -151,23 +201,57 @@ impl Article {
         self.source = Some((text.clone(), repository.cloned()));
         let number = READINGS.fetch_add(1, Ordering::Relaxed);
         let repository = repository.cloned();
-        let (task, handle) = iced::Task::perform(
-            async move {
-                let written = text.clone();
-                let document = tokio::task::spawn_blocking(move || {
-                    Document::read(&written, repository.as_ref())
-                })
-                .await
-                // Whatever is wrong with the text, it can be read as written.
-                .unwrap_or_else(|_| arrange::arrange(read::unread(&text)));
-                Action::Read(Reading {
-                    number,
-                    document: Arc::new(Mutex::new(Some(document))),
-                })
-            },
-            |action| action,
-        )
-        .abortable();
+        let read_picture = self.read_picture.clone();
+        let checkout = checkout.to_path_buf();
+        // An edited text keeps the pictures that are on the page.
+        let mut pictures = self.pictures.clone();
+        let (task, handle) =
+            iced::Task::stream(iced::stream::channel(1, async move |mut output| {
+                let document =
+                    Document::read_aside(text.clone(), repository.clone(), pictures.clone()).await;
+                let named = |document: &Document, pictures: &Pictures| -> Pictures {
+                    pictures
+                        .iter()
+                        .filter(|(address, _)| document.pictures.contains(address))
+                        .map(|(address, picture)| (address.clone(), picture.clone()))
+                        .collect()
+                };
+                pictures = named(&document, &pictures);
+                let missing: Vec<_> = match &read_picture {
+                    Some(_) => document
+                        .pictures
+                        .iter()
+                        .filter(|address| !pictures.contains_key(*address))
+                        .filter_map(|address| {
+                            Some((address.clone(), chat_pictures::committed(address)?))
+                        })
+                        .take(MOST_PICTURES)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let reading = |document, pictures, more| {
+                    Action::Read(Reading {
+                        number,
+                        document: Arc::new(Mutex::new(Some((document, pictures)))),
+                        more,
+                    })
+                };
+                let more = !missing.is_empty();
+                if output
+                    .send(reading(document, pictures.clone(), more))
+                    .await
+                    .is_err()
+                    || !more
+                {
+                    return;
+                }
+                if let Some(read) = read_picture {
+                    pictures.extend(read_pictures(read, checkout, missing).await);
+                }
+                let document = Document::read_aside(text, repository, pictures.clone()).await;
+                let _ = output.send(reading(document, pictures, false)).await;
+            }))
+            .abortable();
         self.reading = Some((number, handle.abort_on_drop()));
         task
     }
@@ -182,22 +266,23 @@ impl Article {
                     .as_ref()
                     .is_some_and(|(number, _)| *number == reading.number)
                 {
-                    self.reading = None;
+                    if !reading.more {
+                        self.reading = None;
+                    }
                     let document = reading
                         .document
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
-                    if let Some(document) = document {
-                        self.adopt(document);
+                    if let Some((document, pictures)) = document {
+                        self.adopt(document, pictures);
                     }
                 }
                 None
             }
             Action::Turn(section) => {
-                if !self.turned.remove(&section) {
-                    self.turned.insert(section);
-                }
+                let open = self.shows(section);
+                self.turned.insert(section, !open);
                 None
             }
             Action::Open(uri) => Some(uri),
@@ -206,25 +291,30 @@ impl Article {
 
     /// Forgets the text, so that it is not shown as another's.
     pub fn clear(&mut self) {
-        *self = Self::new(self.theme, self.open);
+        *self = Self {
+            read_picture: self.read_picture.take(),
+            ..Self::new(self.theme, self.open)
+        };
     }
 
-    fn adopt(&mut self, document: Document) {
-        // An edited description keeps the sections that were opened open.
-        let turned: HashSet<&str> = self
+    fn adopt(&mut self, document: Document, pictures: Pictures) {
+        // An edited description keeps the sections turned by hand as they are.
+        let turned: HashMap<&str, bool> = self
             .turned
             .iter()
-            .filter_map(|&index| self.outline.sections.get(index))
-            .map(|section| section.label.as_str())
+            .filter_map(|(&index, &open)| {
+                let section = self.outline.sections.get(index)?;
+                Some((section.label.as_str(), open))
+            })
             .collect();
         self.turned = document
             .outline
             .sections
             .iter()
             .enumerate()
-            .filter(|(_, section)| turned.contains(section.label.as_str()))
-            .map(|(index, _)| index)
+            .filter_map(|(index, section)| Some((index, *turned.get(section.label.as_str())?)))
             .collect();
+        self.pictures = pictures;
         self.items = document.items.into();
         self.outline = document.outline;
         self.fences.sync(self.theme, [&self.items]);
@@ -261,6 +351,14 @@ impl Article {
     pub fn set_open(&mut self, open: bool) {
         self.open = open;
         self.turned.clear();
+        if !open {
+            let pictured = self.outline.sections.iter().enumerate();
+            self.turned.extend(
+                pictured
+                    .filter(|(_, section)| section.pictured)
+                    .map(|(index, _)| (index, false)),
+            );
+        }
     }
 
     /// Whether the text says something in HTML, which is not shown.
@@ -270,16 +368,58 @@ impl Article {
 
     /// Whether the section at `index` is open.
     fn shows(&self, index: usize) -> bool {
-        self.open != self.turned.contains(&index)
+        self.turned.get(&index).copied().unwrap_or_else(|| {
+            self.open
+                || self
+                    .outline
+                    .sections
+                    .get(index)
+                    .is_some_and(|section| section.pictured)
+        })
+    }
+
+    /// The picture at `address`, if it is shown.
+    fn picture(&self, address: &str) -> Option<&Handle> {
+        self.pictures.get(address)
     }
 
     /// Shows `text` at once, for tests that look at the result.
     #[cfg(any(test, feature = "test-support"))]
     pub fn show_now(&mut self, text: &str, repository: Option<&GitHubRepoKey>) {
+        self.show_pictured_now(text, repository, Pictures::new());
+    }
+
+    /// [`Self::show_now`], `pictures` having been read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn show_pictured_now(
+        &mut self,
+        text: &str,
+        repository: Option<&GitHubRepoKey>,
+        pictures: HashMap<String, Handle>,
+    ) {
         self.source = Some((text.into(), repository.cloned()));
         self.reading = None;
-        self.adopt(Document::read(text, repository));
+        self.adopt(Document::read(text, repository, &pictures), pictures);
     }
+}
+
+/// Those of `missing` that `read` finds in `checkout`, by their addresses.
+/// Each is its own piece of work, so that leaving the page stops them.
+async fn read_pictures(
+    read: ReadPicture,
+    checkout: PathBuf,
+    missing: Vec<(String, CommittedPicture)>,
+) -> Pictures {
+    let checkout: Arc<Path> = checkout.into();
+    let mut found = Pictures::new();
+    for (address, picture) in missing {
+        let (read, checkout) = (read.clone(), checkout.clone());
+        let handle = tokio::task::spawn_blocking(move || read(&checkout, &picture)).await;
+        if let Ok(Some(handle)) = handle {
+            found.insert(address, handle);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -392,16 +532,24 @@ None.
         }
 
         let mut article = Article::new(SyntaxTheme::default(), false);
-        let first = article.show("# One\n\nFirst.", Some(&repository()));
+        let first = article.show(
+            "# One\n\nFirst.",
+            Some(&repository()),
+            Path::new("/checkout"),
+        );
         assert!(!article.is_blank(), "it isn't known yet");
         assert!(
-            finish(article.show("# One\n\nFirst.", Some(&repository())))
-                .await
-                .is_none(),
+            finish(article.show(
+                "# One\n\nFirst.",
+                Some(&repository()),
+                Path::new("/checkout")
+            ))
+            .await
+            .is_none(),
             "the same text is being read"
         );
         let first = finish(first).await.expect("the first text");
-        let second = article.show("Second.", Some(&repository()));
+        let second = article.show("Second.", Some(&repository()), Path::new("/checkout"));
         assert_eq!(article.update(first), None);
         assert!(article.items.is_empty(), "an older text came late");
         let second = finish(second).await.expect("the second text");
@@ -410,13 +558,17 @@ None.
         assert_eq!(article.update(second), None);
         assert_eq!(article.items.len(), 1, "a reading is taken once");
 
-        let blank = article.show("<!-- What does it do? -->", Some(&repository()));
+        let blank = article.show(
+            "<!-- What does it do? -->",
+            Some(&repository()),
+            Path::new("/checkout"),
+        );
         assert!(!article.is_blank(), "the last one shows until then");
         let blank = finish(blank).await.expect("the empty text");
         assert_eq!(article.update(blank), None);
         assert!(article.is_blank());
 
-        let late = article.show("Third.", Some(&repository()));
+        let late = article.show("Third.", Some(&repository()), Path::new("/checkout"));
         let late = finish(late).await.expect("the third text");
         article.clear();
         assert_eq!(article.update(late), None);
@@ -424,6 +576,64 @@ None.
             article.items.is_empty() && !article.is_blank(),
             "it was forgotten"
         );
+    }
+
+    const SHOTS: &str = "\
+Opens it.
+
+## Screenshots
+
+![Old](https://github.com/octo-org/fixture-app/blob/0123456789abcdef0123456789abcdef01234567/old.png)
+
+![New](https://github.com/octo-org/fixture-app/blob/0123456789abcdef0123456789abcdef01234567/new.png)
+
+![Web](https://example.com/web.png)
+
+## Testing
+
+Ran it. Twice.
+";
+
+    #[tokio::test]
+    async fn pictures_the_repository_has_follow_the_text_and_open_their_section() {
+        use iced::futures::StreamExt;
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let mut article = Article::new(SyntaxTheme::default(), false);
+        article.set_pictures(Arc::new(move |checkout, picture| {
+            let picture = format!("{picture:?}");
+            seen.lock().unwrap().push(checkout.to_path_buf());
+            picture
+                .contains("old.png")
+                .then(|| Handle::from_rgba(1, 1, vec![0; 4]))
+        }));
+        let task = article.show(SHOTS, Some(&repository()), Path::new("/checkout"));
+        let mut actions = iced::runtime::task::into_stream(task).expect("a reading");
+        let mut read = Vec::new();
+        while let Some(action) = actions.next().await {
+            if let iced::runtime::Action::Output(action) = action {
+                read.push(action);
+            }
+        }
+        let [text, pictured] = <[Action; 2]>::try_from(read).expect("the text, then its pictures");
+        assert_eq!(article.update(text), None);
+        assert!(open_sections(&article).is_empty() && article.pictures.is_empty());
+        assert_eq!(article.update(pictured), None);
+        assert_eq!(open_sections(&article), ["Screenshots"]);
+        assert_eq!(article.pictures.len(), 1, "the other is still a link");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Path::new("/checkout"), Path::new("/checkout")],
+            "nothing is looked for on the web"
+        );
+
+        article.set_open(false);
+        assert!(open_sections(&article).is_empty(), "one press folds it too");
+        turn(&mut article, "Screenshots");
+        assert_eq!(open_sections(&article), ["Screenshots"]);
+        article.clear();
+        assert!(article.pictures.is_empty() && article.read_picture.is_some());
     }
 
     #[test]

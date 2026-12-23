@@ -43,6 +43,16 @@ impl State {
         self
     }
 
+    /// Has the pictures `read` finds in a pull request's repository shown in
+    /// its description.
+    #[must_use]
+    pub fn with_pictures(mut self, read: github_markdown::ReadPicture) -> Self {
+        if let Some(description) = &mut self.description {
+            description.article.set_pictures(read);
+        }
+        self
+    }
+
     /// Opens every section of every description this pane shows, or folds
     /// them.
     pub fn set_descriptions_open(&mut self, open: bool) {
@@ -69,7 +79,7 @@ impl State {
         };
         description
             .article
-            .show(body, Some(&target.repository))
+            .show(body, Some(&target.repository), &target.worktree)
             .map(Action::Description)
     }
 
