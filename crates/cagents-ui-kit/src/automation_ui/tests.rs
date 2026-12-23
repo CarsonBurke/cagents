@@ -1897,6 +1897,36 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
     }
 }
 
+/// A run that waits to start neither says that it started nor that it is about
+/// to, and can be cancelled.
+#[test]
+fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
+    let diagnostic = "Waiting for usage: Work is out until Friday.";
+    let mut detail = run_of(&automation());
+    detail.firing.state = crate::automations::FiringState::Accepted;
+    detail.firing.finished_ms = None;
+    detail.firing.diagnostic = Some(diagnostic.into());
+    let state = State {
+        run: Some(detail),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    for text in [
+        diagnostic,
+        "The agent starts once the wait is over.",
+        "Cancel run",
+    ] {
+        outline.text(text);
+    }
+    let says = |start: &str| {
+        outline
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with(start))
+    };
+    assert!(says("Waiting since: ") && !says("Started: "));
+}
+
 #[test]
 fn run_details_without_result_text_render_no_blank_body() {
     let diagnostic = "Cannot start claude: No such file or directory (os error 2)";

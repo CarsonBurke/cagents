@@ -107,8 +107,12 @@ show() { # automation: selects it, and opens its run
 }
 show 'Release notes'
 shot named
+"$ne" drive click 'Back to Automations' >/dev/null
+sleep 2
 show 'Daily risk review'
 shot auto
+"$ne" drive click 'Back to Daily risk review' >/dev/null
+sleep 2
 "$ne" drive click Edit >/dev/null
 sleep 2
 shot edit

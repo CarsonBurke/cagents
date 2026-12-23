@@ -267,11 +267,16 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             .run
             .as_ref()
             .is_some_and(|run| run.state.is_terminal());
-    let agent = detail.agent.as_ref().ok_or(if active {
-        "The agent is still starting."
-    } else {
-        "This run has no chat."
-    })?;
+    let agent = detail
+        .agent
+        .as_ref()
+        .ok_or(if detail.firing.awaits_start() {
+            "The agent starts once the wait is over."
+        } else if active {
+            "The agent is still starting."
+        } else {
+            "This run has no chat."
+        })?;
     if agent.closed {
         return Err("The agent was closed.");
     }
@@ -4495,7 +4500,12 @@ impl State {
                             )
                         } else {
                             format!(
-                                "Started: {}\nTarget: {}",
+                                "{}: {}\nTarget: {}",
+                                if run.firing.awaits_start() {
+                                    "Waiting since"
+                                } else {
+                                    "Started"
+                                },
                                 moment(calendar, run.firing.created_ms),
                                 crate::ui_controls::display_path(
                                     &run.definition.agent.target.directory
