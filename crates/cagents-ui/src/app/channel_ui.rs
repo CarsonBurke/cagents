@@ -886,6 +886,22 @@ impl Consent {
         self.conversations
     }
 
+    /// The agents among its panes that `state` shows in the middle of a turn,
+    /// working or waiting for the person. Read as the confirmation is drawn:
+    /// one can start or finish while it is open.
+    pub(super) fn working_agents(&self, state: &crate::sidebar::SidebarState) -> Vec<CardId> {
+        self.panes
+            .iter()
+            .map(|(card, _)| *card)
+            .filter(|card| {
+                state.card_activity(*card).is_some_and(|activity| {
+                    activity.state == crate::agent::ActivityState::Working
+                        || activity.state.waits_on_user()
+                })
+            })
+            .collect()
+    }
+
     /// The conversations and terminals deleting closes, as the confirmation
     /// names them: "its conversation and 2 terminals".
     fn closes(&self) -> Option<String> {
@@ -3402,17 +3418,13 @@ impl Cagents {
                 Some(closes) => format!("Delete \"{}\" and close {closes}?", dialog.title),
             }),
         ];
+        let working = dialog.consent.working_agents(&self.sidebar_state);
+        rows.extend(self.stopped_cards(&working).map(super::notice_warning));
         if let Some(kept) = &dialog.kept {
             rows.push(design::caption(kept.as_str()).into());
         }
         if let Some(unsaved) = unsaved_editors_notice(&dialog.consent.unsaved) {
-            rows.push(
-                widget::text::body(unsaved)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into(),
-            );
+            rows.push(super::notice_warning(unsaved));
         }
         if dialog.changed {
             rows.push(
