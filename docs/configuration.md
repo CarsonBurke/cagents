@@ -230,14 +230,51 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `experiments.*` | boolean | absent (off) | Features still being worked out, turned on under **Settings → Experimental**. Each key names one experiment, such as `multi_device_window`, `workspace_view` or `sidebar_checkouts`; turning one off removes its key. A key this version does not offer, from a newer version or a retired experiment, is kept and ignored. See [Experiments](experiments.md) |
-| `chat_model_preferences.<harness>` | table | absent | The model (`model`) and reasoning effort (`reasoning`) last chosen in a chat of that harness, which its new agents start with. A model the harness no longer lists starts on its default instead |
-| `chat_permission_modes.<harness>` | string | absent | The permission mode last chosen in a chat of that harness, as its picker names it, which its new agents start in. One the harness no longer offers, or that policy forbids, starts in the harness's own default |
+| `new_agents.start_with` | string | `"last_used"` | Whether new chats start with what you used last (`"last_used"`) or with choices that stay put (`"fixed"`). See [New chats](#new-chats) |
+| `new_agents.harness` | string | absent | The agent new chats start on, by its command, such as `"claude"`: the one last used, or with `"fixed"` the one chosen. A name this version doesn't know is ignored and kept |
+| `chat_model_preferences.<harness>` | table | absent | The model (`model`) and reasoning effort (`reasoning`) that harness's new chats start with: the last chosen in one of its chats, or with `new_agents.start_with = "fixed"` the ones chosen for them. A model the harness no longer lists starts on its default instead |
+| `chat_permission_modes.<harness>` | string | absent | The permission mode that harness's new chats start in, as its picker names it, kept as `chat_model_preferences` is. One the harness no longer offers, or that policy forbids, gives way to the nearest stricter one; see [New chats](#new-chats) |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
 | `notifications.success` | boolean | `true` | Alerts for explicit successful turn completion |
 | `notifications.failure` | boolean | `true` | Alerts for failures and cancellations |
 | `notifications.waiting` | boolean | `true` | Alerts when a supported provider needs attention |
 | `notifications.while_focused` | boolean | `false` | Also alerts for the focused pane in a focused window |
 | `notifications.review_requests` | boolean | `true` | Alerts for incoming GitHub review requests |
+
+## New chats
+
+**Settings → Native chat → New chats** chooses the agent, model, effort and
+permissions a new chat starts with. The choices are this computer's, and any
+chat can still change its own.
+
+- **What you used last** (the default): changing them in a chat changes what the
+  next one starts with.
+- **The choices below**: changing them in a chat changes that chat only. Its
+  model and permission menus offer **Make default** where they differ. Switching
+  to this keeps what you used last as the first choices, except permissions that
+  let the agent edit or run commands without asking, which you choose anew.
+
+What you used last fills only a chat you can see before you send it. Choices you
+set also apply where nothing is shown first:
+
+| Started from | With what you used last | With choices you set |
+| --- | --- | --- |
+| A new chat in a window | what you used last | your choices |
+| The phone | what you used last, except permissions that let the agent edit or run commands without asking, which are left to the agent's own settings | your choices |
+| `cagents agent spawn` in your own shell | the agent's own settings; `--provider` must be named | your choices, for what the command leaves out |
+| **New session** for a comment on a candidate | the agent's own settings | your choices |
+| A window on another device | what you used last on this computer | the device's choices if it has any set, otherwise yours |
+
+An agent another agent starts never uses either: it gets no more than the
+permissions of the agent that started it. Automations and saved commands run
+with what they were saved with, and a conversation you go on with is not a new
+chat.
+
+When a chosen agent is off, missing or signed out, new chats start on another
+one that works. A model that is no longer listed gives way to the agent's
+default. A permission mode the agent can't start in gives way to the nearest
+stricter one, never a freer one, and with none the chat waits for you to choose.
+Settings, the chat and the command say so each time.
 
 ## Keyboard shortcuts
 

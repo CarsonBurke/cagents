@@ -707,6 +707,11 @@ pub enum Message {
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
     SelectConflictLayout(cagents_ui_settings::ConflictLayout),
+    /// A change to what new chats start with, from Settings.
+    NewChats(cagents_ui_settings::NewChatsAction),
+    /// The permission modes this computer's policy lets each agent's new
+    /// chats start in.
+    StartableModesRead(BTreeMap<crate::agent::Provider, Vec<String>>),
     KeyboardLayoutChanged(window::Id, Option<iced::core::keyboard::Layout>),
     SettingsChanged {
         field: SettingsField,

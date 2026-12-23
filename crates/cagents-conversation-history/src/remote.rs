@@ -290,21 +290,33 @@ pub fn remembered_draft_permission(
     launch: crate::chat::Launch,
     remembered: String,
 ) -> Result<crate::wire::DraftPermissionResolution, String> {
+    let provider = launch.provider;
     let reply = ask(
         &mut connect()?,
         &Request::DraftPermission {
             launch,
-            remembered: Some(remembered),
+            remembered: Some(remembered.clone()),
         },
     )?;
-    checked_draft_permission(reply)
+    checked_draft_permission(reply, provider, &remembered)
 }
 
+/// An older device answers with the provider's own default where policy
+/// forbids `remembered`, so a mode that allows more is dropped.
 fn checked_draft_permission(
     reply: Reply,
+    provider: crate::agent::Provider,
+    remembered: &str,
 ) -> Result<crate::wire::DraftPermissionResolution, String> {
+    use crate::agent_execution::permission::allows_no_more;
     match reply {
-        Reply::DraftPermissionResolved(resolution) => Ok(resolution),
+        Reply::DraftPermissionResolved(mut resolution) => {
+            resolution.mode = resolution
+                .mode
+                .filter(|mode| allows_no_more(provider, remembered, mode));
+            resolution.apply_remembered &= resolution.mode.is_some();
+            Ok(resolution)
+        }
         Reply::DraftPermission(_) => {
             Err("Update the device to verify a remembered permission mode.".into())
         }
@@ -372,15 +384,25 @@ mod tests {
 
     #[test]
     fn a_legacy_draft_preview_cannot_authorize_a_launch_mode() {
+        use crate::agent::Provider::Claude;
         let legacy = Reply::DraftPermission(Some("bypassPermissions".into()));
-        assert!(checked_draft_permission(legacy).is_err());
+        assert!(checked_draft_permission(legacy, Claude, "bypassPermissions").is_err());
         let verified = crate::wire::DraftPermissionResolution {
             mode: Some("acceptEdits".into()),
             apply_remembered: false,
         };
+        let answer = Reply::DraftPermissionResolved;
         assert_eq!(
-            checked_draft_permission(Reply::DraftPermissionResolved(verified.clone())),
-            Ok(verified)
+            checked_draft_permission(answer(verified.clone()), Claude, "bypassPermissions"),
+            Ok(verified.clone())
+        );
+        // The provider's default on that device allows more than was chosen.
+        assert_eq!(
+            checked_draft_permission(answer(verified), Claude, "manual"),
+            Ok(crate::wire::DraftPermissionResolution {
+                mode: None,
+                apply_remembered: false,
+            })
         );
     }
 

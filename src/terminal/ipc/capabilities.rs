@@ -64,8 +64,10 @@ pub enum Capability {
     DeviceAccountModels,
     UsageReport,
     ChatRunningCommands,
+    ChatSent,
     WorkHolders,
     WorkShow,
+    StartAgent,
 }
 
 impl Capability {
@@ -121,8 +123,10 @@ impl Capability {
         Self::DeviceAccountModels,
         Self::UsageReport,
         Self::ChatRunningCommands,
+        Self::ChatSent,
         Self::WorkHolders,
         Self::WorkShow,
+        Self::StartAgent,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -178,8 +182,10 @@ impl Capability {
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::UsageReport => "usage.report.v1",
             Self::ChatRunningCommands => "chat.running_commands.v1",
+            Self::ChatSent => "chat.sent.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
+            Self::StartAgent => "agent.start.v1",
         }
     }
 

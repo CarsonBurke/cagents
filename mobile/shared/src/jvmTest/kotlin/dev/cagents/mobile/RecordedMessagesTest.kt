@@ -509,6 +509,16 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun startingWorkSaysWhatStandsInForWhatWasChosen() {
+        val options = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options in place of what was chosen")).start)
+        assertEquals("Claude Code is signed out, so this chat starts on Codex.", options.defaultProviderReplaced)
+        val offer = options.providers.single().offer
+        assertEquals("Codex no longer offers gpt-5.2, so this chat uses its default.", offer.modelReplaced)
+        assertTrue(offer.mustChoosePermissionMode)
+        assertTrue(assertNotNull(offer.permissionModeReplaced).endsWith("Choose its permissions to start."))
+    }
+
+    @Test
     fun aPhonePairedBeforeStartingWorkIsToldToPairAgain() {
         val withheld = assertIs<ServerLine.WelcomeLine>(server("welcome start work withheld")).welcome
         assertFalse(withheld.supports(Feature.StartWork))

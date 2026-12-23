@@ -653,7 +653,11 @@ fn a_message_to_a_stopped_session_names_resume_only_to_who_may_run_it() {
 fn opt_in(resume: bool) {
     let path = crate::instance::settings_path().unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("resume_sessions_after_reboot = {resume}\n")).unwrap();
+    let settings = crate::settings::AppSettings {
+        resume_sessions_after_reboot: resume,
+        ..Default::default()
+    };
+    crate::settings::save(path, &settings).unwrap();
 }
 
 /// The daemon's own resume as it runs once the daemon serves.
