@@ -27,7 +27,7 @@ use crate::{
         Agent, HostedSession, MAX_RESULT_BYTES, Origin, ResultSummary, Run, State, Update, truncate,
     },
     chat::{
-        CODEX_REFUSED_PREFIX,
+        CODEX_REFUSED_PREFIX, Usage,
         failure::{Failure, FailureKind},
     },
     model::{AgentId, RunId, TerminalId},
@@ -188,21 +188,9 @@ impl Stopped {
             text = before.to_owned();
         }
         text.truncate(text.trim_end().len());
-        // Claude counts the tokens of each turn, where Codex counts those of
-        // the conversation so far. A turn that said nothing may have used
-        // none, and then repeats the count of the one before it.
         let both = !text.is_empty() && !later.text.is_empty();
-        let tokens = |earlier: u64, later: u64| {
-            if provider == Provider::Claude && both {
-                earlier.saturating_add(later)
-            } else {
-                earlier.max(later)
-            }
-        };
         let mut result = later;
-        result.usage.input_tokens = tokens(earlier.usage.input_tokens, result.usage.input_tokens);
-        result.usage.output_tokens =
-            tokens(earlier.usage.output_tokens, result.usage.output_tokens);
+        result.usage = used_by_both(provider, &earlier.usage, result.usage);
         result.truncated |= earlier.truncated;
         if both {
             // The end of the work matters most where not all of it fits.
@@ -251,6 +239,38 @@ impl Stopped {
             });
         }
         (state, ended)
+    }
+}
+
+/// What a turn that left `earlier` and the one that carried it on used
+/// together.
+fn used_by_both(provider: Provider, earlier: &Usage, later: Usage) -> Usage {
+    // Claude counts the tokens of each turn, where Codex counts those of the
+    // conversation so far. One refused before it did anything uses none and
+    // leaves the last counts as they were, with the conversation no longer
+    // than before.
+    let ran = later.context_tokens != earlier.context_tokens
+        || later.input_tokens > earlier.input_tokens
+        || later.output_tokens > earlier.output_tokens;
+    let tokens = |earlier: u64, later: u64| {
+        if provider == Provider::Claude && ran {
+            earlier.saturating_add(later)
+        } else {
+            earlier.max(later)
+        }
+    };
+    // A process counts what all its turns cost, so a lower count is that of
+    // another one, which began at nothing.
+    let cost_microusd = match (earlier.cost_microusd, later.cost_microusd) {
+        (Some(earlier), Some(later)) if later < earlier => Some(earlier.saturating_add(later)),
+        (earlier, later) => later.or(earlier),
+    };
+    Usage {
+        input_tokens: tokens(earlier.input_tokens, later.input_tokens),
+        output_tokens: tokens(earlier.output_tokens, later.output_tokens),
+        cost_microusd,
+        cost_estimate: later.cost_estimate.or(earlier.cost_estimate),
+        ..later
     }
 }
 
