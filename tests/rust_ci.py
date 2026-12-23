@@ -105,21 +105,17 @@ class Requests(unittest.TestCase):
     OLD = "b" * 40
 
     def setUp(self):
-        self.runs, self.draft, self.repository = [], True, "CarsonBurke/cagents"
-        self.sent, self.asked, self.now, self.arrive = [], [], 1_800_000_000, None
+        self.runs, self.repository = [], "CarsonBurke/cagents"
+        self.sent, self.asked, self.now = [], [], 1_800_000_000
         self.head, self.refuse = SHA, lambda path: None
 
     def run(self, result=None):
-        with tempfile.TemporaryDirectory(prefix="rust-ci-") as self.cache, \
-                mock.patch.object(ci, "LISTING", 0), mock.patch.object(ci.subprocess, "run", self.gh), mock.patch.object(ci.time, "sleep", self.sleep), \
-                mock.patch.object(ci.time, "time", lambda: self.now), \
-                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": self.cache}):
+        with mock.patch.object(ci, "LISTING", 0), mock.patch.object(ci.subprocess, "run", self.gh), mock.patch.object(ci.time, "sleep", self.sleep), \
+                mock.patch.object(ci.time, "time", lambda: self.now):
             return super().run(result)
 
     def sleep(self, seconds):
         self.now += seconds
-        if self.arrive:
-            self.arrive()
 
     def add(self, lanes, status="queued", conclusion=None, sha=SHA, branch="fix/it", event="workflow_dispatch",
             age=600, did=(ci.PLAN_STEP, "Build and lint", "Test")):
@@ -138,27 +134,24 @@ class Requests(unittest.TestCase):
         path = path.removeprefix("repos/CarsonBurke/cagents/")
         asked = dict(parse_qsl(query))
         self.asked.append(path)
-        if refusal := self.refuse(path):
-            return subprocess.CompletedProcess(command, 1, f"HTTP/2.0 403 Forbidden\r\n{refusal}\r\n\r\n{{}}", "gh: refused")
+        if self.refuse(path):
+            return subprocess.CompletedProcess(command, 1, "{}", "gh: refused")
         if command[1] == "workflow" or "POST" in command:
             self.sent.append(command[1:])
             return subprocess.CompletedProcess(command, 0, "https://new\nhint: advice\n", "")
         if path == "pulls/7":
             answer = {"head": {"ref": "fix/it", "repo": {"full_name": self.repository}}}
-        elif path == "pulls":
-            answer = [{"number": 7, "draft": self.draft, "head": {"sha": SHA}}]
         elif path.startswith("git/ref/heads/"):
             answer = {"object": {"sha": self.head}}
         elif path.endswith("/jobs"):
             answer = {"jobs": next(run["jobs"] for run in self.runs if str(run["id"]) == path.split("/")[-2])}
         else:
-            self.assertIn(path, ("actions/runs", "actions/workflows/rust.yml/runs"))
+            self.assertEqual(path, "actions/workflows/rust.yml/runs")
             asked.pop("per_page")
             asked["head_branch"] = asked.pop("branch", None)
             answer = {"workflow_runs": [run for run in self.runs if all(
                 run[name] == value for name, value in asked.items() if value)]}
-        self.assertIn("--include", command)
-        return subprocess.CompletedProcess(command, 0, f"HTTP/2.0 200 OK\r\nEtag: x\r\n\r\n{json.dumps(answer)}", "")
+        return subprocess.CompletedProcess(command, 0, json.dumps(answer), "")
 
     def request(self, *arguments):
         """The lanes REQUEST dispatches, or None, and what it prints."""
@@ -214,29 +207,6 @@ class Requests(unittest.TestCase):
         self.add(["host"], "completed", "failure", did=("Check out",))
         self.assertEqual(self.request("7", "--lanes", "cli,ui,host")[0], "cli,ui,host")
 
-    def test_a_request_waits_while_a_merge_trains_lane_waits_for_a_runner(self):
-        # One lane of the pass has a runner and the other has none.
-        train = self.add(["host", "ui"], "in_progress", branch="merge-train/9", sha=self.OLD)
-        started = self.now
-
-        def arrive():
-            self.assertEqual(self.sent, [])
-            if self.now - started >= 600:
-                train["jobs"][1]["status"] = "in_progress"
-        self.arrive = arrive
-        lanes, shown = self.request("7")
-        self.assertEqual((lanes, self.now - started), ("ui,host", 600))
-        self.assertEqual(shown.count("merge-train/9's ui lane is waiting for a runner"), 1)
-
-    def test_neither_a_merge_train_nor_a_job_just_created_holds_or_is_held(self):
-        self.add(["ui"], branch="merge-train/9", sha=self.OLD)
-        started = self.now
-        self.assertEqual(self.request("merge-train/10")[0], "ui,host")
-        self.runs.clear()
-        self.add(["ui"], branch="merge-train/9", sha=self.OLD, age=5)
-        self.assertEqual(self.request("7")[0], "ui,host")
-        self.assertEqual(self.now, started)
-
     def test_a_request_replaces_only_its_own_branchs_older_ones_that_have_not_started(self):
         self.add(["ui"], sha=self.OLD)                           # replaced
         self.add(["ui"], sha=self.OLD, branch="fix/other")       # another branch's
@@ -249,7 +219,7 @@ class Requests(unittest.TestCase):
 
     def test_a_request_that_could_not_replace_an_older_one_still_counts(self):
         self.add(["ui"], sha=self.OLD)
-        self.refuse = lambda path: "X: y" if path.endswith("/cancel") else None
+        self.refuse = lambda path: path.endswith("/cancel")
         started, shown = self.request("7")
         self.assertEqual((started, self.status), ("ui,host", 0))
         self.assertIn("could not cancel https://runs/1", shown)
@@ -277,72 +247,27 @@ class Requests(unittest.TestCase):
                 self.assertEqual((self.request("7")[0], self.status), ("ui,host", 0))
             self.assertEqual(self.now - begun, 30)
 
-    def test_a_branch_that_moves_during_a_hold_has_its_new_head_tested(self):
-        train = self.add(["ui"], branch="merge-train/9", sha=self.OLD)
+    def test_a_branch_that_moves_meanwhile_has_its_new_head_tested(self):
         self.add(["ui"])  # at the head this request started from
         new = "c" * 40
 
-        def arrive():
-            train["jobs"][0]["status"], self.head = "in_progress", new
-            # Another request for the new head came first.
-            self.add(["ui"], sha=new)
-        self.arrive = arrive
+        def move(path):
+            if path == "actions/workflows/rust.yml/runs" and self.head != new:
+                self.head = new
+                # Another request for the new head came first.
+                self.add(["ui"], sha=new)
+        self.refuse = move
         started, shown = self.request("7")
         # The one for the old head is replaced, and not the newer one.
-        self.assertEqual((started, self.cancelled()), ("host", [2]))
+        self.assertEqual((started, self.cancelled()), ("host", [1]))
         self.assertIn(f"sha={new}", self.sent[0])
-        self.assertIn(f"ui at {new} (fix/it): https://runs/3 is already running or queued", shown)
+        self.assertIn(f"ui at {new} (fix/it): https://runs/2 is already running or queued", shown)
 
-    def test_requests_held_together_share_one_look_at_what_waits(self):
-        self.add(["ui"], branch="merge-train/9", sha=self.OLD)
-        ask = ci.Requests(ROOT)
-        first = ask.shared_waits(self.now + ci.HOLD)
-        self.assertEqual(first, ([("merge-train/9's ui lane", "merge-train/9")], self.now + ci.HOLD_INTERVAL))
-        self.asked.clear()
-        self.assertEqual(ci.Requests(ROOT).shared_waits(self.now + ci.HOLD), first)
-        self.assertEqual(self.asked, [])
-        self.now += ci.HOLD_INTERVAL
-        ask.shared_waits(self.now + ci.HOLD)
-        self.assertTrue(self.asked)
-        # A clock set back does not leave the look standing.
-        self.asked.clear()
-        self.now -= 10 * ci.HOLD_INTERVAL
-        ask.shared_waits(self.now + ci.HOLD)
-        self.assertTrue(self.asked)
-
-    def test_a_look_that_cannot_be_shared_is_made_or_given_up_at_the_limit(self):
-        self.add(["ui"], branch="merge-train/9", sha=self.OLD)
-        ask, folder, deadline = ci.Requests(ROOT), Path(self.cache, "cagents-rust-ci"), self.now + 5
-        seen = ([("merge-train/9's ui lane", "merge-train/9")], self.now + ci.HOLD_INTERVAL)
-        folder.write_text("")  # No folder can be made here.
-        self.assertEqual(ask.shared_waits(deadline), seen)
-        folder.unlink()
-        folder.mkdir()
-        for content in ("", "[]", '{"waiting": 5, "again": 9e9}', '{"waiting": null, "again": "x"}', '{"waiting": [["x"]]'):
-            with self.subTest(content=content):
-                (folder / "landing-waits.json").write_text(content)
-                self.assertEqual(ask.shared_waits(deadline), seen)
-        # Another request holds the lock and never lets go.
-        with open(folder / "landing-waits.json") as held:
-            ci.fcntl.flock(held, ci.fcntl.LOCK_EX)
-            self.assertEqual((ask.shared_waits(deadline), self.now), ((None, deadline), deadline))
-
-    def test_a_held_request_asks_again_only_when_github_allows_and_starts_at_its_limit(self):
-        begun = self.now
-        for refusal, looks in ((f"Retry-After: {ci.HOLD_INTERVAL * 5}", 3), ("Retry-After: 7200", 1), ("X: y", 15),
-                               (f"X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {begun + 10 ** 6}", 1)):
-            with self.subTest(refusal=refusal):
-                self.now, held = begun, []
-                Path(self.cache, "cagents-rust-ci/landing-waits.json").unlink(missing_ok=True)
-                # Everything but the first look at the branch's runs, and the start, is refused.
-                self.refuse = lambda path: refusal if path == "actions/workflows/rust.yml/runs" and len(
-                    held.append(self.now) or held) > 1 else None
-                started, shown = self.request("7")
-                self.assertEqual((started, self.now - begun, self.status), ("ui,host", ci.HOLD, 0))
-                self.assertIn("GitHub did not say", shown)
-                self.assertIn("starting without another look at GitHub: gh: refused", shown)
-                # The first look, those of the hold, one before the start and one for the run it made.
-                self.assertEqual(len(held), looks + 3)
+    def test_a_request_starts_when_github_does_not_say_what_ran(self):
+        self.refuse = lambda path: path == "actions/workflows/rust.yml/runs"
+        started, shown = self.request("7")
+        self.assertEqual((started, self.status), ("ui,host", 0))
+        self.assertIn("starting without another look at GitHub: gh: refused", shown)
 
     def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
         for step in (ci.PLAN_STEP, *ci.RUST_STEPS):

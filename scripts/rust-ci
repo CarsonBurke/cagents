@@ -11,10 +11,9 @@
         otherwise, and print the run's address. It tests the head the pull request or
         branch has now, not its merge with main, and the head must have this
         command's version of the workflow. A lane that already ran at that head,
-        or is going to, is named and not started again. While a merge train's
-        lane waits for a runner, this waits too, half an hour at most, unless
-        the branch is a merge train's. Requests for the branch's older heads
-        that have not started are cancelled if this one has all their lanes.
+        or is going to, is named and not started again. Requests for the
+        branch's older heads that have not started are cancelled if this one
+        has all their lanes.
         Nothing that lands a pull request looks at a run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
@@ -53,8 +52,6 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
 Only the lanes in LANES run here. The rest still need the build host.
 """
 import argparse
-from datetime import datetime
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -84,16 +81,12 @@ FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture",
 # machine's memory together, one to a core.
 JOBS = {"ui": 3}
 REPOSITORY = "CarsonBurke/cagents"
-# Branches with a merge train's union, whose requests are never held back.
-MERGE_TRAIN = "merge-train/"
 # How GitHub calls a run or job that no runner has taken up.
 WAITING = ("queued", "pending", "requested", "waiting")
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
-# Seconds a new job takes to start where a runner is free, those between looks at
-# what holds requests back, the longest one is held, the longest GitHub gets, and
-# the longest it is given to list a run it has started.
-SETTLING, HOLD_INTERVAL, HOLD, GITHUB_TIMEOUT, LISTING = 60, 120, 1800, 60, 30
+# The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
+GITHUB_TIMEOUT, LISTING = 60, 30
 # Tests bind sockets below this, so it is short; it is private and on disk.
 TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
@@ -156,11 +149,7 @@ def hide_scripts(root, lane):
 
 
 class Unread(Refused):
-    """GitHub did not answer a read; RETRY_AT is when it said to ask again, or 0."""
-
-    def __init__(self, message, retry_at=0):
-        super().__init__(message)
-        self.retry_at = retry_at
+    """GitHub did not answer a read."""
 
 
 class Requests:
@@ -175,19 +164,11 @@ class Requests:
         except subprocess.TimeoutExpired as error:
             raise Unread(f"gh {arguments[0]} did not answer in {GITHUB_TIMEOUT} seconds") from error
         if result.returncode:
-            headers = dict(re.findall(r"^([\w-]+): *(.*?)\r?$", result.stdout.lower(), re.MULTILINE))
-            retry_at = 0
-            if (after := headers.get("retry-after", "")).isdecimal():
-                retry_at = time.time() + int(after)
-            elif headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset", "").isdecimal():
-                retry_at = int(headers["x-ratelimit-reset"])
-            raise Unread(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}", retry_at)
+            raise Unread(result.stderr.strip() or f"gh {arguments[0]} exited {result.returncode}")
         return result.stdout
 
     def read(self, path):
-        # With its headers, which say when to ask again after a refusal.
-        _, _, body = self.github("api", "--include", f"repos/{REPOSITORY}/{path}").replace("\r\n", "\n").partition("\n\n")
-        return json.loads(body)
+        return json.loads(self.github("api", f"repos/{REPOSITORY}/{path}"))
 
     def head(self, target):
         """The branch TARGET names, itself or by its pull request, and the commit it has."""
@@ -229,56 +210,6 @@ class Requests:
         except (Unread, ValueError, KeyError):
             pass  # It has started, and that is what was asked.
 
-    def landing_waits(self):
-        """The merge train's lanes that have waited for a runner, each with its branch."""
-        def waits(entry):
-            return entry["status"] in WAITING and time.time() - timestamp(entry["created_at"]) > SETTLING
-
-        return [(f"{run['head_branch']}'s {lane} lane", run["head_branch"])
-                for status in ("queued", "in_progress") for run in self.runs(event="workflow_dispatch", status=status)
-                if run["head_branch"].startswith(MERGE_TRAIN)
-                for lane, job in self.jobs(run).items() if waits(job)]
-
-    def look(self):
-        """`landing_waits`, or None where GitHub did not say, and when to look again."""
-        try:
-            waiting, again = self.landing_waits(), 0
-        except Unread as error:
-            waiting, again = None, error.retry_at
-        return waiting, max(again, time.time() + HOLD_INTERVAL)
-
-    def shared_waits(self, deadline):
-        """A `look` that every request held on this machine shares, or None at
-        DEADLINE if another has not finished it by then."""
-        folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache", "cagents-rust-ci")
-        try:
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with open(folder / "landing-waits.json", "a+") as shared:
-                while True:
-                    try:
-                        fcntl.flock(shared, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.time() >= deadline:
-                            return None, deadline
-                        time.sleep(1)
-                shared.seek(0)
-                now = time.time()
-                try:
-                    seen = json.loads(shared.read())
-                    waiting = seen["waiting"] and [(what, whose) for what, whose in seen["waiting"]]
-                    # A look is later than that only if the clock was set back, and a refusal if GitHub said so.
-                    if now < seen["again"] and (waiting is None or seen["again"] <= now + HOLD_INTERVAL):
-                        return waiting, seen["again"]
-                except (ValueError, KeyError, TypeError):
-                    pass  # New, or cut short.
-                waiting, again = self.look()
-                shared.truncate(0)
-                shared.write(json.dumps({"waiting": waiting, "again": again}))
-                return waiting, again
-        except OSError:
-            return self.look()  # Nowhere to share it.
-
     def unstarted(self, branch, sha, lanes):
         """BRANCH's requests for a commit other than SHA that no runner has
         taken up, where LANES has all they ask for."""
@@ -288,46 +219,18 @@ class Requests:
                 and all(job["status"] in WAITING for job in jobs.values())]
 
 
-def timestamp(text):
-    return datetime.fromisoformat(text).timestamp()
-
-
-def hold(ask, branch, lanes, deadline):
-    """Waits until nothing about to land, but for BRANCH's own, waits for a
-    runner, or until DEADLINE."""
-    said = None
-    while time.time() < deadline:
-        waiting, again = ask.shared_waits(deadline)
-        if waiting is None:
-            reason = "GitHub did not say whether something about to land is waiting for a runner"
-        elif others := [what for what, whose in waiting if whose != branch]:
-            reason = f"{others[0]} is waiting for a runner"
-        else:
-            return
-        if said is None:
-            print(f"holding {','.join(lanes)} for {branch}, with nothing started yet: {reason}. This command starts them "
-                  f"once nothing is, by {time.strftime('%H:%M', time.localtime(deadline))} at the latest, so leave it "
-                  "running, in the background if your shell stops long commands", file=sys.stderr, flush=True)
-        elif reason != said:
-            print(f"still holding: {reason}", file=sys.stderr, flush=True)
-        said = reason
-        time.sleep(max(1, min(again, deadline) - time.time()))
-
-
 def request(root, target, names):
     """Starts the lanes NAMES at the head of a pull request or branch, but for
-    those that already ran there, once nothing about to land waits for a runner."""
+    those that already ran there."""
     lanes = list(dict.fromkeys(names.split(",")))
     if unknown := set(lanes) - set(LANES):
         raise Refused(f"these lanes do not run here: {', '.join(sorted(unknown))}; name some of {', '.join(LANES)}")
     ask, older = Requests(root), []
     branch, sha = ask.head(target)
-    judged = ask.judged(sha)
-    if not judged.keys() >= set(lanes) and not branch.startswith(MERGE_TRAIN):
-        hold(ask, branch, [lane for lane in lanes if lane not in judged], time.time() + HOLD)
+    judged = {}
     try:
         # What to cancel is listed while SHA is still the head, so that none of it is newer. A
-        # branch that moved, during the hold or since, has its new head tested.
+        # branch that moved meanwhile has its new head tested.
         while True:
             older = ask.unstarted(branch, sha, lanes)
             judged = ask.judged(sha)

@@ -1,7 +1,5 @@
 name: Deploy website to GitHub Pages
 
-# scripts/land-pr reads the base from a run that replaced a cancelled one.
-
 on:
   push:
     branches:

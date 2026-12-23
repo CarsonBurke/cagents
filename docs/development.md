@@ -3100,8 +3100,7 @@ that installed apps leave queued with no check runs are ignored, as GitHub's
 own pages ignore them. A finished suite with check runs is judged by its runs,
 each the latest of its name, so a cancelled run that was rerun does not fail
 CI. Cache entries an earlier CLI paused until the GraphQL reset give way to
-this choice once their two-minute interval has passed. `scripts/land-pr` reads these like GraphQL snapshots,
-since it decides on CI alone.
+this choice once their two-minute interval has passed.
 
 To clear bootstrap artifacts, first ensure no status command or builder is
 running. Remove the inactive `.worktrees/gh-pr-status-build` worktree (and any
@@ -3372,7 +3371,7 @@ squash message it would use, and pushes and merges nothing; when it would
 first push a merge with `main`, it says so rather than judge the current
 head. Exit status: 0 merged (for a dry run, nothing in the way), 3 conflicts with
 `main`, 4 the head moved, 5 refused, 2 usage, 1 anything else. Offline coverage, `python3 -I -B tests/land_pr.py
--v`, uses disposable Git history and stand-ins for `gh`, `gh-pr-status` and
+-v`, uses disposable Git history and stand-ins for `gh` and
 `gh-test-sentinel`.
 
 ## Native evidence

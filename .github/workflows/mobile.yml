@@ -1,7 +1,5 @@
 name: Mobile app
 
-# scripts/land-pr reads the base from a run that replaced a cancelled one.
-
 # The Android app's tests decode crates/mobile-api/fixtures/v1.jsonl, the
 # bridge's recording of every mobile API message, so a change to either side
 # that would break the app fails here.
