@@ -89,21 +89,21 @@ use project_list::{
     with_new_slot_hint, worktree_accessible_name, worktree_glyph_tone, worktree_group_row,
     worktree_indicator, worktree_status, worktree_view,
 };
+pub use project_list::{
+    ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
+    WorkspaceMark, WorktreeIndicators, attention_filter_focus_id, attention_indicator,
+    attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, device_menu_commands,
+    effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
+    files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
+    in_progress_focus_id, in_progress_holds_focus, is_primary_worktree, opaque_row_fill,
+    publish_branch_focus_id, publish_branch_focus_id_for, resize_handle_id, search_focus_id,
+    search_is_reachable, search_toggle_focus_id, selected_project, status_glyph, view,
+    view_in_window, workspace_mark, worktree_indicators,
+};
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
     lists_kept_attention_rows, member_is_grouped, ordered_members, pinned_header_fill,
     primary_worktree_id, scheduled_line, sidebar_scroll_direction, worktree_group_focus_id,
-};
-pub use project_list::{
-    PanelScope, ProjectCommand, RowInk, ScheduledRow, WindowControls, WindowControlsEdge,
-    WindowCorner, WorkspaceMark, WorktreeIndicators, attention_filter_focus_id,
-    attention_indicator, attention_mark, checkouts_toggle_focus_id, clamp_expanded_width,
-    device_menu_commands, effective_width, files_block_id, files_block_id_for,
-    files_filter_focus_id, files_filter_focus_id_for, files_scroll_id, files_scroll_id_for,
-    focused_row, in_progress_focus_id, in_progress_holds_focus, is_primary_worktree,
-    opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
 };
 pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
@@ -845,6 +845,60 @@ pub enum StandIn<'a> {
     Waiting(&'a str),
 }
 
+/// What the stopped chats a row speaks for left unfinished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    /// What the row says beside its title, such as "cut off".
+    pub words: Arc<str>,
+    /// What its tooltip and accessible name say.
+    pub described: Arc<str>,
+}
+
+impl Unfinished {
+    /// `facts` as one row says them, the first of them in its few words.
+    /// `None` when there are none.
+    pub fn of<'a>(
+        facts: impl IntoIterator<Item = &'a crate::chat::unfinished::Fact>,
+    ) -> Option<Self> {
+        /// Chats described before the rest are only counted.
+        const DESCRIBED: usize = 3;
+        let mut facts = facts.into_iter();
+        let first = facts.next()?;
+        let mut described = String::new();
+        let mut more = 0_usize;
+        for (index, fact) in std::iter::once(first).chain(facts).enumerate() {
+            if index >= DESCRIBED {
+                more += 1;
+                continue;
+            }
+            if index != 0 {
+                described.push_str("; ");
+            }
+            let mut words = fact.words.chars();
+            described.extend(words.next().into_iter().flat_map(char::to_uppercase));
+            described.push_str(words.as_str());
+            if let Some(detail) = &fact.detail {
+                described.push_str(". ");
+                described.push_str(detail);
+            }
+        }
+        if more != 0 {
+            described.push_str(&format!("; and {more} more"));
+        }
+        Some(Self {
+            words: first.words.as_str().into(),
+            described: described.into(),
+        })
+    }
+
+    /// The words a row with `attention` shows. An agent at work there, or
+    /// waiting on the user or a usage limit, is what the row shows instead.
+    fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
+        this.filter(|_| attention.working == 0 && attention.waiting == 0 && attention.limited == 0)
+            .map(|left| &*left.words)
+    }
+}
+
 /// One project-level channel row.
 ///
 /// A channel is a container: `chats` counts the conversations open inside it,
@@ -867,6 +921,8 @@ pub struct SidebarChannel {
     /// the row's loop mark says it, such as "Every 10 minutes · next 01:30".
     /// `None` when none of them will.
     pub scheduled: Option<String>,
+    /// What the channel's stopped chats left unfinished.
+    pub unfinished: Option<Unfinished>,
     /// The Git branch of this channel's checkout, shown in the row's tooltip
     /// and accessible name when the channel's title does not already name it.
     pub branch: Option<String>,
@@ -926,6 +982,13 @@ impl SidebarChannel {
     /// [`Self::scheduled`].
     pub fn with_scheduled(mut self, scheduled: Option<String>) -> Self {
         self.scheduled = scheduled;
+        self.describe();
+        self
+    }
+
+    /// What the channel's stopped chats left unfinished.
+    pub fn with_unfinished(mut self, unfinished: Option<Unfinished>) -> Self {
+        self.unfinished = unfinished;
         self.describe();
         self
     }
@@ -1011,6 +1074,7 @@ impl SidebarChannel {
             Some(members.as_str()),
             branch.as_deref(),
             Some(attention.as_str()),
+            self.unfinished.as_ref().map(|left| &*left.described),
         ]
         .into_iter()
         .chain([scheduled.as_deref(), self.notification_preview.as_deref()])
@@ -1051,6 +1115,7 @@ impl SidebarChannel {
             attention: AttentionSummary::card(activity, unread, None),
             notification_preview: None,
             scheduled: None,
+            unfinished: None,
             branch: None,
             members: ChannelMembers::default(),
             chats,
@@ -3164,7 +3229,10 @@ struct NavigationListState {
     /// What each row outside the channels says its idle chats will run by
     /// themselves, as the application words it from
     /// [`SidebarState::scheduled_rows`]. A row reads it with one lookup.
-    row_schedules: BTreeMap<ScheduledRow, Arc<str>>,
+    row_schedules: BTreeMap<ChatRow, Arc<str>>,
+    /// What each row outside the channels says its stopped chats left
+    /// unfinished. A row reads it with one lookup.
+    row_unfinished: BTreeMap<ChatRow, Unfinished>,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -3353,7 +3421,11 @@ impl NavigationListState {
             has_panes: self.worktree_has_panes(project, worktree),
             scheduled: self
                 .row_schedules
-                .get(&ScheduledRow::Worktree(project, worktree))
+                .get(&ChatRow::Worktree(project, worktree))
+                .cloned(),
+            unfinished: self
+                .row_unfinished
+                .get(&ChatRow::Worktree(project, worktree))
                 .cloned(),
         }
     }
@@ -3456,8 +3528,13 @@ impl NavigationListState {
         self.worktree_attention(project, worktree).activity()
     }
 
-    fn row_schedule(&self, row: ScheduledRow) -> Option<&str> {
+    fn row_schedule(&self, row: ChatRow) -> Option<&str> {
         self.row_schedules.get(&row).map(AsRef::as_ref)
+    }
+
+    /// What `row`'s stopped chats left unfinished, if anything.
+    fn row_unfinished(&self, row: ChatRow) -> Option<&Unfinished> {
+        self.row_unfinished.get(&row)
     }
 
     /// Whether `row` can be opened in a new slot now: a channel or pane,
@@ -3735,6 +3812,9 @@ pub enum SidebarAction {
     ToggleProjects,
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
+    /// The person says the row's stopped chats left nothing to do, whatever
+    /// the row says of them; see [`Unfinished`].
+    MarkDone(SelectionRow),
     SelectRows {
         row: SelectionRow,
         intent: SelectionIntent,

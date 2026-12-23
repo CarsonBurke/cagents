@@ -78,14 +78,12 @@ fn list_pids(selector: u32, argument: u32, includes_self: bool) -> io::Result<Ve
 /// The process-table fields available even across user IDs. A zombie retains
 /// its process group, but `getsid` can no longer read its session. A missing
 /// start time means the row can block an operation but cannot authorize a signal.
-#[cfg(any(feature = "host", feature = "ui"))]
 pub struct Record {
     pub bsd: libc::proc_bsdshortinfo,
     pub session: Option<libc::pid_t>,
     pub start: Option<u64>,
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub fn record(pid: libc::pid_t) -> io::Result<Record> {
     if pid <= 0 {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -164,12 +162,10 @@ pub fn settled_rows<T>(
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn process_changed() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "process changed during census")
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn read_record(pid: libc::pid_t) -> io::Result<Record> {
     let before = crate::pinned_process::started_ticks_of(pid as u32);
     let bsd = short_bsd_info(pid)?;
@@ -203,7 +199,6 @@ fn read_record(pid: libc::pid_t) -> io::Result<Record> {
     })
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub(super) fn short_bsd_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdshortinfo> {
     // SAFETY: the kernel record contains only integers and byte arrays.
     let mut bsd: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
@@ -226,7 +221,6 @@ pub(super) fn short_bsd_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdshort
     Ok(bsd)
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn check_record_size(written: libc::c_int, expected: libc::c_int) -> io::Result<()> {
     if written <= 0 {
         return Err(failure());

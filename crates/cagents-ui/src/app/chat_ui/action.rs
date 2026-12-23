@@ -257,6 +257,9 @@ pub enum Action {
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
     ProviderParkedBeforeSend(Target, u64),
+    /// The message the command carried was refused, with why, and nothing
+    /// sent under its key before reached the provider either.
+    MessageRefused(Target, u64, String),
     /// Sends again the message whose outcome was never confirmed under its
     /// key, which delivers it at most once.
     RetryUnconfirmed(Target, chat::DeliveryKey),
@@ -606,6 +609,9 @@ pub enum Action {
     /// Asks a conversation whose last turn ended without an outcome to
     /// check its work and carry on, as a message from the reader.
     CheckAndContinue(Target),
+    /// Sends the reader's last message again, after the sign-in that kept it
+    /// from being answered was renewed.
+    SendUnanswered(Target),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
     /// Sends the completion list away until the reader types again.
@@ -878,6 +884,7 @@ impl Action {
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
+            Self::MessageRefused(..) => "MessageRefused",
             Self::RetryUnconfirmed(..) => "RetryUnconfirmed",
             Self::DismissUnconfirmed(..) => "DismissUnconfirmed",
             Self::CommandsDue(..) => "CommandsDue",
@@ -1033,6 +1040,7 @@ impl Action {
             Self::Complete(..) => "Complete",
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
             Self::CheckAndContinue(..) => "CheckAndContinue",
+            Self::SendUnanswered(..) => "SendUnanswered",
             Self::CompletionMove(..) => "CompletionMove",
             Self::CompletionDismiss(..) => "CompletionDismiss",
             Self::HandoffFinished(..) => "HandoffFinished",
@@ -1107,6 +1115,7 @@ impl Action {
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
                 | Self::ProviderParkedBeforeSend(..)
+                | Self::MessageRefused(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
                 | Self::ChangesRecoloured(..)
@@ -1222,6 +1231,7 @@ impl Action {
             | Self::ResumeAfterSignIn(target)
             | Self::AcceptSuggestion(target, _)
             | Self::CheckAndContinue(target)
+            | Self::SendUnanswered(target)
             | Self::RetryRefusedView(target)
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)

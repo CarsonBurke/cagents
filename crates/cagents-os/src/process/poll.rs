@@ -298,7 +298,6 @@ pub(super) fn execute(
     let mut stdout = PipeCapture::new(stdout, spec.stdout_limit, spec.keeps_output_ends);
     let mut stderr = PipeCapture::new(stderr, spec.stderr_limit, spec.keeps_output_ends);
     let input = spec.stdin.as_deref().unwrap_or_default();
-    #[cfg(any(feature = "host", feature = "ui"))]
     let mut checkout_input = spec.checkout_input.as_ref();
     let mut written = 0;
     if input.is_empty() {
@@ -330,7 +329,6 @@ pub(super) fn execute(
                 None
             };
         }
-        #[cfg(any(feature = "host", feature = "ui"))]
         if terminal_kind.is_none()
             && status.is_none()
             && let Some(input) = checkout_input
@@ -408,7 +406,6 @@ pub(super) fn execute(
         } else {
             deadline.into_iter().chain(cleanup_deadline).min()
         };
-        #[cfg(any(feature = "host", feature = "ui"))]
         let next_deadline = if checkout_input.is_some() && !termination_started && status.is_none()
         {
             // A FIFO reports no event before its writer opens. Retry only the
@@ -519,7 +516,6 @@ pub(super) fn execute(
             true,
         )
     })?;
-    #[cfg(any(feature = "host", feature = "ui"))]
     if spec.checkout_input.is_some() && status.success() && written != input.len() {
         return Err(started_failure(
             spec,

@@ -172,7 +172,7 @@ pub struct GitFileLock {
 
 impl GitFileLock {
     /// Git removed the containing administrative directory itself.
-    #[cfg(any(feature = "ui", feature = "host"))]
+    #[cfg(any(feature = "ui", feature = "host", not(test)))]
     pub(crate) fn retired_with_directory(&mut self) {
         self.active = false;
     }

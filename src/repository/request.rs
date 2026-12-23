@@ -98,6 +98,12 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         operation: ReviewOperation,
     },
+    /// [`RepositoryService::work_range`]. Appended.
+    WorkRange {
+        worktree: PathBuf,
+        base: HistoryRevision,
+        head: HistoryRevision,
+    },
 }
 
 /// How a device's daemon begins its refusal of a request it can't read,
@@ -137,6 +143,9 @@ pub enum RepositoryReply {
     FileWritten(editor_file::FileWriteOutcome),
     /// What a review's read or change returned, or why it didn't.
     Review(Result<ReviewAnswer, ReviewFailure>),
+    /// `None` when either end is a commit the repository lacks, or the two
+    /// have no history in common.
+    WorkRange(Option<WorkRange>),
 }
 
 /// The answer to [`RepositoryRequest::GitHub`].
@@ -161,7 +170,8 @@ impl RepositoryRequest {
             | Self::GitHub { worktree, .. }
             | Self::CreatePullRequest { worktree, .. }
             | Self::FileInventory { worktree, .. }
-            | Self::Review { worktree, .. } => worktree,
+            | Self::Review { worktree, .. }
+            | Self::WorkRange { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -194,6 +204,7 @@ impl RepositoryRequest {
                 | Self::CreatePullRequest { .. }
                 | Self::FileInventory { .. }
                 | Self::ReadFile(_)
+                | Self::WorkRange { .. }
         )
     }
 
@@ -224,7 +235,8 @@ impl RepositoryRequest {
             | Self::GitHub { .. }
             | Self::CreatePullRequest { .. }
             | Self::FileInventory { .. }
-            | Self::ReadFile(_) => return,
+            | Self::ReadFile(_)
+            | Self::WorkRange { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -323,6 +335,13 @@ impl RepositoryReply {
         match self {
             Self::BranchComparison(comparison) => Ok(comparison),
             _ => Err(unexpected("a branch comparison")),
+        }
+    }
+
+    pub fn into_work_range(self) -> Result<Option<WorkRange>, String> {
+        match self {
+            Self::WorkRange(range) => Ok(range),
+            _ => Err(unexpected("a range of commits")),
         }
     }
 
