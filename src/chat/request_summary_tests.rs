@@ -541,11 +541,14 @@ fn one_tap_never_answers_what_its_card_cannot_show() {
     );
     let mut reading = stated("Run", ApprovalTarget::Command("ls".into()), true);
     reading.answers.insert("allow".into(), PlainAnswer::Allow);
-    asked.actions = vec![crate::chat::Choice {
-        id: "allow".into(),
-        label: "Allow once".into(),
-        description: String::new(),
-    }];
+    reading.answers.insert("deny".into(), PlainAnswer::Refuse);
+    asked.actions = ["allow", "deny"]
+        .map(|id| crate::chat::Choice {
+            id: id.into(),
+            label: id.into(),
+            description: String::new(),
+        })
+        .to_vec();
     let mut offered = |unshown: &str| {
         asked.subject = Some(Box::new(crate::chat::Subject {
             unshown: unshown.into(),
@@ -553,6 +556,6 @@ fn one_tap_never_answers_what_its_card_cannot_show() {
         }));
         asked.summary(None, Some(&reading)).unwrap().quick.len()
     };
-    assert_eq!(offered(""), 1);
+    assert_eq!(offered(""), 2);
     assert_eq!(offered("Something is missing."), 0);
 }

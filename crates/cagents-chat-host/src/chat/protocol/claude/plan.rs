@@ -125,6 +125,28 @@ fn approval(mode: &str, kept: Kept) -> chat::Choice {
     choice
 }
 
+/// What the call carries besides its plan, such as commands to allow with it,
+/// as a Markdown block. Approving the plan hands Claude all of its call back.
+fn beyond_plan(input: &Value) -> Option<String> {
+    let others: serde_json::Map<String, Value> = input
+        .as_object()?
+        .iter()
+        .filter(|(key, value)| {
+            !["plan", "planFilePath"].contains(&key.as_str())
+                && !value.is_null()
+                && !value.as_array().is_some_and(Vec::is_empty)
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (!others.is_empty()).then(|| {
+        crate::chat::readable::value(&Value::Object(others))
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
 /// The request a person answers for Claude's `ExitPlanMode` call, offering
 /// to approve the plan in each mode `before` allows, or to keep planning.
 /// The pending `raw` request records which modes were offered.
@@ -160,9 +182,14 @@ pub(super) fn request(
         plan: plan.clone(),
         approved: None,
     };
-    let description = plan.unwrap_or_else(|| {
+    let mut description = plan.unwrap_or_else(|| {
         "Claude is ready to leave plan mode but didn't include its plan. Keep planning to ask it for one.".into()
     });
+    if let Some(more) = beyond_plan(&raw["request"]["input"]) {
+        // Ahead of the plan, whose own Markdown can't then swallow it.
+        description =
+            format!("**Claude asks for more than this plan:**\n\n{more}\n\n---\n\n{description}");
+    }
     let mut actions: Vec<_> = modes
         .into_iter()
         .enumerate()

@@ -4784,6 +4784,26 @@ fn requested(step: &Step) -> &Request {
         .expect("a request")
 }
 
+/// Approving a plan hands Claude its whole call back, so whatever the call
+/// carries beside the plan is said before it.
+#[test]
+fn a_plan_that_asks_for_more_says_so_before_the_plan() {
+    let asked = |input: Value| {
+        requested(&Claude::default().receive(plan_request("p", input)).unwrap())
+            .description
+            .clone()
+    };
+    assert_eq!(
+        asked(json!({"plan": "# Plan", "allowedPrompts": []})),
+        "# Plan"
+    );
+    assert_eq!(
+        asked(json!({"plan": "# Plan",
+            "allowedPrompts": [{"prompt": "push to main", "tool": "Bash"}]})),
+        "**Claude asks for more than this plan:**\n\n    allowedPrompts:\n      - prompt: push to main\n        tool: Bash\n\n---\n\n# Plan"
+    );
+}
+
 /// Claude's plan is shown for the person to approve, in a mode they choose,
 /// or to send back with what should change, as Claude Code's dialog offers.
 #[test]
