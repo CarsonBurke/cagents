@@ -190,7 +190,7 @@ class DecisionTest {
     @Test
     fun aFenceInsideASentenceIsTalkedAboutAndAnUnfencedDescriptionIsProse() {
         // Words after a fence's backticks are no language, and must be seen before they are agreed to.
-        for (said in listOf("Allow?\n```sh rm *\nls\n```", "```rm\t*\nls\n```", "```/etc/passwd\nls\n```")) {
+        for (said in listOf("Allow?\n```sh rm *\nls\n```", "```rm\t*\nls\n```", "```/etc/passwd\nls\n```", "```rm\n-rf x\n```")) {
             val asked = Decision(claudeBash.copy(title = "Claude: WebFetch", description = said))
             assertEquals(null, asked.material)
             assertEquals(said, asked.prose.lines().joinToString("\n") { it.trimEnd() })
