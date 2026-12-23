@@ -228,7 +228,9 @@ fn a_line_endings_mark_is_not_copied() {
 fn a_fold_is_copied_whole_and_stepped_over() {
     let lines: Vec<String> = (0..80).map(|line| format!("line {line}\n")).collect();
     let before = lines.concat();
-    let after = before.replace("line 2\n", "new 2\n").replace("line 70\n", "new 70\n");
+    let after = before
+        .replace("line 2\n", "new 2\n")
+        .replace("line 70\n", "new 70\n");
     let mut pane = Pane::new(&before, &after);
     let point = pane.at(UNIFIED, 0, 0.0);
     pane.press(point);
@@ -249,10 +251,7 @@ fn a_fold_is_copied_whole_and_stepped_over() {
         })
         .expect("a fold between the changes");
     assert!(pane.runtime.covers(&fold));
-    assert_eq!(
-        pane.runtime.neighbour(fold.start - 1, true),
-        Some(fold.end)
-    );
+    assert_eq!(pane.runtime.neighbour(fold.start - 1, true), Some(fold.end));
     assert_eq!(
         pane.runtime.neighbour(fold.end, false),
         Some(fold.start - 1)
