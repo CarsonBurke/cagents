@@ -6687,295 +6687,6 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
 }
 
 #[test]
-fn account_route_notice_formats_every_reason_in_user_terms() {
-    use crate::account::routing::{ScoredWindow, UsageGap};
-    use crate::commands::RoutingReason;
-    use crate::ui_controls::Calendar;
-    use jiff::{Timestamp, tz::TimeZone};
-
-    // Fixed instant: Wed 2026-12-02 12:00:00 UTC.
-    let now_ts: Timestamp = "2026-12-02T12:00:00Z".parse().unwrap();
-    let now_ms = u64::try_from(now_ts.as_millisecond()).unwrap();
-    let calendar = Calendar::new(now_ts, TimeZone::UTC);
-    let hour = 3_600_000u64;
-    let day = 24 * hour;
-
-    let make = |reason: RoutingReason, previous_blocked: bool| AccountRouteNotice {
-        account_id: "codex/00000000-0000-4000-8000-000000000002"
-            .parse()
-            .unwrap(),
-        account_label: "second@invalid".into(),
-        previous_label: Some("first@invalid".into()),
-        previous_blocked,
-        reason,
-        expanded: false,
-    };
-
-    // Safe capacity routing resetting tomorrow.
-    let safe_tomorrow = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 6000,
-            committed_basis_points: 0,
-            risk_basis_points: 100,
-            risk_window: ScoredWindow::Weekly,
-            safe: true,
-            reset_ms: Some(now_ms + day + 2 * hour),
-        },
-        false,
-    );
-    assert_eq!(
-        safe_tomorrow.summary_with(&calendar),
-        "Started on second@invalid — more of its allowance resets tomorrow"
-    );
-    let details = safe_tomorrow.details_with(&calendar);
-    assert!(details.contains("first@invalid"));
-    assert!(details.contains("60% of its allowance left"));
-    assert!(details.contains("tomorrow at 14:00"));
-    assert!(details.contains("expire unused"));
-
-    // Safe capacity routing resetting later today with committed work.
-    let safe_today = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 4500,
-            committed_basis_points: 1200,
-            risk_basis_points: 200,
-            risk_window: ScoredWindow::Weekly,
-            safe: true,
-            reset_ms: Some(now_ms + 4 * hour),
-        },
-        false,
-    );
-    assert_eq!(
-        safe_today.summary_with(&calendar),
-        "Started on second@invalid — more of its allowance resets today"
-    );
-    assert!(
-        safe_today
-            .details_with(&calendar)
-            .contains("about 12% expected for work in progress")
-    );
-
-    // Unsafe/tight capacity routing names risk and window allowance in details.
-    let tight = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 1500,
-            committed_basis_points: 300,
-            risk_basis_points: 4500,
-            risk_window: ScoredWindow::Session,
-            safe: false,
-            reset_ms: Some(now_ms + 3 * day),
-        },
-        false,
-    );
-    assert_eq!(
-        tight.summary_with(&calendar),
-        "Started on second@invalid — least likely to stall ongoing work"
-    );
-    let tight_details = tight.details_with(&calendar);
-    assert!(tight_details.contains("~45% chance"));
-    assert!(tight_details.contains("the session allowance"));
-
-    // Safe capacity routing resetting within 5 minutes must not produce
-    // "on now" or "just now" from clock-skew clamping.
-    let safe_soon_today = make(
-        RoutingReason::Capacity {
-            remaining_basis_points: 5000,
-            committed_basis_points: 0,
-            risk_basis_points: 100,
-            risk_window: ScoredWindow::Session,
-            safe: true,
-            reset_ms: Some(now_ms + 120_000),
-        },
-        false,
-    );
-    assert_eq!(
-        safe_soon_today.summary_with(&calendar),
-        "Started on second@invalid — more of its allowance resets today"
-    );
-    assert!(
-        safe_soon_today
-            .details_with(&calendar)
-            .contains("resets today at 12:02")
-    );
-
-    // Blocked previous account failover names the unavailable draft account.
-    let blocked = make(RoutingReason::SelectedAccount, true);
-    assert_eq!(
-        blocked.summary_with(&calendar),
-        "Started on second@invalid — first@invalid wasn't available"
-    );
-    assert!(
-        blocked
-            .details_with(&calendar)
-            .contains("wasn't available for a new chat")
-    );
-
-    // Defensive variants (PaceSurplus, MissingUsage, SelectedAccount, UserOverride)
-    // never leak internal type names.
-    for notice in [
-        safe_tomorrow,
-        safe_today,
-        tight,
-        blocked,
-        make(
-            RoutingReason::Capacity {
-                remaining_basis_points: 8000,
-                committed_basis_points: 0,
-                risk_basis_points: 0,
-                risk_window: ScoredWindow::Other,
-                safe: true,
-                reset_ms: None,
-            },
-            false,
-        ),
-        make(
-            RoutingReason::PaceSurplus {
-                remaining_basis_points: 7000,
-                window_remaining_basis_points: 5000,
-                in_flight_debit_basis_points: 0,
-                reset_ms: Some(now_ms + day),
-            },
-            false,
-        ),
-        make(
-            RoutingReason::MissingUsage {
-                gap: UsageGap::Stale,
-            },
-            false,
-        ),
-        make(RoutingReason::SelectedAccount, false),
-        make(RoutingReason::UserOverride, false),
-    ] {
-        let combined = format!(
-            "{} {}",
-            notice.summary_with(&calendar),
-            notice.details_with(&calendar)
-        );
-        assert!(combined.starts_with("Started on second@invalid — "));
-        for jargon in ["RoutingReason", "basis_points", "ScoredWindow", "AccountId"] {
-            assert!(
-                !combined.contains(jargon),
-                "user-facing copy must not leak {jargon}: {combined}"
-            );
-        }
-    }
-}
-
-#[test]
-fn routed_draft_installs_toggles_dismisses_and_clears_routing_notice() {
-    use crate::account::routing::ScoredWindow;
-    use crate::commands::RoutingReason;
-    use crate::terminal_ipc::named::ChatAccountRouteReply;
-
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let storage = tempfile::tempdir().unwrap();
-    open_session_at(
-        &mut app,
-        storage.path().join("route-notice.sqlite3"),
-        "chat-route-notice",
-    );
-    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
-    let initial_account = app
-        .chat_account(
-            Provider::Codex,
-            &chat_runtime(&app, card).session.launch.recipe,
-        )
-        .expect("draft shows an initial account");
-    assert_ne!(initial_account, alternate);
-
-    let send_and_route = |app: &mut Cagents, target: Target, outcome: CapacityRouteOutcome| {
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .replace_draft(text_editor::Content::with_text("Hello routed chat"));
-        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
-        drop(app.handle_chat_ui(Action::CapacityRouted(target, receipt, outcome)));
-    };
-
-    // Routing to the SAME account produces no notice on the checkpoint.
-    send_and_route(
-        &mut app,
-        target,
-        CapacityRouteOutcome::Routed(ChatAccountRouteReply {
-            account: initial_account.clone(),
-            reason: RoutingReason::SelectedAccount,
-        }),
-    );
-    assert!(app.chat_ui.draft_checkpoints[&card].route_notice.is_none());
-
-    // Routing to a DIFFERENT account with Capacity attaches the notice to the
-    // checkpoint, installs it when checkpointed, toggles details, dismisses,
-    // and clears on rollback (`unqueue`).
-    let card2 = draft_chat(&mut app);
-    let target2 = chat_runtime(&app, card2).target;
-    let reason = RoutingReason::Capacity {
-        remaining_basis_points: 6000,
-        committed_basis_points: 0,
-        risk_basis_points: 100,
-        risk_window: ScoredWindow::Weekly,
-        safe: true,
-        reset_ms: None,
-    };
-    send_and_route(
-        &mut app,
-        target2,
-        CapacityRouteOutcome::Routed(ChatAccountRouteReply {
-            account: alternate.clone(),
-            reason: reason.clone(),
-        }),
-    );
-    let attempt = app.chat_ui.draft_checkpoints[&card2].attempt;
-    assert!(
-        app.chat_ui.draft_checkpoints[&card2].route_notice.is_some(),
-        "switching accounts carries a routing notice on the checkpoint"
-    );
-    drop(app.handle_chat_ui(Action::DraftStartCheckpointed(target2, attempt, Ok(()))));
-    let notice = chat_runtime(&app, card2)
-        .account_route_notice
-        .as_ref()
-        .expect("checkpointed start installs the routing notice");
-    assert_eq!(notice.account_id, alternate);
-    assert_eq!(notice.reason, reason);
-    assert!(!notice.expanded);
-
-    // Toggle details on and off.
-    drop(app.handle_chat_ui(Action::ToggleRoutingNotice(target2)));
-    assert!(
-        chat_runtime(&app, card2)
-            .account_route_notice
-            .as_ref()
-            .unwrap()
-            .expanded
-    );
-    drop(app.handle_chat_ui(Action::ToggleRoutingNotice(target2)));
-    assert!(
-        !chat_runtime(&app, card2)
-            .account_route_notice
-            .as_ref()
-            .unwrap()
-            .expanded
-    );
-
-    // Rollback via unqueue clears the notice so a reverted draft shows none.
-    assert!(app.chat_runtime_mut(target2).unwrap().unqueue().is_some());
-    assert!(chat_runtime(&app, card2).account_route_notice.is_none());
-
-    // Explicit dismiss clears the notice.
-    app.chat_runtime_mut(target2).unwrap().account_route_notice = Some(AccountRouteNotice {
-        account_id: alternate,
-        account_label: "second@invalid".into(),
-        previous_label: Some("first@invalid".into()),
-        previous_blocked: false,
-        reason,
-        expanded: false,
-    });
-    drop(app.handle_chat_ui(Action::DismissRoutingNotice(target2)));
-    assert!(chat_runtime(&app, card2).account_route_notice.is_none());
-}
-
-#[test]
 fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
@@ -7026,13 +6737,10 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
         chat_runtime(&app, card).composer.text().trim(),
         "Retain this unsent message"
     );
-    assert!(
-        !chat_runtime(&app, card)
-            .session
-            .launch
-            .recipe
-            .environment
-            .contains_key(account::routing::AUTOMATIC_MARKER)
+    assert_eq!(
+        account::routing::Hold::recorded(&chat_runtime(&app, card).session.launch.recipe),
+        Some(account::routing::Hold::Pinned),
+        "naming the account a draft already shows still picks it"
     );
 }
 
@@ -8403,6 +8111,83 @@ fn the_footer_names_the_conversations_account_through_a_pending_switch() {
     }
 }
 
+/// Under Automatic, a chat can start on another account than its draft
+/// showed. Its footer names the account it started on, and a start that
+/// fails there still says why and gives the message back.
+#[test]
+fn a_chat_routed_to_another_account_names_it_in_the_footer_and_reports_a_failed_start() {
+    for fails in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let routed = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        // Before the draft opens, so its pane is on screen, and wide enough
+        // that the footer names the account beside its avatar.
+        let _ = app.workspace.resize_viewport(1200.0);
+        let card = draft_chat(&mut app);
+        let target = chat_runtime(&app, card).target;
+        let account = |app: &Cagents| {
+            let launch = &chat_runtime(app, card).session.launch;
+            app.chat_account_name(launch.provider, &launch.recipe)
+                .expect("a known account")
+                .to_owned()
+        };
+        let named = |app: &Cagents, name: &str| visible_text(app, card).iter().any(|t| t == name);
+        let drafted = account(&app);
+        assert!(named(&app, &drafted), "{:?}", visible_text(&app, card));
+
+        write(&mut app, card, "Start on the other account");
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+        let save = app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&routed),
+        ));
+        let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
+        assert!(result.is_ok());
+        drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
+            target, attempt, result,
+        ))));
+        let start = chat_runtime_attempt(&app, card);
+
+        if fails {
+            let reason = "Codex exited before it was ready";
+            fail_start(&mut app, start, reason, chat::Recovery::Retry);
+            assert!(
+                visible_text(&app, card).iter().any(|t| t.contains(reason)),
+                "{:?}",
+                visible_text(&app, card)
+            );
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim(),
+                "Start on the other account"
+            );
+            continue;
+        }
+        let handle = fixture_handle(&app, card, None);
+        handle.replace_snapshot_for_test(Snapshot {
+            ready: true,
+            ..Snapshot::default()
+        });
+        answer_start(&mut app, start, Ok(handle));
+        let started = account(&app);
+        assert_ne!(started, drafted);
+        assert_eq!(
+            app.chat_account(
+                Provider::Codex,
+                &chat_runtime(&app, card).session.launch.recipe
+            ),
+            Some(routed)
+        );
+        assert!(
+            named(&app, &started) && !named(&app, &drafted),
+            "{:?}",
+            visible_text(&app, card)
+        );
+    }
+}
+
 /// A wide footer names the account but not the branch: the footer is for
 /// what the next message runs with, and the pane's Source control says which
 /// branch the conversation works on.
@@ -9616,6 +9401,19 @@ pub(super) fn live_app_for(
 /// [`app_with`] a [`draft_chat`].
 fn draft_app() -> (Cagents, CardId, Target) {
     app_with(draft_chat)
+}
+
+/// What a new draft of `provider` on its system account shows.
+pub(super) fn new_draft_snapshot(app: &Cagents, provider: Provider) -> chat::Snapshot {
+    let session = fresh_chat_session(
+        provider,
+        TerminalId::new(),
+        FIXTURE_DIRECTORY.into(),
+        &Account::system(provider),
+        false,
+    )
+    .unwrap();
+    app.chat_draft_snapshot(provider, &session.launch.recipe)
 }
 
 /// [`app_with`] a [`draft_chat_for_provider`].
@@ -26305,7 +26103,7 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
 fn a_saved_draft_model_for_another_provider_or_unrelated_session_is_discarded() {
     for same_session in [true, false] {
         let (mut app, card, _) = draft_app_for(Provider::Claude);
-        let expected = app.chat_draft_snapshot(Provider::Claude);
+        let expected = new_draft_snapshot(&app, Provider::Claude);
         let current = chat_runtime(&app, card).session.clone();
         let (session, provider) = if same_session {
             (current.id, Provider::Codex)
@@ -26380,7 +26178,7 @@ fn reasoning_action_default_clears_the_draft_and_its_next_draft_preference() {
             Some("other-model".into()),
         ))));
         assert!(chat_runtime(&app, card).snapshot.reasoning.is_none());
-        let next = app.chat_draft_snapshot(provider);
+        let next = new_draft_snapshot(&app, provider);
         assert_eq!(next.selected_model.as_deref(), Some("other-model"));
         assert!(next.reasoning.is_none());
     }
@@ -26430,7 +26228,7 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
                 ))));
             }
             let effort = (!clear).then(|| "high".to_owned());
-            let next = app.chat_draft_snapshot(provider);
+            let next = new_draft_snapshot(&app, provider);
             assert_eq!(next.selected_model.as_deref(), Some("default"));
             assert_eq!(next.reasoning, effort);
             assert_eq!(
@@ -26895,13 +26693,15 @@ fn a_new_acp_draft_filters_remembered_effort_only_after_a_reasoning_report() {
     };
     drop(app.observe_chat_catalog(Provider::Muse, &snapshot));
     assert_eq!(
-        app.chat_draft_snapshot(Provider::Muse).reasoning.as_deref(),
+        new_draft_snapshot(&app, Provider::Muse)
+            .reasoning
+            .as_deref(),
         Some("xhigh")
     );
 
     snapshot.reasoning_observed_at = Some(Arc::new([("spark".into(), 1)].into()));
     drop(app.observe_chat_catalog(Provider::Muse, &snapshot));
-    assert_eq!(app.chat_draft_snapshot(Provider::Muse).reasoning, None);
+    assert_eq!(new_draft_snapshot(&app, Provider::Muse).reasoning, None);
 }
 
 /// A model the conversation turns out not to offer is not waited for:
@@ -27002,7 +26802,7 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
         Some(("gpt-b", None))
     );
     assert!(
-        app.chat_draft_snapshot(Provider::Codex)
+        new_draft_snapshot(&app, Provider::Codex)
             .selected_model
             .is_none()
     );
@@ -27954,6 +27754,199 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         "on the account the draft names"
     );
     drop(app.session.take());
+}
+
+/// Two accounts of one provider can be offered different models, and a
+/// different default. A draft shows its own account's.
+#[test]
+fn a_draft_offers_the_models_of_the_account_it_starts_on() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let (mut app, card, target) = draft_app_for(provider);
+        let [first, second] = [1, 2].map(|key| {
+            let id = app.account_ui.add_managed_fixture(provider, key);
+            app.known_account(&id).unwrap()
+        });
+        let now = crate::chat::now_ms().unwrap();
+        let list = |observed_at, id: &str, probed| crate::account::cache::CatalogObservation {
+            probed,
+            ..crate::account::cache::Catalog {
+                models: vec![fixture_model(id, &[])],
+                observed_at,
+                default_model: Some(id.into()),
+                reasoning_defaults: Default::default(),
+            }
+            .into()
+        };
+        let shown = |app: &Cagents| {
+            let runtime = chat_runtime(app, card);
+            let picker = app.offered_catalog(runtime, provider).unwrap();
+            assert_eq!(picker.models, runtime.snapshot.models);
+            assert_eq!(picker.default_model.as_ref(), Some(&picker.models[0].id));
+            picker.models[0].id.clone()
+        };
+        app.account_ui.take_account_catalog(
+            &first.id(),
+            provider,
+            list(now - 20, "first", true),
+            now,
+        );
+        app.account_ui.take_account_catalog(
+            &second.id(),
+            provider,
+            list(now - 10, "second", true),
+            now,
+        );
+
+        drop(
+            app.select_chat_draft_account(target, &first, false)
+                .unwrap(),
+        );
+        assert_eq!(shown(&app), "first", "not the provider's latest list");
+        drop(
+            app.select_chat_draft_account(target, &second, false)
+                .unwrap(),
+        );
+        assert_eq!(shown(&app), "second");
+
+        // A conversation started long ago reports what its CLI listed then.
+        drop(app.observe_listed_models(provider, vec![fixture_model("retired", &[])], None));
+        assert_eq!(shown(&app), "second");
+
+        // What the account's CLI lists now reaches the open draft.
+        drop(app.update(Message::AccountUi(
+            crate::app::account_ui::Action::ModelsRead(
+                second.id(),
+                provider,
+                Some(list(now, "current", true)),
+            ),
+        )));
+        assert_eq!(shown(&app), "current");
+        drop(
+            app.select_chat_draft_account(target, &first, false)
+                .unwrap(),
+        );
+        assert_eq!(shown(&app), "first");
+    }
+}
+
+/// The remembered model returns to a draft once its account is known to
+/// offer it, and after a visit to an account that doesn't.
+#[test]
+fn a_draft_regains_the_remembered_model_when_its_account_lists_it() {
+    let provider = Provider::Claude;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings
+        .set_chat_model_preference(provider, Some("new".into()), None);
+    let now = crate::chat::now_ms().unwrap();
+    let list = |ids: &[&str]| crate::account::cache::CatalogObservation {
+        probed: true,
+        ..crate::account::cache::Catalog {
+            models: ids.iter().map(|id| fixture_model(id, &[])).collect(),
+            observed_at: now,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        }
+        .into()
+    };
+    let other = app.account_ui.add_managed_fixture(provider, 1);
+    let other = app.known_account(&other).unwrap();
+    let system = Account::system(provider);
+    app.account_ui
+        .take_account_catalog(&other.id(), provider, list(&["old"]), now);
+
+    // Only the other account's list is known as the draft opens.
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    let selected = |app: &Cagents| chat_runtime(app, card).snapshot.selected_model.clone();
+    assert_eq!(selected(&app), None);
+    let read = |id, listed| {
+        Message::AccountUi(crate::app::account_ui::Action::ModelsRead(
+            id,
+            provider,
+            Some(listed),
+        ))
+    };
+    drop(app.update(read(system.id(), list(&["old", "new"]))));
+    assert_eq!(selected(&app).as_deref(), Some("new"));
+
+    drop(
+        app.select_chat_draft_account(target, &other, false)
+            .unwrap(),
+    );
+    assert_eq!(selected(&app), None);
+    drop(
+        app.select_chat_draft_account(target, &system, false)
+            .unwrap(),
+    );
+    assert_eq!(selected(&app).as_deref(), Some("new"));
+
+    // A preference saved elsewhere since doesn't move a draft left on the
+    // default, whatever is done to it.
+    app.settings.set_chat_model_preference(provider, None, None);
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    app.settings
+        .set_chat_model_preference(provider, Some("new".into()), None);
+    drop(app.load_draft_details(target));
+    drop(app.update(read(system.id(), list(&["old", "new"]))));
+    app.refresh_chat_drafts();
+    assert_eq!(chat_runtime(&app, card).snapshot.selected_model, None);
+
+    // Nor does a remembered model that a launch refused, or one replaced
+    // while the draft waited for its account to list it.
+    for refused in [true, false] {
+        let listed: &[&str] = if refused { &["old", "new"] } else { &["old"] };
+        drop(app.update(read(system.id(), list(listed))));
+        drop(app.remember_chat_model(provider, Some("new".into()), None));
+        if refused {
+            app.reject_draft_model(provider, "new");
+        }
+        let card = draft_chat_for_provider(&mut app, provider);
+        assert_eq!(chat_runtime(&app, card).snapshot.selected_model, None);
+        drop(app.remember_chat_model(provider, Some("old".into()), None));
+        drop(app.update(read(system.id(), list(&["old", "new"]))));
+        app.refresh_chat_drafts();
+        assert_eq!(
+            chat_runtime(&app, card).snapshot.selected_model,
+            None,
+            "refused: {refused}"
+        );
+    }
+}
+
+/// Opening the picker looks each offered account up once, however often it
+/// is opened before the answer.
+#[test]
+fn an_open_model_picker_reads_each_account_once_at_a_time() {
+    for provider in [Provider::Claude, Provider::Muse] {
+        let (mut app, _card, target) = draft_app_for(provider);
+        let directory = tempfile::tempdir().unwrap();
+        app.account_ui.cache = Some(crate::account::cache::Cache::at(directory.path()));
+        app.account_ui.models_reading.clear();
+        drop(app.update(Message::ChatUi(Action::ModelPicker(target, true))));
+        let reading = app.account_ui.models_reading.clone();
+        assert!(
+            reading.contains(&Account::system(provider).id()),
+            "{reading:?}"
+        );
+        drop(app.update(Message::ChatUi(Action::ModelPicker(target, true))));
+        assert_eq!(app.account_ui.models_reading, reading);
+        let account = Account::system(provider);
+        drop(app.update(Message::AccountUi(
+            crate::app::account_ui::Action::ModelsRead(account.id(), provider, None),
+        )));
+        assert!(!app.account_ui.models_reading.contains(&account.id()));
+
+        // A read that failed is not repeated at once.
+        app.account_ui.models_reading.clear();
+        drop(app.load_shown_draft_models());
+        assert!(app.account_ui.models_reading.is_empty());
+        // Otherwise a draft left open is looked up again on return to the
+        // window.
+        app.account_ui.models_failed.clear();
+        drop(app.load_shown_draft_models());
+        assert_eq!(app.account_ui.models_reading, [account.id()].into());
+    }
 }
 
 #[test]

@@ -1179,6 +1179,60 @@ fn project_choices_override_global_defaults_and_survive_reload() {
     );
 }
 
+/// A default is where work starts first, so conversations nobody picked an
+/// account for may leave it. An account picked for a conversation or its
+/// project keeps them.
+#[test]
+fn only_a_picked_account_or_a_projects_own_holds_a_conversation() {
+    let provider = Provider::Codex;
+    let project = Path::new("/projects/redact/.git");
+    let key = Uuid::new_v4();
+    let linked = Account::linked(provider, key, "/accounts/linked".into());
+    let system = Account::system(provider);
+    let mut registry = Registry::default();
+    registry
+        .link(provider, key, "/accounts/linked".into(), None, None, 1)
+        .unwrap();
+    let hold = |registry: &Registry, account: &Account, recorded| {
+        registry.hold(Some(project), provider, Some(account), recorded)
+    };
+
+    // What the launch recorded settles it, on any account.
+    for account in [&system, &linked] {
+        for recorded in [Hold::Preferred, Hold::Pinned] {
+            assert_eq!(hold(&registry, account, Some(recorded)), recorded);
+        }
+    }
+    // Launched before that was kept: an account only the reader can have
+    // chosen holds it, and one that is their default does not.
+    assert_eq!(hold(&registry, &system, None), Hold::Pinned);
+    registry.set_default(&linked);
+    assert_eq!(hold(&registry, &linked, None), Hold::Preferred);
+    assert_eq!(hold(&registry, &system, None), Hold::Pinned);
+    assert_eq!(registry.hold(None, provider, None, None), Hold::Pinned);
+    assert_eq!(registry.fixed_account(project, provider, None), None);
+    assert!(!registry.projects_choose(provider));
+
+    registry.set_project_default(project, &linked);
+    assert!(registry.projects_choose(provider));
+    assert!(!registry.projects_choose(Provider::Claude));
+    assert_eq!(
+        hold(&registry, &linked, Some(Hold::Preferred)),
+        Hold::Pinned
+    );
+    assert_eq!(
+        registry.fixed_account(project, provider, None),
+        Some(linked.clone())
+    );
+    let elsewhere = Some(Path::new("/projects/other/.git"));
+    for repository in [elsewhere, None] {
+        assert_eq!(
+            registry.hold(repository, provider, Some(&linked), Some(Hold::Preferred)),
+            Hold::Preferred
+        );
+    }
+}
+
 #[test]
 fn legacy_window_project_ids_migrate_to_the_shared_repository_identity() {
     let mut registry = Registry::default();

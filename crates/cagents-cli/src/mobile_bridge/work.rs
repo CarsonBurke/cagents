@@ -496,6 +496,9 @@ struct Accounts {
     /// Where the daemon's provider CLIs keep their own login.
     system_homes: BTreeMap<Provider, PathBuf>,
     catalogs: BTreeMap<Provider, CatalogObservation>,
+    /// What each account's own CLI listed, which its provider's latest list
+    /// stands in for where there is none.
+    account_catalogs: BTreeMap<AccountId, CatalogObservation>,
     /// The harnesses whose every account needs signing in again.
     signed_out: std::collections::BTreeSet<Provider>,
 }
@@ -527,6 +530,15 @@ impl Accounts {
                 .zip(field::<Option<Homes>>(snapshot, "homes")),
             system_homes: field(snapshot, "system_homes").unwrap_or_default(),
             catalogs: field(snapshot, "catalogs").unwrap_or_default(),
+            account_catalogs: {
+                let listed: BTreeMap<String, CatalogObservation> =
+                    field(snapshot, "account_catalogs").unwrap_or_default();
+                field::<BTreeMap<AccountId, String>>(snapshot, "cache_keys")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(id, key)| Some((id, listed.get(&key)?.clone())))
+                    .collect()
+            },
             signed_out: field(snapshot, "signed_out").unwrap_or_default(),
         }
     }
@@ -542,8 +554,8 @@ impl Accounts {
         if let Some(account) = registry.fixed_account(repository, provider, homes) {
             return RunsAs::Fixed(self.located(account));
         }
-        // Automatic switching keeps the project's default until it runs
-        // out, and then moves to another of the provider's accounts.
+        // The launch keeps the preferred account until it runs out, and then
+        // takes another of the provider's accounts.
         let preferred = registry.project_default_account(repository, provider, homes);
         let preferred_id = preferred.id();
         let others = registry
@@ -555,6 +567,20 @@ impl Accounts {
                 .chain(others)
                 .map(|account| self.located(account))
                 .collect(),
+        )
+    }
+
+    /// The models a new agent of `provider` running as `runs_as` can choose
+    /// from.
+    fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<&CatalogObservation> {
+        let account = match runs_as {
+            RunsAs::Fixed(account) => Some(account),
+            RunsAs::Switched(accounts) => accounts.first(),
+            RunsAs::Unknown => None,
+        };
+        CatalogObservation::for_account(
+            account.and_then(|account| self.account_catalogs.get(&account.id())),
+            self.catalogs.get(&provider),
         )
     }
 
@@ -574,7 +600,7 @@ impl Accounts {
 enum RunsAs {
     /// This account, settled before it launches, which the start names.
     Fixed(Account),
-    /// Whichever of these automatic switching picks when it launches.
+    /// Whichever of these the daemon picks when it launches.
     Switched(Vec<Account>),
     /// The daemon couldn't say, so the start leaves it to the daemon.
     Unknown,
@@ -733,7 +759,7 @@ fn options(
                 let runs_as = accounts.runs_as(&project.repository, *provider);
                 let modes = permission_modes(*provider, directory, &runs_as);
                 let (model, reasoning) =
-                    remembered_model(settings, accounts.catalogs.get(provider), *provider);
+                    remembered_model(settings, accounts.catalog(*provider, &runs_as), *provider);
                 api::StartProvider {
                     id: translate::provider_id(*provider).into(),
                     label: provider.label().into(),
@@ -950,7 +976,7 @@ fn submission(
             )));
         }
     };
-    let catalog = accounts.catalogs.get(&provider);
+    let catalog = accounts.catalog(provider, &runs_as);
     // A model the provider lists, or, while the computer doesn't know its
     // list, the one the desktop would start on: as its picker offers.
     if let Some(model) = &choices.model

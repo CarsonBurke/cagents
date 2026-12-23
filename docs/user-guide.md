@@ -654,6 +654,21 @@ follows it between worktrees and is forgotten once the branch is gone or its
 pull request has merged or closed, at the next scan that Git and GitHub both
 answer; a worktree's pin is forgotten with the worktree.
 
+`cagents work comments` keeps what you want to say about a branch or a pull
+request until you do something with it. A comment goes to no agent on its own,
+and not to GitHub.
+
+```sh
+cagents work comments                          # everything with comments that wait
+cagents work comments add fix/login "Say why"  # a branch, a worktree's path, or a pull request's number or address
+cagents work comments edit 3f2a "Say why here" # by the start of its ID, as listed
+cagents work comments remove 3f2a
+```
+
+A comment on a branch goes with it into its pull request, and stays listed after
+both are finished and off the board. One on a worktree without a branch stays
+with that worktree. Agents can read your comments, and only you can write them.
+
 ### Worktrees
 
 The Work pane's third view lists every checkout of every open project. The
