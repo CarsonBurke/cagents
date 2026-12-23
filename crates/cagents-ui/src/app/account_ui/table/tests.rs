@@ -823,7 +823,7 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
     // unbounded body. Unicode stays intact, and what the figures are is
     // outside the cap.
     let long_failure = "界🙂é ".repeat(4_000);
-    probe(&mut app, &id, Outcome::Failed(long_failure.clone()));
+    probe(&mut app, &id, Outcome::Failed(long_failure.clone().into()));
     let state = app.account_ui.account(&id).unwrap();
     assert_eq!(state.usage().failure.as_ref(), Some(&long_failure));
     assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));

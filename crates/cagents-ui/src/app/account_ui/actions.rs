@@ -1092,7 +1092,7 @@ impl Cagents {
                 let outcome = tokio::time::timeout(probe::ROUTING_TIMEOUT, read)
                     .await
                     .unwrap_or_else(|_| Err("Account usage did not refresh in time".into()))
-                    .unwrap_or_else(Outcome::Failed);
+                    .unwrap_or_else(|error| Outcome::Failed(error.into()));
                 Message::AccountUi(Action::ProbeFinished(request.answered(outcome, false)))
             }));
         }
@@ -1115,9 +1115,10 @@ impl Cagents {
                     .map_err(|error| error.to_string())
                     .and_then(|result| result.map_err(|error| error.to_string()));
                 if let Err(error) = invalidated {
-                    let outcome = Outcome::Failed(format!(
-                        "The signed-in account’s plan could not be refreshed: {error}"
-                    ));
+                    let outcome = Outcome::Failed(
+                        format!("The signed-in account’s plan could not be refreshed: {error}")
+                            .into(),
+                    );
                     return Message::AccountUi(Action::ProbeFinished(
                         request.answered(outcome, false),
                     ));
@@ -1150,7 +1151,7 @@ impl Cagents {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
-                .unwrap_or_else(Outcome::Failed)
+                .unwrap_or_else(|error| Outcome::Failed(error.into()))
             } else {
                 probe::run(account, cache, force).await
             };
@@ -3893,7 +3894,7 @@ impl Cagents {
                     Err(RequestError::Refused(Refusal::Busy)) => {
                         return Message::AccountUi(Action::LoginRefusedBusy(key));
                     }
-                    Err(error) => Outcome::Failed(error.to_string()),
+                    Err(error) => Outcome::Failed(error.to_string().into()),
                 }
             } else {
                 probe::run(account, None, true).await

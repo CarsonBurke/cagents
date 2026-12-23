@@ -4066,7 +4066,6 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                     state.usage().identity.clone(),
                     state.usage().present,
                 );
-                let retained_catalog = app.account_ui.catalog(provider).cloned();
                 let waiting = probe_reply_effects(&app);
                 let clock = RefCell::new(VecDeque::from(match provider {
                     Provider::Claude => vec![observed_at - 1, observed_at, observed_at + 1],
@@ -4129,19 +4128,21 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         .any(|choice| choice.id == id)
                 );
                 if phase == 1 {
-                    let Outcome::Failed(message) = produced else {
+                    let Outcome::Failed(account::observations::Failure { message, learned }) =
+                        produced
+                    else {
                         panic!("sparse/malformed quota must use the actual transient completion");
                     };
+                    // The sign-in and models were read beside the quota.
+                    let learned = learned.unwrap();
+                    assert!(learned.identity.is_some() && learned.catalog.is_some());
                     assert!(!message.is_empty());
-                    assert_eq!(
-                        (
-                            state.usage().snapshot.clone(),
-                            state.usage().identity.clone(),
-                            state.usage().present
-                        ),
-                        retained,
-                        "{provider:?} {case}"
-                    );
+                    let (snapshot, identity, present) = retained;
+                    assert_eq!(state.usage().snapshot, snapshot, "{provider:?} {case}");
+                    // Figures on record keep the login they were read for.
+                    let identity = if known { identity } else { learned.identity };
+                    assert_eq!(state.usage().identity, identity, "{provider:?} {case}");
+                    assert_eq!(state.usage().present, present, "{provider:?} {case}");
                     assert_eq!(state.usage().failure.as_deref(), Some(message.as_str()));
                     assert_eq!(state.schedule().failures(), 1);
                     assert!(!state.schedule().should_probe(
@@ -4155,7 +4156,7 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         true
                     ));
                     assert!(state.schedule().manual_ready(finished));
-                    assert_eq!(app.account_ui.catalog(provider), retained_catalog.as_ref());
+                    assert_eq!(app.account_ui.catalog(provider), learned.catalog.as_deref());
                     assert!(app.automatic_account(&current).is_none());
                     if known {
                         let previous = state.usage().snapshot.as_ref().unwrap();
@@ -4172,10 +4173,7 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                                 .is_some()
                         );
                     } else {
-                        assert!(
-                            state.usage().snapshot.is_none() && state.usage().identity.is_none()
-                        );
-                        assert!(!state.usage().present);
+                        assert!(state.usage().snapshot.is_none() && !state.usage().present);
                     }
                 } else {
                     let Outcome::Answered {

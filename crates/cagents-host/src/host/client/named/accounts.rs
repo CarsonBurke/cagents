@@ -127,8 +127,8 @@ pub(super) fn check(
         host,
         probe::run(account, cache, request.force),
     )?;
-    let checked = AccountChecked { outcome };
-    reply::<AccountCheck>(frame, proof, AccountCheckReply(checked), Vec::new())
+    let checked = AccountCheckReply(AccountChecked::new(outcome));
+    reply::<AccountCheck>(frame, proof, checked, Vec::new())
 }
 
 pub(super) fn routing_usage(

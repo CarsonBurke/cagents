@@ -2045,7 +2045,7 @@ pub fn check_account(
         })
         .map_err(reader_message)?;
     if let Some(checked) = checked {
-        return Ok(checked.outcome);
+        return Ok(checked.into_outcome());
     }
     let operation = if sign_in == SignIn::Unknown {
         Operation::AccountProbe { account, force }

@@ -218,9 +218,10 @@ pub(super) fn read(
                     },
                     crate::chat::now_ms().unwrap_or(now),
                 ),
-                probe::Outcome::Failed(error) => {
+                probe::Outcome::Failed(failure) => {
                     info.detail = Some(format!(
-                        "Refresh failed; retained cached observation: {error}"
+                        "Refresh failed; retained cached observation: {}",
+                        failure.message
                     ))
                 }
                 probe::Outcome::Busy => {

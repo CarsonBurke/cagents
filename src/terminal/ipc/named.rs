@@ -99,6 +99,31 @@ pub struct AccountCheckReply(#[serde(with = "automation_reply_json")] pub Accoun
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountChecked {
     pub outcome: crate::account::observations::Outcome,
+    /// What a check that failed had learned by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned: Option<Box<crate::account::observations::Learned>>,
+}
+
+impl AccountChecked {
+    pub fn new(outcome: crate::account::observations::Outcome) -> Self {
+        use crate::account::observations::Outcome;
+        let learned = match &outcome {
+            Outcome::Failed(failure) => failure.learned.clone(),
+            Outcome::Answered { .. } | Outcome::Busy => None,
+        };
+        Self { outcome, learned }
+    }
+
+    pub fn into_outcome(self) -> crate::account::observations::Outcome {
+        use crate::account::observations::{Failure, Outcome};
+        match self.outcome {
+            Outcome::Failed(Failure { message, .. }) => Outcome::Failed(Failure {
+                message,
+                learned: self.learned,
+            }),
+            outcome => outcome,
+        }
+    }
 }
 
 impl Operation for AccountCheck {
@@ -3251,6 +3276,34 @@ mod tests {
         exchange_matches_its_recording(322, &request, &reply);
     }
 
+    /// What a failed check learned crosses beside it, where the failure is
+    /// still the words an older version reads.
+    #[test]
+    fn a_failed_check_carries_what_it_learned() {
+        use crate::account::{
+            Identity,
+            observations::{Failure, Outcome},
+        };
+
+        let failure = Failure::after(
+            "Claude Code could not read usage just now",
+            Some(Identity {
+                email: Some("me@example.test".into()),
+                plan: Some("max".into()),
+                ..Default::default()
+            }),
+            None,
+        );
+        let outcome = Outcome::Failed(failure);
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            serde_json::json!({"Failed": "Claude Code could not read usage just now"})
+        );
+        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
+        assert_eq!(read.into_outcome(), outcome);
+    }
+
     #[test]
     fn account_check_frames_match_the_recording() {
         let request = AccountCheck {
@@ -3259,9 +3312,9 @@ mod tests {
             force: true,
             sign_in: SignIn::Finished,
         };
-        let reply = AccountCheckReply(AccountChecked {
-            outcome: crate::account::observations::Outcome::Busy,
-        });
+        let reply = AccountCheckReply(AccountChecked::new(
+            crate::account::observations::Outcome::Busy,
+        ));
         exchange_matches_its_recording(326, &request, &reply);
     }
 

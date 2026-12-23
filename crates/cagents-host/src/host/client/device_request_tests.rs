@@ -304,7 +304,7 @@ done
 
     for sign_in in [SignIn::Unknown, SignIn::Possible] {
         let checked = check(&mut client, sign_in).unwrap().unwrap();
-        assert_eq!(conflict(checked.outcome), other, "{sign_in:?}");
+        assert_eq!(conflict(checked.into_outcome()), other, "{sign_in:?}");
     }
     // Nor does a window that can't say whether a sign-in finished settle it.
     for operation in [
@@ -323,7 +323,7 @@ done
     }
     for sign_in in [SignIn::Finished, SignIn::Unknown] {
         let checked = check(&mut client, sign_in).unwrap().unwrap();
-        assert_eq!(conflict(checked.outcome), None, "{sign_in:?}");
+        assert_eq!(conflict(checked.into_outcome()), None, "{sign_in:?}");
     }
 
     host.client_standing()

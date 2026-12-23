@@ -2914,23 +2914,16 @@ fn chip_with_window(
 ) -> Chip {
     let Some(snapshot) = &account.usage().snapshot else {
         return match &account.usage().failure {
-            // Whether an ACP agent is signed in is not known, which its
-            // popover offers to settle with Sign in.
-            Some(failure) if account.account.provider.speaks_acp() => Chip {
+            // Nothing is known of the account's usage, least of all that the
+            // provider has none to give. The popover offers Try again.
+            Some(failure) => Chip {
                 text: "Check failed".into(),
                 when: None,
                 usage_fraction: None,
                 tone: ChipTone::Stale,
                 known: false,
-                tooltip: RichTip::new(format!("cagents could not check {name}: {failure}")),
-            },
-            Some(failure) => Chip {
-                text: "Unavailable".into(),
-                when: None,
-                usage_fraction: None,
-                tone: ChipTone::Stale,
-                known: false,
-                tooltip: RichTip::new(format!("{name} usage could not be read: {failure}")),
+                tooltip: RichTip::new(format!("cagents could not check {name}: {failure}"))
+                    .note("Click to try again"),
             },
             None => Chip {
                 text: "Checking…".into(),
@@ -4038,7 +4031,9 @@ fn with_callback_unread(unread: Option<String>, outcome: Outcome) -> Outcome {
             Outcome::Answered {
                 identity, snapshot, ..
             },
-        ) if !probe::confirms_login(identity.as_ref(), snapshot.status) => Outcome::Failed(error),
+        ) if !probe::confirms_login(identity.as_ref(), snapshot.status) => {
+            Outcome::Failed(error.into())
+        }
         _ => outcome,
     }
 }
