@@ -3022,6 +3022,14 @@ fn account_gauge(
     if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
     }
+    // In the words the status bar and the pickers use.
+    let out = || {
+        if account::reports_usage_limits(account.account.provider) {
+            out_of_usage(snapshot, lead, now)
+        } else {
+            "No allowance".to_owned()
+        }
+    };
     let (fraction, mut label) = match lead {
         Some(lead) => {
             let figure = usage_figure(lead.used, mode);
@@ -3031,7 +3039,7 @@ fn account_gauge(
             )
         }
         // A limit with no figure reads as an empty allowance.
-        None if limited => (usage_figure(1.0, mode).fraction, "Limited".to_owned()),
+        None if limited => (usage_figure(1.0, mode).fraction, out()),
         // Refilled windows read as full ones until the next check.
         None => (
             usage_figure(0.0, mode).fraction,
@@ -3039,7 +3047,7 @@ fn account_gauge(
         ),
     };
     if limited && lead.is_some() {
-        label = format!("Limited, {label}");
+        label = format!("{}, {label}", out());
     }
     if stale && lead.is_some() {
         label.push_str(", not current");

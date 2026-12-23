@@ -1212,7 +1212,12 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     usage.ordinary_usage_allowed = Some(false);
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert_eq!(gauge.tone, ChipTone::Exhausted);
-    assert_eq!(gauge.label, "Limited, Session usage: 70% left");
+    assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
+    assert!(
+        gauge.label.ends_with(", Session usage: 70% left"),
+        "{}",
+        gauge.label
+    );
     assert!(
         gauge
             .text()
@@ -1230,12 +1235,15 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     usage.ordinary_usage_allowed = Some(false);
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert_ne!(gauge.tone, ChipTone::Exhausted);
-    assert!(!gauge.label.starts_with("Limited"), "{}", gauge.label);
+    assert!(!gauge.label.starts_with("Out of usage"), "{}", gauge.label);
 
     let mut usage = snapshot(vec![], NOW);
     usage.status = UsageStatus::Limited;
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Used).unwrap();
-    assert_eq!((gauge.label.as_str(), gauge.fraction), ("Limited", 1.0));
+    assert_eq!(
+        (gauge.label.as_str(), gauge.fraction),
+        ("Out of usage", 1.0)
+    );
     assert_eq!(gauge.tone, ChipTone::Exhausted);
 
     let observed = NOW - schedule::DISPLAY_STALE_AFTER - 1;
@@ -1573,7 +1581,7 @@ fn only_an_exhausted_account_window_refilling_can_clear_an_explicit_denial() {
                 .starts_with("Out of usage")
         );
         let gauge = account_gauge(account, NOW, mode).unwrap();
-        assert!(gauge.label.starts_with("Limited"), "{}", gauge.label);
+        assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
         assert_eq!(gauge.tone, ChipTone::Exhausted);
         let choices = app
             .account_ui

@@ -56,6 +56,14 @@ fn spoken(app: &Cagents, width: f32) -> Option<String> {
 }
 
 fn controls(element: Element<'_, Message>, width: f32) -> Vec<String> {
+    places(element, width)
+        .into_iter()
+        .map(|(label, ..)| label)
+        .collect()
+}
+
+/// Each control's label, and where it starts and ends across `width`.
+fn places(element: Element<'_, Message>, width: f32) -> Vec<(String, f64, f64)> {
     use iced::advanced::mouse;
     use iced::runtime::{UserInterface, user_interface::Cache};
     let mut renderer = crate::app::tests::headless_renderer();
@@ -69,7 +77,11 @@ fn controls(element: Element<'_, Message>, width: f32) -> Vec<String> {
     tree.root()
         .iter()
         .chain(tree.children())
-        .filter_map(|node| node.node().label().map(str::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            let (from, to) = node.bounds().map_or((0.0, 0.0), |at| (at.x0, at.x1));
+            Some((node.label()?.to_owned(), from, to))
+        })
         .collect()
 }
 
@@ -276,4 +288,76 @@ fn the_popup_lists_the_low_accounts_first() {
     assert!(low_at < fine_at, "{labels:?}");
     assert!(low_row.contains("10% left"), "{low_row}");
     assert!(fine_row.contains("this chat"), "{fine_row}");
+}
+
+/// CPU, memory and disk stay in the bar from 1200 pixels of window up,
+/// however long the accounts' names are: the accounts say less instead. In a
+/// narrower window only a high figure stays. The device control is whole at
+/// every width a window can have.
+#[test]
+fn the_devices_figures_stay_in_the_bar_from_1200_pixels_up() {
+    use crate::app::device_load_ui::DeviceLoad;
+    use crate::device_stats::{Cpu, DeviceStats, Disk, Memory};
+
+    let mut app = app();
+    let front = account(&mut app, Provider::Claude, 1, 0.41);
+    let low = account(&mut app, Provider::Codex, 2, 0.9);
+    for id in [&front, &low] {
+        let account = app.account_ui.account(id).unwrap().account.clone();
+        let name = "a-very-long-login-name-for-one-person@a-long-domain.example.test";
+        app.choose_accounts_for_test(|registry| registry.set_label(&account, Some(name.into())));
+    }
+    chat_on(&mut app, &low);
+    chat_on(&mut app, &front);
+    let reading = |disk| {
+        DeviceLoad::Live(DeviceStats {
+            cpu: Some(Cpu {
+                percent: 9,
+                cores: 16,
+                load_centi: 190,
+            }),
+            memory: Some(Memory {
+                used: 40,
+                total: 100,
+                swap_used: 0,
+                swap_total: 0,
+            }),
+            disk: Some(Disk {
+                used: disk,
+                total: 100,
+            }),
+        })
+    };
+    // Where a control starts and ends in the bar of a window this wide.
+    let place = |app: &mut Cagents, width: f32, starts: &str| {
+        app.window_geometry.width = width;
+        places(app.status_bar().unwrap(), width)
+            .into_iter()
+            .find(|(label, ..)| label.contains(starts))
+            .map(|(_, from, to)| (from, to))
+    };
+    for (disk, narrow) in [(25, false), (92, true)] {
+        app.device_ui.load.set(reading(disk));
+        for width in [900.0, 1_199.0, 1_200.0, 1_440.0, 2_560.0] {
+            let accounts = place(&mut app, width, "Accounts: ").expect("the accounts");
+            let load = place(&mut app, width, "CPU: 9%");
+            let device = place(&mut app, width, "Device: ").expect("the device control");
+            assert!(accounts.0 >= 0.0, "{width}: {accounts:?}");
+            assert!(device.1 <= f64::from(width), "{width}: {device:?}");
+            assert_eq!(load.is_some(), narrow || width >= 1_200.0, "{width}");
+            if let Some(load) = load {
+                assert!(accounts.1 <= load.0, "{width}: {accounts:?} {load:?}");
+                assert!(load.1 <= device.0, "{width}: {load:?} {device:?}");
+            } else {
+                assert!(accounts.1 <= device.0, "{width}: {accounts:?} {device:?}");
+            }
+        }
+        // All three from 1200 pixels, and below it the high one alone.
+        let mut wide = |width| {
+            let (from, to) = place(&mut app, width, "CPU: 9%").unwrap_or_default();
+            to - from
+        };
+        assert!((wide(1_200.0) - wide(2_560.0)).abs() < 1.0);
+        assert!(wide(1_199.0) < wide(1_200.0) / 2.0);
+    }
 }
