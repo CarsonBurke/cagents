@@ -2719,6 +2719,26 @@ Read the result from the run. `scripts/gh-pr-status` and `scripts/land-pr` don't
 look at requested runs, so a pull request can show green and land while its
 requested `ui` or `host` lane is failing or still running.
 
+The `ui` and `host` lanes start from a copy of what `main` compiled from outside
+the workspace, kept in GitHub's cache. A push to `main` that changes `Cargo.lock`,
+`vendor/` or the toolchain compiles a new one. No other run can write what these
+lanes read. A lane compiles everything itself when there is no copy for its
+vendored sources, toolchain and system libraries, when the copy doesn't arrive
+whole, or when the build fails in no file of this repository. Only the newest
+copy of each lane is kept, and none on a day when it would leave too little room
+for what releases and the Android build keep there.
+
+Cargo can't tell when a system library changed under a compiled crate, so the
+copy's key names the versions of those the workflow installs. A library that isn't
+among them could still differ. If you suspect a copy, delete them all, and the
+lanes compile everything until `main` leaves new ones. The last command makes it
+do so at once:
+
+```sh
+gh cache list -R CarsonBurke/cagents --key rust-dependencies- --json id --jq '.[].id' | xargs -n1 gh cache delete -R CarsonBurke/cagents
+gh run rerun -R CarsonBurke/cagents "$(gh run list -R CarsonBurke/cagents --workflow rust.yml --event push --limit 1 --json databaseId --jq '.[0].databaseId')"
+```
+
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
 shell. The job's summary and `verdict.json` name each test that still skipped,
@@ -2739,8 +2759,8 @@ A failed job's summary names the compiler errors and failed tests. Its
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. A result of
 `none` means the lane was not judged, as when a download failed during setup or
 the job was cancelled: the summary and `note` say why and what to do, with the
-`gh run rerun` command. The jobs have a read-only token, no secrets and no cache. They wait only for a runner, which they
-share with releases, Pages and the script contracts.
+`gh run rerun` command. The jobs have a read-only token and no secrets. They wait
+only for a runner, which they share with releases, Pages and the script contracts.
 
 #### Script contracts
 

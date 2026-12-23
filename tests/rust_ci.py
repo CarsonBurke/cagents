@@ -406,6 +406,50 @@ class Running(unittest.TestCase):
         self.assertLess(build.index("--allow-warnings"), build.index("test"))
         self.assertEqual(build[-1], "--no-run")
 
+    def test_a_copy_that_may_be_at_fault_is_built_without(self):
+        elsewhere = "error: could not compile `serde`\n"
+        unreadable = "error[E0786]: found invalid metadata files for crate `serde`\n --> src/lib.rs:1\n"
+        wrong = "error[E0308]: mismatched types\n --> src/lib.rs:7:9\n"
+        for copy, first, again in (("a-copy", elsewhere, True), ("a-copy", unreadable, True), ("a-copy", wrong, False),
+                                   ("", elsewhere, False)):
+            with self.subTest(copy=copy, first=first), tempfile.TemporaryDirectory(prefix="rust-ci-") as home, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                root, out, built = Path(home), Path(home, "out"), []
+                for folder in ("out", "target"):
+                    (root / folder).mkdir()
+
+                def run(command, log, environment, answer=None):
+                    built.append((root / "target").exists())
+                    status = 0 if len(built) > 1 else 101
+                    log.write_text(first if status else "built\n")
+                    log.with_suffix(".exit").write_text(f"{status}\n")
+                    return status
+
+                with mock.patch.dict(os.environ, {ci.COPY: copy}), mock.patch.object(ci, "ROOT", root), \
+                        mock.patch.object(ci, "run", run), mock.patch.object(ci, "lane_environment", lambda lane: {}), \
+                        mock.patch.object(ci, "lane_command", lambda *asked: ["cargo"]), \
+                        mock.patch.object(ci, "git", lambda *asked: "src/lib.rs\n"):
+                    self.assertEqual(ci.build("ui", out), 0 if again else 101)
+                self.assertEqual(built, [True, False] if again else [True])
+                self.assertEqual((out / "build.log").read_text(), "built\n" if again else first)
+                self.assertEqual((out / "build-from-copy.log").exists(), again)
+
+    def test_only_the_newest_copy_stays_and_only_where_there_is_room(self):
+        now, day = ci.timestamp("2026-01-08T12:00:00Z"), "2026-01-{:02}T0{}:00:00Z"
+
+        def cache(number, key, gigabytes, created, read):
+            return {"id": number, "key": key, "size_in_bytes": gigabytes * 1000 ** 3, "created_at": day.format(created, number % 10),
+                    "last_accessed_at": day.format(read, 0)}
+        ours = [cache(1, ci.COPIES + "ui-aa-bb", 1, 7, 8), cache(2, ci.COPIES + "ui-aa-cc", 1, 8, 8),
+                cache(3, ci.COPIES + "host-aa-bb", 1, 7, 8)]
+        # An older build's, which its newer one replaced, and one nothing read for days.
+        others = [cache(4, f"release-core-{'a' * 64}-1", 4, 7, 8), cache(5, f"release-core-{'b' * 64}-2", 4, 8, 8),
+                  cache(6, f"release-macos-{'a' * 64}", 6, 1, 2)]
+        for more, dropped in (([], [1]), ([cache(7, "gradle-v2-" + "c" * 32, 4, 8, 8)], [1]),
+                              ([cache(7, "gradle-v2-" + "c" * 32, 5, 8, 8)], [1, 2, 3])):
+            with self.subTest(more=more):
+                self.assertEqual([entry["id"] for entry in ci.unwanted_copies(others + more + ours, now)], dropped)
+
     def test_the_host_tests_get_the_daemon_built_for_them(self):
         runs = []
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as home:
@@ -880,11 +924,13 @@ class Workflow(unittest.TestCase):
 
     def test_a_failed_step_fails_its_lane(self):
         for step, command, unless in (("Build and lint", "build", ""), ("Test", "test", " && github.event_name != 'push'")):
-            self.assertEqual(steps()[step], f"        if: steps.plan.outputs.needed == 'true'{unless}\n"
+            self.assertEqual(re.sub(r"        env:\n          RUST_CI_COPY: .+\n", "", steps()[step]),
+                             f"        if: steps.plan.outputs.needed == 'true'{unless}\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
-        # Only the upload of the logs may fail without failing the lane.
-        self.assertEqual(WORKFLOW.count("continue-on-error"), 1)
-        self.assertIn("continue-on-error: true", steps()["Keep the verdict and logs"])
+        # Only what saves time and the upload of the logs may fail without failing the lane.
+        self.assertEqual(WORKFLOW.count("continue-on-error"), 2)
+        for name in ("Fetch the compiled dependencies", "Keep the verdict and logs"):
+            self.assertIn("continue-on-error: true", steps()[name])
         self.assertNotIn("|| true", WORKFLOW)
         # GitHub's own shell stops a step at its first failed command.
         self.assertNotIn("shell:", WORKFLOW)
@@ -899,7 +945,8 @@ class Workflow(unittest.TestCase):
             self.assertEqual(conditions.pop(name), [f"always() && {needed} && github.event_name != 'push'"])
         # A push compiles the dependencies and nothing more; the rest only make a lane faster.
         self.assertEqual(conditions.pop("Test"), [f"{needed} && github.event_name != 'push'"])
-        for name in ("Give the vendored sources one date", "Fetch the compiled dependencies",
+        for name in ("Name the versions of what the dependencies link to", "Give the vendored sources one date",
+                     "Drop a copy that did not arrive whole", "Fetch the compiled dependencies",
                      "Keep only what came from outside the workspace", "Save the compiled dependencies"):
             self.assertTrue(conditions.pop(name)[0].startswith(needed))
         self.assertEqual(conditions.pop("Install the fonts the UI's tests lay text out in"),
@@ -909,6 +956,30 @@ class Workflow(unittest.TestCase):
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
         self.assertEqual(re.findall(r"^    if:", WORKFLOW, re.MULTILINE), [])
+
+    def test_only_a_copy_that_arrived_whole_is_built_from(self):
+        whole = ("steps.dependencies.outcome == 'success'", "steps.dependencies.outputs.cache-matched-key")
+        self.assertIn(f"          RUST_CI_COPY: ${{{{ {whole[0]} && {whole[1]} || '' }}}}\n", steps()["Build and lint"])
+        drop = "Drop a copy that did not arrive whole"
+        self.assertTrue(condition(drop).endswith(f" && ({whole[0].replace('==', '!=')} || {whole[1]} == '')"))
+        names = list(steps())
+        self.assertEqual(names[names.index("Fetch the compiled dependencies"):][:3],
+                         ["Fetch the compiled dependencies", drop, "Build and lint"])
+
+    def test_copies_are_dropped_only_by_what_main_itself_ran(self):
+        tidying = (ROOT / ".github/workflows/rust-dependencies.yml").read_text()
+        self.assertEqual(re.findall(r"^  (\w+):", tidying[tidying.index("\non:"):tidying.index("\npermissions:")], re.MULTILINE),
+                         ["workflow_run"])
+        self.assertIn("    branches: [main]\n", tidying)
+        self.assertIn("      github.event.workflow_run.head_repository.full_name == github.repository && "
+                      "(github.event.workflow_run.event == 'push'\n"
+                      "      || github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.name == 'Release')\n",
+                      tidying)
+        # It holds the right to delete, so it runs main's code and no other.
+        self.assertNotIn("ref:", tidying)
+        self.assertEqual(re.findall(r"^        run: (.+)$", tidying, re.MULTILINE), ["python3 -I -B scripts/rust-ci tidy"])
+        for name in re.search(r"workflows: \[(.+)\]", tidying)[1].split(", "):
+            self.assertTrue(any(f"name: {name}\n" in path.read_text() for path in (ROOT / ".github/workflows").glob("*.yml")), name)
 
     def test_the_plan_step_passes_on_the_answer_or_fails(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:

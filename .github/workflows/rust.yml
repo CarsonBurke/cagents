@@ -91,10 +91,11 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 # Every job checks out the event's own commit: for a pull request, its merge
-# result. Nothing here has a secret. Only a push to main writes a cache, and GitHub
-# lets no other branch's run write one that main or another branch would read. Each lane is one job
-# that decides for itself whether it has to run, since a job to plan them and
-# another to sum them up would each wait for a runner of their own.
+# result. Nothing here has a secret. Only a push to main writes a cache, and
+# GitHub lets no other branch's run write one that main or another branch would
+# read. Each lane is one job that decides for itself whether it has to run, since
+# a job to plan them and another to sum them up would each wait for a runner of
+# their own.
 jobs:
   lane:
     name: Rust ${{ matrix.lane }}
@@ -257,6 +258,16 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
+      # Cargo does not notice when a system library changes under what it compiled.
+      - name: Name the versions of what the dependencies link to
+        id: libraries
+        if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host')
+        run: |
+          versions=$(dpkg-query --show gcc g++ binutils libc6-dev libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev \
+            libfreetype6-dev libgbm-dev libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev)
+          printf '%s\n' "$versions"
+          printf 'versions=%s\n' "$(sha256sum <<< "$versions" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
       # Cargo compares a vendored source's date with what was compiled from it, and
       # a checkout is always newer. The key holds their contents, so whatever is
       # fetched was compiled from these. A crate Cargo.lock changed since is
@@ -265,16 +276,26 @@ jobs:
         if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host')
         run: git ls-files -z vendor | xargs -0 touch --no-dereference --date=2020-01-01
 
+      # They only save time. Without them, or with half of them, the lane compiles all.
       - name: Fetch the compiled dependencies
+        id: dependencies
         if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host') && github.event_name != 'push'
+        continue-on-error: true
+        timeout-minutes: 4
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: rust-dependencies-v1-${{ matrix.lane }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: rust-dependencies-v1-${{ matrix.lane }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-
+          key: rust-dependencies-v1-${{ matrix.lane }}-${{ steps.libraries.outputs.versions }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-dependencies-v1-${{ matrix.lane }}-${{ steps.libraries.outputs.versions }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-
+
+      - name: Drop a copy that did not arrive whole
+        if: steps.plan.outputs.needed == 'true' && (matrix.lane == 'ui' || matrix.lane == 'host') && (steps.dependencies.outcome != 'success' || steps.dependencies.outputs.cache-matched-key == '')
+        run: rm -rf target
 
       - name: Build and lint
         if: steps.plan.outputs.needed == 'true'
+        env:
+          RUST_CI_COPY: ${{ steps.dependencies.outcome == 'success' && steps.dependencies.outputs.cache-matched-key || '' }}
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
 
       - name: Keep only what came from outside the workspace
@@ -286,7 +307,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: rust-dependencies-v1-${{ matrix.lane }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: rust-dependencies-v1-${{ matrix.lane }}-${{ steps.libraries.outputs.versions }}-${{ hashFiles('vendor/**', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Test
         if: steps.plan.outputs.needed == 'true' && github.event_name != 'push'

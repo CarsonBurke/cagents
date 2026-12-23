@@ -35,6 +35,10 @@
         second step, once the tests have run
   scripts/rust-ci program FOLDER PROGRAM...
         what Cargo runs in place of a test program, for `test`
+  scripts/rust-ci tidy
+        delete the copies of compiled dependencies in GitHub's cache that a newer
+        one replaced, and the newest too where it leaves no room for what others
+        read today
   scripts/rust-ci verdict LANE
         write verdict.json from what the two steps left, and the same as the
         job's summary. Exits 0 whatever the verdict
@@ -125,6 +129,11 @@ HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # ignores two signals that Cargo doesn't.
 STARTING = ("import os, signal, sys; open(sys.argv[1], 'w').close(); signal.signal(signal.SIGPIPE, signal.SIG_DFL); "
             "signal.signal(signal.SIGXFSZ, signal.SIG_DFL); os.execv(sys.argv[2], sys.argv[2:])")
+# Names a copy of compiled dependencies in GitHub's cache, before its lane, and says
+# to `build` that it starts from one.
+COPIES, COPY = "rust-dependencies-v1-", "RUST_CI_COPY"
+# What the caches of a repository may hold for free, in bytes.
+CACHE_LIMIT = 10 * 1000 ** 3
 # How many test programs run at once, and what makes Cargo run them through `program`.
 PROGRAMS = 4
 # How many failed tests of a program run again alone, since more are no accident of
@@ -411,6 +420,33 @@ def request(root, target, names):
             print(f"could not cancel {what}, so it will run too: {error}")
 
 
+def unwanted_copies(caches, now):
+    """Those of CACHES, GitHub's list, to delete at NOW: copies that a newer one
+    of their lane replaced, and all of them where the newest leave too little
+    room for what others read within the day. GitHub itself drops what was read
+    longest ago, and older entries of a kind go before its newest, so only the
+    newest of each kind counts."""
+    newest = {}
+    for cache in sorted(caches, key=lambda cache: timestamp(cache["created_at"])):
+        ours = cache["key"].startswith(COPIES)
+        kind = cache["key"].removeprefix(COPIES).split("-")[0] if ours else re.sub(r"[0-9a-f]{32,}.*", "", cache["key"])
+        if ours or timestamp(cache["last_accessed_at"]) > now - 86400:
+            newest[ours, kind] = cache
+    full = sum(cache["size_in_bytes"] for cache in newest.values()) > CACHE_LIMIT
+    kept = [] if full else [cache["id"] for (ours, _), cache in newest.items() if ours]
+    return [cache for cache in caches if cache["key"].startswith(COPIES) and cache["id"] not in kept]
+
+
+def tidy(root):
+    ask, caches, page = Requests(root), [], 0
+    while len(caches) == 100 * page:
+        page += 1
+        caches += ask.read(f"actions/caches?ref=refs/heads/main&per_page=100&page={page}")["actions_caches"]
+    for cache in unwanted_copies(caches, time.time()):
+        ask.github("api", "-X", "DELETE", f"repos/{REPOSITORY}/actions/caches/{cache['id']}")
+        print(f"deleted {cache['key']}, {cache['size_in_bytes'] // 1000 ** 2} MB")
+
+
 def lane_command(root, lane, *options):
     if lane not in LANES:
         raise Refused(f"{lane} is not covered here; it needs the build host")
@@ -479,6 +515,35 @@ def program(folder, command):
             signal.signal(-status, signal.SIG_DFL)
         os.kill(os.getpid(), -status)
     return status
+
+
+def build(lane, out):
+    """Compiles LANE's targets, and the daemon the `host` tests start. Where it
+    started from a copy of the dependencies and nothing is wrong with a file of
+    this repository, the copy may be at fault: it compiles all again."""
+    environment = lane_environment(lane)
+
+    def compile():
+        # Warnings show here and fail the test step, so the tests still run.
+        status = run([*lane_command(ROOT, lane, "--allow-warnings"), "--no-run"], out / "build.log", environment)
+        if status or lane != "host":
+            return status
+        helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
+        return run(helper, out / "build.log", environment, answer=out / "host-helper")
+
+    status = compile()
+    if status != CARGO_FAILED or not os.environ.get(COPY):
+        return status
+    log = read(out / "build.log")
+    ours = set(git(ROOT, "ls-files", "--", ":!vendor").splitlines())
+    if any(entry["level"] == "error" and entry["path"] in ours for entry in diagnostics(log)) and not UNREADABLE.search(log):
+        return status
+    print("rust-ci: no file of this repository is at fault, so all is compiled again without "
+          f"{os.environ[COPY]}", flush=True)
+    (out / "build.log").rename(out / "build-from-copy.log")
+    (out / "build.exit").unlink()
+    shutil.rmtree(ROOT / "target")
+    return compile()
 
 
 def failed_tests(printed):
@@ -591,6 +656,8 @@ def side_by_side(command, log, environment):
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
+# How rustc rejects a compiled crate it cannot read, at the line that uses it.
+UNREADABLE = re.compile(r"^error\[E0(?:460|461|462|463|514|786)\]", re.MULTILINE)
 # A harness ends with its failed tests' names, then its result.
 FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
 # Cargo ends with every harness that failed, in the order they ran.
@@ -745,6 +812,7 @@ def main(arguments=None):
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
+    commands.add_parser("tidy")
     command = commands.add_parser("program")
     command.add_argument("folder", type=Path)
     command.add_argument("words", nargs=argparse.REMAINDER)
@@ -754,6 +822,9 @@ def main(arguments=None):
     try:
         if options.command == "request":
             request(ROOT, options.target, options.lanes)
+            return 0
+        if options.command == "tidy":
+            tidy(ROOT)
             return 0
         if options.command == "plan":
             wanted = needed(ROOT, options.lane, options.event, options.lanes, options.sha, os.environ)
@@ -767,14 +838,7 @@ def main(arguments=None):
             print(f"took {len(hidden)} scripts this lane is not known to use out of the checkout")
             return 0
         if options.command == "build":
-            # Warnings show here and fail the test step, so the tests still run.
-            command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
-            environment = lane_environment(options.lane)
-            status = run(command, out / "build.log", environment)
-            if status or options.lane != "host":
-                return status
-            helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
-            return run(helper, out / "build.log", environment, answer=out / "host-helper")
+            return build(options.lane, out)
         if options.command == "test":
             environment = lane_environment(options.lane)
             if options.lane == "host":

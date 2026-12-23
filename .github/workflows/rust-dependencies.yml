@@ -1,33 +1,41 @@
 name: Rust dependencies
 
-# Each push that changes what main compiles from outside the workspace leaves a
-# new copy of it for the `ui` and `host` lanes (see rust.yml). GitHub drops the
-# copies read longest ago once the repository's caches reach their limit, so those
-# that a newer one replaced would push out what releases need. This drops them.
+# Main leaves a copy of what it compiled from outside the workspace for the `ui`
+# and `host` lanes (see rust.yml). Once the repository's caches reach their
+# limit, GitHub drops those read longest ago, and the lanes read this one all
+# day. So this drops it, whenever it would cost a release or the Android build
+# one of theirs, and every copy that a newer one replaced.
 on:
   workflow_run:
-    workflows: [Rust]
+    workflows: [Rust, Release, Mobile app]
     types: [completed]
     branches: [main]
 
 permissions: {}
 
+concurrency:
+  group: rust-dependencies
+
 jobs:
   tidy:
-    name: Drop replaced copies
-    # A fork's branch may be called main too.
-    if: github.event.workflow_run.event == 'push'
+    name: Drop copies not worth their room
+    # Only what main itself ran: a fork's branch may be called main too, and a lane
+    # may be requested for main.
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'push'
+      || github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.name == 'Release')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: write
+      contents: read
     steps:
-      - name: Keep the newest copy of each lane's
+      # Main's own version, whatever ran before this.
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Drop them
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          for lane in ui host; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=rust-dependencies-v1-$lane-&ref=refs/heads/main&sort=created_at&direction=desc&per_page=100" \
-              --jq '.actions_caches[1:][].id' > replaced
-            while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done < replaced
-          done
+        run: python3 -I -B scripts/rust-ci tidy

@@ -1507,8 +1507,11 @@ class LandTests(unittest.TestCase):
         workflow = (ROOT / land.RUST_WORKFLOW).read_text()
         self.assertEqual(land.RUST_LANES.findall(workflow), [", ".join(rust_ci.PULL_REQUEST_LANES)])
         self.assertIn("    name: Rust ${{ matrix.lane }}\n", workflow)
-        for step in land.RUST_STEPS:
-            self.assertIn(f"      - name: {step}\n        if: steps.plan.outputs.needed == 'true'\n", workflow)
+        # A push to main compiles what the lanes start from, and tests nothing.
+        conditions = {"Build and lint": "", "Test": " && github.event_name != 'push'"}
+        self.assertEqual(set(conditions), land.RUST_STEPS)
+        for step, more in conditions.items():
+            self.assertIn(f"      - name: {step}\n        if: steps.plan.outputs.needed == 'true'{more}\n", workflow)
 
     def rust_workflow(self, lanes, more=""):
         """Have the pull request push a workflow that covers LANES."""
