@@ -173,10 +173,6 @@ impl Whole {
             Some(_) => Want::Previous,
         });
     }
-    #[cfg(test)]
-    pub(super) fn wants(&self) -> bool {
-        self.want.is_some()
-    }
 
     /// Takes the window's own matches, each with its item's place in the
     /// conversation, and the place of every item it draws.

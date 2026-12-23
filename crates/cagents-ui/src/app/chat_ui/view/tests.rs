@@ -3889,10 +3889,12 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
         .map(|(child, id)| chat::Subagent {
             id: child.into(),
             // What follows it moves it off the screen, so Find scrolls.
-            items: vec![
-                Arc::new(item(id, "child needle")),
-                Arc::new(item("after", &"More.\n\n".repeat(40))),
-            ],
+            items: std::iter::once(item(id, "child needle"))
+                .chain((0..3).map(|index| {
+                    item(&format!("after-{index}"), &"More words follow. ".repeat(55))
+                }))
+                .map(Arc::new)
+                .collect(),
             ..native_child_fixture()
         })
         .collect();
