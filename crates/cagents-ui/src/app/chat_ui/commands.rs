@@ -4580,7 +4580,7 @@ mod tests {
         assert_eq!(runtime.commands.outgoing().count(), 0);
         assert!(
             runtime.local_prompt().is_none(),
-            "the conversation's row is the one drawn"
+            "the chat's row is the one drawn"
         );
         let text = visible_text(&app, card);
         assert!(!text.iter().any(|line| line == "Sending…"), "{text:?}");

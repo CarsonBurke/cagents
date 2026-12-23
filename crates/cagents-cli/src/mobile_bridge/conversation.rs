@@ -171,7 +171,7 @@ impl Watch {
                 .map_err(daemon_lost)?;
                 if control.proof() != &proof {
                     return Err(Failure::DaemonLost(
-                        "The computer's cagents daemon was replaced.".into(),
+                        "The computer's cagents background service was replaced.".into(),
                     ));
                 }
                 let session = control
@@ -182,7 +182,7 @@ impl Watch {
                     .ok_or_else(|| {
                         Failure::Refused(api_error(
                             api::ErrorCode::NotWatchable,
-                            "Only a running native chat can be followed from the phone.",
+                            "Only a running chat can be followed from the phone.",
                         ))
                     })?;
                 // Capture the exact old notice before attaching and reading
@@ -242,7 +242,7 @@ impl Watch {
                         fail_requests(
                             waiting_requests(&inputs),
                             &outbox,
-                            "The conversation stopped being followed before it opened.",
+                            "The chat stopped being followed before it opened.",
                         );
                         if let Some(message) = closing {
                             outbox.close(message);
@@ -451,7 +451,7 @@ impl Connection {
         let mut reader = match reader {
             Ok(stream) => stream,
             Err(error) => {
-                return End::Conversation(format!("Could not follow the conversation: {error}"));
+                return End::Conversation(format!("Could not follow the chat: {error}"));
             }
         };
         thread::Builder::new()
@@ -569,8 +569,8 @@ impl Connection {
     /// those sent to the daemon and those still waiting behind the end.
     fn abandon(&mut self, end: &End) {
         let message = match end {
-            End::Phone => "The conversation stopped being followed before the computer answered.",
-            End::Conversation(_) => "The conversation ended before the computer answered.",
+            End::Phone => "The chat stopped being followed before the computer answered.",
+            End::Conversation(_) => "The chat ended before the computer answered.",
             End::Daemon(_) => "The computer's cagents daemon stopped before it answered.",
         };
         let pending = std::mem::take(&mut self.pending);
@@ -616,7 +616,7 @@ impl Connection {
                 Some(id),
                 api_error(
                     api::ErrorCode::NotWatching,
-                    "That conversation presentation has been replaced.",
+                    "That chat presentation has been replaced.",
                 ),
             );
             return Ok(());
@@ -739,7 +739,7 @@ impl Connection {
                         Some(id),
                         api_error(
                             api::ErrorCode::Unavailable,
-                            "The conversation stopped being followed before the computer answered.",
+                            "The chat stopped being followed before the computer answered.",
                         ),
                     );
                 }
@@ -751,7 +751,7 @@ impl Connection {
     fn envelope(&mut self, followed: &mut Followed, envelope: ServerEnvelope) -> Result<(), End> {
         if envelope.version != PROTOCOL_VERSION || envelope.proof != self.proof {
             return Err(End::Daemon(
-                "The computer's cagents daemon was replaced.".into(),
+                "The computer's cagents background service was replaced.".into(),
             ));
         }
         let Some(request_id) = envelope.request_id else {
@@ -768,7 +768,7 @@ impl Connection {
                     Ok(())
                 }
                 ServerMessage::HostShuttingDown => Err(End::Daemon(
-                    "The computer's cagents daemon is stopping.".into(),
+                    "The computer's cagents background service is stopping.".into(),
                 )),
                 // The daemon is dropping this connection, such as for falling
                 // too far behind.
@@ -821,9 +821,9 @@ impl Connection {
                 {
                     let error = match &envelope.message {
                         ServerMessage::Error(error) => refused(error),
-                        _ => {
-                            internal("The daemon did not return a fresh conversation presentation.")
-                        }
+                        _ => internal(
+                            "The background service did not return a fresh chat presentation.",
+                        ),
                     };
                     self.outbox.error(Some(presentation.id), error);
                     refresh = None;
@@ -856,7 +856,7 @@ impl Connection {
                                     == ProtocolErrorCode::TerminalUnavailable) =>
                     {
                         let message = if followed.ending {
-                            "The conversation was closed.".into()
+                            "The chat was closed.".into()
                         } else {
                             error.message
                         };
@@ -874,13 +874,13 @@ impl Connection {
                     }
                     _ => {
                         return Err(End::Conversation(
-                            "The daemon answered a conversation read unexpectedly.".into(),
+                            "The background service answered a chat read unexpectedly.".into(),
                         ));
                     }
                 }
                 self.publish(followed, refresh);
                 if final_read && !followed.changed {
-                    return Err(End::Conversation("The conversation ended.".into()));
+                    return Err(End::Conversation("The chat ended.".into()));
                 }
             }
             Some(Pending::ReadCheckpoint { id }) => {
@@ -907,7 +907,9 @@ impl Connection {
                         followed.read_checkpoint_request = None;
                         self.outbox.error(
                             Some(id),
-                            internal("The daemon answered a read checkpoint unexpectedly."),
+                            internal(
+                                "The background service answered a read checkpoint unexpectedly.",
+                            ),
                         );
                     }
                 }
@@ -939,21 +941,22 @@ impl Connection {
                 ServerMessage::Error(error) => self.outbox.error(Some(id), refused(&error)),
                 _ => self.outbox.error(
                     Some(id),
-                    internal("The daemon answered a read unexpectedly."),
+                    internal("The background service answered a read unexpectedly."),
                 ),
             },
             Some(Pending::Chat { id, _upload_slot }) => match envelope.message {
                 ServerMessage::Response { .. } => self.outbox.ok(id),
                 ServerMessage::Error(error) => self.outbox.error(Some(id), refused(&error)),
-                _ => self
-                    .outbox
-                    .error(Some(id), internal("The daemon answered unexpectedly.")),
+                _ => self.outbox.error(
+                    Some(id),
+                    internal("The background service answered unexpectedly."),
+                ),
             },
             Some(Pending::Detail { id, read, slot }) => {
                 let result = match envelope.message {
                     ServerMessage::Response { response } => read.finish(response),
                     ServerMessage::Error(error) => Err(refused(&error)),
-                    _ => Err(internal("The daemon answered unexpectedly.")),
+                    _ => Err(internal("The background service answered unexpectedly.")),
                 };
                 drop(slot);
                 self.finish_detail(id, result);
@@ -971,19 +974,29 @@ impl Connection {
             .map_err(|error| unavailable(&error))?;
         let snapshot = match self.call(ClientRequest::ChatAttach { session })? {
             ServerResponse::ChatAttached { snapshot, .. } => snapshot,
-            _ => return Err(internal("The daemon answered an attach unexpectedly.")),
+            _ => {
+                return Err(internal(
+                    "The background service answered an attach unexpectedly.",
+                ));
+            }
         };
         match self.call(ClientRequest::ChatVisibility {
             chat_id: self.chat_id,
             visible: true,
         })? {
             ServerResponse::Accepted => {}
-            _ => return Err(internal("The daemon answered visibility unexpectedly.")),
+            _ => {
+                return Err(internal(
+                    "The background service answered visibility unexpectedly.",
+                ));
+            }
         }
         let topic = MobileWatch::Conversation(self.chat_id);
         match self.call(ClientRequest::WatchMobile { topic })? {
             ServerResponse::Accepted => Ok(snapshot),
-            _ => Err(internal("The daemon answered the watch unexpectedly.")),
+            _ => Err(internal(
+                "The background service answered the watch unexpectedly.",
+            )),
         }
     }
 
@@ -1004,7 +1017,7 @@ impl Connection {
             if envelope.proof != self.proof {
                 return Err(api_error(
                     api::ErrorCode::Unavailable,
-                    "The computer's cagents daemon was replaced.",
+                    "The computer's cagents background service was replaced.",
                 ));
             }
             if envelope.request_id != Some(request_id) {
@@ -1012,17 +1025,14 @@ impl Connection {
                     ServerMessage::MobileChanged { topic: MobileWatch::Conversation(chat_id) }
                     if chat_id == self.chat_id
                 ) {
-                    return Err(api_error(
-                        api::ErrorCode::NotFound,
-                        "The conversation was closed.",
-                    ));
+                    return Err(api_error(api::ErrorCode::NotFound, "The chat was closed."));
                 }
                 continue;
             }
             return match envelope.message {
                 ServerMessage::Response { response } => Ok(response),
                 ServerMessage::Error(error) => Err(refused(&error)),
-                _ => Err(internal("The daemon answered unexpectedly.")),
+                _ => Err(internal("The background service answered unexpectedly.")),
             };
         }
     }
@@ -1079,7 +1089,7 @@ fn fail_requests(requests: impl Iterator<Item = u64>, outbox: &Outbox, message: 
 fn stopped_during_attach() -> api::Error {
     api_error(
         api::ErrorCode::NotWatching,
-        "The conversation was closed on the phone before it opened.",
+        "The chat was closed on the phone before it opened.",
     )
 }
 
@@ -1106,7 +1116,7 @@ pub(super) fn admissible(
             | Command::Compact
     );
     if settles && (snapshot.exited || snapshot.read_only_reason.is_some()) {
-        return refuse("This conversation is read-only.");
+        return refuse("This chat is read-only.");
     }
     match command {
         Command::Prompt {
@@ -1121,7 +1131,7 @@ pub(super) fn admissible(
         } => answerable(snapshot, request_id, action, answers),
         Command::RemoveQueued { id } => {
             if !capabilities.queue_remove {
-                return refuse("This conversation can't take back a queued message.");
+                return refuse("This chat can't take back a queued message.");
             }
             match snapshot
                 .queued_messages
@@ -1140,7 +1150,7 @@ pub(super) fn admissible(
         }
         Command::SendQueuedNow => {
             if !(capabilities.send_queued_now || capabilities.queue_holds) {
-                return refuse("This conversation can't send its queue early.");
+                return refuse("This chat can't send its queue early.");
             }
             // What is already with the agent has nowhere earlier to go.
             if snapshot
@@ -1166,12 +1176,12 @@ pub(super) fn admissible(
         }
         Command::SetModel { model, reasoning } => {
             if !capabilities.model_selection {
-                return refuse("This conversation's model can't be changed.");
+                return refuse("This chat's model can't be changed.");
             }
             let Some(offered) = snapshot.models.iter().find(|offered| offered.id == model) else {
                 return Err(api_error(
                     api::ErrorCode::BadRequest,
-                    "This conversation doesn't offer that model.",
+                    "This chat doesn't offer that model.",
                 ));
             };
             // Each model offers its own levels, whatever the current one does.
@@ -1189,7 +1199,7 @@ pub(super) fn admissible(
             if !capabilities.permission_modes.contains(&mode) {
                 return Err(api_error(
                     api::ErrorCode::BadRequest,
-                    "This conversation doesn't offer that permission mode.",
+                    "This chat doesn't offer those permissions.",
                 ));
             }
             if chat::permission_mode::changes_between_turns(provider) && snapshot.busy {
@@ -1199,7 +1209,7 @@ pub(super) fn admissible(
         }
         Command::SetFastMode { enabled } => {
             if !capabilities.fast_mode {
-                return refuse("This conversation has no fast mode.");
+                return refuse("This chat has no fast mode.");
             }
             if enabled
                 && let Some(reason) = snapshot
@@ -1214,7 +1224,7 @@ pub(super) fn admissible(
         }
         Command::Compact => {
             if !capabilities.compact {
-                return refuse("This conversation can't be compacted.");
+                return refuse("This chat can't be compacted.");
             }
             if snapshot.busy {
                 return refuse(BETWEEN_TURNS);
@@ -1245,7 +1255,7 @@ pub(super) fn submission(
                 api::ErrorCode::BadRequest,
                 match refusal {
                     Unsendable::Permissions | Unsendable::PermissionsArguments => {
-                        "Manage permissions from the conversation's settings or on the computer."
+                        "Manage permissions from the chat's settings or on the computer."
                     }
                     Unsendable::CommandWithAttachments | Unsendable::CompactWithAttachments => {
                         "Send a photo with a message, not a command."
@@ -1335,12 +1345,12 @@ pub fn refused(error: &ProtocolError) -> api::Error {
 fn unavailable(error: &dyn std::fmt::Display) -> api::Error {
     api_error(
         api::ErrorCode::Unavailable,
-        &format!("Lost the conversation: {error}"),
+        &format!("Lost the chat: {error}"),
     )
 }
 
 fn lost(error: &dyn std::fmt::Display) -> String {
-    format!("Lost the conversation: {error}")
+    format!("Lost the chat: {error}")
 }
 
 fn internal(message: &str) -> api::Error {

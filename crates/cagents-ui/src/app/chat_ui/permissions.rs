@@ -30,7 +30,7 @@ impl Default for Form {
 
 fn source_label(source: &str) -> &str {
     match source {
-        "flagSettings" => "This conversation",
+        "flagSettings" => "This chat",
         "userSettings" => "Account settings",
         "projectSettings" => "Project settings",
         "localSettings" => "Local project settings",
@@ -78,7 +78,7 @@ fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
 const COMPACT_TABS: f32 = 360.0;
 
 /// Why a control can't act: the conversation can't take a change now.
-pub(super) const UNAVAILABLE: &str = "The conversation can't take changes right now";
+pub(super) const UNAVAILABLE: &str = "The chat can't take changes right now";
 
 impl Runtime {
     /// The enabled controls in the Blocked page's visual order. Settings
@@ -196,15 +196,10 @@ impl Runtime {
                     (
                         Page::Blocked,
                         "Mode",
-                        "Permission mode and blocked actions",
+                        "Permissions and blocked actions",
                         mode_count,
                     ),
-                    (
-                        Page::Rules,
-                        "Rules",
-                        "Tool rules for this conversation",
-                        None,
-                    ),
+                    (Page::Rules, "Rules", "Tool rules for this chat", None),
                     (
                         Page::Environment,
                         "Auto context",
@@ -337,7 +332,7 @@ impl Runtime {
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
             content.push(
-                widget::container(design::popover_section_label("Permission mode"))
+                widget::container(design::popover_section_label("Permissions"))
                     .padding(iced::Padding {
                         top: space::XXS,
                         right: design::POPOVER_ROW_INSET_X,
@@ -407,7 +402,7 @@ impl Runtime {
         // Read again whenever the picker opens and whenever the window is
         // returned to while it is open, as after editing a settings file.
         let mut content = vec![
-            design::caption("Changes apply to this running conversation. Rules from account, project and managed settings remain in effect.")
+            design::caption("Changes apply to this running chat. Rules from account, project and managed settings remain in effect.")
                 .width(Length::Fill)
                 .into(),
         ];
@@ -439,7 +434,7 @@ impl Runtime {
                 .into(),
             );
             content.push(
-                crate::ui_controls::button::secondary("Add rule for this conversation")
+                crate::ui_controls::button::secondary("Add rule for this chat")
                     .icon(crate::ui_controls::Icon::Plus)
                     .disabled_reason(if enabled {
                         "Type a rule first"
@@ -508,7 +503,7 @@ impl Runtime {
                 .into(),
             );
             content.push(
-                crate::ui_controls::button::secondary("Add context for this conversation")
+                crate::ui_controls::button::secondary("Add context for this chat")
                     .icon(crate::ui_controls::Icon::Plus)
                     .disabled_reason(if enabled {
                         "Describe the environment first"

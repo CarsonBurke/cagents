@@ -809,7 +809,7 @@ impl Cagents {
                             } else if self.reopen_failed(id)
                                 || self.missing_transcript_diagnostic(id).is_some()
                             {
-                                std::borrow::Cow::Borrowed("Couldn't reopen this conversation")
+                                std::borrow::Cow::Borrowed("Couldn't reopen this chat")
                             } else if self.terminal_creation_failed(id) {
                                 terminal_failure::creation_title(None)
                             } else {
@@ -977,9 +977,9 @@ impl Cagents {
                             }
                             if !waiting_for_chat_start && self.chat_offers_fresh_conversation(id) {
                                 controls.push(
-                                    button(&controls, "Start a new conversation")
+                                    button(&controls, "Start a new chat")
                                         .id(card_control_id(id, "chat.fresh"))
-                                        .name("Start a new conversation")
+                                        .name("Start a new chat")
                                         .on_press_maybe(
                                             (!closing && !fresh_waits_for_registry).then_some(
                                                 Message::ChatUi(chat_ui::Action::StartFresh(id)),

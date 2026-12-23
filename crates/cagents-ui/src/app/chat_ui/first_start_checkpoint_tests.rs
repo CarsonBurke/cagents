@@ -398,7 +398,7 @@ fn device_account_permission_check_records_why_the_first_send_stopped() {
                 Arc::make_mut(&mut draft.snapshot).permission_mode = Some("workspace-write".into());
                 (
                     SendRefusal::PermissionModeChanged,
-                    "The permission mode changed",
+                    "The permissions changed",
                     Ok(same_mode),
                 )
             }

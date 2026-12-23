@@ -14,7 +14,7 @@ use cosmic::iced::widget::markdown as rich;
 pub(super) const COMMAND: &str = "btw";
 
 /// What the slash menu says `/btw` does.
-pub(super) const DESCRIPTION: &str = "Ask a quick question that stays out of the conversation";
+pub(super) const DESCRIPTION: &str = "Ask a quick question that stays out of the chat";
 
 /// How long a question waits for its answer before the card says none is
 /// coming. Claude Code gives up on one after ten minutes; this is the bound
@@ -199,12 +199,12 @@ impl Runtime {
         } else if !chat::SideQuestion::native(provider) {
             Some(chat::SideQuestion::unavailable(provider))
         } else if self.snapshot.read_only_reason.is_some() {
-            Some("This conversation is read-only, so it can't answer a side question.".into())
+            Some("This chat is read-only, so it can't answer a side question.".into())
         } else if (self.provider_stopped() && !self.silently_parked()) || self.disconnected {
             let why = if self.provider_stopped() {
                 format!("{label} isn't running, so it can't answer a side question.")
             } else {
-                "This conversation isn't connected, so it can't answer a side question.".into()
+                "This chat isn't connected, so it can't answer a side question.".into()
             };
             // The pane's way back is the way back, as for a message.
             Some(match self.way_back("ask again", fresh_available) {
@@ -269,8 +269,7 @@ impl Cagents {
             );
         }
         let Some(handle) = runtime.handle().cloned() else {
-            runtime
-                .note_attempt("This conversation isn't connected. Ask again once it reconnects.");
+            runtime.note_attempt("This chat isn't connected. Ask again once it reconnects.");
             return Task::none();
         };
         let (thread, request) = Thread::ask(runtime.side_question.as_ref(), question.to_owned());
@@ -390,7 +389,7 @@ impl Runtime {
         if let Some(thread) = &mut self.side_question {
             thread.lose(
                 None,
-                "The conversation disconnected before the answer arrived. Ask again once it reconnects.",
+                "The chat disconnected before the answer arrived. Ask again once it reconnects.",
             );
         }
     }
@@ -410,7 +409,7 @@ impl Runtime {
         let target = self.target;
         let provider = self.session.launch.provider.label();
         let mut header: Vec<Element<'_, Message>> = vec![
-            design::caption("Side question · not added to the conversation")
+            design::caption("Side question · not added to the chat")
                 .width(Length::Fill)
                 .into(),
         ];
@@ -482,7 +481,7 @@ impl Runtime {
         if thread.answer_text().is_some() {
             column.push(
                 design::caption(
-                    "Ask a follow-up with /btw. Anything else you send goes to the conversation.",
+                    "Ask a follow-up with /btw. Anything else you send goes to the chat.",
                 )
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),

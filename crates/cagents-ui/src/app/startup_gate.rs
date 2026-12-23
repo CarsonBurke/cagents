@@ -595,7 +595,7 @@ impl Cagents {
                 }
                 Some(_) => {
                     failures.push(card.id);
-                    reasons.push((card.id, "its pane no longer holds its conversation".into()));
+                    reasons.push((card.id, "its pane no longer holds its chat".into()));
                 }
             }
         }
@@ -663,7 +663,7 @@ impl Cagents {
         if !out_of_step.is_empty() {
             let them = pronoun(out_of_step.len());
             sentences.push(format!(
-                "{} reconnected and can be used in this window, but the shared workspace lists {them} under a different terminal service: {}.",
+                "{} reconnected and can be used in this window, but the shared workspace lists {them} under a different background service: {}.",
                 saved_panes(out_of_step.len()),
                 self.startup_pane_names(out_of_step),
             ));
@@ -804,7 +804,7 @@ impl Cagents {
                     Err(Unready::Failed(reason)) => reason,
                     Err(Unready::Mismatch { .. }) => self
                         .startup_terminal_latest(card)
-                        .unwrap_or("its record names a different terminal service")
+                        .unwrap_or("its record names a different background service")
                         .to_owned(),
                 }
             }
@@ -882,7 +882,7 @@ impl Cagents {
                         unsettled.push((
                             card.id,
                             session.id,
-                            "this window's record of it names a different terminal service than the one it is attached to",
+                            "this window's record of it names a different background service than the one it is attached to",
                             detail,
                         ));
                     }
@@ -1435,7 +1435,7 @@ impl Cagents {
             }
             Err(error) => {
                 if !self.startup_gate.warned {
-                    tracing::warn!(%error, "daemon startup state is unavailable");
+                    tracing::warn!(%error, "background service startup state is unavailable");
                     self.startup_gate.warned = true;
                 }
                 self.startup_gate.unavailable = true;
@@ -1982,7 +1982,7 @@ pub(super) fn held_terminal_caption(reason: Option<&str>) -> String {
 
 /// What an opened terminal shows once the daemon has kept its original owners:
 /// waiting would not bring it back, so it points at the notice's steps.
-const RETAINED_TERMINAL_CAPTION: &str = "This terminal cannot reconnect until the terminal service restarts. Nothing was closed or restarted. The notice in this window has the steps.";
+const RETAINED_TERMINAL_CAPTION: &str = "This terminal cannot reconnect until the background service restarts. Nothing was closed or restarted. The notice in this window has the steps.";
 
 fn reason_sentence(reason: &str) -> String {
     let reason = reason.trim_end_matches('.');
@@ -2097,7 +2097,7 @@ fn retained_notice(detail: &str) -> TransientNotice {
 
 /// How the retained report begins, in every build that has written one.
 const RETAINED_LEAD: &str =
-    "the terminal service could not reconnect saved sessions after the update";
+    "the background service could not reconnect saved chats and terminals after the update";
 
 /// A failed update's job as someone reads it. The updater that wrote the
 /// message is the build updated from, which may list each window's handshake
@@ -2115,7 +2115,7 @@ pub(super) fn update_failure(message: &str) -> UpdateFailure {
     let grouped = group_window_reports(message);
     if grouped.to_lowercase().contains(RETAINED_LEAD) {
         return UpdateFailure {
-            summary: "saved sessions could not be fully restored".to_owned(),
+            summary: "saved chats and terminals could not be fully restored".to_owned(),
             notice: TransientNotice::warning(Raised::Asked, RETAINED_NOTICE).with_details(grouped),
             #[cfg(test)]
             retained: true,
@@ -2188,7 +2188,7 @@ fn retained_reason(detail: &str) -> String {
     let detail = bounded_detail(detail);
     let detail = detail.trim_end_matches('.');
     format!(
-        "recovery-incomplete: the terminal service could not reconnect saved sessions after the update: {detail}. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified."
+        "recovery-incomplete: the background service could not reconnect saved chats and terminals after the update: {detail}. Their original processes were kept and nothing was closed or deleted; this window remains available. The update has not been verified."
     )
 }
 
@@ -2203,10 +2203,10 @@ enum Settled {
 /// still keep their original owners; the update is not verified.
 fn restoring_reason(awaiting: u64) -> String {
     format!(
-        "recovery-incomplete: this window's saved panes reconnected, but the terminal service was still restoring {} after the update. The window remains available. The update has not been verified.",
+        "recovery-incomplete: this window's saved panes reconnected, but the background service was still restoring {} after the update. The window remains available. The update has not been verified.",
         match awaiting {
-            1 => "1 saved session".to_owned(),
-            count => format!("{count} saved sessions"),
+            1 => "1 saved chat or terminal".to_owned(),
+            count => format!("{count} saved chats and terminals"),
         }
     )
 }
@@ -2214,7 +2214,7 @@ fn restoring_reason(awaiting: u64) -> String {
 /// Every pane this window shows reconnected, but the daemon did not confirm
 /// for exactly these owners that its restore had finished.
 fn unconfirmed_reason() -> String {
-    "recovery-incomplete: this window's saved panes reconnected, but the terminal service did not confirm that it had finished restoring saved sessions. The window remains available. The update has not been verified.".to_owned()
+    "recovery-incomplete: this window's saved panes reconnected, but the background service did not confirm that it had finished restoring saved chats and terminals. The window remains available. The update has not been verified.".to_owned()
 }
 
 /// Where waiting panes are, and how to check on them.

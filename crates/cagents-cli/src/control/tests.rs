@@ -1348,8 +1348,8 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
     let mut unconfirmed = conversation("The durable native holder is unavailable");
     unconfirmed.conversation = None;
     let two = describe_unattached(&[conversation("unavailable"), unconfirmed], None);
-    assert!(two.starts_with("2 retained native conversations"), "{two}");
-    assert!(two.contains("(unconfirmed conversation)"), "{two}");
+    assert!(two.starts_with("2 retained chats"), "{two}");
+    assert!(two.contains("(unconfirmed chat)"), "{two}");
     assert!(!two.contains("evidence:"), "{two}");
     let hostile = describe_unattached(&[conversation("refused\u{1b}]52;c;x\u{7}\nforged")], None);
     assert!(

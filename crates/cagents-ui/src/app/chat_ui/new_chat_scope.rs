@@ -424,7 +424,7 @@ impl Cagents {
         }
         if self.chat_start_pending(target.card) || !runtime.is_draft() {
             return Some(format!(
-                "This conversation has started, so {what} can't change. Start a new chat instead."
+                "This chat has started, so {what} can't change. Start a new chat instead."
             ));
         }
         if runtime.attachment_inserts.count() != 0 {

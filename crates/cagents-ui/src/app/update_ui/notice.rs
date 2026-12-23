@@ -70,20 +70,20 @@ const CENSUS_OR_RECOVERY_MARKERS: &[&str] = &[
     "keep the checkpoint",
     "do not delete recovery state",
     "cannot recover this prepared checkpoint",
-    "current daemon readiness and the original inventory are unverified",
+    "current background service readiness and the original inventory are unverified",
     "partial checkpoint restoration is unverified",
     "a different source owns the checkpoint",
     "no pre-update terminal census exists",
     "no pre-update census exists",
     "fresh readiness verification is pending",
-    "the ready daemon's identity or inventory differs",
-    "the daemon answered but is not ready; retained or pending restoration",
-    "the listed inventory matches but the daemon is not ready",
+    "the ready background service's identity or inventory differs",
+    "the background service answered but is not ready; retained or pending restoration",
+    "the listed inventory matches but the background service is not ready",
     "recovery lineage could not be verified",
 ];
 
 const RETAINED_LEAD: &str =
-    "the terminal service could not reconnect saved sessions after the update";
+    "the background service could not reconnect saved chats and terminals after the update";
 
 pub(super) fn is_internal_census_dump(message: &str) -> bool {
     let lower = message.to_lowercase();
@@ -250,7 +250,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             let noun = if missing == 1 {
                 "saved session"
             } else {
-                "saved sessions"
+                "saved chats and terminals"
             };
             let summary =
                 format!("{subject} needs attention — {missing} {noun} couldn't be verified");
@@ -260,8 +260,9 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             || lower.contains("original terminals were verified")
             || lower.contains("exact issued lineage")
         {
-            let summary =
-                format!("{subject} needs attention — saved sessions couldn't be verified");
+            let summary = format!(
+                "{subject} needs attention — saved chats and terminals couldn't be verified"
+            );
             let headline = format!("{summary}. Your running sessions were left untouched.");
             (summary, headline)
         } else if lower.contains("prepared checkpoint") || lower.contains("keep the checkpoint") {
@@ -273,7 +274,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         } else {
             let summary = format!("{subject} couldn't be verified");
             let headline = format!(
-                "{subject} couldn't finish verifying the terminal service. Open details or the log to inspect."
+                "{subject} couldn't finish verifying the background service. Open details or the log to inspect."
             );
             (summary, headline)
         };

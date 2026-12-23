@@ -1741,7 +1741,11 @@ printf '%s\n' "$*"
             false,
             "--json daemon status",
         ),
-        (vec!["daemon", "preflight"], false, "daemon preflight"),
+        (
+            vec!["daemon", "preflight"],
+            false,
+            "background service preflight",
+        ),
         // Stop and an inherited environment policy carry no-start to the
         // matched owner.
         (vec!["daemon", "stop"], false, "--no-start daemon stop"),

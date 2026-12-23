@@ -1401,7 +1401,7 @@ impl Cagents {
                     // for this registry have received a definitive refusal.
                     return Task::batch([device_pick, self.refuse_first_sends_without_registry()]);
                 }
-                tracing::debug!(%error, "this daemon has no shared workspace model");
+                tracing::debug!(%error, "this background service has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
                 let sends = self.refuse_first_sends_without_registry();
                 let attach = self.attach_next_restored_agent();
@@ -1578,7 +1578,7 @@ impl Cagents {
         if !self.pending_repository_reconciliation.is_empty() {
             Some("a repository reconciliation is deferred")
         } else if self.holds_unpublished_local_chat() {
-            Some("an unpublished local conversation needs reconciliation")
+            Some("an unpublished local chat needs reconciliation")
         } else if self.holds_unqueued_creation() {
             Some("a new terminal's Insert wasn't queued")
         } else if self.channel_title_suggestion_pending() {

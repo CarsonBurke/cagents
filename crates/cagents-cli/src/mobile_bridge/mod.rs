@@ -143,7 +143,7 @@ fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>
     };
     let mut lease = ControlClient::connect(socket).map_err(|error| {
         Unserved::Lost(format!(
-            "Could not reach the computer's cagents daemon: {error}"
+            "Could not reach the computer's cagents background service: {error}"
         ))
     })?;
     let request = access::Request::Connect {
@@ -156,7 +156,7 @@ fn admitted(socket: &Path, claim: Claim) -> Result<(Scope, Option<ControlClient>
             "The computer's cagents is still running an older version. Restart it there.".into(),
         )),
         (Some(_), _) => Err(Unserved::Lost(
-            "The computer's cagents daemon gave an unexpected answer.".into(),
+            "The computer's cagents background service gave an unexpected answer.".into(),
         )),
     }
 }
@@ -246,8 +246,9 @@ fn serve(
             })
             .map_err(|error| format!("Could not watch the phone's connection: {error}"))?;
     }
-    let mut control = ControlClient::connect(socket)
-        .map_err(|error| format!("Could not reach the computer's cagents daemon: {error}"))?;
+    let mut control = ControlClient::connect(socket).map_err(|error| {
+        format!("Could not reach the computer's cagents background service: {error}")
+    })?;
     if let Some(endpoints) = ssh.and_then(ssh_endpoints) {
         control
             .register_mobile_bridge(endpoints)
@@ -770,7 +771,7 @@ impl Welcomed {
         if control.proof() != &self.proof {
             return Err(work::error(
                 api::ErrorCode::Unavailable,
-                "The computer's cagents daemon was replaced.",
+                "The computer's cagents background service was replaced.",
             ));
         }
         Ok(control)
@@ -999,9 +1000,8 @@ impl Bridge {
                 session,
                 checkpoint,
             } => {
-                let checkpoint = uuid::Uuid::parse_str(&checkpoint).map_err(|_| {
-                    Failure::Refused(bad_request("Invalid conversation read checkpoint."))
-                })?;
+                let checkpoint = uuid::Uuid::parse_str(&checkpoint)
+                    .map_err(|_| Failure::Refused(bad_request("Invalid chat read checkpoint.")))?;
                 self.to_conversation(&session, conversation::Command::Read { id, checkpoint })
             }
             api::Call::LoadEarlier { session } => {
@@ -1184,7 +1184,7 @@ impl Bridge {
             Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::Unavailable,
-                message: format!("Could not follow the conversation: {error}"),
+                message: format!("Could not follow the chat: {error}"),
             })
         })?;
         watching.insert(session, (generation, watch));
@@ -1299,7 +1299,7 @@ impl Bridge {
             Slot::take(
                 &self.resume_slot,
                 1,
-                "Another conversation is still being resumed; try again shortly.",
+                "Another chat is still being resumed; try again shortly.",
             )
         } else if request.changes() {
             Slot::take(
@@ -1420,14 +1420,14 @@ impl Bridge {
             return Err(Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::NotWatching,
-                message: "Open the conversation before acting on it.".into(),
+                message: "Open the chat before acting on it.".into(),
             }));
         };
         if !watch.send(command) {
             return Err(Failure::Refused(api::Error {
                 open_url: None,
                 code: api::ErrorCode::NotWatching,
-                message: "The conversation is no longer followed; open it again.".into(),
+                message: "The chat is no longer followed; open it again.".into(),
             }));
         }
         Ok(Answered::Later)
@@ -1499,7 +1499,7 @@ fn not_given(error: ControlError) -> api::Error {
     api::Error {
         open_url: None,
         code: api::ErrorCode::Unavailable,
-        message: format!("Couldn't reach the computer's cagents daemon: {error}"),
+        message: format!("Couldn't reach the computer's cagents background service: {error}"),
     }
 }
 
@@ -1533,7 +1533,7 @@ fn unconfirmed_answer(error: ControlError) -> api::Error {
             open_url: None,
             code: api::ErrorCode::OutcomeUnknown,
             message: format!(
-                "The computer's cagents daemon didn't say whether the session took the answer: {error}"
+                "The computer's cagents background service didn't say whether the session took the answer: {error}"
             ),
         },
     }
@@ -1554,7 +1554,7 @@ fn daemon_lost(error: cagents::control::ControlError) -> Failure {
             },
         )),
         error => Failure::DaemonLost(format!(
-            "Lost the connection to the computer's cagents daemon: {error}"
+            "Lost the connection to the computer's cagents background service: {error}"
         )),
     }
 }

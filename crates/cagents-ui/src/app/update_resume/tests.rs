@@ -118,7 +118,7 @@ fn only_work_the_update_stopped_is_offered_and_only_here() {
     assert_eq!(
         offered(&app),
         vec![session_id(&app, restarted), session_id(&app, interrupted)],
-        "work that survived, and a conversation another window holds, are not offered here"
+        "work that survived, and a chat another window holds, are not offered here"
     );
 }
 

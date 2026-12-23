@@ -1141,8 +1141,8 @@ pub(super) fn quarantined_write_line<'a>(
             card,
             kind: ReplacedIdentity::Chat,
         } => card_title(*card).map_or_else(
-            || "A chat pane's new conversation".to_owned(),
-            |title| format!("New conversation in “{title}”"),
+            || "A chat pane's new chat".to_owned(),
+            |title| format!("New chat in “{title}”"),
         ),
         WriteSubject::Project { name, .. } => format!("Project “{name}”"),
         WriteSubject::Worktree { path, branch, .. } => match branch {

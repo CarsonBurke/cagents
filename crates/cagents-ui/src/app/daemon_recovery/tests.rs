@@ -1422,12 +1422,7 @@ fn distinct_cards_cannot_resume_the_same_hosted_conversation_with_different_flag
     let server = discovery(&socket, proof("replacement"), vec![descriptor], 1);
     let result = reconcile_at(original, true, &socket, directory.path());
     server.join().unwrap();
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .contains("conversation is already hosted")
-    );
+    assert!(result.err().unwrap().contains("chat is already hosted"));
 }
 
 #[test]

@@ -679,7 +679,10 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
     ));
     let all = shown(&state);
     assert_eq!(sessions(&all), 40);
-    assert!(all.iter().any(|name| name == "Show fewer sessions in main"));
+    assert!(
+        all.iter()
+            .any(|name| name == "Show fewer chats and terminals in main")
+    );
 
     state.update(Action::ShowAllSessions { row, all: false });
     assert_eq!(sessions(&shown(&state)), SHOWN_SESSIONS);

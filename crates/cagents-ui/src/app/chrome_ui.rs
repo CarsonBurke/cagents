@@ -315,14 +315,14 @@ pub enum NewTab {
 // Threads choose their model in the composer; backend details are automatic.
 const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 5] = [
     (
-        "New thread",
-        "Choose a model and start a conversation",
+        "New chat",
+        "Choose a model and start a chat",
         NewTab::Thread,
         "chrome.new-tab.thread",
     ),
     (
-        "Resume conversation",
-        "Pick up an earlier conversation in this project or another",
+        "Resume chat",
+        "Pick up an earlier chat in this project or another",
         NewTab::Resume,
         "chrome.new-tab.resume",
     ),
@@ -2827,10 +2827,7 @@ impl Cagents {
                 "Clear the name to use the one an agent gave it.",
                 Some("Rename"),
             ),
-            (Named, true, None, _) => (
-                "Clear the name to use its conversation's name.",
-                Some("Rename"),
-            ),
+            (Named, true, None, _) => ("Clear the name to use its chat's name.", Some("Rename")),
             (Named, false, Some(_), _) => (
                 "An agent named this channel. A name you give shows instead.",
                 Some("Rename"),
@@ -2845,20 +2842,20 @@ impl Cagents {
                 Some("Use agent's name"),
             ),
             (Blank, false, Some(_), Some(_)) => (
-                "The channel takes its conversation's name. An agent can name it again.",
+                "The channel takes its chat's name. An agent can name it again.",
                 Some("Remove agent's name"),
             ),
             (Blank, false, Some(_), None) => (
-                "The channel stays unnamed until its conversation names it. An agent can name it again.",
+                "The channel stays unnamed until its chat names it. An agent can name it again.",
                 Some("Remove agent's name"),
             ),
             // Nothing to clear where nobody named the channel.
             (Blank, given, None, Some(_)) => (
-                "The channel takes its conversation's name.",
+                "The channel takes its chat's name.",
                 given.then_some("Use automatic name"),
             ),
             (Blank, given, None, None) => (
-                "The channel stays unnamed until its conversation names it.",
+                "The channel stays unnamed until its chat names it.",
                 given.then_some("Use automatic name"),
             ),
         };
@@ -2955,11 +2952,11 @@ impl Cagents {
             _ if self.close_waiting_its_turn(id) => Some(busy("Waiting to close")),
             _ if self.terminal_close_in_progress(id) => Some(busy("Checking before closing")),
             _ if self.pane_transfer_pending(id) => Some(busy("Moving to channel")),
-            _ if self.reopen_preparing(id) => Some(busy("Reopening conversation")),
+            _ if self.reopen_preparing(id) => Some(busy("Reopening chat")),
             _ if self.first_send_held(id) => Some(busy("Waiting to send")),
-            _ if self.terminal_switch_pending(id) => Some(busy("Switching to native chat")),
+            _ if self.terminal_switch_pending(id) => Some(busy("Switching to chat")),
             _ if self.chat_account_move_pending(id) => Some(busy("Moving account")),
-            _ if self.chat_start_pending(id) => Some(busy("Updating conversation")),
+            _ if self.chat_start_pending(id) => Some(busy("Updating chat")),
             _ if self.saved_terminal_current(id).is_some() => {
                 self.saved_terminal_status(id).map(from_pair)
             }
@@ -3272,7 +3269,7 @@ impl Cagents {
         }
         if let Some(target) = self.chat_fork_target(id) {
             entries.push(widget::menu::Item::Button(
-                "Fork conversation…".into(),
+                "Fork chat…".into(),
                 None,
                 PaneMenu(id, PaneMenuCommand::Fork(target)),
             ));

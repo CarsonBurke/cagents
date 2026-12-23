@@ -76,7 +76,7 @@ impl Watch {
                     .map_err(daemon_lost)?;
                     if control.proof() != &proof {
                         return Err(Failure::DaemonLost(
-                            "The computer's cagents daemon was replaced.".into(),
+                            "The computer's cagents background service was replaced.".into(),
                         ));
                     }
                     let initial = topic.open(&mut control)?;
@@ -265,7 +265,7 @@ fn follow(
 }
 
 fn lost(error: &ControlError) -> String {
-    format!("Lost the connection to the computer's cagents daemon: {error}")
+    format!("Lost the connection to the computer's cagents background service: {error}")
 }
 
 #[cfg(test)]

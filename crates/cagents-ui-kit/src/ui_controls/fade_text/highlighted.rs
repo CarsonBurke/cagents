@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn marks_cut_the_line_into_ordered_stretches() {
-        let line = "Open the conversation";
+        let line = "Open the chat";
         assert_eq!(
             stretches(line, &matches(&[5..8, 9..21])),
             vec![
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn a_highlighted_line_is_measured_and_marked_where_its_matches_lie() {
-        let title = "A conversation title long enough to run out of room";
+        let title = "A chat title long enough to run out of room";
         let measure = |highlighted: &[Range<usize>]| {
             let (tree, node) = laid_out(
                 fade_text(title)

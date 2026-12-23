@@ -366,7 +366,7 @@ impl Read {
             Response::Board(board) => board,
             _ => {
                 return Err(unavailable(
-                    "The computer's cagents daemon answered something else.",
+                    "The computer's cagents background service answered something else.",
                 ));
             }
         };
@@ -445,7 +445,7 @@ impl Repository for ControlClient {
             DeviceReply::Repository(reply) => serde_json::from_str(&reply)
                 .map_err(|error| unavailable(&format!("The answer can't be read: {error}"))),
             _ => Err(unavailable(
-                "The computer's cagents daemon answered something else.",
+                "The computer's cagents background service answered something else.",
             )),
         }
     }

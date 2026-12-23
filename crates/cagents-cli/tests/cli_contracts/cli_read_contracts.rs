@@ -387,7 +387,7 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
                     } => ServerMessage::Error(ProtocolError::new(
                         ProtocolErrorCode::InvalidRequest,
                         format!(
-                            "Session {SESSION} has stopped: its provider exited, so it cannot receive messages (provider said `cagents sessions --all`). Resume its conversation first with `cagents resume {SESSION}`, or message another session from `cagents sessions --all`"
+                            "Session {SESSION} has stopped: its provider exited, so it cannot receive messages (provider said `cagents sessions --all`). Resume its chat first with `cagents resume {SESSION}`, or message another session from `cagents sessions --all`"
                         ),
                         false,
                     )),

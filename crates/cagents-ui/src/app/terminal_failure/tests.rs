@@ -1277,7 +1277,7 @@ fn native_owner_retry_consequence_matches_open_conversation_admission() {
     app.cards.insert(card, CardRuntime::Completed);
     assert_eq!(
         app.terminal_details(card).unwrap().consequence,
-        "Open the existing conversation in the chat view."
+        "Open the existing chat in the chat view."
     );
     let Failure::Terminal(failed) =
         app.terminal_failure_payload(card, TERMINAL_NOT_HOSTED.to_string())
@@ -1285,7 +1285,7 @@ fn native_owner_retry_consequence_matches_open_conversation_admission() {
         unreachable!()
     };
     assert_eq!(
-        failed.consequence, "Open the existing conversation in the chat view.",
+        failed.consequence, "Open the existing chat in the chat view.",
         "Retry switches to the chat, whatever the daemon no longer lists"
     );
     drop(app.retry_card(card));

@@ -70,9 +70,9 @@ pub(super) enum TerminalRelaunch {
 impl TerminalRelaunch {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::OpenConversation | Self::ShowOpen => "Open conversation",
-            Self::Resume => "Resume session",
-            Self::Choose => "Choose conversation",
+            Self::OpenConversation | Self::ShowOpen => "Open chat",
+            Self::Resume => "Resume chat",
+            Self::Choose => "Choose chat",
             Self::Restart => "Restart",
             Self::NewTerminal => "Open new terminal",
             Self::SignInAgain => "Try signing in again",
@@ -91,18 +91,18 @@ impl TerminalRelaunch {
     pub(super) fn explanation(self, session: &TerminalSession) -> String {
         let name = terminal_process_name(session);
         match self {
-            Self::OpenConversation => "Continue this conversation in the chat view".into(),
-            Self::ShowOpen => "Go to the pane this conversation is open in".into(),
-            Self::Resume => format!("Continue this {name} conversation in a new terminal"),
+            Self::OpenConversation => "Continue this chat in the chat view".into(),
+            Self::ShowOpen => "Go to the pane this chat is open in".into(),
+            Self::Resume => format!("Continue this {name} chat in a new terminal"),
             Self::Choose => format!(
-                "Choose a {name} conversation in a new terminal: cagents couldn't confirm which one this was last in"
+                "Choose a {name} chat in a new terminal: cagents couldn't confirm which one this was last in"
             ),
             Self::Restart => format!(
                 "Run {name} again in {}",
                 display_path(&session.launch.working_directory)
             ),
             Self::NewTerminal => format!(
-                "Open a new terminal: running {name} again could reopen a conversation it has since left"
+                "Open a new terminal: running {name} again could reopen a chat it has since left"
             ),
             Self::SignInAgain => "Start this sign-in over".into(),
             Self::BackToChat => "Close this and go back to the chat you signed in for".into(),
@@ -1280,7 +1280,7 @@ mod tests {
             TerminalRelaunch::Restart.explanation(&session),
             "Run fish again in /work"
         );
-        assert_eq!(TerminalRelaunch::Resume.label(), "Resume session");
+        assert_eq!(TerminalRelaunch::Resume.label(), "Resume chat");
     }
 
     #[test]

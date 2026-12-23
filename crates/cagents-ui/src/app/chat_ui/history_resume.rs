@@ -114,7 +114,7 @@ impl Cagents {
         let Some(writer) = &self.session else {
             self.say_in_chat(
                 target.card,
-                "Session storage is unavailable. The conversation is still open in History.",
+                "Session storage is unavailable. The chat is still open in History.",
             );
             return Task::none();
         };

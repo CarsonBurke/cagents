@@ -9,7 +9,7 @@
 use super::*;
 
 /// What Enter or Send says in a conversation closed in another window.
-pub(super) const CLOSED_ELSEWHERE_REFUSAL: &str = "This conversation was closed in another window, so it can't take messages here. Copy your draft, then send it from another conversation.";
+pub(super) const CLOSED_ELSEWHERE_REFUSAL: &str = "This chat was closed in another window, so it can't take messages here. Copy your draft, then send it from another chat.";
 /// What Enter or Send says while the pane's button `label` is the way on.
 pub(super) fn kept_until(label: &str) -> String {
     format!("Press {label} above, then send. Your message is kept.")
@@ -206,7 +206,7 @@ impl Runtime {
             return Stopped {
                 guidance,
                 primary: Some(if unresumable {
-                    ("Start a new conversation", Press::StartFresh, enabled)
+                    ("Start a new chat", Press::StartFresh, enabled)
                 } else {
                     ("Close", Press::Close, !transitioning)
                 }),
@@ -217,10 +217,10 @@ impl Runtime {
         if saved_history {
             return Stopped {
                 guidance: snapshot.read_only_reason.as_deref().map_or_else(
-                    || "Saved conversation history is read-only.".into(),
+                    || "Saved chat history is read-only.".into(),
                     |reason| chat::ReadOnlyReason::from(reason).into(),
                 ),
-                primary: Some(("Resume conversation", Press::ResumeSaved, enabled)),
+                primary: Some(("Resume chat", Press::ResumeSaved, enabled)),
                 secondary: None,
                 primary_labels: &[],
             };
@@ -240,20 +240,18 @@ impl Runtime {
             // this line; this says what is kept and what resuming does.
             return Stopped {
                 guidance: if resuming {
-                    format!("Starting {provider} again on this conversation…")
+                    format!("Starting {provider} again on this chat…")
                 } else if self.resume_failed && !unresumable {
-                    format!(
-                        "{provider} did not start again. The conversation and your draft are kept."
-                    )
+                    format!("{provider} did not start again. The chat and your draft are kept.")
                 } else if unresumable {
                     format!(
-                        "{provider} stopped before the saved conversation loaded. {}",
+                        "{provider} stopped before the saved chat loaded. {}",
                         blocked_recovery::FRESH_EXPLANATION
                     )
                 } else if snapshot.provider_parked {
                     format!("{provider} paused while idle. Send a message to resume.")
                 } else {
-                    format!("{provider} stopped. The conversation and your draft are kept.")
+                    format!("{provider} stopped. The chat and your draft are kept.")
                 },
                 primary: Some((
                     if resuming {
@@ -261,27 +259,27 @@ impl Runtime {
                     } else if unresumable || self.resume_failed {
                         "Try again"
                     } else {
-                        "Resume conversation"
+                        "Resume chat"
                     },
                     Press::Reconnect,
                     enabled,
                 )),
                 secondary: (unresumable && !resuming).then_some((
-                    "Start a new conversation",
+                    "Start a new chat",
                     Press::StartFresh,
                     enabled,
                 )),
-                primary_labels: &["Resume conversation", "Resuming…", "Try again"],
+                primary_labels: &["Resume chat", "Resuming…", "Try again"],
             };
         }
         if unresumable {
             return Stopped {
                 guidance: format!(
-                    "The saved conversation did not load. {}",
+                    "The saved chat did not load. {}",
                     blocked_recovery::FRESH_EXPLANATION
                 ),
                 primary: Some(("Try again", Press::Reconnect, enabled)),
-                secondary: Some(("Start a new conversation", Press::StartFresh, enabled)),
+                secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
                 primary_labels: &[],
             };
         }
@@ -309,7 +307,7 @@ impl Runtime {
         // nothing here can start its provider on the conversation yet.
         Stopped {
             guidance: format!(
-                "{provider} stopped, and this tab can't start it again. To continue, copy your unsent message, close this tab, then reopen the conversation with Resume conversation in the new tab (+) menu."
+                "{provider} stopped, and this tab can't start it again. To continue, copy your unsent message, close this tab, then reopen the chat with Resume chat in the new tab (+) menu."
             ),
             primary: None,
             secondary: None,
@@ -333,7 +331,7 @@ impl Runtime {
                             device.name
                         ),
                         None => {
-                            "This chat reconnects once the cagents daemon answers again. Your draft is kept."
+                            "This chat reconnects once the background service answers again. Your draft is kept."
                                 .to_owned()
                         }
                     },
@@ -471,7 +469,7 @@ impl Runtime {
         {
             return Some((
                 SendRefusal::ConversationUnavailable,
-                "This conversation is read-only here, so it can't take messages. Your message is kept."
+                "This chat is read-only here, so it can't take messages. Your message is kept."
                     .into(),
             ));
         }
@@ -488,7 +486,7 @@ impl Runtime {
         if self.snapshot.read_only_reason.is_some() {
             return Some((
                 SendRefusal::ConversationUnavailable,
-                "This conversation is read-only here, so it can't take messages. Your message is kept."
+                "This chat is read-only here, so it can't take messages. Your message is kept."
                     .into(),
             ));
         }
@@ -566,7 +564,7 @@ impl Runtime {
             .primary?;
         if press == Press::ResumeSaved && missing_folder(&self.snapshot).is_some() {
             return Some(format!(
-                "Restore the folder this conversation ran in, press {label} above, then {then}."
+                "Restore the folder this chat ran in, press {label} above, then {then}."
             ));
         }
         Some(if enabled {

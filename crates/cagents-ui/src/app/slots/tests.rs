@@ -1487,7 +1487,7 @@ fn each_slot_offers_swap_and_an_empty_workspace_offers_its_first_pane() {
     let shown = buttons(&app);
     assert!(shown.iter().any(|label| label == "Add slot"), "{shown:?}");
     assert!(
-        !shown.iter().any(|label| label == "New conversation"),
+        !shown.iter().any(|label| label == "New chat"),
         "not the channel's own empty page: {shown:?}"
     );
     drop(app.update(Message::Slots(Action::Pick(Pick::Add))));

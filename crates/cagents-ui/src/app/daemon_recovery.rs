@@ -163,7 +163,7 @@ pub(super) fn reconcile_batched(
             )?;
             if conversation_hosted_elsewhere(&session, &snapshot.proof, &snapshot.terminals) {
                 return Err(
-                    "the saved agent conversation is already hosted by another terminal; preserving the live session"
+                    "the saved agent chat is already hosted by another terminal; preserving the live session"
                         .into(),
                 );
             }

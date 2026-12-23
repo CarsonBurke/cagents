@@ -261,7 +261,7 @@ fn finish_watch(removed: bool) {
                 retryable: false,
             }),
         );
-        "The conversation was closed."
+        "The chat was closed."
     } else {
         daemon.respond(
             &final_read,
@@ -278,7 +278,7 @@ fn finish_watch(removed: bool) {
             next_line(&lines),
             api::ServerLine::Event(api::Event::Conversation(update)) if update.state.exited
         ));
-        "The conversation ended."
+        "The chat ended."
     };
     assert_eq!(
         ending.recv_timeout(WAIT).unwrap(),

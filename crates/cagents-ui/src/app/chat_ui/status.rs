@@ -379,7 +379,7 @@ impl State {
         } else if self.reconnecting {
             (Some(Icon::AgentWorking), "Reconnecting")
         } else if transitioning {
-            (Some(Icon::AgentWorking), "Switching session")
+            (Some(Icon::AgentWorking), "Switching chat")
         } else if self.choosing_attachments {
             (Some(Icon::AgentWorking), "Choosing attachments")
         } else if self.sending {

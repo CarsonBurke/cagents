@@ -100,9 +100,9 @@ impl Cagents {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         if unrestricted {
-                            "This terminal's agent is not running, so a new conversation was opened beside it, with this terminal's approvals and sandbox left off."
+                            "This terminal's agent is not running, so a new chat was opened beside it, with this terminal's approvals and sandbox left off."
                         } else {
-                            "This terminal's agent is not running, so a new conversation was opened beside it."
+                            "This terminal's agent is not running, so a new chat was opened beside it."
                         },
                     ));
                     return self.insert_chat_card(fresh, Some(card), draft_from);
@@ -583,7 +583,7 @@ impl Cagents {
                 return self.decline_send(
                     target,
                     SendRefusal::ProviderConversationChanged,
-                    "The provider switched conversations. Review the draft and send again.",
+                    "The agent switched chats. Review the draft and send again.",
                 );
             }
         }
@@ -752,10 +752,10 @@ impl Cagents {
         }
         let unavailable = match mode {
             PromptMode::Steer if !runtime.snapshot.capabilities.steer => {
-                Some("This conversation can't accept a message in the current turn.")
+                Some("This chat can't accept a message in the current turn.")
             }
             PromptMode::Queue if !runtime.snapshot.capabilities.queue => {
-                Some("This conversation can't queue a message right now.")
+                Some("This chat can't queue a message right now.")
             }
             PromptMode::Send if runtime.turn_under_way() => {
                 // Providers without their own queue can still hold
@@ -790,7 +790,7 @@ impl Cagents {
             None => self.decline_send(
                 target,
                 SendRefusal::CommandNotAdmitted,
-                "The conversation could not take this message. Send the draft again.",
+                "The chat could not take this message. Send the draft again.",
             ),
         };
         Task::batch([continued, sent])
@@ -927,7 +927,7 @@ impl Cagents {
         if kept && !close {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
-                "Unsent chat work kept. Switch back to chat or use Resume conversation after closing the terminal.",
+                "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal.",
             ));
         }
         if close {

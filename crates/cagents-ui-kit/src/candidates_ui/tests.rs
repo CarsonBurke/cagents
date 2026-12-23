@@ -1206,10 +1206,10 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     // A dismissal that failed says so, though no page is left to show it.
     let effects = state.update(Action::Answer(
         left,
-        page::Action::Discarded(true, Err("the daemon refused".into())),
+        page::Action::Discarded(true, Err("the background service refused".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text == "The candidate couldn’t be dismissed." && details == "the daemon refused"),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text == "The candidate couldn’t be dismissed." && details == "the background service refused"),
         "{effects:?}"
     );
     // So does feedback that failed to send.
@@ -1350,7 +1350,7 @@ fn a_session_that_failed_to_start_is_tried_again_as_new_feedback() {
             },
             delivery: FeedbackDelivery::FailedToStart {
                 agent: crate::model::AgentId::new(),
-                reason: "no provider".into(),
+                reason: "no agent".into(),
             },
         },
     };

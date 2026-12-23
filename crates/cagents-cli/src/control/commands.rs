@@ -356,7 +356,10 @@ fn output(
 }
 
 fn unexpected(expected: &str) -> AppError {
-    AppError::new("protocol", format!("The daemon did not return {expected}"))
+    AppError::new(
+        "protocol",
+        format!("The background service did not return {expected}"),
+    )
 }
 
 fn checked(response: Response) -> Result<Response, AppError> {

@@ -932,7 +932,7 @@ impl Cagents {
                         // it is the conversation the card still names: it is
                         // let go, not closed, and a retry reconnects to it.
                         drop(ready.fail(format!(
-                            "This conversation's new place couldn't be saved: {failure}. The conversation itself is safe; retry to reconnect."
+                            "This chat's new place couldn't be saved: {failure}. The chat itself is safe; retry to reconnect."
                         )));
                         if let Some(Phase::Starting(attempt)) =
                             self.chat_ui.phases.get_mut(&target.card)
@@ -968,7 +968,7 @@ impl Cagents {
                         // rebind in fact committed, the card reopens the closed
                         // successor from its saved history.
                         let started = ready.fail(format!(
-                            "The reopened conversation couldn't be saved: {failure}. The one you had is untouched; retry to reopen it."
+                            "The reopened chat couldn't be saved: {failure}. The one you had is untouched; retry to reopen it."
                         ));
                         let retire = started.map_or_else(Task::none, |handle| {
                             self.retire_chat(target.card, Some(handle), None)
@@ -996,7 +996,7 @@ impl Cagents {
                         // The failed start then closes the replacement by its
                         // chat ID, as for any account recovery that failed.
                         drop(ready.fail(format!(
-                            "The account change was not saved: {failure}. The original conversation is retained."
+                            "The account change was not saved: {failure}. The original chat is retained."
                         )));
                     }
                 }
@@ -1099,7 +1099,7 @@ impl Cagents {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
                         Raised::Background,
-                        "Couldn't confirm that a closed conversation stopped, so its agent may still be running.",
+                        "Couldn't confirm that a closed chat stopped, so its agent may still be running.",
                         error,
                     ));
                 }
@@ -1218,12 +1218,14 @@ impl Cagents {
                     Ok(()) => (None, Task::none()),
                     Err(ReturnRefused::SourceLive) => (
                         Some(
-                            "This conversation's CLI is still running. Reconnect the chat to return to it."
+                            "This chat's CLI is still running. Reconnect the chat to return to it."
                                 .to_owned(),
                         ),
                         Task::none(),
                     ),
-                    Err(ReturnRefused::Unconfirmed(error)) if resumes => (Some(error), Task::none()),
+                    Err(ReturnRefused::Unconfirmed(error)) if resumes => {
+                        (Some(error), Task::none())
+                    }
                     Err(ReturnRefused::Unconfirmed(_)) => {
                         (None, self.retire_chat(card, None, Some(session)))
                     }
@@ -1628,7 +1630,7 @@ impl Cagents {
                     return self.decline_send(
                         target,
                         SendRefusal::PermissionModeChanged,
-                        "The permission mode changed. Review it and send again.",
+                        "The permissions changed. Review them and send again.",
                     );
                 }
                 return self.handle_chat_ui(if button {
@@ -4146,9 +4148,8 @@ impl Cagents {
                     .contains(&mode)
                 {
                     let provider = runtime.session.launch.provider.label();
-                    runtime.note_attempt(format!(
-                        "{provider} doesn't offer that permission mode here."
-                    ));
+                    runtime
+                        .note_attempt(format!("{provider} doesn't offer those permissions here."));
                     return Task::none();
                 }
                 let draft = runtime.is_draft();

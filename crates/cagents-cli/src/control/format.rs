@@ -497,13 +497,13 @@ mod tests {
 
         let session = "00000000-0000-4000-8000-000000000001";
         let before = format!(
-            "Cannot reopen the agent's conversation: The daemon restarted since its provider last ran, so it cannot tell whether that process still writes the conversation. Once it has ended, resume it with `cagents resume {session}`"
+            "Cannot reopen the agent's chat: The background service restarted since its provider last ran, so it cannot tell whether that process still writes the chat. Once it has ended, resume it with `cagents resume {session}`"
         );
         for message in [
             before.clone(),
             format!("Not sent: Earlier message: {before}. Send this once it has"),
             format!(
-                "Cannot reopen the agent's conversation: Run `cagents resume {session}` to reopen the conversation and its terminal before sending a prompt"
+                "Cannot reopen the agent's chat: Run `cagents resume {session}` to reopen the chat and its terminal before sending a prompt"
             ),
         ] {
             assert_eq!(
@@ -543,7 +543,7 @@ mod tests {
             "The provider said `cagents resume`",
             "Already qualified; list them with `cagents --device=-desk sessions --all`",
             "Link it again with `cagents device link`",
-            "Session stopped. Resume its conversation first with `cagents resume $(command)`, or message another session from `cagents sessions --all`",
+            "Session stopped. Resume its chat first with `cagents resume $(command)`, or message another session from `cagents sessions --all`",
         ] {
             assert_eq!(qualify(untouched), untouched);
         }

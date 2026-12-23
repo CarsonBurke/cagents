@@ -2365,8 +2365,8 @@ impl Cagents {
             ));
         }
         entries.push((
-            "Resume conversation".into(),
-            "Search saved native chats".into(),
+            "Resume chat".into(),
+            "Search saved chats".into(),
             Message::ResumeConversation(resume_ui::Action::Open),
         ));
         entries.push((

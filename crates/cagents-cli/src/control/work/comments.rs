@@ -115,7 +115,7 @@ impl Daemon {
             .ok_or_else(|| {
                 AppError::new(
                     "work_comments_unsupported",
-                    "The running daemon can't keep comments yet. Update cagents there first.",
+                    "The running background service can't keep comments yet. Update cagents there first.",
                 )
             })
     }

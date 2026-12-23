@@ -453,7 +453,8 @@ fn refusal(
             vec![("Try again".into(), Action::Submit), back()],
         ),
         RunError::Unsupported => (
-            "This cagents daemon can't run commands yet. Restart cagents after updating.".into(),
+            "This background service can't run commands yet. Restart cagents after updating."
+                .into(),
             None,
             vec![back()],
         ),
@@ -798,8 +799,9 @@ impl Cagents {
                         Task::none()
                     }
                     Ok(_) => {
-                        flow.stage =
-                            Stage::Failed("The daemon answered with something unexpected.".into());
+                        flow.stage = Stage::Failed(
+                            "The background service answered with something unexpected.".into(),
+                        );
                         Task::none()
                     }
                     Err(error) => {
@@ -929,8 +931,9 @@ impl Cagents {
                         self.palette.run_aside = Some(flow);
                     }
                     Ok(_) => {
-                        flow.stage =
-                            Stage::Failed("The daemon answered with something unexpected.".into());
+                        flow.stage = Stage::Failed(
+                            "The background service answered with something unexpected.".into(),
+                        );
                         self.palette.run_aside = Some(flow);
                     }
                     Err(error) => {
@@ -966,7 +969,9 @@ impl Cagents {
                 Stage::Asking(Some(reason.clone()))
             }
             Ok(Response::Refused(error)) => Stage::Refused(error.clone()),
-            Ok(_) => Stage::Failed("The daemon answered with something unexpected.".into()),
+            Ok(_) => {
+                Stage::Failed("The background service answered with something unexpected.".into())
+            }
             Err(error) => Stage::Failed(error.clone()),
         };
         if matches!(flow.stage, Stage::Asking(_)) {

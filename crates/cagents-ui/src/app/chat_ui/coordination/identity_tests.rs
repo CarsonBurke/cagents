@@ -1398,7 +1398,7 @@ fn a_message_names_its_recipient_as_the_agent_tab_does() {
     assert_eq!(line(&send("*", "")), "Message to every teammate");
     assert_eq!(
         line(&send("uds:/run/user/1000/cc-socks/1.sock", "")),
-        "Message to another session"
+        "Message to another chat"
     );
     // A background agent's task is its agent ID; a shell's says nothing.
     let stop = |task: &str| {
@@ -1697,7 +1697,7 @@ fn a_rows_name_keeps_what_tells_its_agent_apart() {
     assert_eq!(untitled.shown(), "session 95fcd1b9");
     // A phrase the row draws whole.
     let report = Recipient {
-        name: "the conversation that started it".into(),
+        name: "the chat that started it".into(),
         session: None,
         live: false,
     };

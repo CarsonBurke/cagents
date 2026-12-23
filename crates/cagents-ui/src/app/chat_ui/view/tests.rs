@@ -444,7 +444,7 @@ fn a_provider_fork_receipt_places_its_pane_once_when_writable() {
             let CardKind::Chat(current) = &mut app.card_state_mut(target.card).unwrap().kind else {
                 panic!("expected the original chat");
             };
-            current.launch.session_id = Some("other conversation".into());
+            current.launch.session_id = Some("other chat".into());
         }
         app.set_workspace_reopening(None);
         drop(app.resume_workspace_chat_transitions());
@@ -2188,7 +2188,7 @@ fn unstarted_conversation_footer_is_a_neutral_draft_not_a_pending_connection() {
         assert!(draft.handle().is_none());
         assert!(draft.queued.is_none());
         assert_eq!(draft.conversation_status(false), (None, "Draft".into()));
-        assert_eq!(draft.conversation_status(true).1, "Switching session");
+        assert_eq!(draft.conversation_status(true).1, "Switching chat");
         draft.error = Some("Local attachment could not be read".into());
         assert_eq!(
             draft.conversation_status(false),
@@ -3004,14 +3004,14 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         {
             let snap = Arc::make_mut(&mut tool_rt.snapshot);
             snap.compacting = true;
-            snap.detail = "Claude is compacting the conversation".into();
+            snap.detail = "Claude is compacting the chat".into();
         }
         let (glyph, label) = tool_rt.timeline_activity(false, None).unwrap();
         assert_eq!(
             tool_rt.closing_line(glyph, label, false, None),
             Some((
                 TurnStateGlyph::WorkingDot,
-                "Claude is compacting the conversation".to_owned()
+                "Claude is compacting the chat".to_owned()
             ))
         );
     }
@@ -4735,7 +4735,7 @@ fn selected_native_child_renders_identity_and_way_back() {
     assert!(
         labels
             .iter()
-            .any(|label| label.starts_with("Back to the conversation")),
+            .any(|label| label.starts_with("Back to the chat")),
         "{labels:?}"
     );
 }
@@ -5888,8 +5888,7 @@ fn native_child_header_returns_to_the_conversation_through_a_real_narrow_rebuild
     let back = a11y_nodes(&accessible)
         .find(|node| {
             node.node().role() == iced_accessibility::accesskit::Role::Button
-                && node.node().label()
-                    == Some("Back to the conversation: Waiting for your permission")
+                && node.node().label() == Some("Back to the chat: Waiting for your permission")
         })
         .and_then(|node| node.node().bounds())
         .unwrap_or_else(|| panic!("a way back: {labels:?}"));
@@ -12529,28 +12528,20 @@ fn an_empty_refused_composer_says_why_it_cannot_send() {
         (
             Reopen::AfterRestart,
             false,
-            "Messages can be sent once this conversation reopens",
+            "Messages can be sent once this chat reopens",
         ),
         (
             Reopen::UpdateRecovery,
             false,
-            "Messages can be sent once this conversation reopens",
+            "Messages can be sent once this chat reopens",
         ),
         (
             Reopen::UpdateStopped,
             false,
-            "Reopen this conversation to send a message",
+            "Reopen this chat to send a message",
         ),
-        (
-            Reopen::Unproven,
-            true,
-            "Start a new conversation to send a message",
-        ),
-        (
-            Reopen::Unproven,
-            false,
-            "This conversation can't take new messages",
-        ),
+        (Reopen::Unproven, true, "Start a new chat to send a message"),
+        (Reopen::Unproven, false, "This chat can't take new messages"),
     ] {
         let unsendable = Some(reopen.unsendable(fresh));
         assert_eq!(
@@ -13075,7 +13066,7 @@ fn a_conversation_that_waits_on_the_person_says_so_once() {
 fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
     let (short, tall) = (request_ceiling(400.0), request_ceiling(1360.0));
     assert!(tall > short, "{short} {tall}");
-    assert!(tall < 1360.0 * 0.75, "the conversation keeps some of it");
+    assert!(tall < 1360.0 * 0.75, "the chat keeps some of it");
     assert!(short >= 320.0, "{short}");
     assert!(request_ceiling(f32::INFINITY).is_finite());
 
@@ -15174,7 +15165,7 @@ fn a_compound_command_is_prepared_as_the_command_it_is() {
     assert!(runtime.cache["toolu_compound"].coordination.is_none());
     let texts = turn_texts(&runtime);
     assert!(
-        texts.iter().all(|text| !text.contains("live sessions")),
+        texts.iter().all(|text| !text.contains("live chats")),
         "{texts:?}"
     );
     assert!(
@@ -15193,7 +15184,7 @@ fn a_compound_command_is_prepared_as_the_command_it_is() {
     assert!(runtime.cache["toolu_sessions"].coordination.is_some());
     let texts = turn_texts(&runtime);
     assert!(
-        texts.iter().any(|text| text.contains("live sessions")),
+        texts.iter().any(|text| text.contains("live chats")),
         "{texts:?}"
     );
 }
@@ -15401,7 +15392,7 @@ fn a_lone_coordinating_step_still_running_says_so() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("live sessions") && !text.contains("· working")),
+            .any(|text| text.contains("live chats") && !text.contains("· working")),
         "{texts:?}"
     );
 }
@@ -15665,7 +15656,7 @@ fn a_send_now_under_way_says_how_it_stands() {
         },
         queued_messages: vec![chat::QueuedMessage::new("a".into(), "First".into())],
         busy: true,
-        detail: "Claude is compacting the conversation".into(),
+        detail: "Claude is compacting the chat".into(),
         send_now: Some(chat::SendNow::Delivering),
         compacting: true,
         ..Snapshot::default()
@@ -15676,7 +15667,7 @@ fn a_send_now_under_way_says_how_it_stands() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     runtime.snapshot = Arc::new(fallback);
     let reason = "It goes in at Claude Code's next step, which can wait for work already under \
-                  way, such as compacting the conversation.";
+                  way, such as compacting the chat.";
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
     let labels = |runtime: &Runtime| -> Vec<String> {
@@ -17034,7 +17025,7 @@ fn a_selected_subagent_is_named_by_its_bar_alone() {
     // what it stops, after its name. All three are level.
     let stop =
         control(&controls, "Stop Scout").unwrap_or_else(|| panic!("the bar's Stop: {controls:?}"));
-    let back = control(&controls, "Back to the conversation")
+    let back = control(&controls, "Back to the chat")
         .unwrap_or_else(|| panic!("the way back: {controls:?}"));
     let middle = |bounds: iced::Rectangle| bounds.y + bounds.height / 2.0;
     for other in [stop, back] {

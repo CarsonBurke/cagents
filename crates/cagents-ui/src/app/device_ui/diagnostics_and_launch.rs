@@ -459,7 +459,7 @@ pub(super) fn diagnose_with(
 ) -> OpenFailure {
     let failed = || {
         reason.map_or_else(
-            || format!("Could not connect to {name}. Check its SSH connection and cagents daemon."),
+            || format!("Could not connect to {name}. Check its SSH connection and cagents background service."),
             sentence,
         )
     };

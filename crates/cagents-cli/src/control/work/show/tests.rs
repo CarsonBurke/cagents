@@ -114,7 +114,7 @@ fn a_holder_says_what_a_message_to_it_would_meet() {
 
     let exited = text(&held_by(|holder| holder.state = Standing::Exited));
     assert!(
-        exited.ends_with("hint: `cagents transcript 1a2b3c4d` reads its holder's conversation"),
+        exited.ends_with("hint: `cagents transcript 1a2b3c4d` reads its holder's chat"),
         "{exited}"
     );
     for unreachable in [
@@ -125,7 +125,7 @@ fn a_holder_says_what_a_message_to_it_would_meet() {
     }
     assert_eq!(
         holder_context(&held_by(|holder| holder.moved_on = true)),
-        "holds it; has since started another conversation; \"Fix login\""
+        "holds it; has since started another chat; \"Fix login\""
     );
 }
 

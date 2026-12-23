@@ -525,7 +525,7 @@ impl Runtime {
                 }
                 choices.push(
                     design::caption(if codex {
-                        "Start a new chat after a completed turn, or copy the whole conversation."
+                        "Start a new chat after a completed turn, or copy the whole chat."
                     } else {
                         "Start a new chat before a prompt, then edit or resend its draft."
                     })
@@ -533,7 +533,7 @@ impl Runtime {
                 );
                 if codex {
                     choices.push(
-                        crate::ui_controls::button::secondary("Fork entire conversation")
+                        crate::ui_controls::button::secondary("Fork entire chat")
                             .width(Length::Fill)
                             .on_press_maybe(enabled.then(|| {
                                 action(Action::Command(target, Command::Branch { id: None }))
@@ -659,16 +659,16 @@ impl Runtime {
                             }
                             ComposerRow::Fork => (
                                 Icon::Branch,
-                                "Fork conversation…".into(),
+                                "Fork chat…".into(),
                                 "Branch from an earlier turn".into(),
                                 None,
                             ),
                             ComposerRow::Compact => (
                                 Icon::Compress,
-                                "Compact conversation".into(),
+                                "Compact chat".into(),
                                 "Summarize earlier turns".into(),
                                 Some(
-                                    "Compact the conversation: summarize earlier turns to free context",
+                                    "Compact the chat: summarize earlier turns to free context",
                                 ),
                             ),
                         };
@@ -859,7 +859,7 @@ impl Runtime {
                         step::GAP_XS,
                     ),
                 )
-                .name("Choose permission mode")
+                .name("Choose permissions")
                 .id(card_control_id(
                     target.card,
                     super::super::PERMISSION_PICKER_CONTROL,
@@ -962,20 +962,20 @@ impl Runtime {
                 usage(
                     crate::interaction::RichTip::new(accounts.current.to_owned()).note(
                         if self.session.launch.provider == Provider::Antigravity && !self.is_draft() {
-                            "Antigravity keeps this conversation on its original account. Start a new chat to use another account."
+                            "Antigravity keeps this chat on its original account. Start a new chat to use another account."
                         } else if !accounts.choosable {
                             "The only account signed in for this agent."
                         } else {
                             match accounts.held {
                                 None => "If this account runs out, your next message moves to one with usage left.",
                                 Some(HeldBy::Conversation) => {
-                                    "Pinned to this conversation. Start a new one to use another account."
+                                    "Pinned to this chat. Start a new one to use another account."
                                 }
                                 Some(HeldBy::Project) => {
-                                    "Chosen for this project, so this conversation stays on it. To use another account, start a new one and pick it there."
+                                    "Chosen for this project, so this chat stays on it. To use another account, start a new one and pick it there."
                                 }
                                 Some(HeldBy::ProjectElsewhere) => {
-                                    "This conversation stays on its account, because its project has one chosen for it. A new one starts on the project's account."
+                                    "This chat stays on its account, because its project has one chosen for it. A new one starts on the project's account."
                                 }
                             }
                         },

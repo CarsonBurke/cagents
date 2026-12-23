@@ -822,7 +822,7 @@ fn a_row_opens_the_transcript_and_the_header_or_escape_returns() {
         assert_eq!(
             app.chat_runtime(target).unwrap().selected_subagent,
             None,
-            "back in the conversation"
+            "back in the chat"
         );
     }
     // Escape a control took is that control's.
@@ -1220,7 +1220,7 @@ fn subagent_bar_stop_button_describes_that_conversation_carries_on() {
         .expect("Stop Scout button is exposed in accessibility tree");
     assert_eq!(
         stop.node().description(),
-        Some("The conversation and its other subagents carry on")
+        Some("The chat and its other subagents carry on")
     );
 }
 
@@ -1305,14 +1305,12 @@ fn approval_card_above_subagent_bar_labels_main_conversation_ownership() {
     };
     let over_subagent = texts_for(view::RequestSurface::TranscriptOverSubagent);
     assert!(
-        over_subagent.iter().any(|text| text == "Main conversation"),
+        over_subagent.iter().any(|text| text == "Main chat"),
         "expected ownership label above subagent bar: {over_subagent:?}"
     );
     let main_transcript = texts_for(view::RequestSurface::Transcript);
     assert!(
-        !main_transcript
-            .iter()
-            .any(|text| text == "Main conversation"),
+        !main_transcript.iter().any(|text| text == "Main chat"),
         "normal transcript card should not repeat main-conversation label: {main_transcript:?}"
     );
 }

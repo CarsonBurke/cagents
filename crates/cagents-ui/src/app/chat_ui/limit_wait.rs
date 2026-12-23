@@ -36,7 +36,7 @@ fn said(
     let out = if view.own {
         format!(
             "{} is out of usage.",
-            account.unwrap_or("This conversation’s account")
+            account.unwrap_or("This chat’s account")
         )
     } else {
         format!("Every {provider} account is out of usage.")
@@ -63,13 +63,13 @@ fn said(
             )
         }
         LimitWaitState::Ended if back => (
-            "Usage is due back. This conversation stays stopped until you start it.".into(),
+            "Usage is due back. This chat stays stopped until you start it.".into(),
             vec![start],
         ),
         LimitWaitState::Ended => {
             let resets = when.map_or_else(String::new, |when| format!(" Usage resets {when}."));
             (
-                format!("{out}{resets} This conversation won’t continue by itself."),
+                format!("{out}{resets} This chat won’t continue by itself."),
                 vec![("Continue by itself again", LimitWaitChange::Again)],
             )
         }
@@ -79,12 +79,12 @@ fn said(
                 |when| format!("Usage came back {when}"),
             );
             (
-                format!("{since}, so this conversation waits for you to start it."),
+                format!("{since}, so this chat waits for you to start it."),
                 vec![start],
             )
         }
         LimitWaitState::Unsure => (
-            "cagents can’t tell whether this conversation was already asked to continue. Look at its last messages before you start it.".into(),
+            "cagents can’t tell whether this chat was already asked to continue. Look at its last messages before you start it.".into(),
             vec![start],
         ),
     }
@@ -271,7 +271,7 @@ impl Cagents {
                 self.ask_limit_wait(target)
             }
             Err(error) => {
-                tracing::warn!(%error, "couldn't read what a limited conversation waits for");
+                tracing::warn!(%error, "couldn't read what a limited chat waits for");
                 waits.view = None;
                 Task::none()
             }

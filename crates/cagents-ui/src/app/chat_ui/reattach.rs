@@ -282,7 +282,7 @@ impl Cagents {
     /// A conversation the window was connected to lost that connection.
     pub(super) fn chat_connection_lost(&mut self, card: CardId, now: Instant) -> Task<Message> {
         if let Readiness::Never(why) = self.reattach_readiness(card) {
-            tracing::debug!(%card, why, "a conversation that lost its connection is left to its pane");
+            tracing::debug!(%card, why, "a chat that lost its connection is left to its pane");
             return Task::none();
         }
         let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
@@ -306,7 +306,7 @@ impl Cagents {
                     Some(delay) => Step::Waiting(now + *delay),
                     None => Step::GaveUp { again: true },
                 };
-                tracing::debug!(%card, attempts = lost.attempts, step = ?lost.step, "a conversation lost its connection");
+                tracing::debug!(%card, attempts = lost.attempts, step = ?lost.step, "a chat lost its connection");
             }
         }
         // Whatever was due while its timer's firing is still on its way is
@@ -535,7 +535,7 @@ impl Cagents {
                     lost.stopped = false;
                     lost.returning = false;
                     reattach.reconnected.insert(card);
-                    tracing::debug!(%card, automatic, "a conversation reconnected");
+                    tracing::debug!(%card, automatic, "a chat reconnected");
                 }
                 // The reader's Reconnect did what the window gave up on.
                 Step::GaveUp { .. } => {
@@ -669,7 +669,7 @@ impl Cagents {
                 // Still due: that start's answer comes here.
                 Readiness::Awaited if !incompatible => continue,
                 Readiness::Never(why) => {
-                    tracing::debug!(%card, why, "a conversation is left to its pane");
+                    tracing::debug!(%card, why, "a chat is left to its pane");
                     self.chat_ui.reattach.chats.remove(&card);
                     continue;
                 }
@@ -699,7 +699,7 @@ impl Cagents {
                     lost.attempts += 1;
                     lost.step = Step::Attaching(target);
                     attaching += 1;
-                    tracing::debug!(%card, attempt = lost.attempts, "reconnecting a conversation by itself");
+                    tracing::debug!(%card, attempt = lost.attempts, "reconnecting a chat by itself");
                     tasks.push(task);
                 }
                 // Refused before it began, for a reason its pane now gives.
@@ -729,7 +729,7 @@ impl Cagents {
     /// Whether `card`'s conversation may be put back without being asked.
     fn reattach_readiness(&self, card: CardId) -> Readiness {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
-            return Readiness::Never("it shows no conversation");
+            return Readiness::Never("it shows no chat");
         };
         let open = self
             .card_state(card)
@@ -744,20 +744,20 @@ impl Cagents {
             // Its provider had stopped: there is nothing to rejoin, and
             // starting it again is the reader's to ask for. The connection
             // may have reported that after the pane last read it.
-            (runtime.latest_snapshot().exited, "its provider had stopped"),
+            (runtime.latest_snapshot().exited, "its agent had stopped"),
             (runtime.resume_failed, "its resume failed"),
             (
                 runtime.start_blocked.is_some() || self.chat_retry_blocked(card),
                 "its start was refused",
             ),
-            (runtime.capacity_refused(), "the daemon is full"),
+            (runtime.capacity_refused(), "the background service is full"),
             (
                 runtime.auth_error().is_some(),
                 "its account needs signing in",
             ),
             (
                 self.chat_ui.fresh_offers.contains(&card),
-                "it offers a new conversation",
+                "it offers a new chat",
             ),
             (
                 self.chat_ui.removed_accounts.contains(&card),

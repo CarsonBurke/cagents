@@ -454,15 +454,12 @@ pub fn upload(
     mode: api::SendMode,
 ) -> Result<chat::Command, api::Error> {
     if snapshot.exited || snapshot.read_only_reason.is_some() {
-        return Err(error(
-            api::ErrorCode::NotAllowed,
-            "This conversation is read-only.",
-        ));
+        return Err(error(api::ErrorCode::NotAllowed, "This chat is read-only."));
     }
     if !snapshot.capabilities.attachments {
         return Err(error(
             api::ErrorCode::NotAllowed,
-            "This conversation cannot receive images.",
+            "This chat cannot receive images.",
         ));
     }
     if images.is_empty() || images.len() > api::MAX_UPLOAD_IMAGES {

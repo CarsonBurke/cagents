@@ -490,7 +490,7 @@ impl Runtime {
             (CopyPart::Input, ItemContent::Tool { input: raw, .. }) => Some((
                 raw,
                 CopyPart::Sent,
-                "Copy the input exactly as the provider sent it",
+                "Copy the input exactly as the agent sent it",
             )),
             (CopyPart::Output, ItemContent::Tool { output: raw, .. }) => Some((
                 raw,
@@ -1820,7 +1820,7 @@ impl Runtime {
                             self.copy_json(
                                 item,
                                 CopyPart::Received,
-                                "Copy the agents' states exactly as the provider sent them",
+                                "Copy the agents' states exactly as the agent sent them",
                             )
                             .0,
                         );

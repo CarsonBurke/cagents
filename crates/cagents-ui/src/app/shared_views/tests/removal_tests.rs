@@ -1482,7 +1482,7 @@ fn a_close_refused_without_a_view_says_only_what_happened_to_the_pane() {
         drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
             scope,
             operation,
-            error: "The pane change waited too long for the daemon to be resent".into(),
+            error: "The pane change waited too long for the background service to be resent".into(),
         }));
         let expected: Vec<String> = if retired {
             Vec::new()
