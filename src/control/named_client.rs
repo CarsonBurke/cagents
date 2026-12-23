@@ -19,6 +19,9 @@ use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign
 /// about the ones that did list their models arrives.
 const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The daemon answers this from what it already knows.
+const SENT_BACK_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -243,6 +246,20 @@ impl ControlClient {
         scope: crate::work::Scope,
     ) -> Result<Option<crate::work::holders::Holders>, ControlError> {
         let reply = self.request_named(crate::terminal_ipc::named::WorkHolders { scope })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// What became of the problems of the pull requests in `scope`; see
+    /// [`crate::work::holders::SentBack`]. `Ok(None)` from a daemon that
+    /// predates this read, which is sent nothing.
+    pub fn work_sent_back(
+        &mut self,
+        scope: crate::work::Scope,
+    ) -> Result<Option<Vec<crate::work::holders::SentBack>>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::WorkSentBack { scope },
+            Instant::now() + SENT_BACK_TIMEOUT,
+        )?;
         Ok(reply.map(|reply| reply.0))
     }
 

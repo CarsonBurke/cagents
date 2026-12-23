@@ -14,7 +14,7 @@ use crate::terminal_ipc::named::{
     PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
     SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WorkHolders, WorkHoldersReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    UsageReportReply, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
     WorkspaceSequenceReply,
 };
 
@@ -202,6 +202,7 @@ fn dispatch(
         Some(CandidateSteward::CAPABILITY) => candidates::steward(host, client_id, frame, proof),
         Some(CandidateItems::CAPABILITY) => candidates::items(host, client_id, frame, proof),
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
+        Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)

@@ -1112,6 +1112,88 @@ fn an_open_pull_request_says_its_checks_and_review_as_named_glyphs() {
     }
 }
 
+/// What became of a pull request's problems is said on its card and row
+/// and aloud while it is open, and an agent the person closed is replaced
+/// only from there.
+#[test]
+fn a_card_says_what_became_of_its_pull_requests_problems() {
+    let mut card = item("fix/login", "redact");
+    card.worktree = Some(crate::work::Worktree {
+        path: PathBuf::from("/repos/redact/.worktrees/login"),
+        primary: false,
+        locked: false,
+        created_at_unix_ms: None,
+    });
+    card.pull_request = Some(PullRequest {
+        number: 42,
+        title: "Fix login redirect".into(),
+        url: "https://github.com/o/redact/pull/42".into(),
+        state: PullRequestState::Open,
+        draft: false,
+        head_oid: "a".into(),
+        contains_local_head: true,
+        checks: None,
+        review: None,
+        updated_at: String::new(),
+        read: None,
+        size: None,
+        created_at: None,
+        mergeable: None,
+    });
+    let mut other = card.clone();
+    other.project = PathBuf::from("/repos/atlas/.git");
+    let mut state = State::default();
+    connected(&mut state, 1, board(vec![card.clone(), other.clone()]));
+    let told = |state: &mut State, became: SendBack| {
+        state.update(Action::Watched(
+            state.watch_generation(),
+            Watch::SentBack(vec![SentBack {
+                project: PathBuf::from("/repos/redact/.git"),
+                number: 42,
+                state: became,
+            }]),
+        ));
+    };
+    let start = || Action::StartAgent(CardRef::of(&card), 42);
+
+    told(&mut state, SendBack::Sent);
+    for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
+        assert!(texts.iter().any(|text| text == "Sent back to its agent"));
+        assert!(names.iter().any(|name| name.ends_with(". Sent back to its agent")));
+        assert!(!texts.iter().any(|text| text == "Start an agent"));
+    }
+    let (texts, _) = card_words(&state, &other);
+    assert!(!texts.iter().any(|text| text.contains("Sent back")));
+    assert!(state.update(start()).is_none(), "its agent is at work");
+
+    told(&mut state, SendBack::AgentClosed);
+    for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
+        assert!(texts.iter().any(|text| text == "Needs you: its agent is closed"));
+        assert!(names.iter().any(|name| name == "Start an agent for #42"));
+    }
+    assert!(matches!(
+        state.update(start()),
+        Some(Effect::StartAgent { project, number: 42, worktree: Some(worktree) })
+            if project == card.project && Some(&worktree) == card.worktree.as_ref().map(|at| &at.path)
+    ));
+    assert!(state.update(Action::StartAgent(CardRef::of(&card), 7)).is_none());
+    assert!(state.update(Action::StartAgent(CardRef::of(&other), 42)).is_none());
+
+    let mut merged = card.clone();
+    merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+    assert!(state.send_back(&merged).is_none());
+
+    let stale = state.watch_generation();
+    state.reconnect();
+    state.update(Action::Watched(stale, Watch::SentBack(Vec::new())));
+    assert!(state.send_back(&card).is_some(), "an old watch says nothing");
+    state.update(Action::Watched(
+        state.watch_generation(),
+        Watch::SentBack(Vec::new()),
+    ));
+    assert!(state.send_back(&card).is_none());
+}
+
 /// The words a list row draws and the names its controls and marks
 /// publish, in tree order.
 fn row_words(state: &State, item: &Item) -> (Vec<String>, Vec<String>) {

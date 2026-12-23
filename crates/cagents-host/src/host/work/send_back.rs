@@ -98,7 +98,7 @@ impl Handle {
     }
 
     /// What became of the problems of the pull requests in `scope`.
-    pub(super) fn sent_back(
+    pub(in crate::host) fn sent_back(
         &self,
         host: &SharedHost,
         scope: &Scope,

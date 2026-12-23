@@ -66,6 +66,7 @@ pub enum Capability {
     UsageReport,
     WorkHolders,
     WorkShow,
+    WorkSentBack,
 }
 
 impl Capability {
@@ -123,6 +124,7 @@ impl Capability {
         Self::UsageReport,
         Self::WorkHolders,
         Self::WorkShow,
+        Self::WorkSentBack,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -180,6 +182,7 @@ impl Capability {
             Self::UsageReport => "usage.report.v1",
             Self::WorkHolders => "work.holders.v1",
             Self::WorkShow => "work.show.v1",
+            Self::WorkSentBack => "work.sent_back.v1",
         }
     }
 

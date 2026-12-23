@@ -546,6 +546,27 @@ impl Operation for WorkHolders {
     type Reply = WorkHoldersReply;
 }
 
+/// What became of the problems of the pull requests on the Work board of
+/// `scope`; see [`crate::work::holders::SentBack`]. A window asks with each
+/// board it is sent. [`WorkHolders`] says it too, but finds every holder and
+/// has the board sent again whenever one of them changes. JSON-encoded as
+/// that is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSentBack {
+    #[serde(with = "automation_reply_json")]
+    pub scope: crate::work::Scope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSentBackReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::work::holders::SentBack>,
+);
+
+impl Operation for WorkSentBack {
+    const CAPABILITY: Capability = Capability::WorkSentBack;
+    type Reply = WorkSentBackReply;
+}
+
 /// One pull request or card, and who worked on it; see
 /// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1980,6 +2001,33 @@ mod tests {
                 reading: true,
                 sent_back: Vec::new(),
             }),
+        );
+    }
+
+    #[test]
+    fn work_sent_back_frames_match_the_recording() {
+        use crate::work::{
+            Scope,
+            holders::{SendBack, SentBack},
+        };
+        let sent = |number, state| SentBack {
+            project: "/work/project/.git".into(),
+            number,
+            state,
+        };
+        exchange_matches_its_recording(
+            318,
+            &WorkSentBack { scope: Scope::All },
+            &WorkSentBackReply(vec![
+                sent(
+                    7,
+                    SendBack::Fails {
+                        check: "test".into(),
+                        tries: 2,
+                    },
+                ),
+                sent(12, SendBack::AgentClosed),
+            ]),
         );
     }
 
