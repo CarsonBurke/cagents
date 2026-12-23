@@ -184,7 +184,7 @@ fn what_the_provider_was_doing_at_its_end_is_its_actors_to_say() {
     // Who asked for it is not.
     let mut chat = Daemon::new();
     chat.works();
-    assert!(chat.0.stop(chat.1.id));
+    assert!(chat.0.stop(chat.1.id, 1));
     assert!(!chat.ends_at(true, &[]));
     assert_eq!(chat.shown(), None);
 }
