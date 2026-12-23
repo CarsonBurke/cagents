@@ -125,11 +125,13 @@ pub struct Outgoing {
     pub destination: FeedbackDestination,
 }
 
-/// The comment being written on a line.
+/// The comment being written on a line, which it names as its draft will:
+/// the comparison may change before it is saved.
 #[derive(Debug)]
 pub(super) struct Editing {
-    file: usize,
+    file: PathBuf,
     line: u32,
+    commit: String,
     content: text_editor::Content,
     /// The draft this edits, if any.
     replaces: Option<usize>,
@@ -702,10 +704,15 @@ impl Page {
                 self.subjects.extend(subjects);
                 Vec::new()
             }
+            Action::Compared(_) if self.holds_comparison() => {
+                self.comparison_stale = true;
+                Vec::new()
+            }
             Action::Compared(result) => {
                 self.comparison = match result {
                     Ok(comparison) => {
                         self.comparison_retry.reset();
+                        self.keep_folds(&comparison);
                         Load::Ready(comparison)
                     }
                     Err(error) => {
@@ -914,6 +921,7 @@ impl Page {
                     return Vec::new();
                 }
                 let path = comparison.files[file].path.as_path().to_path_buf();
+                let commit = comparison.head.clone();
                 let replaces = self
                     .drafts
                     .iter()
@@ -921,8 +929,9 @@ impl Page {
                 let text =
                     replaces.map_or_else(String::new, |index| self.drafts[index].text.clone());
                 self.editing = Some(Editing {
-                    file,
+                    file: path,
                     line,
+                    commit,
                     content: text_editor::Content::with_text(&text),
                     replaces,
                 });
@@ -933,17 +942,10 @@ impl Page {
                 let Some(draft) = self.drafts.get(index) else {
                     return Vec::new();
                 };
-                let Some(file) = self.comparison.ready().and_then(|comparison| {
-                    comparison
-                        .files
-                        .iter()
-                        .position(|entry| entry.path.as_path() == draft.file)
-                }) else {
-                    return Vec::new();
-                };
                 self.editing = Some(Editing {
-                    file,
+                    file: draft.file.clone(),
                     line: draft.line,
+                    commit: draft.commit.clone(),
                     content: text_editor::Content::with_text(&draft.text),
                     replaces: Some(index),
                 });
@@ -961,7 +963,6 @@ impl Page {
                     return Vec::new();
                 };
                 let text = editing.content.text().trim().to_owned();
-                let comparison = self.comparison.ready();
                 match (editing.replaces, text.is_empty()) {
                     (Some(index), true) if index < self.drafts.len() => {
                         self.drafts.remove(index);
@@ -972,26 +973,20 @@ impl Page {
                     (_, true) => {}
                     // The draft it edited was sent meanwhile: this is a new
                     // one.
-                    (_, false) => {
-                        if let Some(comparison) = comparison
-                            && let Some(entry) = comparison.files.get(editing.file)
-                        {
-                            self.drafts.push(Draft {
-                                file: entry.path.as_path().to_path_buf(),
-                                line: editing.line,
-                                commit: comparison.head.clone(),
-                                text,
-                            });
-                        }
-                    }
+                    (_, false) => self.drafts.push(Draft {
+                        file: editing.file,
+                        line: editing.line,
+                        commit: editing.commit,
+                        text,
+                    }),
                 }
                 self.relines();
-                Vec::new()
+                self.load_tab(local, false)
             }
             Action::CancelDraft => {
                 self.editing = None;
                 self.relines();
-                Vec::new()
+                self.load_tab(local, false)
             }
             Action::RemoveDraft(index) => {
                 if index < self.drafts.len() {
@@ -1085,10 +1080,46 @@ impl Page {
                 }
                 if self.editing.take().is_some() {
                     self.relines();
+                    return self.load_tab(local, false);
                 }
                 Vec::new()
             }
         }
+    }
+
+    /// Whether the changes shown stay as they are while a comment is written
+    /// on one of their lines: that line, and the editor on it, would move or
+    /// go under the person typing. They are read again once it is done.
+    fn holds_comparison(&self) -> bool {
+        self.editing.is_some() && self.comparison.ready().is_some()
+    }
+
+    /// Whether newer changes wait for the comment being written.
+    fn changes_wait(&self) -> bool {
+        self.comparison_stale && self.holds_comparison()
+    }
+
+    /// Keeps the files the person collapsed, and the runs they unfolded, as
+    /// `next` takes the place of the changes shown: a file added or gone
+    /// moves those listed after it.
+    fn keep_folds(&mut self, next: &git::Comparison) {
+        let Some(shown) = self.comparison.ready() else {
+            return;
+        };
+        let place = |file: usize| {
+            let path = &shown.files.get(file)?.path;
+            next.files.iter().position(|entry| entry.path == *path)
+        };
+        self.collapsed = self
+            .collapsed
+            .iter()
+            .filter_map(|file| place(*file))
+            .collect();
+        self.unfolded = self
+            .unfolded
+            .iter()
+            .filter_map(|(file, run)| Some((place(*file)?, *run)))
+            .collect();
     }
 
     fn send(&mut self, feedback: Feedback) -> Vec<Effect> {
@@ -1246,6 +1277,7 @@ impl Page {
                     Vec::new()
                 }
             }
+            PageTab::Files if self.holds_comparison() => Vec::new(),
             PageTab::Files => {
                 let due = match &self.comparison {
                     Load::Idle => true,
@@ -1372,8 +1404,9 @@ impl Page {
             editing: self
                 .editing
                 .as_ref()
-                .map(|editing| (editing.file, editing.line, editing.replaces)),
+                .map(|editing| (editing.file.as_path(), editing.line, editing.replaces)),
             placed: HashSet::new(),
+            editor_placed: false,
         };
         for (file, entry) in comparison.files.iter().enumerate() {
             rows.lines.push(Line::File(file));
@@ -1427,12 +1460,21 @@ impl Page {
                 row += 1;
             }
         }
-        // Comments on lines the diff no longer shows still list, at the end.
-        let placed = std::mem::take(&mut rows.placed);
+        // Comments on lines the diff doesn't show still list, at the end,
+        // and so does the one being written.
+        let Rows {
+            placed,
+            editor_placed,
+            ..
+        } = rows;
+        let replaces = self.editing.as_ref().and_then(|editing| editing.replaces);
         for index in 0..self.drafts.len() {
-            if !placed.contains(&index) {
+            if !placed.contains(&index) && replaces != Some(index) {
                 lines.push(Line::Draft(index));
             }
+        }
+        if self.editing.is_some() && !editor_placed {
+            lines.push(Line::Editor);
         }
         lines
     }
@@ -1443,9 +1485,11 @@ struct Rows<'a, 'b> {
     lines: &'a mut Vec<Line>,
     drafts: &'a HashMap<(&'b std::path::Path, u32), Vec<usize>>,
     /// The line being commented on: its file, line and the draft it edits.
-    editing: Option<(usize, u32, Option<usize>)>,
+    editing: Option<(&'b std::path::Path, u32, Option<usize>)>,
     /// The drafts listed beside their lines.
     placed: HashSet<usize>,
+    /// Whether the editor is listed beside its line.
+    editor_placed: bool,
 }
 
 impl Rows<'_, '_> {
@@ -1475,11 +1519,9 @@ impl Rows<'_, '_> {
         }
         if self
             .editing
-            .is_some_and(|(editing, at, _)| editing == file && at == line)
+            .is_some_and(|(editing, at, _)| editing == path && at == line)
         {
-            if let Some(replaces) = replaces {
-                self.placed.insert(replaces);
-            }
+            self.editor_placed = true;
             self.lines.push(Line::Editor);
         }
     }
@@ -1495,3 +1537,6 @@ impl Page {
         self.sending.as_ref()
     }
 }
+
+#[cfg(test)]
+mod tests;

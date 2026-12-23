@@ -26,7 +26,7 @@ fn session(id: u128) -> TerminalId {
     TerminalId::from_uuid(uuid::Uuid::from_u128(id))
 }
 
-fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
+pub(super) fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
     Candidate {
         id: uuid::Uuid::from_u128(id),
         title: title.into(),

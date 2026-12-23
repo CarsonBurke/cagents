@@ -1200,7 +1200,12 @@ impl Page {
             ))
             .into(),
             crate::ui_controls::change_counts(&format!("+{added} −{removed}")),
-            muted("Select a line to comment on it").into(),
+            muted(if self.changes_wait() {
+                "Newer changes show once you finish this comment"
+            } else {
+                "Select a line to comment on it"
+            })
+            .into(),
             widget::Space::new().width(Length::Fill).into(),
         ];
         if self.rendering {
