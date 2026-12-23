@@ -473,6 +473,7 @@ impl Cagents {
                 let limited = runtime.usage_limit.is_some();
                 let limit_changed = previous != runtime.usage_limit;
                 let reported_limit = limited && limit_changed;
+                runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
                     self.refresh_candidate_halts();
@@ -722,6 +723,7 @@ impl Cagents {
                 runtime.release_followups(runtime.snapshot.turn_generation);
             }
             runtime.error = None;
+            runtime.note_written();
             let _ = runtime.present();
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);

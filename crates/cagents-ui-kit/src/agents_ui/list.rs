@@ -20,7 +20,7 @@ use crate::{
     chat::{latest::Latest, unfinished::Fact},
     model::{ChannelId, TerminalId},
     sidebar::{AttentionState, fold_query},
-    ui_controls::WorktreePullRequestState,
+    ui_controls::{Calendar, WorktreePullRequestState},
 };
 
 /// The rows Done shows before it folds the rest. Unread rows always show.
@@ -642,11 +642,10 @@ pub fn out_of_usage(limit: &UsageLimit, provider: Provider, now_ms: u64) -> Opti
     if limit.has_reset(now_ms) {
         return None;
     }
-    let now = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
     let until = limit
         .resets_at
-        .map(|at| crate::account::format_local_moment(at, now))
-        .filter(|at| !at.is_empty());
+        .and_then(|at| jiff::Timestamp::from_second(at).ok())
+        .and_then(|at| Calendar::at_unix_ms(now_ms).until(at));
     // The daemon lifts a limit whose reset it can date. One dated only in
     // the provider's words may have passed.
     Some(match (until, &limit.reset) {

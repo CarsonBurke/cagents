@@ -93,6 +93,11 @@ impl Cagents {
         if answered {
             self.sync_worktree_candidates();
         }
+        if list_succeeded {
+            // "Until tomorrow" is true only for a day, and a reset passes
+            // without a word from the chat.
+            self.refresh_candidate_halts();
+        }
         let mut tasks = effects
             .into_iter()
             .map(|effect| self.candidates_effect(effect))
