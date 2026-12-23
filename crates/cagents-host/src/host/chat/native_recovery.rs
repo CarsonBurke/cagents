@@ -301,12 +301,8 @@ pub(in crate::host) fn reconnect_held_agent(
     }
     let source = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        // One attached to be closed is recovered as any unfinished close is.
-        if state.chats.contains_key(&id) {
-            return Ok(());
-        }
         let Some(source) = state
-            .held_agent(id)
+            .awaiting_console(id)
             .and_then(|held| held.sources.last().cloned())
         else {
             return Ok(());

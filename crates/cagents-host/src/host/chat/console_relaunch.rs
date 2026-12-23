@@ -360,6 +360,7 @@ pub(super) fn prepare(
                     return Err("The original console has not proved its exact release".into());
                 }
             }
+            checkpoint("close")?;
             let original = agent.console.unwrap();
             let mut target = original.clone();
             target.launch.program = matched_cli()?

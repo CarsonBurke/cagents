@@ -25,8 +25,6 @@ struct RecoveryInventory<'a> {
     client: ClientId,
     proof: HostSessionProof,
     workers: HashMap<TerminalId, uuid::Uuid>,
-    /// Someone asked for this terminal, rather than for what became of it.
-    requested: bool,
 }
 
 impl Inventory for RecoveryInventory<'_> {
@@ -56,17 +54,6 @@ impl Inventory for RecoveryInventory<'_> {
 
     fn require_ready(&mut self) -> Result<(), String> {
         recovery::admitted(self.host.startup_state())
-    }
-
-    fn reconnect(&mut self, source: &TerminalSession) -> Result<(), String> {
-        if !self.requested {
-            return Ok(());
-        }
-        // Held through the console's start, as for any other.
-        let gate = super::control_gate(self.host);
-        let _shared = gate.shared();
-        super::ensure_control_open(self.host).map_err(|error| error.message)?;
-        crate::host::chat::reconnect_held_agent(self.host, source.id).map_err(|error| error.message)
     }
 }
 
@@ -100,6 +87,16 @@ pub(super) fn answer(
     if request_abandoned(stream, true) {
         return Err(WireFailure::Abandoned);
     }
+    // Opening the pane of a held agent is what tries its console again, before
+    // the inventory can offer what is left of the one it lost. A window that
+    // asks only what became of the terminal leaves the agent held.
+    if request.open.is_some() {
+        let gate = super::control_gate(host);
+        // Held through the console's start, as for any other.
+        let _shared = gate.shared();
+        super::ensure_control_open(host)?;
+        crate::host::chat::reconnect_held_agent(host, source.id)?;
+    }
     let proof = host
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -110,7 +107,6 @@ pub(super) fn answer(
         client,
         proof,
         workers: HashMap::new(),
-        requested: request.open.is_some(),
     };
     // Inspection still needs a ready inventory before it can report absence.
     // It can evaluate what an explicit replay would do without starting one.

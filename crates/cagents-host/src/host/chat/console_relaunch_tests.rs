@@ -80,6 +80,42 @@ fn opening_the_pane_of_a_held_agent_pairs_the_console_it_already_started() {
     run_case(Some("spawn"), false, WayOut::Reopen);
 }
 
+/// The console that exited with the old daemon is still listed when nothing
+/// could replace it, as when the matched CLI is missing.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_replaces_the_console_that_exited() {
+    run_case(Some("close"), false, WayOut::Reopen);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn opening_the_pane_of_a_held_agent_on_a_linked_device_reconnects_its_console() {
+    run_case(Some("close"), false, WayOut::ReopenLinked);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn closing_a_held_agent_ends_its_hold_when_nothing_replaced_its_console() {
+    run_case(
+        Some("close"),
+        false,
+        WayOut::Close {
+            helper_died: false,
+            console: Console::Attached,
+        },
+    );
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -221,7 +257,12 @@ fn closing_a_held_agent_accepts_a_helper_and_console_that_were_killed() {
 enum WayOut {
     Restart,
     Reopen,
-    Close { helper_died: bool, console: Console },
+    /// From a window on another device, which asks this one to recover it.
+    ReopenLinked,
+    Close {
+        helper_died: bool,
+        console: Console,
+    },
 }
 
 /// What a Close of a held agent finds of its console.
@@ -303,6 +344,24 @@ fn assert_only_the_agent_is_held(
         },
     )
     .unwrap();
+
+    // A window that reconnects resumes its panes by itself. It must not take
+    // what is left of the console for one that merely exited.
+    let (resumed, _) = super::super::client::prepare_resume(
+        host,
+        7,
+        vec![crate::terminal_ipc::ResumeCursor {
+            terminal_id: id,
+            generation: 0,
+            event_sequence: 0,
+        }],
+        &host.proof().clone(),
+        1,
+        crate::terminal_ipc::PROTOCOL_VERSION,
+        None,
+    )
+    .unwrap();
+    assert!(resumed.is_empty());
 
     // Opening its conversation is a way out, so only what needs the console
     // it lacks is refused.
@@ -915,6 +974,41 @@ while True:
             },
         )
         .unwrap();
+    } else if way_out == WayOut::ReopenLinked {
+        use crate::terminal_ipc::named::{RecoverTerminal, TerminalRecoveryOpen};
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let serving = Arc::clone(&successor);
+        let server = thread::spawn(move || {
+            super::super::client::serve_fixture_user(peer, 8, serving);
+        });
+        let mut client = crate::control::ControlClient::from_stream(stream).unwrap();
+        let mut recover = |open| {
+            client
+                .recover_terminal_on_device(RecoverTerminal {
+                    source: descriptor.session.clone(),
+                    open,
+                })
+                .unwrap()
+                .unwrap()
+        };
+        // Asking only what became of it starts nothing.
+        assert!(recover(None).completed);
+        assert!(successor.lock().unwrap().held_agent(id).is_some());
+        let opened = recover(Some(Box::new(TerminalRecoveryOpen {
+            explicit_retry: false,
+            options: Default::default(),
+            capture: None,
+        })));
+        assert!(!opened.completed && !opened.started_here);
+        assert_eq!(opened.session.id, id);
+        assert_eq!(
+            opened.worker,
+            successor.lock().unwrap().terminals[&id]
+                .handle
+                .execution_instance()
+        );
+        drop(client);
+        server.join().unwrap();
     } else {
         let request = Handle::inspect_remote(&identity.record, current.clone())
             .unwrap()

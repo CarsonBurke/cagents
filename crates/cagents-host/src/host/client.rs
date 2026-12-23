@@ -2514,7 +2514,7 @@ fn attach_for_replay(
     Ok(terminal)
 }
 
-fn prepare_resume(
+pub(super) fn prepare_resume(
     host: &SharedHost,
     client_id: ClientId,
     cursors: Vec<ResumeCursor>,

@@ -2860,6 +2860,13 @@ impl HostState {
         terminal_id: TerminalId,
     ) -> Result<TerminalDescriptor, ProtocolError> {
         self.ensure_retention_available(&[terminal_id])?;
+        // What is left of its console would show as one that merely exited.
+        if let Some(held) = self.awaiting_console(terminal_id) {
+            return Err(super::recovery_admission::still_held(
+                held,
+                held.reason.clone(),
+            ));
+        }
         let handle = self
             .terminals
             .get(&terminal_id)
@@ -4264,6 +4271,14 @@ impl HostState {
 
     pub(super) fn held_agent(&self, id: TerminalId) -> Option<&HeldAgent> {
         self.startup_custody.agents.get(&id)
+    }
+
+    /// The agent held under `id` whose console has yet to reconnect. One
+    /// attached to be closed no longer waits for it: it is recovered as any
+    /// unfinished close is.
+    pub(super) fn awaiting_console(&self, id: TerminalId) -> Option<&HeldAgent> {
+        self.held_agent(id)
+            .filter(|_| !self.chats.contains_key(&id))
     }
 
     /// Holds one original whose own restore failed, and nothing else: what
