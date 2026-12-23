@@ -671,6 +671,10 @@ fn private_directory(directory: &Path) -> io::Result<()> {
 /// process. When it cannot be read, the user's configuration is left to
 /// decide, as though it did.
 fn configured_multiplexing(host: &str) -> bool {
+    // The user's configuration is not read for a paired computer.
+    if link::peer(host).is_some() {
+        return false;
+    }
     static CONFIGURED: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
     if let Some(&configured) = CONFIGURED
         .lock()

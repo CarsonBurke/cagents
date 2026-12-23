@@ -34,7 +34,7 @@ impl Carrier for SshCarrier {
     }
 
     fn connect(&self, device: &Device, no_start: bool, plan: Plan) -> Result<Link, StartFailure> {
-        let mut command = session_ssh(&plan.route);
+        let mut command = session_ssh(&device.host, &plan.route);
         command
             .args(["--", &device.host])
             .arg(remote_command(device, no_start));
@@ -57,7 +57,7 @@ impl Carrier for SshCarrier {
         for control in (0..masters).filter_map(|index| control_path(&transport.directory, index)) {
             if Instant::now() < deadline
                 && Path::new(&control).exists()
-                && let Ok(mut exit) = ssh(Some(&control))
+                && let Ok(mut exit) = ssh(&transport.device.host, Some(&control))
                     .args(["-O", "exit", "--", &transport.device.host])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -305,12 +305,16 @@ impl LinkLifecycle for SshLink {
         {
             return LinkEnd::Legacy;
         }
-        let host = &transport.device.host;
+        let device = &transport.device;
         let (unreachable, diagnostic) = match self.exit {
-            Some(exit) => {
-                ssh_exit_diagnostics(host, exit, &detail, !greeted && status.reached().is_none())
-            }
+            Some(exit) => ssh_exit_diagnostics(
+                device,
+                exit,
+                &detail,
+                !greeted && status.reached().is_none(),
+            ),
             None => {
+                let host = CarrierDiagnostics::Ssh.peer_label(device);
                 let diagnostic = if detail.text.is_empty() {
                     format!("the session with {host} ended")
                 } else {
@@ -320,10 +324,11 @@ impl LinkLifecycle for SshLink {
             }
         };
         // Only what says the device cannot be reached from this computer:
-        // a login refused here may be let in from another process.
+        // a login refused here may be let in from another process. A paired
+        // computer is reached the same way from each.
         if let (Some(reason), Some(destination)) = (&unreachable, &self.destination)
             && let reason = reason.to_string()
-            && network_failure(&reason)
+            && (device.peer().is_some() || network_failure(&reason))
             && let Err(error) = destination.record_down(&reason, self.dialled, SystemTime::now())
         {
             tracing::debug!(%error, "could not record that the device is down");

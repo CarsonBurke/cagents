@@ -33,7 +33,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Off => {
-                "links to other computers are turned off on this one. Run `cagents device links on` to allow them."
+                "links to other computers are turned off on this one. Run `cagents device pairing on` to allow them."
             }
             Self::NotPaired => {
                 "this computer is no longer paired with it. Run `cagents remote-access invite` there and `cagents device pair` here."

@@ -107,7 +107,10 @@ impl StartFailure {
         }
         let error = &self.error;
         let diagnostic = match self.carrier {
-            CarrierDiagnostics::Ssh => format!("Could not start SSH to {}: {error}", device.host),
+            CarrierDiagnostics::Ssh => format!(
+                "Could not start SSH to {}: {error}",
+                self.carrier.peer_label(device)
+            ),
             CarrierDiagnostics::Peer(_) => format!("Could not connect to {}: {error}", device.name),
         };
         StreamFailure {

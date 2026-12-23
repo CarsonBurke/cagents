@@ -16,6 +16,8 @@ pub enum Product {
     Editor,
     /// The dictation helper the UI starts while someone dictates.
     Dictate,
+    /// The tunnel to other computers that SSH and the CLI start.
+    Link,
     /// The CEF browser host the UI starts for its CEF browser panes. An
     /// installation keeps it in [`BROWSER_DIRECTORY`] with the Chromium
     /// runtime it loads; a development build leaves it beside the others.
@@ -38,6 +40,7 @@ impl Product {
             Self::Daemon => "cagentsd",
             Self::Editor => "ceditor",
             Self::Dictate => "cagents-dictate",
+            Self::Link => "cagents-link",
             Self::Browser => "cagents-browser",
         });
         name.push(suffix);
@@ -88,6 +91,7 @@ mod tests {
             (Product::Daemon, "cagentsd"),
             (Product::Editor, "ceditor"),
             (Product::Dictate, "cagents-dictate"),
+            (Product::Link, "cagents-link"),
             (Product::Browser, "cagents-browser"),
         ] {
             assert_eq!(product.file_name_with_suffix(""), OsString::from(stem));

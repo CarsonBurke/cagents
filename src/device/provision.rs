@@ -933,7 +933,7 @@ impl Session {
 
     /// `remote`, a command line the device's login shell parses.
     fn command(&self, remote: &str) -> Command {
-        let mut command = ssh(self.control.as_deref());
+        let mut command = ssh(&self.host, self.control.as_deref());
         command.args(["--", &self.host, remote]);
         command
     }
@@ -1129,7 +1129,7 @@ impl Session {
         } else {
             " --interrupt"
         });
-        let mut command = ssh(self.control.as_deref());
+        let mut command = ssh(&self.host, self.control.as_deref());
         if interactive {
             // The review prompts on a terminal; give it the person's.
             command.arg("-t");
@@ -1163,7 +1163,7 @@ impl Drop for Session {
         if let Some(control) = &self.control
             && Path::new(control).exists()
         {
-            let _ = ssh(Some(control))
+            let _ = ssh(&self.host, Some(control))
                 .args(["-O", "exit", "--", &self.host])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
