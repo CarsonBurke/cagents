@@ -90,6 +90,7 @@ export const DOC_GROUPS = [
         sections: [
           "Native agent chat",
           "Messages, branches, and child agents",
+          "When a reply fails",
           "Work in a chat",
           "Image references and local image storage",
           "Dictation",
