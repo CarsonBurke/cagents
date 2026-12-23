@@ -336,6 +336,21 @@ mod tests {
                 self.0 = Some(id.cloned());
             }
         }
+        // The conversation's text keeps its own state, which Tab never
+        // reaches.
+        fn custom(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if state
+                .downcast_ref::<selectable_prose::State>()
+                .is_some_and(|text| text.focused)
+            {
+                self.0 = Some(None);
+            }
+        }
     }
 
     /// Where the last selectable text above a control is.
@@ -355,10 +370,18 @@ mod tests {
             bounds: iced::Rectangle,
             _state: &mut dyn operation::Focusable,
         ) {
-            match id {
-                None => self.last = Some(bounds),
-                Some(id) if *id == self.control => self.found = self.last,
-                Some(_) => {}
+            if id == Some(&self.control) {
+                self.found = self.last;
+            }
+        }
+        fn custom(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if state.is::<selectable_prose::State>() {
+                self.last = Some(bounds);
             }
         }
     }
@@ -460,10 +483,7 @@ mod tests {
             messages
                 .into_iter()
                 .filter_map(|message| match message {
-                    // Where the keyboard is, which is said beside any key.
-                    Message::ChatUi(Action::RequestKeyboard(..) | Action::RequestEndSeen(..)) => {
-                        None
-                    }
+                    Message::ChatUi(action) if says_where(&action) => None,
                     Message::ChatUi(action) => Some(action),
                     _ => None,
                 })
@@ -532,12 +552,7 @@ mod tests {
                 self.cache = ui.into_cache();
                 for message in messages {
                     if let Message::ChatUi(action) = &message
-                        && !matches!(
-                            action,
-                            Action::RequestKeyboard(..)
-                                | Action::RequestEndSeen(..)
-                                | Action::ComposerCursor(..)
-                        )
+                        && !says_where(action)
                     {
                         asked.push(action.name());
                     }
@@ -597,6 +612,18 @@ mod tests {
                 .in_flight()
                 .and_then(|pending| pending.answer().cloned())
         }
+    }
+
+    /// Whether `action` only says where the keyboard is, which comes beside any
+    /// key: the message box drops its selection when it loses the keyboard.
+    fn says_where(action: &Action) -> bool {
+        matches!(
+            action,
+            Action::RequestKeyboard(..)
+                | Action::RequestEndSeen(..)
+                | Action::ComposerCursor(..)
+                | Action::Composer(_, text_editor::Action::ClearSelection)
+        )
     }
 
     /// The request and the action of the answer among `actions`.
