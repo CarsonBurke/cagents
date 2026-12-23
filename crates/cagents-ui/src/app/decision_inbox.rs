@@ -936,6 +936,7 @@ impl Cagents {
         self.decision_inbox.triage.is_some()
             || !self.decision_inbox.uncounted.is_empty()
             || self.card_awaits_decision(card)
+            || self.card_counts_otherwise(card, session)
             || self
                 .decision_inbox
                 .cached_queue
@@ -949,6 +950,24 @@ impl Cagents {
                             .as_ref()
                             != Some(entry)
                 })
+    }
+
+    /// Whether chat `card` now waits for the user, or has failed, where the
+    /// cached queue says it doesn't, or the other way round. These count by
+    /// the chat's mark alone; see [`DecisionQueue::asking`].
+    fn card_counts_otherwise(&self, card: CardId, session: TerminalId) -> bool {
+        let listed = |cards: &[CardId]| {
+            cards.iter().any(|listed| {
+                *listed == card
+                    || self.card_state(*listed).is_some_and(
+                        |listed| matches!(&listed.kind, CardKind::Chat(chat) if chat.id == session),
+                    )
+            })
+        };
+        let attention = self.sidebar_state.card_attention(card);
+        let queue = &self.decision_inbox.cached_queue;
+        (attention.waits_on_user() && !self.card_says_it_waits(card)) != listed(&queue.asking)
+            || attention.failure().is_some() != listed(&queue.failed)
     }
 
     /// Whether the activity `card` last reported is a decision to make. It is
@@ -1735,6 +1754,31 @@ mod tests {
         );
         assert!(app.decision_inbox.uncounted.is_empty());
         assert!(!app.decision_inbox_outdated_by(working, working_session));
+    }
+
+    /// A chat that waits for something other than a decision, or failed,
+    /// counts by its mark, and so does its going on.
+    #[test]
+    fn a_hidden_chat_that_waits_or_fails_is_counted_until_it_goes_on() {
+        for (state, counts) in [
+            (ActivityState::Waiting, (1, 0)),
+            (ActivityState::Failed, (0, 1)),
+        ] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (chat, _, session) = add_live_chat(&mut app, "elsewhere");
+            show_chat(&mut app, chat, true);
+            publish_requests(&mut app, chat, Vec::new());
+            show_chat(&mut app, chat, false);
+            let counted = |app: &Cagents| {
+                let queue = &app.decision_inbox.cached_queue;
+                (queue.asking.len(), queue.failed.len())
+            };
+            report_activity(&mut app, chat, state);
+            assert_eq!(counted(&app), counts, "{state:?}");
+            report_activity(&mut app, chat, ActivityState::Working);
+            assert_eq!(counted(&app), (0, 0), "{state:?}");
+            assert!(!app.decision_inbox_outdated_by(chat, session), "{state:?}");
+        }
     }
 
     /// A chat on screen says it waits before its request arrives, and leaves
