@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 
 // Only the daemon prices the usage its providers report; every lane shows the result.
 #[cfg(feature = "host")]
+mod responses;
+#[cfg(feature = "host")]
 mod tracker;
+#[cfg(feature = "host")]
+pub use responses::{Context, Response, Speed};
 #[cfg(feature = "host")]
 pub use tracker::{CostTracker, Tokens};
 
