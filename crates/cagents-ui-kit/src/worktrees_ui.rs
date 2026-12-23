@@ -64,6 +64,8 @@ pub enum AgentState {
     /// Waiting on the user, for permission, an answer, a plan's review, or
     /// unnamed.
     Waiting(AttentionState),
+    /// Doing nothing itself while something it left running goes on.
+    Background,
     Idle,
     /// An agent launched in a terminal that has yet to report.
     Starting,
@@ -79,6 +81,7 @@ impl AgentState {
             Self::Waiting(AttentionState::Question) => "waiting for your answer",
             Self::Waiting(AttentionState::Plan) => "waiting for you to review a plan",
             Self::Waiting(_) => "waiting for you",
+            Self::Background => "running something in the background",
             Self::Idle => "idle",
             Self::Starting => "starting",
             Self::Shell => "terminal",
@@ -93,8 +96,9 @@ impl AgentState {
             Self::Waiting(_) => 0,
             Self::Working => 1,
             Self::Starting => 2,
-            Self::Idle => 3,
-            Self::Shell => 4,
+            Self::Background => 3,
+            Self::Idle => 4,
+            Self::Shell => 5,
         }
     }
 
@@ -1768,6 +1772,10 @@ impl<'a> View<'a> {
             (AgentState::Waiting(state), _) => {
                 crate::sidebar::attention_mark(state, design::COMPACT_ICON_SIZE)
             }
+            (AgentState::Background, _) => crate::sidebar::attention_mark(
+                AttentionState::Background,
+                design::COMPACT_ICON_SIZE,
+            ),
             (_, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),

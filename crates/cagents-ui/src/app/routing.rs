@@ -149,7 +149,7 @@ pub(super) use sidebar::{
 pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {
         #[cfg(target_os = "linux")]
-        Message::BrowserDialog(..) => true,
+        Message::BrowserDialog(_, action) => action.is_user_action(),
         Message::TerminalFailure(action) => action.is_user_action(),
         Message::SavedTerminal(action) => action.is_user_action(),
         Message::TerminalTransfer(action) => action.is_user_action(),
@@ -187,7 +187,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::ReviewFilePanelResize { .. }
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)
-        | Message::ContextInspector(_)
         | Message::InspectorToolbar(_)
         // The settings pane sits under a dialog like any other card, so a
         // keystroke aimed at the dialog must not edit a setting behind it.
@@ -198,6 +197,10 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
+        // A dialog that opens during a drag still lets it end.
+        Message::ContextInspector(action) => {
+            *action != crate::inspector::InspectorAction::ResizeFinished
+        }
         Message::Repository(action) => !action.allowed_while_modal(),
         Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::CloseContext(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
         Message::ChatUi(action) => !action.allowed_while_modal(),
@@ -249,7 +252,10 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
         Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
-            !action.answers_confirmation() && !matches!(action, SidebarAction::ListHover(_))
+            // A dialog that opens during a drag still lets it end.
+            !action.answers_confirmation()
+                && !action.is_report()
+                && !matches!(action, SidebarAction::ResizeFinished)
         }
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)
@@ -340,6 +346,8 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardAutomationAndClose(_)
                 | Message::ReturnToCommandBeforeClose
                 | Message::DiscardCommandAndClose(_)
+                | Message::ReturnToFeedbackBeforeClose
+                | Message::DiscardFeedbackAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose
@@ -439,6 +447,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::ChatUi(chat_ui::Action::OpenUrl(_))
             | Message::PullRequestUi(
                 pull_request_ui::Action::Open { .. }
+                    | pull_request_ui::Action::OpenChanges { .. }
                     | pull_request_ui::Action::OpenCheck(_)
                     | pull_request_ui::Action::OpenInBrowser(_)
             )
@@ -478,6 +487,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenAutomations
                     | SidebarAction::OpenWork
                     | SidebarAction::NextDecision
+                    | SidebarAction::NextFailed
             )
             | Message::AgentsUi(crate::agents_ui::Action::Open)
             | Message::DecisionInbox(decision_inbox::Action::Next | decision_inbox::Action::Return)

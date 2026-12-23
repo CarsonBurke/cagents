@@ -195,7 +195,7 @@ impl Cagents {
     /// chat, passing over one that is signed out, or was never confirmed to
     /// be signed in, while another could answer. It depends only on
     /// Accounts, so every window of a device agrees.
-    pub(super) fn default_chat_provider(&self) -> Option<Provider> {
+    pub(in crate::app) fn default_chat_provider(&self) -> Option<Provider> {
         std::iter::once(Provider::Codex)
             .chain(crate::account::Account::REPORTED)
             .filter(|provider| {
@@ -291,8 +291,8 @@ impl Cagents {
         let id = runtime.session.id;
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let account = self.default_account_for_directory(provider, &directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &directory);
-        let mut session = match fresh_chat_session(provider, id, directory, &account, automatic) {
+        let movable = self.project_leaves_account(provider, &directory);
+        let mut session = match fresh_chat_session(provider, id, directory, &account, movable) {
             Ok(session) => session,
             Err(error) => {
                 tracing::debug!(%card, %error, "kept a draft on a provider that can't answer");
@@ -305,6 +305,7 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        carry_project_unchosen(&runtime.session, &mut session);
         tracing::info!(
             %card,
             from = runtime.session.launch.provider.label(),
@@ -960,6 +961,7 @@ impl Cagents {
                 if runtime.model_picker.is_some()
                     || runtime.permission_picker
                     || runtime.account_picker
+                    || runtime.scope_picker.is_some()
                     || runtime.composer_actions
                     || runtime.branch_picker)
             })
@@ -975,10 +977,12 @@ impl Cagents {
         let open = runtime.model_picker.take().is_some()
             || runtime.permission_picker
             || runtime.account_picker
+            || runtime.scope_picker.is_some()
             || runtime.composer_actions
             || runtime.branch_picker;
         runtime.permission_picker = false;
         runtime.close_account_picker();
+        runtime.close_scope_picker();
         runtime.close_footer_menus();
         runtime.picker_keyboard = false;
         open
@@ -1030,6 +1034,7 @@ impl Cagents {
             Err(error) => {
                 // Only binding the folder's account to the launch can fail.
                 self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
                     format!(
                         "Couldn't start a {} chat with the account this folder uses. Pick a different account for it in Accounts, then try again.",
                         provider.label()
@@ -1055,13 +1060,13 @@ impl Cagents {
         working_directory: PathBuf,
     ) -> Result<chat::Session, String> {
         let account = self.default_account_for_directory(provider, &working_directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
+        let movable = self.project_leaves_account(provider, &working_directory);
         let mut session = fresh_chat_session(
             provider,
             TerminalId::new(),
             working_directory,
             &account,
-            automatic,
+            movable,
         )?;
         self.start_in_remembered_permission_mode(&mut session);
         Ok(session)
@@ -2529,7 +2534,7 @@ impl Cagents {
         let note = note.into();
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.note_attempt(note),
-            _ => self.status = Some(TransientNotice::warning(note)),
+            _ => self.status = Some(TransientNotice::warning(Raised::Asked, note)),
         }
     }
 
@@ -2690,6 +2695,7 @@ impl Cagents {
                 .is_some_and(|card| card.existence.is_open())
             {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "The shared workspace changed. Review the conversation before trying again.",
                 ));
             }
@@ -2838,7 +2844,7 @@ impl Cagents {
                     && crate::model::agent_recovery::fresh_recipe(&session.launch.recipe).is_none()
                 {
                     Some(Cow::Borrowed(
-                        "This terminal's launch options cannot be reused for a native conversation.",
+                        "This terminal was started with options chat can't use, so it stays a terminal.",
                     ))
                 } else {
                     None
@@ -2889,10 +2895,12 @@ impl Cagents {
             .notice_pane_name(card)
             .unwrap_or_else(|| "a conversation".to_owned());
         self.status = Some(
-            TransientNotice::error(format!("Could not return {pane} to a terminal."))
-                .with_details(reason)
-                .with_key(NoticeKey::ChatReturn(card))
-                .answering_request(),
+            TransientNotice::error(
+                Raised::Asked,
+                format!("Could not return {pane} to a terminal."),
+            )
+            .with_details(reason)
+            .with_key(NoticeKey::ChatReturn(card)),
         );
         cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
     }
@@ -2911,15 +2919,20 @@ impl Cagents {
             .notice_pane_name(card)
             .unwrap_or_else(|| "a terminal".to_owned());
         let notice = if recovery == chat::Recovery::Retry {
-            TransientNotice::warning(format!("{pane} can't switch to native chat yet."))
+            TransientNotice::warning(
+                Raised::Asked,
+                format!("{pane} can't switch to native chat yet."),
+            )
         } else {
-            TransientNotice::error(format!("Could not switch {pane} to native chat."))
+            TransientNotice::error(
+                Raised::Asked,
+                format!("Could not switch {pane} to native chat."),
+            )
         };
         self.report_notice(
             notice
                 .with_details(reason)
-                .with_key(NoticeKey::ChatAttach(card))
-                .answering_request(),
+                .with_key(NoticeKey::ChatAttach(card)),
         );
         cosmic::task::message(Message::ChromeUi(chrome_ui::Action::ShowNoticesFor(card)))
     }
@@ -2988,15 +3001,15 @@ impl Cagents {
                     | crate::agent::ActivityState::Question
                     | crate::agent::ActivityState::Plan => true,
                     crate::agent::ActivityState::Unknown => return None,
+                    // What it was asked still goes on in the background.
+                    crate::agent::ActivityState::Background => true,
                     // The provider says nothing of what it has not been handed.
-                    crate::agent::ActivityState::Idle if runtime.message_on_its_way() => true,
+                    _ if runtime.message_on_its_way() => true,
                     // Nor can one that has not come up yet say it is idle.
+                    _ if !snapshot.ready && snapshot.error.is_none() => false,
                     crate::agent::ActivityState::Idle
-                        if !snapshot.ready && snapshot.error.is_none() =>
-                    {
-                        false
-                    }
-                    crate::agent::ActivityState::Idle => return None,
+                    | crate::agent::ActivityState::LeftRunning
+                    | crate::agent::ActivityState::Scheduled => return None,
                 }
             }
             // A pane that lost its connection or provider says so already, and
@@ -3077,10 +3090,13 @@ impl Cagents {
             return self.remove_chat_card(card, None).unwrap_or_else(Task::none);
         }
         if self.pane_transfer_pending(card) {
-            let notice = TransientNotice::warning(format!(
-                "{} is moving to a channel. Wait for the move to finish before closing it.",
-                self.notice_pane_subject(card)
-            ));
+            let notice = TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "{} is moving to a channel. Wait for the move to finish before closing it.",
+                    self.notice_pane_subject(card)
+                ),
+            );
             self.report_close_kept_while(card, CloseKeptCondition::Transferring, notice);
             return Task::none();
         }
@@ -3272,6 +3288,14 @@ impl Cagents {
     /// rather than the chat card converted: a conversion is only ever an
     /// exact handoff of one conversation; an unnamed chat starts a fresh CLI.
     pub(super) fn return_chat_locally(&mut self, card: CardId) -> Task<Message> {
+        // Its terminal would start in a project nobody chose, or beside the
+        // same chat opening on another device.
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && let Some((_, note)) = runtime.scope_refusal()
+        {
+            self.say_in_chat(card, note);
+            return Task::none();
+        }
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };
@@ -3290,7 +3314,7 @@ impl Cagents {
         let launch = match local_return_launch(&session, mode) {
             Ok(launch) => launch,
             Err(error) => {
-                self.status = Some(TransientNotice::error(error));
+                self.status = Some(TransientNotice::error(Raised::Asked, error));
                 return Task::none();
             }
         };
@@ -3396,7 +3420,7 @@ impl Cagents {
         // The provider's CLI succeeds the chat it replaces.
         session.recovery_origin = succession.map(|(root, _)| root);
         session.predecessor = succession.map(|(_, chat)| chat);
-        self.insert_filed_terminal_card(session, Some(slot), home)
+        self.insert_filed_terminal_card(session, Some(slot), home, None)
     }
 
     /// The workspace's reservation to remove `card`, taken now unless it is

@@ -141,7 +141,7 @@ fn merged_worktree_notice_acknowledgements_follow_exact_rows_across_window_reope
     let record = |app: &mut Cagents, worktree, fingerprint: &str| {
         app.report_notice(TransientNotice {
             merged_worktree_fingerprint: Some(fingerprint.to_owned()),
-            ..TransientNotice::warning("feature is merged")
+            ..TransientNotice::warning(Raised::Background, "feature is merged")
                 .with_key(NoticeKey::MergedWorktree(worktree))
         });
         app.notices.recent().next().unwrap().id

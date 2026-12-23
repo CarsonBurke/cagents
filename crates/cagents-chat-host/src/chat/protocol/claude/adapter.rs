@@ -1,5 +1,7 @@
 use super::*;
 
+const READ_ONLY: &str = "This saved conversation is read-only; no provider was started";
+
 impl Adapter for Claude {
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Claude {
@@ -35,7 +37,17 @@ impl Adapter for Claude {
         {
             return Err("A correlated Claude prompt requires an idle conversation".into());
         }
-        let mut step = self.command(command)?;
+        let Command::Prompt {
+            text, attachments, ..
+        } = command
+        else {
+            unreachable!("only a prompt is correlated");
+        };
+        if self.history_only {
+            return Err(READ_ONLY.into());
+        }
+        // The run is not the reader's word: what a Stop left stays held.
+        let mut step = self.send_prompt(text, attachments, PromptMode::Send)?;
         let key = step
             .writes
             .iter()
@@ -128,11 +140,17 @@ impl Adapter for Claude {
             return None;
         }
         let proved: Vec<_> = self
-            .queued
+            .held
             .iter()
-            .filter_map(|message| self.submissions.get(&message.id))
-            .filter(|submission| submission.admitted)
-            .map(|submission| submission.input.recovery())
+            .map(|held| &held.input)
+            .chain(
+                self.queued
+                    .iter()
+                    .filter_map(|message| self.submissions.get(&message.id))
+                    .filter(|submission| submission.admitted)
+                    .map(|submission| &submission.input),
+            )
+            .map(QueuedInput::recovery)
             .collect();
         // Optimistically shown submissions have not been reported held by
         // the provider. A later receipt must never claim they were returned.
@@ -299,6 +317,7 @@ impl Adapter for Claude {
             turn.iter()
                 .filter_map(published)
                 .for_each(|steps| plan.publish(steps));
+            self.login.resumed();
             let plan = plan.pinned();
             let mut calls = history.agent_addresses.iter().collect::<Vec<_>>();
             calls.sort_by_key(|(tool, _)| history.agent_tools.get(*tool));
@@ -500,7 +519,19 @@ impl Adapter for Claude {
         if self.history_only {
             self.command(Command::Interrupt)
         } else {
-            self.interrupt(true)
+            self.interrupt(StopBy::Reader)
+        }
+    }
+
+    fn interrupt_by_owner(
+        &mut self,
+        _run: Option<crate::model::RunId>,
+        subagents: bool,
+    ) -> Result<Step, String> {
+        if self.history_only {
+            self.command(Command::Interrupt)
+        } else {
+            self.interrupt(StopBy::Owner { subagents })
         }
     }
 
@@ -510,9 +541,7 @@ impl Adapter for Claude {
                 Command::LoadEarlier => {}
                 Command::Refresh => return Ok(Step::default()),
                 _ => {
-                    return Err(
-                        "This saved conversation is read-only; no provider was started".into(),
-                    );
+                    return Err(READ_ONLY.into());
                 }
             }
         }
@@ -521,13 +550,53 @@ impl Adapter for Claude {
                 text,
                 attachments,
                 mode,
-            } => self.send_prompt(text, attachments, mode),
+            } => {
+                // A command may replace the conversation, so what a Stop left
+                // held waits for a message.
+                let resumes = !text.trim_start().starts_with('/');
+                let waiting = self.queued.len();
+                let mut step = self.send_prompt(text, attachments, mode)?;
+                if resumes {
+                    let written = step.writes.len();
+                    let listed = self.queued.len() > waiting;
+                    self.release_held(&mut step);
+                    if mode == PromptMode::Queue {
+                        // They have waited longer than what is queued now.
+                        step.writes.rotate_left(written);
+                        if listed {
+                            self.queued[waiting..].rotate_left(1);
+                            step.events.push(self.queue_listing());
+                        }
+                    }
+                }
+                Ok(step)
+            }
             Command::RemoveQueued { id } => {
+                if let Some(at) = self
+                    .held
+                    .iter()
+                    .position(|held| held.input.preview.id == id)
+                {
+                    self.held.remove(at);
+                    let mut step = Step::default();
+                    step.events.push(Event::QueueRemoval(chat::QueueRemoval {
+                        id,
+                        removed: true,
+                    }));
+                    self.publish_held(&mut step);
+                    return Ok(step);
+                }
                 if !self.queued.iter().any(|message| message.id == id) {
                     return Err("This Claude message is no longer queued".into());
                 }
+                // A Stop is taking it out of the queue already: it leaves
+                // rather than being held.
+                if self.take_back_from_stop(&id) {
+                    return Ok(Step::default());
+                }
                 self.control(json!({"subtype":"cancel_async_message", "message_uuid":id}))
             }
+            Command::SendQueuedNow if !self.held.is_empty() => self.send_held_now(),
             Command::SendQueuedNow => self.request_send_now(),
             Command::SideQuestion(question) => self.side_question(question),
             Command::RunScheduled { prompt, wakeup } => self.run_scheduled(prompt, wakeup),
@@ -566,7 +635,7 @@ impl Adapter for Claude {
                     .ok_or("Claude has not reported a task for this subagent yet")?;
                 self.control(json!({"subtype":"stop_task", "task_id":task}))
             }
-            Command::Interrupt => self.interrupt(false),
+            Command::Interrupt => self.interrupt(StopBy::Daemon),
             Command::SetModel { model, reasoning } => {
                 if !self.ready {
                     return Err("Claude is still initializing".into());
@@ -698,9 +767,7 @@ impl Adapter for Claude {
             Command::Seek { .. } => {
                 Err("History positions are served by the transcript cache".into())
             }
-            Command::ResumeAfterLogin { .. } => {
-                Err("Live login verification is available for Codex chats".into())
-            }
+            Command::ResumeAfterLogin { failure, .. } => self.verify_login(failure),
             Command::Refresh => self.control(json!({"subtype":"get_context_usage"})),
             Command::LoadEarlier => {
                 let Some(mut history) = self.history.take() else {
@@ -882,6 +949,7 @@ impl Adapter for Claude {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
         }
+        self.publish_level_tasks(&mut step);
         // A conversation whose schedule cagents keeps shows that one.
         if let Some(schedule) = self.schedule.take_change()
             && !self.owned_schedule

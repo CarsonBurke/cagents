@@ -368,6 +368,9 @@ impl<'a> Failure<'a> {
             Some(classified) => classified,
             None => (Some(reported_kind?), Cow::Borrowed("")),
         };
+        let claude_login = (provider == Provider::Claude)
+            .then(|| super::claude_login::ClaudeLogin::parse(message))
+            .flatten();
         let lower = signal.to_ascii_lowercase();
         let contains = |needles: &[&str]| needles.iter().any(|s| lower.contains(s));
         // The runtime's own exit reports lead their message; provider text
@@ -375,7 +378,11 @@ impl<'a> Failure<'a> {
         let runtime_report = signal.trim_start();
         let reached = reached_limit(&signal);
         let timed_out = actor_transport::timed_out(runtime_report);
-        let kind = if let Some(kind) = structured_kind {
+        let kind = if claude_login.is_some() {
+            // Before the text's own error type, which can't say whose
+            // credentials were refused.
+            FailureKind::Authentication
+        } else if let Some(kind) = structured_kind {
             kind
         } else if timed_out.is_some() {
             FailureKind::Unresponsive
@@ -460,46 +467,49 @@ impl<'a> Failure<'a> {
         let reset = (kind == FailureKind::AccountLimit)
             .then(|| reported_reset(&signal))
             .flatten();
-        let (mut summary, action) = match kind {
-            FailureKind::AccountLimit => (
+        let (mut summary, action) = match (kind, claude_login) {
+            (FailureKind::Authentication, Some(login)) => {
+                (login.summary().to_owned(), login.action())
+            }
+            (FailureKind::AccountLimit, _) => (
                 format!("{name} {} limit reached", limit_name(reached)),
                 limit_action(limit_name(reached)),
             ),
             // Antigravity's sign-in is in the desktop keyring only where it
             // is too old to keep it where its agents can read it.
-            FailureKind::Authentication if super::sign_in_needs_update(provider, &signal) => (
+            (FailureKind::Authentication, _) if super::sign_in_needs_update(provider, &signal) => (
                 "Antigravity needs an update to sign in".to_owned(),
                 "Update Antigravity by running agy update, then sign in to it again from cagents.",
             ),
-            FailureKind::Authentication if provider == Provider::Antigravity => (
+            (FailureKind::Authentication, _) if provider == Provider::Antigravity => (
                 format!("{name} sign-in needs attention"),
                 "Sign in to Antigravity again from cagents. Agents in cagents read this sign-in from a file, not the desktop keyring.",
             ),
-            FailureKind::Authentication => (
+            (FailureKind::Authentication, _) => (
                 format!("{name} sign-in needs attention"),
                 "Check the selected account and sign in again.",
             ),
-            FailureKind::NoAllowance => (
+            (FailureKind::NoAllowance, _) => (
                 format!("{name} has no usage allowance on this login"),
                 "Add a subscription to this login, or sign in with one that has it, then send your message again.",
             ),
-            FailureKind::Capacity => (
+            (FailureKind::Capacity, _) => (
                 format!("{name} is temporarily at capacity"),
                 "Try again in a few minutes.",
             ),
-            FailureKind::Connection => (
+            (FailureKind::Connection, _) => (
                 format!("{name} connection was interrupted"),
                 "Check your internet connection, then try again.",
             ),
-            FailureKind::Interrupted => (
+            (FailureKind::Interrupted, _) => (
                 format!("{name} request was interrupted"),
                 "Check what was done before you continue.",
             ),
-            FailureKind::OutOfMemory => (
+            (FailureKind::OutOfMemory, _) => (
                 format!("{program} stopped because the computer ran out of memory"),
                 "Free up some memory, then resume the conversation.",
             ),
-            FailureKind::CommandOutOfMemory => (
+            (FailureKind::CommandOutOfMemory, _) => (
                 // Its step reads "failed", as the agent reported it: this
                 // says why, in the same word.
                 COMMAND_STOP_SUMMARY.to_owned(),
@@ -507,13 +517,13 @@ impl<'a> Failure<'a> {
                 // after the agent finishes.
                 "The agent was told the command failed.",
             ),
-            FailureKind::Exited => (
+            (FailureKind::Exited, _) => (
                 exit_summary(program, &signal),
                 // The stopped chat's controls offer what fits, Resume or Try
                 // again, and the notice's details hold what it reported.
                 "",
             ),
-            FailureKind::Unresponsive => (
+            (FailureKind::Unresponsive, _) => (
                 if timed_out == Some(true) {
                     format!("{program} didn't respond in time")
                 } else {
@@ -535,6 +545,15 @@ impl<'a> Failure<'a> {
                 limit_name(reached).to_ascii_lowercase(),
                 reset.to_ascii_lowercase()
             )),
+            // Claude words one refused sign-in differently from one request
+            // to the next, and signing in answers them all. Read from the
+            // words alone, which the item it repeats has too.
+            None if super::claude_login::ClaudeLogin::parse(text).is_some_and(|login| {
+                provider == Provider::Claude && login.renewed_by_sign_in()
+            }) =>
+            {
+                Cow::Borrowed("claude:sign-in")
+            }
             // The adapter's report of an error and the item it repeats
             // are one failure.
             None => Cow::Borrowed(text),

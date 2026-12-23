@@ -103,6 +103,12 @@ pub(in crate::app) fn add_id() -> widget::Id {
     widget::Id::new("accounts.add")
 }
 
+/// Whichever of the pane's menus is open, where the keyboard goes with it:
+/// opening one closes the others.
+pub(in crate::app) fn open_menu_id() -> widget::Id {
+    widget::Id::new("accounts.open-menu")
+}
+
 /// An account row's actions control.
 pub(in crate::app) fn menu_id(account: &AccountId) -> widget::Id {
     use std::hash::{Hash, Hasher};
@@ -828,6 +834,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
     );
     widget::container(widget::column::with_children(items).spacing(space::XXS))
+        .id(open_menu_id())
         .width(300)
         .into()
 }
@@ -1033,6 +1040,7 @@ fn provider_menu<'a>(state: &State, provider: Provider) -> Element<'a, Message> 
             widget::container(crate::ui_controls::pointer_moves_focus(
                 widget::column::with_children(vec![turn_off_item(provider)]),
             ))
+            .id(open_menu_id())
             .width(300)
             .into()
         }),
@@ -1100,12 +1108,12 @@ fn group<'a>(
     // The choice of the account new chats start on, where there is one.
     let choosing = state.starts_new_work(provider, state.now_ms);
     if let Some(starts) = &choosing {
-        lines.push(automatic_row(provider, starts.automatic));
+        lines.push(automatic_row(provider, starts.default.is_none()));
     }
     // Where the pane's project has an account of its own, cagents' pick
     // outside it is not where its new chats start, so no row is marked
     // as in use; the project's own account has its name beside it instead.
-    let project_decides = choosing.is_some() && app.starts_new_work(provider).is_none();
+    let project_decides = app.project_decides(provider);
     let suggestion = suggestion(app, provider);
     for account in &rows {
         let choice = choosing
@@ -1205,13 +1213,16 @@ fn card<'a>(lines: Vec<Element<'a, Message>>) -> Element<'a, Message> {
 }
 
 /// How `account`'s choice of where new chats start is drawn: the reader's
-/// choice, the one cagents made while it chooses, or neither.
+/// choice, the one cagents made because it chooses or because the reader's
+/// is out, or neither.
 fn choice_of(starts: &StartsNewWork, account: &AccountState) -> crate::ui_controls::Choice {
     use crate::ui_controls::Choice;
-    match (starts.account == account.id, starts.automatic) {
-        (false, _) => Choice::Off,
-        (true, false) => Choice::Chosen,
-        (true, true) => Choice::InUse,
+    if starts.default.as_ref() == Some(&account.id) {
+        Choice::Chosen
+    } else if starts.chose(&account.id) {
+        Choice::InUse
+    } else {
+        Choice::Off
     }
 }
 

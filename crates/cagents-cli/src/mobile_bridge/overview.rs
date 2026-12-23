@@ -1,4 +1,6 @@
-//! One read-only, connection-scoped subscription for a phone's overview.
+//! A read-only, connection-scoped subscription to what one of a phone's
+//! overviews shows: its sessions and notices here, its work in progress in
+//! [`board`](super::board).
 
 use std::{
     collections::HashMap,
@@ -21,6 +23,19 @@ use cagents::{
     workspace_model::WorkspaceModel,
 };
 
+/// What a [`Watch`] keeps the phone's copy of.
+pub(super) trait Topic: Send + 'static {
+    /// Subscribes `control` to changes, then reads what to send first, so that
+    /// a change that races the read is still announced.
+    fn open(&mut self, control: &mut ControlClient) -> Result<api::Event, Failure>;
+
+    /// Blocks until the daemon announces a change.
+    fn changed(&mut self, control: &mut ControlClient) -> Result<(), ControlError>;
+
+    /// What to send now.
+    fn read(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError>;
+}
+
 pub(super) struct Watch {
     stop: WatchSocket,
     active: Arc<AtomicBool>,
@@ -31,7 +46,7 @@ impl Watch {
     pub(super) fn start(
         socket: &Path,
         proof: &HostSessionProof,
-        topic: MobileWatch,
+        mut topic: impl Topic,
         id: u64,
         outbox: &Outbox,
     ) -> Result<Self, Failure> {
@@ -54,7 +69,7 @@ impl Watch {
                     publish.error(Some(id), stopped());
                     return;
                 }
-                let open = || -> Result<_, Failure> {
+                let mut open = || -> Result<_, Failure> {
                     let mut control = ControlClient::connect_observing_socket(&socket, |stream| {
                         worker_stop.register(stream)
                     })
@@ -64,21 +79,16 @@ impl Watch {
                             "The computer's cagents daemon was replaced.".into(),
                         ));
                     }
-                    control.watch_mobile(topic).map_err(daemon_lost)?;
-                    // Register before reading so a racing change arms another read.
-                    let mut overview = Overview::new(topic);
-                    let initial = overview
-                        .snapshot(&mut control)
-                        .map_err(|error| Failure::DaemonLost(lost(&error)))?;
-                    Ok((control, overview, initial))
+                    let initial = topic.open(&mut control)?;
+                    Ok((control, initial))
                 };
                 match open() {
-                    Ok((mut control, mut overview, event)) => {
+                    Ok((mut control, event)) => {
                         publish.ok(id);
                         publish
                             .send_while_watched(&watching, api::ServerLine::Event(event.clone()));
                         if let Err(error) =
-                            follow(&mut control, &mut overview, event, &publish, &watching)
+                            follow(&mut control, &mut topic, event, &publish, &watching)
                         {
                             publish.close_while_watched(&watching, lost(&error));
                         }
@@ -116,8 +126,8 @@ impl Drop for Watch {
     }
 }
 
-/// One watch's reads of its topic.
-struct Overview {
+/// The sessions or the notices.
+pub(super) struct Overview {
     topic: MobileWatch,
     /// The shared model the last sessions snapshot arranged its projects by.
     /// Most sessions changes are session activity, which leaves the model
@@ -127,11 +137,33 @@ struct Overview {
 }
 
 impl Overview {
-    fn new(topic: MobileWatch) -> Self {
-        Self { topic, model: None }
+    pub(super) fn sessions() -> Self {
+        Self {
+            topic: MobileWatch::Sessions,
+            model: None,
+        }
     }
 
-    fn snapshot(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError> {
+    pub(super) fn notifications() -> Self {
+        Self {
+            topic: MobileWatch::Notifications,
+            model: None,
+        }
+    }
+}
+
+impl Topic for Overview {
+    fn open(&mut self, control: &mut ControlClient) -> Result<api::Event, Failure> {
+        control.watch_mobile(self.topic).map_err(daemon_lost)?;
+        self.read(control)
+            .map_err(|error| Failure::DaemonLost(lost(&error)))
+    }
+
+    fn changed(&mut self, control: &mut ControlClient) -> Result<(), ControlError> {
+        control.next_mobile_change()
+    }
+
+    fn read(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError> {
         match self.topic {
             MobileWatch::Sessions => sessions(control, &mut self.model),
             MobileWatch::Notifications => {
@@ -139,7 +171,7 @@ impl Overview {
                 Ok(api::Event::Notifications(api::Notifications { notices }))
             }
             MobileWatch::Conversation(_) | MobileWatch::BridgePresence => {
-                unreachable!("only session and notification watches project an overview")
+                unreachable!("only the sessions and the notices are an overview")
             }
         }
     }
@@ -222,17 +254,17 @@ fn current_model<'a>(
 
 fn follow(
     control: &mut ControlClient,
-    overview: &mut Overview,
+    topic: &mut impl Topic,
     mut last: api::Event,
     outbox: &Outbox,
     active: &AtomicBool,
 ) -> Result<(), ControlError> {
     loop {
-        control.next_mobile_change()?;
+        topic.changed(control)?;
         if !outbox.wait_for_room(active) {
             return Ok(());
         }
-        let event = overview.snapshot(control)?;
+        let event = topic.read(control)?;
         if event != last {
             last = event.clone();
             outbox.send_while_watched(active, api::ServerLine::Event(event));
@@ -275,7 +307,7 @@ mod tests {
         };
         let (outbox, lines) = Outbox::new();
         let deadline = Duration::from_secs(5);
-        let watch = Watch::start(&path, &proof, MobileWatch::Notifications, 1, &outbox)
+        let watch = Watch::start(&path, &proof, Overview::notifications(), 1, &outbox)
             .unwrap_or_else(|_| panic!("the watch started"));
         let (mut socket, _) = listener.accept().unwrap();
         socket.set_read_timeout(Some(deadline)).unwrap();
@@ -385,7 +417,7 @@ mod tests {
             assert!(read_frame::<ClientEnvelope>(&mut wire).unwrap().is_none());
         });
 
-        let watch = Watch::start(&path, &proof, MobileWatch::Notifications, 1, &outbox)
+        let watch = Watch::start(&path, &proof, Overview::notifications(), 1, &outbox)
             .unwrap_or_else(|_| panic!("the watch opened"));
         change.recv_timeout(deadline).unwrap();
         let line = || match lines.outgoing.recv_timeout(deadline).unwrap() {
@@ -582,7 +614,7 @@ mod tests {
             assert!(read_frame::<ClientEnvelope>(&mut wire).unwrap().is_none());
         });
 
-        let watch = Watch::start(&path, &proof, MobileWatch::Sessions, 1, &outbox)
+        let watch = Watch::start(&path, &proof, Overview::sessions(), 1, &outbox)
             .unwrap_or_else(|_| panic!("the watch opened"));
         let line = || match lines.outgoing.recv_timeout(deadline).unwrap() {
             Outgoing::Line(line) => line,
@@ -618,7 +650,7 @@ mod tests {
                 FrameCodec, MAX_FRAME_BYTES,
                 named::{
                     ChatPendingRequests, ChatPendingRequestsReply, Frame, MobileSession,
-                    MobileSessions, NamedEnvelope, Operation, PendingRequestLine,
+                    MobileSessions, NamedEnvelope, Operation, PendingRequestLine, Recorded,
                 },
             },
         };
@@ -650,6 +682,7 @@ mod tests {
             cache: None,
             context: None,
             request,
+            background: None,
         };
         let line = |summary: &str| RequestSummary {
             kind: RequestKind::Approval,
@@ -715,6 +748,7 @@ mod tests {
                     };
                     assert_eq!(list.capability(), Some(MobileSessions::CAPABILITY));
                     let fallback = sessions.is_none();
+                    let sessions: <MobileSessions as Operation>::Reply = Recorded(sessions);
                     let reply = NamedEnvelope::new(
                         PROTOCOL_VERSION,
                         list.request_id,

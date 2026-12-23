@@ -5,7 +5,7 @@ mod hosted;
 
 use hosted::hosted_sessions;
 pub(super) use hosted::live_session;
-pub(in crate::host) use hosted::{Live, live_sessions};
+pub(in crate::host) use hosted::{Live, live_sessions, tally};
 
 use super::{SharedHost, caller, registry};
 use crate::host::model::SessionDirectorySnapshot;
@@ -507,7 +507,8 @@ pub(super) fn list(
             placement.remove(&live.id);
             continue;
         }
-        let (sandbox_pending, sandbox_request) = host
+        // The live state already counts it as a wait for permission.
+        let (_, sandbox_request) = host
             .services()
             .sandbox_approvals()
             .directory_overlay(live.id, Some(&live.directory));
@@ -517,11 +518,6 @@ pub(super) fn list(
                 .filter(|_| !live.exited)
                 .and_then(|chat| chat.request_summary(Some(&live.directory)))
         });
-        let state = if sandbox_pending {
-            crate::agent::ActivityState::Approval
-        } else {
-            live.state
-        };
         let entry = Entry {
             id: live.id,
             surface: live.surface,
@@ -546,7 +542,7 @@ pub(super) fn list(
                         .map(|channel| channel.title.clone())
                 })
                 .or(live.terminal_title),
-            state,
+            state: live.state,
             directory: Some(live.directory),
             worktree,
             project_name: project
@@ -620,6 +616,7 @@ pub(super) fn list(
                 failure
             }),
             active_at: None,
+            background: live.background,
         };
         if relation == Relation::Myself {
             me = Some(member);
@@ -659,8 +656,11 @@ pub(super) fn list(
                 | ActivityState::Question
                 | ActivityState::Plan => 0,
                 ActivityState::Working => 1,
-                ActivityState::Idle => 2,
-                ActivityState::Unknown => 3,
+                ActivityState::Background
+                | ActivityState::LeftRunning
+                | ActivityState::Scheduled => 2,
+                ActivityState::Idle => 3,
+                ActivityState::Unknown => 4,
             },
             // Sessions outside every open project come after those in one.
             entry.project_name.is_none(),
@@ -752,6 +752,7 @@ fn saved_chats(
                 title: Some(pane.shown_title().to_owned()).filter(|title| !title.is_empty()),
                 terminal_title: None,
                 state: ActivityState::Idle,
+                background: None,
                 hook_work_expires_at: None,
                 directory: session.launch.recipe.working_directory.clone(),
                 exited: true,
@@ -1005,6 +1006,7 @@ mod tests {
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
+            resets_unread: None,
         };
         let remaining = RemainingWindow::of(&usage, now);
         SessionAccount {

@@ -339,3 +339,47 @@ fn this_computers_saved_conversations_appear_only_once_there_are_some() {
             .any(|name| name.contains("aved conversations"))
     );
 }
+
+/// The page comes back by itself once a sign-in started there works, and the
+/// project still waits for its conversation. A sign-in started anywhere else
+/// that leads back to nothing leaves its tab to the reader.
+#[test]
+fn a_sign_in_started_here_closes_its_tab_and_keeps_the_wait() {
+    for from_page in [true, false] {
+        let mut app = app_with(&[(Provider::Claude, UsageStatus::NeedsLogin)]);
+        app.active_workspace = Some("/fixture".into());
+        let _ = app.sync_start_page();
+        let id = app.account_ui.sign_in_account(Provider::Claude).unwrap();
+        let _ = app.update(if from_page {
+            Message::Start(Action::SignIn(id.clone()))
+        } else {
+            Message::AccountUi(account_ui::Action::SignIn(id.clone()))
+        });
+        let owner = app.account_ui.probe_owner(&id).unwrap();
+        let _ = app.update(Message::AccountUi(account_ui::Action::LoginReady {
+            owner,
+            id,
+            provider: Provider::Claude,
+            device: false,
+            program: Ok(("/tools/claude".into(), None)),
+        }));
+        let sign_in = app.workspace.focused().expect("the sign-in's terminal");
+        assert_eq!(app.card_signs_in_to(sign_in), Some(Provider::Claude));
+        assert_eq!(app.start_ui.signing_in.is_some(), from_page);
+
+        app.retire_ended_terminal(sign_in, 0, None, false);
+        let _ = app.sync_sign_ins();
+        let _ = app.update(Message::AccountUi(account_ui::Action::SignInWorked(
+            sign_in,
+        )));
+        assert_eq!(
+            app.terminal_close_state.completed_release == Some(sign_in),
+            from_page,
+            "started from the page: {from_page}"
+        );
+        if from_page {
+            let _ = app.sync_start_page();
+            assert_eq!(app.start_ui.waiting_in, app.active_workspace);
+        }
+    }
+}

@@ -109,6 +109,13 @@ pub struct Topology {
     pub active_sessions: usize,
     pub waiting_sessions: usize,
     pub idle_sessions: usize,
+    /// Those that do nothing themselves while something they started runs,
+    /// whether or not they wait for it.
+    #[serde(default)]
+    pub background_sessions: usize,
+    /// Those that do nothing until a turn they scheduled is due.
+    #[serde(default)]
+    pub scheduled_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -127,6 +134,11 @@ pub struct ScopeRollup {
     pub active_sessions: usize,
     pub waiting_sessions: usize,
     pub idle_sessions: usize,
+    /// See [`Topology::background_sessions`].
+    #[serde(default)]
+    pub background_sessions: usize,
+    #[serde(default)]
+    pub scheduled_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -166,6 +178,10 @@ impl ScopeRollup {
             self.waiting_sessions += 1;
         } else if member.session.state == ActivityState::Working {
             self.active_sessions += 1;
+        } else if member.session.state.runs_in_background() {
+            self.background_sessions += 1;
+        } else if member.session.state == ActivityState::Scheduled {
+            self.scheduled_sessions += 1;
         } else {
             self.idle_sessions += 1;
         }
@@ -351,6 +367,8 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
         active_sessions: totals.active_sessions,
         waiting_sessions: totals.waiting_sessions,
         idle_sessions: totals.idle_sessions,
+        background_sessions: totals.background_sessions,
+        scheduled_sessions: totals.scheduled_sessions,
         exited_sessions: totals.exited_sessions,
         delegated_agents: totals.delegated_agents,
         pending_requests: totals.pending_requests,
@@ -519,13 +537,17 @@ fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
         1
     };
     let activity_tier = if member.exited {
-        3
+        4
     } else if is_waiting(member) {
         0
     } else if member.session.state == ActivityState::Working {
         1
-    } else {
+    } else if member.session.state.runs_in_background()
+        || member.session.state == ActivityState::Scheduled
+    {
         2
+    } else {
+        3
     };
     let title = member.session.title.as_deref().unwrap_or("");
     (caller_tier, activity_tier, title, member.session.id)
@@ -591,6 +613,7 @@ mod tests {
             cache: None,
             context: tokens.map(|(tokens, budget)| ContextUsage { tokens, budget }),
             request: None,
+            background: None,
         }
     }
 
@@ -736,6 +759,46 @@ mod tests {
         assert_eq!(report.projects[0].worktrees.len(), 2);
         assert_eq!(report.projects[1].project_name, "beta");
         assert_eq!(report.projects[1].rollup.exited_sessions, 1);
+    }
+
+    /// An agent that has something running or a turn scheduled is not counted
+    /// idle, and those with a schedule are told apart.
+    #[test]
+    fn counts_background_and_scheduled_agents_apart_from_idle_ones() {
+        let sessions = [
+            ActivityState::Idle,
+            ActivityState::Background,
+            ActivityState::LeftRunning,
+            ActivityState::Scheduled,
+        ]
+        .map(|state| {
+            let lineage = Lineage(TerminalId::new());
+            member(
+                "a",
+                Provider::Claude,
+                state,
+                lineage,
+                None,
+                None,
+                None,
+                None,
+            )
+        });
+        let totals = build_rollup(&Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: sessions.into(),
+        })
+        .totals;
+        assert_eq!(
+            (
+                totals.active_sessions,
+                totals.background_sessions,
+                totals.scheduled_sessions,
+                totals.idle_sessions
+            ),
+            (0, 2, 1, 1)
+        );
     }
 
     #[test]

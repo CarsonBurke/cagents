@@ -5,7 +5,7 @@ use super::tests::{busy_activity, confirm_courier_turn};
 use super::*;
 
 /// A ready adapter for a CLI that advertises Send now, with a turn running.
-fn working() -> Claude {
+pub(super) fn working() -> Claude {
     let mut adapter = Claude {
         ready: true,
         ..Default::default()
@@ -22,7 +22,7 @@ fn working() -> Claude {
 
 /// Queues `text` as `mode` and returns its ID, admitted by the CLI when
 /// `admitted` says so.
-fn queue(adapter: &mut Claude, text: &str, mode: PromptMode, admitted: bool) -> String {
+pub(super) fn queue(adapter: &mut Claude, text: &str, mode: PromptMode, admitted: bool) -> String {
     let step = adapter.send_prompt(text.into(), vec![], mode).unwrap();
     let id = string(&step.writes[0], "uuid").to_owned();
     if admitted {

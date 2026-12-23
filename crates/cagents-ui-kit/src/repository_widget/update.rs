@@ -107,8 +107,14 @@ impl RepositoryRuntime {
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
                 | RepositoryAction::CopyImage { .. }
-        ) {
-            self.toolbar_overflow_open = false;
+        ) && std::mem::take(&mut self.toolbar_overflow_open)
+        {
+            // The control that was pressed goes with the overflow. An action
+            // that moves the keyboard itself comes after, so it has it.
+            return Task::batch([
+                crate::ui_controls::return_focus(toolbar_overflow_id(action.card())),
+                self.update_inner(action),
+            ]);
         }
         match action {
             RepositoryAction::RefreshFiles { card } => self.initial_load(card),
@@ -1307,9 +1313,7 @@ impl RepositoryRuntime {
                             }
                             document.durability_warning = match durability {
                                 SaveDurability::Durable => None,
-                                SaveDurability::Unconfirmed { error } => Some(format!(
-                                    "The file was replaced on disk, but its durability could not be confirmed: {error}. Reload from disk or retry the save before leaving."
-                                )),
+                                SaveDurability::Unconfirmed { error } => Some(error),
                             };
                             saved = true;
                         }
@@ -1330,12 +1334,12 @@ impl RepositoryRuntime {
                         }
                         Err(error) => {
                             let error = error.to_string();
-                            document.error = Some(
-                                document
-                                    .durability_warning
-                                    .as_ref()
-                                    .map_or(error.clone(), |warning| format!("{error} {warning}")),
-                            );
+                            document.error = Some(if document.durability_warning.is_some() {
+                                let stop = if error.ends_with('.') { "" } else { "." };
+                                format!("{error}{stop} {UNCONFIRMED_SAVE}")
+                            } else {
+                                error
+                            });
                         }
                     }
                 }
@@ -2246,9 +2250,12 @@ impl RepositoryRuntime {
                 ticket,
                 result,
             } => self.finish_find_replacement(card, ticket, result),
-            RepositoryAction::ToggleToolbarOverflow { .. } => {
+            RepositoryAction::ToggleToolbarOverflow { card } => {
                 self.toolbar_overflow_open = !self.toolbar_overflow_open;
-                Task::none()
+                if !self.toolbar_overflow_open {
+                    return Task::none();
+                }
+                crate::ui_controls::enter_popover(toolbar_overflow_content_id(card))
             }
             RepositoryAction::CloseToolbarOverflow { .. } => {
                 self.toolbar_overflow_open = false;

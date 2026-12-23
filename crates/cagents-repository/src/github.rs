@@ -1430,6 +1430,26 @@ pub enum GitHubError {
     Inspection(String),
 }
 
+/// Whether what `gh` or `git` said about a read of GitHub, as
+/// [`GitHubError::reported_detail`] gives it, is that this computer couldn't
+/// connect, rather than what GitHub answered.
+pub fn is_connection_failure(reason: &str) -> bool {
+    const SAID: &[&str] = &[
+        // gh, of a name it couldn't look up.
+        "error connecting to ",
+        // Its Go client, of any other failure to connect.
+        "dial tcp",
+        "tls handshake timeout",
+        // git's curl.
+        "could not resolve host",
+        "couldn't connect to server",
+        "could not connect to server",
+        "failed to connect to ",
+    ];
+    let reason = reason.to_ascii_lowercase();
+    SAID.iter().any(|said| reason.contains(said))
+}
+
 impl GitHubError {
     /// What a surface reports about this failure: for a `gh` that exited
     /// non-zero, the line it wrote about why, rather than its exit status.
@@ -1502,6 +1522,15 @@ pub enum GitHubAvailability {
 impl GitHubAvailability {
     pub fn refresh_succeeded(&self) -> bool {
         !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
+    }
+
+    /// Whether nothing can be read from GitHub until gh is installed,
+    /// upgraded or signed in.
+    pub fn needs_setup(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingCli | Self::UnsupportedCli | Self::Unauthenticated
+        )
     }
 
     pub fn guidance(&self) -> String {

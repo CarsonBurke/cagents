@@ -100,6 +100,17 @@ class WaitingAgentSceneTests(unittest.TestCase):
         self.assertIn("drive click 455,821", commands)
         self.assertIn("shot finished", commands)
 
+    def test_shoots_a_command_left_running_and_once_it_ended(self):
+        self.view("closed", (44, 180, 64, "Check"))
+        self.view("opened", (300, 350, 56, "finishes."), (410, 812, 90, "Message"),
+                  ref_prefix="a")
+        result = self.run_scene("command")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        commands = (self.task / "commands").read_text().splitlines()
+        self.assertEqual([line for line in commands if line.startswith("shot ")],
+                         ["shot running-card", "shot running-board",
+                          "shot ended-card", "shot ended-board"])
+
     def test_opens_provisional_channel_without_a_composer_hint(self):
         self.view("closed", (44, 180, 64, "Open channel New channel, 1 chat"),
                   width=900, ref_prefix="a")

@@ -58,14 +58,21 @@ pub(super) struct State {
 }
 
 /// A sign-in started from the page. Its terminal takes the page's place, and
-/// closes once the sign-in succeeds, which brings the person back.
+/// closes once the sign-in works (see [`Cagents::sign_in_worked`]), which
+/// brings the person back.
 #[derive(Debug)]
 struct SigningIn {
     account: AccountId,
     terminal: Option<TerminalId>,
-    /// It succeeded, and its terminal is about to close. What the project
-    /// waited for is still wanted until then.
-    succeeded: bool,
+}
+
+impl State {
+    /// Whether the sign-in that runs in `terminal` was started here.
+    pub(super) fn signs_in_through(&self, terminal: TerminalId) -> bool {
+        self.signing_in
+            .as_ref()
+            .is_some_and(|signing_in| signing_in.terminal == Some(terminal))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,10 +88,6 @@ pub enum Action {
     AgentsShown,
     /// Time to see whether the agent being installed is there.
     LookForInstalled,
-    SignedIn {
-        account: AccountId,
-        card: CardId,
-    },
     /// An agent became ready in a project that waited for one.
     AgentReady,
     /// Every agent turned out to need installing or signing in to, after a
@@ -207,7 +210,6 @@ impl Cagents {
                 self.start_ui.signing_in = Some(SigningIn {
                     account: account.clone(),
                     terminal: None,
-                    succeeded: false,
                 });
                 self.update_account_ui(account_ui::Action::SignIn(account))
             }
@@ -225,7 +227,10 @@ impl Cagents {
             }
             Action::CopyInstallCommand(provider) => {
                 chat_ui::invalidate_copy_intent();
-                self.status = Some(TransientNotice::success("Copied the install command"));
+                self.status = Some(TransientNotice::success(
+                    Raised::Asked,
+                    "Copied the install command",
+                ));
                 iced::clipboard::write(account_ui::install_command(provider).to_owned())
             }
             Action::AgentsShown => {
@@ -233,17 +238,6 @@ impl Cagents {
                 self.accounts_pane_shown_again()
             }
             Action::LookForInstalled => self.watch_for_installed(),
-            Action::SignedIn { account, card } => {
-                // The terminal is what says the sign-in finished, so that is
-                // recorded before it goes.
-                self.account_ui.look_again();
-                self.refresh_login_watch(&account, account_ui::now_ms());
-                let closed = self.close_card_in_turn(card);
-                Task::batch([
-                    closed,
-                    self.update_account_ui(account_ui::Action::Refresh(account)),
-                ])
-            }
             Action::AgentReady => {
                 if self.start_page() == Some(Page::Scoped) {
                     self.ensure_default_pane()
@@ -283,7 +277,7 @@ impl Cagents {
         }
         let page = self.start_page();
         let mut tasks = Vec::new();
-        tasks.extend(self.follow_sign_in());
+        self.follow_sign_in();
         tasks.extend(self.follow_agent_wait(page));
         if self.default_chat_without_agent().is_some() {
             tasks.push(cosmic::task::message(Message::Start(Action::NoAgentUsable)));
@@ -307,45 +301,35 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// Brings the person back once the sign-in they started here succeeds.
-    /// One that failed stays, as its terminal says why.
-    fn follow_sign_in(&mut self) -> Option<Task<Message>> {
-        let signing_in = self.start_ui.signing_in.as_mut()?;
+    /// Follows the sign-in started here until its terminal closes. One that
+    /// failed is no longer followed, and stays, as its terminal says why.
+    fn follow_sign_in(&mut self) {
+        let Some(signing_in) = self.start_ui.signing_in.as_mut() else {
+            return;
+        };
         if signing_in.terminal.is_none() {
             signing_in.terminal = self.account_ui.sign_in_terminal_of(&signing_in.account);
         }
-        let account = signing_in.account.clone();
-        let Some(terminal) = signing_in.terminal else {
-            let preparing = self
-                .account_ui
-                .account(&account)
-                .is_some_and(|state| self.account_sign_in_running(&state.account));
-            if !preparing {
-                self.start_ui.signing_in = None;
+        let followed = match signing_in.terminal {
+            None => {
+                let account = &signing_in.account;
+                self.account_ui
+                    .account(account)
+                    .is_some_and(|state| self.account_sign_in_running(&state.account))
             }
-            return None;
+            Some(terminal) => self.durable.cards.iter().any(|card| match &card.kind {
+                CardKind::Terminal(session) => {
+                    session.id == terminal
+                        && card.existence.is_open()
+                        && self.sign_in_end(card.id, session)
+                            != Some(account_ui::SignInEnd::Unfinished)
+                }
+                _ => false,
+            }),
         };
-        let pane = self.durable.cards.iter().find_map(|card| match &card.kind {
-            CardKind::Terminal(session) if session.id == terminal && card.existence.is_open() => {
-                Some((card.id, session))
-            }
-            _ => None,
-        });
-        let succeeded = match pane {
-            Some(_) if signing_in.succeeded => return None,
-            Some((_, session)) if !terminal_ended(session) => return None,
-            Some((card, session)) => account_ui::signed_in(session).then_some(card),
-            None => None,
-        };
-        let Some(card) = succeeded else {
+        if !followed {
             self.start_ui.signing_in = None;
-            return None;
-        };
-        self.start_ui.signing_in.as_mut()?.succeeded = true;
-        Some(cosmic::task::message(Message::Start(Action::SignedIn {
-            account,
-            card,
-        })))
+        }
     }
 
     /// Opens the conversation a project waited for, once an agent is ready
