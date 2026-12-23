@@ -2955,10 +2955,14 @@ fn keypad_encodes_modifiers(
 
 /// Whether Shift went into the text the key typed, as it does into `A` and
 /// `!`, but not into the space Shift+Space types: that is what the key types
-/// without it, so a program asking for modifiers is told of the Shift.
+/// without it, so a program asking for modifiers is told of the Shift. On the
+/// keypad Shift stands in for Num Lock, and so picks each character there.
 fn shift_typed(input: &KeyInput) -> bool {
     input.modifiers.shift
         && input.text.as_ref().is_some_and(|text| {
+            if let TerminalKey::Keypad(key) = input.key {
+                return key != KeypadKey::Enter;
+            }
             input.unshifted_codepoint.is_none_or(|unshifted| {
                 // Caps Lock and Shift type `a` between them.
                 unshifted.is_alphabetic() || !text.chars().eq([unshifted])

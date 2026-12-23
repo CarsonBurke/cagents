@@ -5449,6 +5449,9 @@ fn keypad_keys_type_navigate_and_switch_to_application_mode() {
         // The kitty protocol has codes of its own for the keypad.
         (kitty, digit, Some("7"), none, "7"),
         (kitty, digit, Some("7"), HELD_CONTROL, "\x1b[57406;5u"),
+        // Shift stood in for Num Lock here, and so is spent.
+        (kitty, digit, Some("7"), HELD_SHIFT, "7"),
+        (kitty, enter, None, HELD_SHIFT, "\x1b[57414;2u"),
         (kitty, enter, None, none, "\x1b[57414u"),
         (kitty, up, None, none, "\x1b[57419u"),
         (b"\x1b[>8u", digit, Some("7"), none, "\x1b[57406u"),
