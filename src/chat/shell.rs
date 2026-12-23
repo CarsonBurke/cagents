@@ -162,6 +162,7 @@ fn unrolled_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
 /// as [`unrolled_commands`] does, also where what reads its output is piped
 /// after it. A word with a space in it is not read: unquoted, a shell splits
 /// it, and the words don't show whether it was.
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(crate) fn loop_passes(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let (simples, _) = list(line, depth)?;
     let splits = simples.iter().any(|simple| {
