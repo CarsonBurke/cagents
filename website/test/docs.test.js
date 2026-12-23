@@ -171,6 +171,10 @@ test("a section or guide written after the release says so, and one that only mo
   assert.deepEqual(notes(renderDocs(root, undefined, released("user-guide.md", cut)).pages.chat.html), ["Written since 9.9.9. If your copy doesn't have this, it comes with the next release."]);
   const reordered = (text) => text.replace(/(## Editor\n[\s\S]*?)(## Browser panes\n[\s\S]*?)(?=\n## )/, "$2\n\n$1");
   assert.deepEqual(notes(renderDocs(root, undefined, released("user-guide.md", reordered)).pages.editor.html), []);
+  // A page's opening that was rewritten was there before, in other words.
+  const opened = (text) => text.replace(/(\n## Worktrees\n\n)[\s\S]*?(?=\n### )/, "$1Older words.\n");
+  assert.match(notes(renderDocs(root, undefined, released("user-guide.md", opened)).pages.worktrees.html)[0], /^Updated since 9\.9\.9.*docs\/user-guide\.md#worktrees">/);
+  assert.match(notes(renderDocs(root, undefined, released("notifications.md", (text) => text.replace(/^(# .+\n\n)[\s\S]*?(?=\n## )/, "$1Older words.\n"))).pages.notifications.html)[0], /^Updated since 9\.9\.9.*docs\/notifications\.md#notifications">/);
   // A new heading over text the release had under another one leads to that one.
   const renamed = (text) => text.replace("## Updating a device\n\n", "## Keeping a device current\n\nOlder words.\n\n");
   const split = renderDocs(root, (name) => (name === "devices.md" ? guide(name).replace("## Updating a device\n\n", "## Updating a device\n\nNewer words.\n\n") : guide(name)), released("devices.md", renamed)).pages.devices.html;
@@ -198,6 +202,12 @@ test("the release's guides are read from its tag, and a failure leaves the build
   assert.equal(await reply(""), null, "an empty answer isn't a guide");
   assert.match(warnings[1], /must start with its # title/);
   assert.equal(await reply("", 404), null, "a tag GitHub doesn't serve yet isn't a release without guides");
-  assert.match(warnings[2], /none of its guides/);
+  assert.match(warnings[2], /doesn't have its user guide/);
   assert.equal(await fetchReleasedGuides(null, { fetch: () => assert.fail("nothing to read") }), null);
+});
+
+test("in a table a short shortcut stays whole, and a long one breaks between its keys", () => {
+  const { html } = renderDocs(root).pages.shortcuts;
+  assert.match(html, /<code class="chord">Ctrl\+Shift\+O<\/code>/);
+  assert.match(html, /<code class="chord">Cmd\+<wbr>Option\+<wbr>Shift\+<wbr>I<\/code>/);
 });

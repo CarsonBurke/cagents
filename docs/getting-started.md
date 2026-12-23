@@ -86,8 +86,8 @@ steps below.
 1. Select your project on the left, then press `Ctrl+T`, or `Cmd+T` on a Mac, for
    a new conversation.
 2. Look under the message box. It shows the account the agent will use, its model,
-   and what it may do without asking. Click any of them to change it. For a first
-   try, choose a permission mode that asks before it edits.
+   and what it may do without asking. Click the model or the permission mode to
+   change it. For a first try, choose a permission mode that asks before it edits.
 3. Type something small that you can check, such as:
 
    ```text
@@ -114,9 +114,9 @@ If the agent you want isn't offered, see [If something goes wrong](#if-something
    `Alt+I`, or `Cmd+Option+I` on a Mac.
 2. Click that line to list the files, then click a file to see what changed in it.
    If something isn't right, tell the agent in the conversation.
-3. Click **+** beside **Unstaged** to stage those files for the commit, and beside
-   **Untracked** if the agent made new ones. A file's own **+** stages only that
-   file.
+3. Point at **Unstaged** and click the **+** that appears, to stage those files for
+   the commit. Do the same at **Untracked** if the agent made new ones. Pointing at
+   one file gives it a **+** of its own.
 4. Write a line in **Commit subject** and choose **Commit**.
 
 That is a finished piece of work. If the project has a remote, such as GitHub, the
@@ -149,8 +149,8 @@ cagents provider status
 If your terminal doesn't know `cagents`, use `~/.local/bin/cagents` instead.
 
 **The agent says you aren't signed in.** Run its own command in a terminal and
-sign in there, or open the account menu under the message box, choose **Manage
-accounts…** and sign in from the Accounts pane.
+sign in there, or open **Settings → Accounts**, choose **Open Accounts** and sign in
+from that list.
 
 **cagents doesn't open.** On Linux, check that you are in a Wayland session. Then
 run `cagents ui` in a terminal, which says why it stopped, and see

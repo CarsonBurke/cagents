@@ -26,7 +26,8 @@ export async function fetchReleasedGuides(release, {
       parseGuide(file, text); // Throws here, not in the build, if it isn't a guide.
       return [file, text];
     }));
-    if (guides.every(([, text]) => text === null)) throw new Error("GitHub has none of its guides");
+    // Every release has the user guide, so GitHub isn't serving this tag right.
+    if (guides.some(([file, text]) => file === "user-guide.md" && text === null)) throw new Error("GitHub doesn't have its user guide");
     return { version: releaseVersion(release), tag, guides: Object.fromEntries(guides) };
   } catch (error) {
     log(`cagents website: not marking what is newer than ${tag} in the docs (${error.message})`);

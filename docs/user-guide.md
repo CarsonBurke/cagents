@@ -327,10 +327,14 @@ remembers the order and which sections are expanded.
 
 ### Stage, commit and push
 
-To commit, click the line that counts the changed files, click **+** beside
-**Unstaged** or beside one file to stage it, write a **Commit subject** and choose
-**Commit**. To undo a file's changes instead, use its **Discard** button, which
-asks first: Git can't bring back what you discard.
+To commit, click the line that counts the changed files. Point at **Unstaged**, or at
+one file, and click the **+** that appears to stage it. Then write a **Commit
+subject** and choose **Commit**.
+
+To undo a file's changes instead, point at it and click the undo arrow,
+**Discard**. It asks first, because Git can't bring back what you discard, and it
+deletes a file that was untracked. Unstage a staged file with its **−** before you
+discard it.
 
 The Source control and Files views:
 

@@ -411,7 +411,7 @@ markdown.renderer.rules.table_close = (tokens, index, options, env) => {
 // In a table, a setting's name may wrap after an underscore or a dot, and a long
 // shortcut after a plus, so the column needn't be as wide as the longest. A
 // short one stays whole, rather than leave its last key alone on a line.
-const LONG_CHORD = "Ctrl+Shift+Space".length;
+const LONG_CHORD = "Ctrl+Shift+O".length;
 const CHORD = /^(?:Ctrl|Cmd|Alt|Option|Shift|F\d+)(?:\+|$)/;
 markdown.renderer.rules.code_inline = (tokens, index, options, env) => {
   const text = escapeHtml(tokens[index].content);
@@ -619,7 +619,7 @@ const partText = (tokens) => tokens.flatMap((token) => {
 //
 // New text is not always about a new feature, so the notes say when the text
 // is from and what it means if something isn't there, not that the app changed.
-function markNewer(page, tokens, released) {
+function markNewer(page, tokens, opening, released) {
   const version = escapeHtml(released.version);
   const note = (html) => ({ type: "html_block", content: `<p class="docs-since">${html}</p>\n` });
   // Where the release's guides say each thing: the guide and its heading.
@@ -634,8 +634,10 @@ function markNewer(page, tokens, released) {
   const releasedIds = guideIds(guide);
   const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(text)));
   for (const { at, id, tokens: part } of newer.reverse()) {
-    // The same heading, or the one that had some of this text then.
-    const then = id && releasedIds.has(id) ? { file: page.file, id } : known.get(partBlocks(part).find((text) => known.has(text)));
+    // The same heading (for the page's opening, the one it's under in the
+    // guide), or the one that had some of this text then.
+    const heading = id || opening;
+    const then = releasedIds.has(heading) ? { file: page.file, id: heading } : known.get(partBlocks(part).find((text) => known.has(text)));
     tokens.splice(at, 0, note(then
       ? `Updated since ${version}. If your copy looks different, <a href="${escapeHtml(`${REPOSITORY}/blob/${released.tag}/docs/${then.file}${then.id ? `#${then.id}` : ""}`)}">read this part as of ${version}</a>.`
       : `Written since ${version}. If your copy doesn't have this, it comes with the next release.`));
@@ -657,11 +659,11 @@ export function renderDocs(root, read, released = null) {
   };
   const pages = Object.fromEntries(Object.values(docPages).map((page) => {
     const guide = guides[page.file];
-    const { tokens } = pageTokens(page, guide);
+    const { tokens, lead } = pageTokens(page, guide);
     rewriteLinks(tokens, page.file, map, guides, problems, page.path);
     const parts = pageParts(tokens).map(({ id, title, tokens: part }) => ({ id, title, text: partText(part) }));
     const toc = contents(tokens);
-    const newer = before ? markNewer(page, tokens, before) : null;
+    const newer = before ? markNewer(page, tokens, lead ?? guide.title.id, before) : null;
     const html = markdown.renderer.render(tokens, markdown.options, {});
     return [page.slug, { ...page, html, toc, parts, release: before && { version: before.version, newer } }];
   }));

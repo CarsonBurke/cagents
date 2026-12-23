@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { close } from "pagefind";
 import { renderDocs } from "../lib/docs.js";
 import { buildSearchIndex } from "../lib/docs-search.js";
-import { TASKS } from "../lib/docs-tasks.js";
+import { ELSEWHERE, TASKS } from "../lib/docs-tasks.js";
 import { OPTIONS, searchDocs, searchTerms } from "../src/docs-search.js";
 
 // What people type, and where the answer is. It must be the first result.
@@ -118,6 +118,10 @@ test("a question finds its answer first", async (t) => {
     assert.ok((await ask("uninstall it completely")).some(({ url }) => url === "/docs/installation/#uninstall-or-purge"));
     assert.deepEqual(await ask("zzxqv"), []);
   });
+});
+
+test("what search shows from outside the docs is a page of the site", () => {
+  for (const { url } of ELSEWHERE) assert.ok(existsSync(new URL(`..${url}index.html`, import.meta.url)), url);
 });
 
 test("the words around a question are left out of the search", () => {

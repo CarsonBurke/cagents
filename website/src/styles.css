@@ -4841,12 +4841,13 @@ main:has(> .closing:last-child) + .footer {
   overflow-wrap: anywhere;
 }
 
-.table-scroll td .chord {
+.table-scroll td code.chord,
+.table-scroll td:last-child code.chord {
   overflow-wrap: normal;
 }
 
 @media (max-width: 30rem) {
-  .table-scroll td .chord {
+  .table-scroll td code.chord {
     padding-inline: 0.2em;
     font-size: 0.75rem;
     letter-spacing: -0.02em;

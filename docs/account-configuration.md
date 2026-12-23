@@ -1,15 +1,19 @@
 # Configuration for additional accounts
 
 cagents uses the accounts you are already signed in to in `claude`, `codex` and
-other agents. You can add more and choose one for each conversation.
+other agents. You can add more for Claude, Codex and Antigravity, and choose one for
+each new conversation.
 
 ## Add an account or sign in
 
-1. Open **Settings → Accounts** and choose **Open Accounts**, or choose **Manage
-   accounts…** in the account menu under a chat's message box.
+1. Open **Settings → Accounts** and choose **Open Accounts**.
 2. Choose **Add account**, then the agent, and finish signing in the way it asks.
    To add a login that already has its own folder, choose **Existing Claude
    home** or the one for your agent.
+
+With more than one account, a new chat has an account menu under its message box.
+To sign in to an agent that **Add account** doesn't list, use its own command in a
+terminal.
 
 An account that needs it says **Signed out** in the same list, with **Sign in
 again** beside it.
