@@ -831,6 +831,21 @@ fn permission_modes(
     new_agents::startable_modes(provider, &runs_as.recipes(provider, directory))
 }
 
+/// The one of `modes` that the person's default for new chats starts
+/// `provider` in, where they set one.
+fn set_default_mode(
+    settings: &AppSettings,
+    provider: Provider,
+    modes: &[String],
+) -> Option<String> {
+    let defaults = Defaults::of(settings);
+    defaults
+        .are_set()
+        .then(|| defaults.permission_mode(provider, modes).mode)
+        .flatten()
+        .map(str::to_owned)
+}
+
 /// The model and reasoning effort a new agent of `provider` starts with:
 /// the ones the computer's settings choose, while what the provider last
 /// listed still offers them.
@@ -1216,11 +1231,25 @@ fn submission(
                 ))
             })?,
     };
+    let modes = permission_modes(provider, &directory, &runs_as);
     let permission_mode = match choices.permission_mode {
-        None => None,
+        // A phone that showed the default names it, so this one showed the
+        // provider's own. The daemon would start in the default all the same,
+        // or refuse where nothing stands in for it.
+        None => match set_default_mode(settings, provider, &modes) {
+            Some(mode) => {
+                return Err(not_allowed(&format!(
+                    "New chats on this computer now start {} in {}, which wasn't shown here. \
+                     Choose its permissions to start.",
+                    provider.label(),
+                    permission_mode::label(provider, &mode)
+                )));
+            }
+            None => None,
+        },
         // The phone names a mode as the desktop's draft does; the launch
         // spec takes the provider's own spelling of it.
-        Some(mode) if permission_modes(provider, &directory, &runs_as).contains(&mode) => {
+        Some(mode) if modes.contains(&mode) => {
             Some(permission_mode::spec_mode(provider, &mode).to_owned())
         }
         Some(mode) if permission_mode::draft_modes(provider).contains(&mode) => {

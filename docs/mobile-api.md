@@ -1123,10 +1123,12 @@ the account it runs on.
 provider's `default_permission_mode`, `model` and `reasoning`, or what the
 person chose instead. An absent `model` or `reasoning` is the provider's own
 default, never what the computer remembers, so send what was shown. An absent
-`permission_mode` is the default the person set for new chats, or the nearest
-stricter one. Where new chats start with what was used last instead, it is the
-provider's own default: the mode last used is only ever offered, as
-`default_permission_mode` and never a loose one, and never applied unseen. `permission_mode` must
+`permission_mode` is the provider's own default. Where the person has set a
+default for new chats, such a start is `not_allowed`, since the phone never
+showed that mode, as when it was set after the phone read `work.options`: read
+them again and have the person look before starting. The mode used last is only
+ever offered, as `default_permission_mode` and never a loose one, and never
+applied unseen. `permission_mode` must
 be one the provider offers, and a mode policy forbids is `not_allowed`.
 `model` must be one the provider lists or, while the computer doesn't know
 its list, the `model` `work.options` offered, and `reasoning` an effort that

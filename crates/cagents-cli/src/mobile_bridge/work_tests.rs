@@ -976,6 +976,45 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
     assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
 }
 
+/// The sheet was open, or its phone too old to say, when the person set a
+/// default for new chats: the agent never starts in a mode they weren't shown.
+#[test]
+fn a_start_that_never_showed_the_default_permission_mode_is_refused() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    // Used last, it is never the default elsewhere.
+    let (done, _) = computer.ask("session.start", start_params(channel, "claude"));
+    assert!(done.is_ok(), "{done:?}");
+
+    computer
+        .settings
+        .set_new_agents_start_with(cagents::settings::StartWith::Fixed);
+    computer
+        .settings
+        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    let (done, asked) = computer.ask("session.start", start_params(channel, "claude"));
+    let refused = done.unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+    assert!(
+        refused.message.contains("Choose its permissions to start"),
+        "{}",
+        refused.message
+    );
+    assert!(only_reads(&asked), "{asked:?}");
+
+    // Chosen from what the sheet lists, any mode starts it.
+    for mode in ["bypassPermissions", "manual"] {
+        let mut params = start_params(channel, "claude");
+        params["permission_mode"] = json!(mode);
+        let (done, _) = computer.ask("session.start", params);
+        assert!(done.is_ok(), "{mode}: {done:?}");
+    }
+    // Another harness has no default to miss.
+    let (done, _) = computer.ask("session.start", start_params(channel, "codex"));
+    assert!(done.is_ok(), "{done:?}");
+}
+
 /// The phone names a Codex mode as the desktop's draft does, and the agent
 /// starts in that mode's launch spelling, which the daemon takes (#7749).
 #[test]
