@@ -16,6 +16,7 @@ pub mod device;
 #[cfg(feature = "ui")]
 pub mod remote;
 pub mod scan;
+pub mod search;
 #[cfg(feature = "host")]
 pub mod usage;
 pub mod wire;

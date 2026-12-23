@@ -464,8 +464,30 @@ impl Cagents {
         else {
             return ControlFlow::Break(Task::none());
         };
-        let notice_key =
-            (mutation.kind == MutationKind::Commit).then(|| NoticeKey::GitCommit(key.clone()));
+        let kind = mutation.queue.behind.unwrap_or(mutation.kind);
+        let fetched = kind == MutationKind::Fetch && report.is_none();
+        // Otherwise "Cancelling…" would end as if it had been cancelled.
+        let outran_cancel = match kind {
+            _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
+            MutationKind::Commit => Some("The commit finished before it could be cancelled"),
+            MutationKind::Push => Some("The push finished before it could be cancelled"),
+            // It may have stopped at a conflict rather than finished.
+            MutationKind::Pull => Some("The pull was too far along to cancel"),
+            _ => None,
+        };
+        let notice_key = match kind {
+            MutationKind::Commit => Some(NoticeKey::GitCommit(key.clone())),
+            MutationKind::Push => Some(NoticeKey::GitPush(key.clone())),
+            MutationKind::Fetch => Some(NoticeKey::GitFetch(key.clone())),
+            MutationKind::Pull => Some(NoticeKey::GitPull(key.clone())),
+            MutationKind::Stage
+            | MutationKind::Unstage
+            | MutationKind::Discard
+            | MutationKind::RestoreDiscarded
+            | MutationKind::Abort
+            | MutationKind::Continue
+            | MutationKind::Skip => None,
+        };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
             self.sidebar_state.clear_submitted_commit(&key, revision);
@@ -527,10 +549,17 @@ impl Cagents {
                 None => notice,
             });
         } else if let Some(notice_key) = notice_key {
-            // Only an admitted Commit's complete success resolves its
-            // report. Path selections and push targets are not captured
-            // here, so other Git actions retain their unkeyed notices.
+            // The next attempt answers the last one's report, which would
+            // otherwise keep calling for attention. Path selections are not
+            // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
+        }
+        if fetched {
+            // It may have found nothing, and then nothing else would change.
+            self.status =
+                Some(TransientNotice::success("Fetched the remote’s commits").answering_gesture());
+        } else if let Some(notice) = outran_cancel {
+            self.status = Some(TransientNotice::warning(notice).answering_gesture());
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
@@ -1159,6 +1188,7 @@ mod tests {
             remote_refs: Vec::new(),
             remote_heads: Vec::new(),
             operation: None,
+            upstream_replaced: 0,
         }
     }
 

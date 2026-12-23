@@ -18,6 +18,11 @@ What it does:
   its conversation; a terminal agent's tab shows its screen as it changes,
   read-only. **Earlier output**, at the top of that screen, reads up through
   what it printed before, and **Latest** goes back.
+- **Resume conversation.** The clock at the top of Projects lists the
+  conversations Claude Code, Codex and Oh My Pi keep on the computer, for
+  its open projects, whether or not cagents started them. Search their titles
+  and what was said in them. Tap one to read how it ended, then open it where
+  it already is, or send a message and an agent goes on with it.
 - **Attention.** What waits for your answer, then runs that failed, then
   those that finished. A request whose line says all of it is answered on its
   card, such as Allow once or Deny for a short command. The rest open over
@@ -152,8 +157,8 @@ by hand instead**:
    cagents mobile allow SHA256:...
    ```
 
-   It can then read your conversations, answer approvals, send messages and
-   start agents in your projects. With `--follow-only`, it can't start any.
+   It can then read your conversations, code and pull requests, message your
+   agents, approve what they ask, and start agents in your projects. With `--follow-only`, it can't start any.
 4. Tap **Connect**. On first connection the app shows the computer's host key
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.
@@ -349,6 +354,7 @@ export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/NAME
 tests/fixtures/sidebar-rail-scene.sh seed      # once: projects and channels
 tests/fixtures/mobile-scene.sh live            # the agents a phone would see
 tests/fixtures/mobile-scene.sh decisions       # optional: a long command, a patch, several requests
+tests/fixtures/mobile-scene.sh history         # optional: conversations nothing has open
 scripts/mobile-emulator start                  # waits for the emulator slot; 2 cores, 2 GiB
 scripts/mobile-emulator install androidApp-debug.apk
 scripts/mobile-pair-fixture start "$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime" \

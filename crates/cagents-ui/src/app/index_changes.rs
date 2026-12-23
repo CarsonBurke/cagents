@@ -61,6 +61,9 @@ pub(super) struct IndexQueue {
     pub(super) clicks: Arc<sidebar::IndexClicks>,
     /// What went wrong with those that already ran.
     failed: Option<MutationReport>,
+    /// The mutation that was running when the first of them was clicked,
+    /// whose outcome is reported with theirs.
+    pub(super) behind: Option<MutationKind>,
 }
 
 impl IndexQueue {
@@ -137,6 +140,7 @@ impl Cagents {
             .get_mut(&key.canonical_path)
             .filter(|running| queues && running.kind.queues_index_changes())
         {
+            running.queue.behind.get_or_insert(running.kind);
             running.queue.click(&change);
             running.queue.push(change);
             self.show_mutation(&key.canonical_path);
