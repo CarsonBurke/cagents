@@ -2629,14 +2629,24 @@ fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
 runs, so it also fails on a warning from the workspace's crates. It runs four of
 the lane's test programs at once, though, each in a systemd scope of its own, so
 two programs' tests must not share a port, a fixed path or other machine state.
-A test that fails runs once more when nothing else does. The lane fails either
-way, but the end of the job's log, its summary and `repeats` in `verdict.json`
-say `failed both times`, or `failed beside others, passed alone` when only its
-timing, or something it shares, is wrong. Fix that one too: make it wait for what
-it needs rather than for a time, or give it its own copy of what it shares. A
-test that takes over two minutes this time `did not end alone`. When more than 20
-tests of one program fail, or all this takes over ten minutes, the rest say `was
-not run alone`.
+
+When a test fails, CI runs it once more by itself after every program has ended.
+The lane still fails whatever that run does. It only tells you what kind of
+failure it is: the end of the job's log, its summary and `repeats` in
+`verdict.json` say one of these for each test:
+
+- `failed both times`: the test or the code is wrong.
+- `failed beside others, passed alone`: it depends on timing, or on something
+  another test also uses. Fix it too: wait for the event rather than for a fixed
+  time, or give the test its own copy.
+- `failed beside others, did not end alone`: the second run was stopped at its
+  limit, two minutes for a test.
+- `failed beside others, was not run alone`: more than 20 tests of that program
+  failed, the ten minutes for all second runs were used up, or it could not be
+  started.
+
+A program that ends without naming a failed test runs again whole. If it crashed,
+its line says `crashed` instead of `failed`.
 
 A pull request runs `cli` and `editor`, each when its merge result changes
 something in that lane by the rule `scripts/land-pr` uses, and both when it

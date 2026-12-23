@@ -496,6 +496,7 @@ def repeat(failed, out, once):
                 left, says = deadline - time.monotonic(), "was not run alone"
                 if left > 0 and len(tests) <= REPEATS:
                     asked = [*words, "--exact", test] if test else words
+                    alone.unlink(missing_ok=True)  # What the last one left behind may still write to it.
                     try:
                         ended = once(asked, where, its_own, alone, min(left, REPEAT) if test else left)
                         said = read(alone)
@@ -542,14 +543,17 @@ def side_by_side(command, log, environment):
         def once(words, where, its_own, output, limit=None):
             """Runs one program as Cargo would have, but in a scope, which LIMIT
             seconds end with all it started; returns its exit status."""
-            scope = [*USER_SCOPE, *([f"--property=RuntimeMaxSec={math.ceil(limit)}"] if limit and USER_SCOPE else [])]
+            scope = [*USER_SCOPE]
+            if limit and scope:
+                # What ignores being asked to end is killed five seconds later.
+                scope += [f"--property=RuntimeMaxSec={math.ceil(limit)}", "--property=TimeoutStopSec=5"]
             began = time.monotonic()
             started = folder / f"{output.name}.started"
             started.unlink(missing_ok=True)
             with open(output, "wb") as copy:
                 status = subprocess.run([*scope, sys.executable, "-I", "-S", "-c", STARTING, started, *words], cwd=where,
                                         env=its_own, stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT,
-                                        timeout=limit and limit + 5).returncode
+                                        timeout=limit and limit + 10).returncode
             if limit and time.monotonic() - began >= limit:
                 raise subprocess.TimeoutExpired(words, limit)
             if not started.exists():
