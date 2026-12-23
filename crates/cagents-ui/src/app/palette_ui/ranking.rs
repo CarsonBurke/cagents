@@ -186,9 +186,6 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
             "saved chats",
         ],
         Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
-        Message::Sidebar(SidebarAction::NextDecision) => {
-            &["approve", "approvals", "questions", "waiting for me"]
-        }
         Message::AgentsUi(_) => &["agents", "running agents"],
         _ => &[],
     }
@@ -202,6 +199,7 @@ fn command_names(command: Command) -> &'static [&'static str] {
         Command::Dictate => &["voice", "microphone", "speak"],
         Command::ToggleProjects => &["sidebar", "show sidebar", "hide sidebar"],
         Command::FilterAttention => &["attention", "unread", "waiting"],
+        Command::NextDecision => &["approve", "approvals", "questions", "waiting for me"],
         Command::OpenProject => &["add project", "open project", "open folder"],
         Command::RenamePane => &["rename", "change title"],
         Command::NewThread => &[

@@ -2277,6 +2277,61 @@ fn worktree_display_order_preserves_channels_primary_and_saved_expanded_order() 
     );
 }
 
+/// "Next decision" goes down the list as it is drawn, with each pane outside
+/// a channel at its own row or its checkout's, however checkouts are shown.
+#[test]
+fn rows_in_sidebar_order_match_the_list_as_drawn() {
+    use crate::settings::SidebarWorktrees;
+    use crate::workspace_model::NavigationItem;
+    let mut entry = display_project();
+    entry.kind = ProjectKind::Git;
+    let id = entry.id;
+    entry.panes = entry
+        .worktrees
+        .iter()
+        .rev()
+        .map(|worktree| {
+            SidebarCard::new(
+                CardId::new(),
+                "Pane".into(),
+                false,
+                Some(worktree.id),
+                AttentionSummary::default(),
+            )
+        })
+        .collect();
+    let moved = vec![
+        NavigationItem::Worktree(entry.worktrees[1].path.clone()),
+        NavigationItem::Channel(entry.channels[0].id),
+        NavigationItem::Worktree(entry.worktrees[0].path.clone()),
+        NavigationItem::Channel(entry.channels[1].id),
+    ];
+    for order in [Vec::new(), moved] {
+        entry.navigation_order = order;
+        for display in SidebarWorktrees::ALL {
+            let mut state = SidebarState::default();
+            state.set_sidebar_worktrees(display);
+            if display == SidebarWorktrees::Grouped {
+                state.apply(&SidebarAction::ToggleWorktrees(id));
+            }
+            let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+            let drawn: Vec<_> = visible_selection_rows(&model, &state, false)
+                .into_iter()
+                .filter_map(|row| match row {
+                    SelectionRow::Worktree(_, worktree) => entry
+                        .panes
+                        .iter()
+                        .find(|pane| pane.worktree == Some(worktree))
+                        .map(|pane| SelectionRow::Card(pane.id)),
+                    SelectionRow::Project(_) => None,
+                    row => Some(row),
+                })
+                .collect();
+            assert_eq!(rows_in_sidebar_order(&entry, &state), drawn, "{display:?}");
+        }
+    }
+}
+
 #[test]
 fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
     use crate::agent::ActivityState;
