@@ -181,6 +181,18 @@ impl ControlClient {
         self.request_named(request)
     }
 
+    /// How many agents may run at once and which hold the places, once
+    /// `change` is made; see
+    /// [`crate::terminal_ipc::named::AgentPlaces`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn agent_places(
+        &mut self,
+        change: Option<crate::agent_execution::concurrency::Change>,
+    ) -> Result<Option<crate::agent_execution::concurrency::Places>, ControlError> {
+        let reply = self.request_named(crate::terminal_ipc::named::AgentPlaces { change })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// Asks the daemon to choose and reserve the account a native chat about
     /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
     /// `Ok(None)` from a daemon that predates the route, whose caller starts

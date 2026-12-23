@@ -79,6 +79,8 @@ pub(super) enum LivePane {
     Candidates,
     /// The Work pane's Agents view.
     Agents,
+    /// The places agents hold, in Settings.
+    AgentPlaces,
 }
 
 /// A pane's next read, as a timer's identity: kept state, so an unrelated
@@ -99,6 +101,7 @@ fn deadline_stream(
         match pane {
             LivePane::Candidates => Message::CandidatesUi(crate::candidates_ui::Action::Tick),
             LivePane::Agents => Message::AgentsUi(crate::agents_ui::Action::Due),
+            LivePane::AgentPlaces => Message::AgentPlaces(super::agent_places::Action::Due),
         }
     })
 }
@@ -125,7 +128,12 @@ impl Cagents {
             self.candidates_ui.owe();
         }
         self.agents_ui.owe();
-        Task::batch([self.candidates_caught_up(), self.agents_caught_up()])
+        self.agent_places.owe();
+        Task::batch([
+            self.candidates_caught_up(),
+            self.agents_caught_up(),
+            self.agent_places_caught_up(),
+        ])
     }
 
     /// Owes every live pane a read once when `DaemonHealth` turns responsive
@@ -183,6 +191,7 @@ impl Cagents {
             .cards
             .iter()
             .any(|card| card.kind == CardKind::Work && card.existence.is_open())
+            || self.agent_places_on_screen()
     }
 }
 

@@ -652,6 +652,23 @@ impl Operation for CandidateList {
     type Reply = crate::candidates::ListRowsPage;
 }
 
+/// How many agents may run at once and which hold the places now, once
+/// `change` is made. Only the person may send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPlaces {
+    pub change: Option<crate::agent_execution::concurrency::Change>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPlacesReply(
+    #[serde(with = "automation_reply_json")] pub crate::agent_execution::concurrency::Places,
+);
+
+impl Operation for AgentPlaces {
+    const CAPABILITY: Capability = Capability::AgentPlaces;
+    type Reply = AgentPlacesReply;
+}
+
 /// Which session holds each card on the Work board of `scope`; see
 /// [`crate::work::holders`]. JSON-encoded, so what is told of a holder can
 /// grow. An older daemon knows no holders, and a caller then shows none.

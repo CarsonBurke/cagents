@@ -35,6 +35,7 @@ pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
+pub(in crate::host) mod places;
 pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
 pub(super) mod prompt_cache;

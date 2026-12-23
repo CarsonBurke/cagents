@@ -725,6 +725,7 @@ impl Cagents {
                 } else {
                     Default::default()
                 },
+                agent_places: self.agent_places.shown(),
             },
         )
         .map(message)
@@ -765,6 +766,9 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::FilterByKey => Message::Palette(palette_ui::Action::FilterKey),
         Action::RecordShortcut(field) => Message::Palette(palette_ui::Action::Record(field)),
         Action::NewChats(change) => Message::NewChats(change),
+        Action::AgentPlaces(action) => {
+            Message::AgentPlaces(super::agent_places::Action::Asked(action))
+        }
     }
 }
 

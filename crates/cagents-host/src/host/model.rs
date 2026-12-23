@@ -531,6 +531,12 @@ impl Registry {
         self.concurrency.current()
     }
 
+    pub(crate) fn concurrency_setting(
+        &self,
+    ) -> std::sync::Arc<crate::agent_execution::concurrency::Setting> {
+        self.concurrency.clone()
+    }
+
     fn installed_path() -> Result<std::path::PathBuf, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;

@@ -28,10 +28,14 @@ use super::{
     shortcut_conflicts::{self, DraftShortcut},
 };
 
+mod agent_places;
+#[cfg(test)]
+mod agent_places_tests;
 mod new_chats;
 #[cfg(test)]
 mod new_chats_tests;
 
+pub use agent_places::{AgentPlaces, AgentPlacesAction};
 pub use new_chats::{NewChats, NewChatsAction, NewChatsAgent, NewChatsChoice, NewChatsScope};
 
 #[derive(Debug, Clone)]
@@ -65,6 +69,7 @@ pub enum Action {
     FilterByKey,
     RecordShortcut(SettingsField),
     NewChats(NewChatsAction),
+    AgentPlaces(AgentPlacesAction),
 }
 
 /// One account the pane offers as a provider's default.
@@ -579,6 +584,8 @@ pub struct SettingsContext<'a> {
     pub workspace_width: f32,
     /// What new chats start with.
     pub new_chats: NewChats,
+    /// How many agents may run at once, and which do.
+    pub agent_places: AgentPlaces<'a>,
 }
 
 /// How the speech models stand, for the Dictation settings.
@@ -1080,6 +1087,7 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("composer status bar");
             [
                 new_chats::group(&context.new_chats),
+                agent_places::group(&context.agent_places),
                 messages,
                 composer_status_bar,
             ]
@@ -3096,6 +3104,7 @@ mod keyboard_table_tests {
             dictation,
             workspace_width: 0.0,
             new_chats: NewChats::default(),
+            agent_places: AgentPlaces::default(),
         }
     }
 

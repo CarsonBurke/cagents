@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AccountModels, AccountsHistory, AgentSchedule, AgentSettings, ArtifactShow,
-    AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane,
-    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
+    AccountModels, AccountsHistory, AgentPlaces, AgentPlacesReply, AgentSchedule, AgentSettings,
+    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AutomationJson,
+    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
+    AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply,
+    CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatFind, ChatFindReply, ChatLatest, ChatLatestReply,
     ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
     ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle,
@@ -200,6 +200,7 @@ fn dispatch(
         }
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
+        Some(AgentPlaces::CAPABILITY) => agents::places(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(ChatAutomations::CAPABILITY) => automations::for_chat(host, client_id, frame, proof),
         Some(SessionListing::CAPABILITY) => agents::list_sessions(host, client_id, frame, proof),

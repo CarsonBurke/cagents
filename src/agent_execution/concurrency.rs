@@ -238,6 +238,59 @@ impl LimitReached {
     }
 }
 
+/// The limits in effect and what holds places against them now, for a person
+/// to see. It travels as JSON, so a field added here needs a default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Places {
+    pub limits: Limits,
+    /// Why the limits' file can't be used, which leaves the last valid ones
+    /// in effect.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Oldest first.
+    pub holders: Vec<Place>,
+}
+
+/// What a person changes about the places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    Limits(Limits),
+    /// Closes the agent, whoever started it, if this interruption still
+    /// holds its place. Nothing else but its owner's next prompt frees it.
+    CloseInterrupted {
+        agent: AgentId,
+        run: RunId,
+    },
+}
+
+/// One agent that holds a place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    #[serde(flatten)]
+    pub holder: Holder,
+    pub provider: crate::agent::Provider,
+    /// Its conversation, once it has one.
+    pub session: Option<crate::model::TerminalId>,
+    pub title: Option<String>,
+    pub caller: Caller,
+}
+
+/// Who started an agent, and so whose own limit its run counts against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Caller {
+    /// The person, whose agents have only the total.
+    Person,
+    Session {
+        lineage: super::Lineage,
+        title: Option<String>,
+    },
+    Automation {
+        id: uuid::Uuid,
+        name: Option<String>,
+    },
+}
+
 /// The limits' file, in the configuration directory. Absent keys keep their
 /// defaults.
 pub const FILE_NAME: &str = "agent-concurrency.toml";
@@ -425,7 +478,18 @@ pub fn save(limits: Limits) -> std::io::Result<()> {
 pub struct Setting {
     /// The configuration directory, or none for fixed limits.
     directory: Option<std::path::PathBuf>,
-    cached: std::sync::Mutex<(Option<Stamp>, Limits)>,
+    cached: std::sync::Mutex<Cached>,
+}
+
+#[cfg(feature = "host")]
+#[derive(Debug)]
+struct Cached {
+    /// The version of the file last read, if any was.
+    stamp: Option<Stamp>,
+    /// The last limits that could be used.
+    limits: Limits,
+    /// Why that version can't be.
+    problem: Option<String>,
 }
 
 /// What identifies one version of the file without reading it.
@@ -443,12 +507,23 @@ enum Stamp {
 }
 
 #[cfg(feature = "host")]
+impl Cached {
+    fn new(limits: Limits) -> std::sync::Mutex<Self> {
+        std::sync::Mutex::new(Self {
+            stamp: None,
+            limits,
+            problem: None,
+        })
+    }
+}
+
+#[cfg(feature = "host")]
 impl Setting {
     /// Limits that never change, for a registry with no configuration.
     pub fn fixed(limits: Limits) -> Self {
         Self {
             directory: None,
-            cached: std::sync::Mutex::new((None, limits)),
+            cached: Cached::new(limits),
         }
     }
 
@@ -460,34 +535,60 @@ impl Setting {
     pub fn in_directory(directory: std::path::PathBuf) -> Self {
         Self {
             directory: Some(directory),
-            cached: std::sync::Mutex::new((None, Limits::default())),
+            cached: Cached::new(Limits::default()),
         }
     }
 
     /// The limits in effect now. A file that cannot be read or holds invalid
-    /// limits leaves the defaults in effect, and is reported once per change.
+    /// limits, as while an editor rewrites it, leaves the last valid ones in
+    /// effect, so it never raises a lowered limit. Until one was read those
+    /// are the defaults, which a missing file always means.
     pub fn current(&self) -> Limits {
+        self.read().0
+    }
+
+    /// [`Self::current`], and why the file as it is now can't be used.
+    pub fn read(&self) -> (Limits, Option<String>) {
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
         let Some(directory) = &self.directory else {
-            return cached.1;
+            return (cached.limits, None);
         };
         let stamp = stamp(&directory.join(FILE_NAME));
-        if cached.0 != Some(stamp) {
+        if cached.stamp != Some(stamp) {
+            cached.stamp = Some(stamp);
             let limits = match stamp {
-                Stamp::Absent => Limits::default(),
-                Stamp::Unreadable(_) | Stamp::Present { .. } => load_from(directory)
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(
-                            %error,
-                            file = FILE_NAME,
-                            "the agent concurrency limits cannot be used; the defaults apply"
-                        );
-                        Limits::default()
-                    }),
+                Stamp::Absent => Ok(Limits::default()),
+                Stamp::Unreadable(_) | Stamp::Present { .. } => load_from(directory),
             };
-            *cached = (Some(stamp), limits);
+            cached.problem = match limits {
+                Ok(limits) => {
+                    cached.limits = limits;
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        file = FILE_NAME,
+                        per_caller = cached.limits.per_caller,
+                        total = cached.limits.total,
+                        "the agent concurrency limits cannot be used; those before them stay"
+                    );
+                    Some(error.to_string())
+                }
+            };
         }
-        cached.1
+        (cached.limits, cached.problem.clone())
+    }
+
+    /// Replaces both limits, whatever the file held.
+    pub fn replace(&self, limits: Limits) -> Result<(), UpdateError> {
+        let Some(directory) = &self.directory else {
+            return Err(UpdateError::Write(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the agent limits cannot be configured here",
+            )));
+        };
+        update_in(directory, Some(limits.per_caller), Some(limits.total)).map(drop)
     }
 }
 
@@ -712,7 +813,7 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn a_setting_follows_its_file_and_falls_back_to_the_defaults() {
+    fn a_setting_follows_its_file_and_keeps_the_last_valid_limits() {
         let temp = tempfile::tempdir().unwrap();
         let setting = Setting::in_directory(temp.path().to_path_buf());
         assert_eq!(setting.current(), Limits::default());
@@ -723,7 +824,15 @@ mod tests {
         save_to(temp.path(), raised).unwrap();
         assert_eq!(setting.current(), raised);
         std::fs::write(temp.path().join(FILE_NAME), "per_caller = 0\n").unwrap();
-        assert_eq!(setting.current(), Limits::default());
+        let (limits, problem) = setting.read();
+        assert_eq!(limits, raised);
+        assert!(problem.is_some());
+        let lowered = Limits {
+            per_caller: 1,
+            total: 2,
+        };
+        setting.replace(lowered).unwrap();
+        assert_eq!(setting.read(), (lowered, None));
         std::fs::remove_file(temp.path().join(FILE_NAME)).unwrap();
         assert_eq!(setting.current(), Limits::default());
         let fixed = Limits {
@@ -731,5 +840,10 @@ mod tests {
             total: 3,
         };
         assert_eq!(Setting::fixed(fixed).current(), fixed);
+        // One that was never valid has nothing before it but the defaults.
+        std::fs::write(temp.path().join(FILE_NAME), "total = 0\n").unwrap();
+        let unread = Setting::in_directory(temp.path().to_path_buf());
+        assert_eq!(unread.current(), Limits::default());
+        assert!(unread.read().1.is_some());
     }
 }

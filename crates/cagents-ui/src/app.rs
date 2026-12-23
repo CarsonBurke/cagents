@@ -1,4 +1,5 @@
 mod account_ui;
+mod agent_places;
 mod agent_ui;
 mod agents_pane;
 mod automation_approval;
@@ -582,6 +583,7 @@ pub struct Cagents {
     /// saved: see [`instance::window_comes_back`].
     window_comes_back: bool,
     agents_ui: crate::agents_ui::State,
+    agent_places: agent_places::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
@@ -1685,6 +1687,7 @@ impl Application for Cagents {
             candidates_ui: crate::candidates_ui::State::default(),
             window_comes_back: instance::window_comes_back(),
             agents_ui: crate::agents_ui::State::default(),
+            agent_places: agent_places::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
                 .with_user_titles(
@@ -1973,6 +1976,7 @@ impl Application for Cagents {
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
             part!("agents", self.agents_subscription()),
+            part!("agent-places", self.agent_places_subscription()),
             part!("device copies", self.device_copy_subscription()),
             part!(
                 "chat pull request",

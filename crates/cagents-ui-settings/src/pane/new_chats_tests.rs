@@ -2,7 +2,10 @@
 //! the eye read them.
 
 use cagents::{agent::Provider, new_agents::Unavailable, settings::StartWith};
-use cagents_ui_kit::ui_controls::{self, Choice};
+use cagents_ui_kit::{
+    settings_widgets::Group,
+    ui_controls::{self, Choice},
+};
 use cosmic::{
     Element,
     iced::{
@@ -63,7 +66,7 @@ fn chats(start_with: StartWith) -> NewChats {
 
 /// Every text drawn, and the name and description of every control.
 #[derive(Default)]
-struct Read {
+pub(super) struct Read {
     texts: Vec<String>,
     names: Vec<String>,
 }
@@ -79,7 +82,11 @@ impl Operation for Read {
 }
 
 fn read(chats: &NewChats, query: &str, width: f32) -> Option<Read> {
-    let mut element: Element<'_, Action> = new_chats::group(chats).view("Chats", query)?;
+    read_group(new_chats::group(chats), query, width)
+}
+
+pub(super) fn read_group(group: Group<'_, Action>, query: &str, width: f32) -> Option<Read> {
+    let mut element: Element<'_, Action> = group.view("Chats", query)?;
     let renderer = ui_controls::accessibility_probe::headless_renderer();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
@@ -104,7 +111,7 @@ fn read(chats: &NewChats, query: &str, width: f32) -> Option<Read> {
     Some(read)
 }
 
-fn says(read: &Read, text: &str) -> bool {
+pub(super) fn says(read: &Read, text: &str) -> bool {
     read.texts
         .iter()
         .chain(&read.names)

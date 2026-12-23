@@ -242,6 +242,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                     crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
                 )
         }
+        Message::AgentPlaces(action) => {
+            matches!(action, super::agent_places::Action::Asked(_))
+        }
         Message::AgentsUi(action) => !matches!(
             action,
             crate::agents_ui::Action::Loaded { .. }
@@ -385,6 +388,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
                 | Message::NewChats(_)
+                | Message::AgentPlaces(super::agent_places::Action::Asked(_))
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings

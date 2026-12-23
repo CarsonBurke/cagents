@@ -714,6 +714,7 @@ pub enum Message {
     SelectConflictLayout(cagents_ui_settings::ConflictLayout),
     /// A change to what new chats start with, from Settings.
     NewChats(cagents_ui_settings::NewChatsAction),
+    AgentPlaces(super::agent_places::Action),
     /// The permission modes this computer's policy lets each agent's new
     /// chats start in.
     StartableModesRead(BTreeMap<crate::agent::Provider, Vec<String>>),

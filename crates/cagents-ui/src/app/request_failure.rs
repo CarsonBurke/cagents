@@ -14,6 +14,9 @@ pub(super) enum Activity {
     RunAutomations,
     /// Reading the agents and their sessions for the Agents pane.
     ViewAgents,
+    /// Changing how many agents may run at once, or closing one that holds a
+    /// place.
+    ChangeAgentPlaces,
     ViewWork,
     PinWork,
     ViewCandidates,
@@ -81,6 +84,7 @@ impl Activity {
             Self::ViewLifecycle => "view this automation's history",
             Self::RunAutomations => "run or cancel automations",
             Self::ViewAgents => "view agents",
+            Self::ChangeAgentPlaces => "change which agents may run",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
             Self::ViewCandidates => "view candidates",

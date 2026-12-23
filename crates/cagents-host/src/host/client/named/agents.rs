@@ -174,6 +174,33 @@ pub(super) fn settings(
     reply::<AgentSettings>(frame, proof, applied, Vec::new())
 }
 
+pub(super) fn places(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let AgentPlaces { change } = payload::<AgentPlaces>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // The titles of every chat, read as the window's notifications of them
+    // are, and changes only the person makes, admitted as their
+    // acknowledging one is.
+    admit_shared_request(
+        host,
+        client_id,
+        &match change {
+            None => ClientRequest::ReadNotifications,
+            Some(_) => ClientRequest::AcknowledgeNotification {
+                id: uuid::Uuid::nil(),
+            },
+        },
+    )?;
+    let places = crate::host::agent_execution::places::answer(host, change)
+        .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
+    reply::<AgentPlaces>(frame, proof, AgentPlacesReply(places), Vec::new())
+}
+
 pub(super) fn list_sessions(
     host: &SharedHost,
     client_id: ClientId,

@@ -463,6 +463,14 @@ impl Registry {
         stored.as_deref().map(decode).transpose()
     }
 
+    /// Every run that holds one of the places the limits count, oldest first.
+    pub(in crate::host) fn place_holders(&self) -> Result<Vec<Holder>, String> {
+        Ok(holders(&self.db, "")?
+            .into_iter()
+            .map(|(holder, _)| holder)
+            .collect())
+    }
+
     pub(crate) fn previous_agent_continuation(
         &self,
         origin: &Origin,
@@ -496,18 +504,11 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
     Ok(())
 }
 
-/// The refusal of a submission by `origin_json` that would exceed `limits`,
-/// naming the caller's own runs among those that hold the slots of the limit
-/// it reached and counting the rest: another caller's agents are not this
-/// caller's to wait on or close. A run holds
-/// one while it is its agent's head and unfinished, or while its interruption
-/// is unacknowledged and its agent is open. Runs queued behind a head wait
-/// for it and hold nothing.
-fn concurrency_refusal(
-    db: &Connection,
-    origin_json: &str,
-    limits: Limits,
-) -> Result<Option<LimitReached>, String> {
+/// Every run that holds a place, oldest first, each with whether
+/// `origin_json` submitted it. A run holds one while it is its agent's head
+/// and unfinished, or while its interruption is unacknowledged and its agent
+/// is open. Runs queued behind a head wait for it and hold nothing.
+fn holders(db: &Connection, origin_json: &str) -> Result<Vec<(Holder, bool)>, String> {
     let mut query = db
         .prepare_cached(&format!(
             "SELECT r.agent, r.id, r.state, r.origin = ?1
@@ -534,15 +535,34 @@ fn concurrency_refusal(
         .map_err(|error| error.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| error.to_string())?;
-    let all = rows.len();
-    let mut holders = Vec::new();
-    for (agent, run, state, _) in rows.into_iter().filter(|(.., mine)| *mine) {
-        holders.push(Holder {
-            agent: agent.parse().map_err(|_| "corrupt agent ID".to_owned())?,
-            run: run.parse().map_err(|_| "corrupt run ID".to_owned())?,
-            state: State::from_key(&state).ok_or_else(|| format!("corrupt run state {state}"))?,
-        });
-    }
+    rows.into_iter()
+        .map(|(agent, run, state, mine)| {
+            let holder = Holder {
+                agent: agent.parse().map_err(|_| "corrupt agent ID".to_owned())?,
+                run: run.parse().map_err(|_| "corrupt run ID".to_owned())?,
+                state: State::from_key(&state)
+                    .ok_or_else(|| format!("corrupt run state {state}"))?,
+            };
+            Ok((holder, mine))
+        })
+        .collect()
+}
+
+/// The refusal of a submission by `origin_json` that would exceed `limits`,
+/// naming the caller's own runs among those that hold the slots of the limit
+/// it reached and counting the rest: another caller's agents are not this
+/// caller's to wait on or close.
+fn concurrency_refusal(
+    db: &Connection,
+    origin_json: &str,
+    limits: Limits,
+) -> Result<Option<LimitReached>, String> {
+    let held = holders(db, origin_json)?;
+    let all = held.len();
+    let mut holders: Vec<_> = held
+        .into_iter()
+        .filter_map(|(holder, mine)| mine.then_some(holder))
+        .collect();
     // The caller's own limit first: closing one of its own runs frees both.
     let (scope, limit, running) = if holders.len() >= limits.per_caller {
         (concurrency::Scope::Caller, limits.per_caller, holders.len())

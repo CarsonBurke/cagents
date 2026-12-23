@@ -1,0 +1,83 @@
+//! The places agents hold, as a person sees and frees them.
+
+use super::*;
+use crate::agent_execution::concurrency::{Caller, Change, Limits, Setting};
+
+#[test]
+fn a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent() {
+    if isolated("places::a_person_sees_what_holds_a_place_and_closes_an_interrupted_agent")
+        .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let configuration = path.parent().unwrap().join("limits");
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let store = registry(&host).unwrap();
+    store
+        .lock()
+        .unwrap()
+        .use_concurrency(Setting::in_directory(configuration));
+    // A finished agent holds none.
+    let before = super::super::places::answer(&host, None).unwrap();
+    assert_eq!(before.limits, Limits::default());
+    assert_eq!(before.holders, []);
+
+    let run = {
+        let mut store = store.lock().unwrap();
+        let lost = store
+            .submit_agent(
+                &crate::agent_execution::Origin::User,
+                &Submit {
+                    destination: Destination::Existing(agent),
+                    prompt: "A prompt whose delivery cannot be proved".into(),
+                    idempotency_key: "lost-turn".into(),
+                    ..request
+                },
+                now(),
+            )
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&lost, now()).unwrap());
+        store.interrupt_unproven_agent_runs(now()).unwrap();
+        lost.run.id
+    };
+    let limits = Limits {
+        per_caller: 4,
+        total: 12,
+    };
+    let held = super::super::places::answer(&host, Some(Change::Limits(limits))).unwrap();
+    assert_eq!(held.limits, limits);
+    assert_eq!(held.problem, None);
+    let [place] = &held.holders[..] else {
+        panic!("one agent holds a place: {held:?}");
+    };
+    assert_eq!((place.holder.agent, place.holder.run), (agent, run));
+    assert_eq!(place.holder.state, State::Interrupted);
+    assert_eq!(place.caller, Caller::Person);
+    assert!(place.session.is_some());
+
+    // The reply carries it as JSON.
+    let json = serde_json::to_string(&held).unwrap();
+    assert_eq!(
+        serde_json::from_str::<crate::agent_execution::concurrency::Places>(&json).unwrap(),
+        held
+    );
+
+    // Only the interruption that was shown closes it.
+    assert!(
+        super::super::places::answer(
+            &host,
+            Some(Change::CloseInterrupted {
+                agent,
+                run: first.run.id
+            })
+        )
+        .is_err()
+    );
+    let after =
+        super::super::places::answer(&host, Some(Change::CloseInterrupted { agent, run })).unwrap();
+    assert_eq!(after.holders, []);
+    assert!(store.lock().unwrap().agent(agent).unwrap().closed);
+}

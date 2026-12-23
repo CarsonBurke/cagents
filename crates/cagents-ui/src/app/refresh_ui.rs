@@ -183,6 +183,8 @@ pub(super) struct State {
     shown_candidates: bool,
     /// Whether a Work pane showing the agents was on screen then.
     shown_agents: bool,
+    /// Whether Settings showed the places agents hold then.
+    shown_places: bool,
     /// Whether the Accounts pane was on screen then.
     pub(super) shown_accounts: bool,
 }
@@ -1036,6 +1038,7 @@ impl Cagents {
             self.review_requests_focus_regained(),
             self.candidates_caught_up(),
             self.agents_caught_up(),
+            self.agent_places_caught_up(),
             // What automations did about prompts while away shows on the
             // prompts they left at once, not at the next poll.
             self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
@@ -1055,6 +1058,7 @@ impl Cagents {
             self.refresh_ui.shown_reviews.clear();
             self.refresh_ui.shown_candidates = false;
             self.refresh_ui.shown_agents = false;
+            self.refresh_ui.shown_places = false;
             self.refresh_ui.shown_accounts = false;
             return None;
         }
@@ -1085,10 +1089,18 @@ impl Cagents {
         let agents = self.work_ui.shows_agents() && self.work_pane_visible();
         let agents_newly = agents && !self.refresh_ui.shown_agents;
         self.refresh_ui.shown_agents = agents;
+        let places = self.agent_places_on_screen();
+        let places_newly = places && !self.refresh_ui.shown_places;
+        self.refresh_ui.shown_places = places;
         let accounts = self.accounts_pane_on_screen();
         let accounts_newly = accounts && !self.refresh_ui.shown_accounts;
         self.refresh_ui.shown_accounts = accounts;
-        if newly.is_empty() && !candidates_newly && !agents_newly && !accounts_newly {
+        if newly.is_empty()
+            && !candidates_newly
+            && !agents_newly
+            && !places_newly
+            && !accounts_newly
+        {
             return None;
         }
         let now = Instant::now();
@@ -1103,6 +1115,9 @@ impl Cagents {
         }
         if agents_newly {
             tasks.push(self.agents_caught_up());
+        }
+        if places_newly {
+            tasks.push(self.agent_places_caught_up());
         }
         if accounts_newly {
             tasks.push(self.accounts_pane_shown_again());

@@ -11,6 +11,7 @@ mod owned_late_decision;
 mod pane_move;
 mod pane_names;
 mod person_shell;
+mod places;
 mod resume;
 pub(in crate::host) use resume::{confirmed_conversation, save_confirmed_claude_history};
 mod retained_automation;
