@@ -22,10 +22,10 @@ mod parse;
 #[cfg(target_os = "macos")]
 use parse::split_once_space;
 use parse::{
-    BatchObject, SYMLINK_MODE, classify_bytes, file_inventory_digest, measure_untracked,
-    merge_diff_numstat, nul_fields, parse_batch_blobs, parse_index_paths, push_may_have_sent,
-    push_never_connected, push_refused_everywhere, read_worktree_side, remote_records,
-    repo_path_field, snapshot_digest,
+    BatchObject, SYMLINK_MODE, SubmoduleCheck, classify_bytes, file_inventory_digest,
+    measure_untracked, merge_diff_numstat, nul_fields, parse_batch_blobs, parse_index_paths,
+    push_may_have_sent, push_never_connected, push_refused_everywhere, push_refused_for_submodules,
+    read_worktree_side, remote_records, repo_path_field, snapshot_digest,
 };
 pub use parse::{
     GITLINK_MODE, IndexEntry, NumstatRecord, TreeEntry, line_change_counts, merge_numstat,
@@ -2859,8 +2859,17 @@ fn parse_remote_ref_oid(
 /// The destination is a [`RemoteSideRef`] rather than a string so that this
 /// cannot be handed the remote-tracking ref for the same branch, which Git
 /// would push to happily and to no effect.
-fn push_refspec(branch: &ValidatedBranchName, destination: &RemoteSideRef) -> String {
-    format!("{}:{destination}", branch.full_ref())
+/// What goes to `destination`: `commit`, or whatever `branch` is at when Git
+/// reads it.
+fn push_refspec(
+    branch: &ValidatedBranchName,
+    commit: Option<&Oid>,
+    destination: &RemoteSideRef,
+) -> String {
+    match commit {
+        Some(commit) => format!("{}:{destination}", commit.as_str()),
+        None => format!("{}:{destination}", branch.full_ref()),
+    }
 }
 
 /// A remote argument whose path-like spelling has been checked against the

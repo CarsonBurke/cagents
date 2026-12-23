@@ -90,6 +90,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** [Work]: the branches and pull requests in progress, and what each says and changes. */
     Work("work"),
 
+    /** [WorkNext]: committing a branch's changes, pushing them and opening its pull request. */
+    Publish("publish"),
+
     /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
     History("history"),
 
@@ -465,6 +468,15 @@ data class WorkItem(
     val stale: Boolean = false,
     /** The sessions at work in its checkout, by [Session.id]. */
     val sessions: List<String> = emptyList(),
+    /** What became of its open pull request's problems, once the computer has dealt with them. */
+    @SerialName("sent_back") val sentBack: SentBack? = null,
+)
+
+/** Whether a pull request's problems went back to its agent, or why they wait for the person. */
+@Serializable
+data class SentBack(
+    val text: String = "",
+    @SerialName("needs_you") val needsYou: Boolean = false,
 )
 
 @Serializable
@@ -593,6 +605,66 @@ data class WorkCommit(
     /** Unix milliseconds when it was committed. */
     val at: Long = 0,
 )
+
+/**
+ * What can be done next with an item, as `work.next` answers; see
+ * docs/mobile-api.md#committing-pushing-and-pull-requests. Each offer says
+ * all that carrying it out would do.
+ */
+@Serializable
+data class WorkNext(
+    val commit: CommitOffer? = null,
+    val push: BranchPush? = null,
+    @SerialName("pull_request") val pullRequest: PullRequestOffer? = null,
+    /** What stands in the way of the rest, for the person. */
+    val blocked: String? = null,
+)
+
+@Serializable
+data class CommitOffer(
+    /** Names what is offered, for the request that carries it out. */
+    val seen: String,
+    val branch: String = "",
+    val files: List<FileChange> = emptyList(),
+    /** How many files [files] leaves out. */
+    @SerialName("more_files") val moreFiles: Int = 0,
+    /** Those staged, when they are only part of the changes: they can be committed alone. */
+    val staged: List<FileChange> = emptyList(),
+)
+
+@Serializable
+data class BranchPush(
+    /** As [CommitOffer.seen]. */
+    val seen: String,
+    val branch: String = "",
+    /** What the remote lacks, newest first, without merges. */
+    val commits: List<WorkCommit> = emptyList(),
+    /** It lacks older commits that [commits] leaves out. */
+    @SerialName("more_commits") val moreCommits: Boolean = false,
+    /** The remote's name on the computer, and where it is. */
+    val remote: String = "",
+    val address: String = "",
+    @SerialName("remote_branch") val remoteBranch: String = "",
+    /** The remote has no such branch yet. */
+    val creates: Boolean = false,
+)
+
+@Serializable
+data class PullRequestOffer(
+    /** As [CommitOffer.seen]. */
+    val seen: String,
+    val repository: String = "",
+    /** The branch it merges into, and the one it merges. */
+    val base: String = "",
+    val head: String = "",
+    /** What its commits say, to begin with. */
+    val title: String = "",
+    val body: String = "",
+)
+
+/** What a step came to, in words for the person, and the [url] of a new pull request. */
+@Serializable
+data class WorkDone(val text: String = "", val url: String? = null)
 
 // ---------------------------------------------------------------------------
 // Conversations

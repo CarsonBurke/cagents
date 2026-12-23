@@ -42,8 +42,9 @@ sealed interface ServerLine {
      * what `work.options` offers ([start]), the worktree, channel and agent
      * made, and the agent's [session] once the computer has one, the
      * [history] of a terminal, for work in progress its [pullRequest] or its
-     * [changes], the [saved] conversations found, the computer's [accounts],
-     * or the [limit] a conversation waits out.
+     * [changes], its [next] steps or what one of them [done], the [saved]
+     * conversations found, the computer's [accounts], or the [limit] a
+     * conversation waits out.
      */
     data class Ok(
         val id: Long,
@@ -57,6 +58,8 @@ sealed interface ServerLine {
         val pullRequest: PullRequestPage? = null,
         val changes: WorkChanges? = null,
         val saved: SavedConversations? = null,
+        val next: WorkNext? = null,
+        val done: WorkDone? = null,
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
     ) : ServerLine
@@ -107,6 +110,8 @@ fun decodeServerLine(line: String): ServerLine {
             pullRequest = obj["pull_request"]?.let { WireJson.decodeFromJsonElement<PullRequestPage>(it) },
             changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
             saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
+            next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
+            done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
         )
@@ -258,6 +263,46 @@ sealed class Call(val op: String) {
             from?.let { put("from", it) }
             range?.let { put("range", it) }
             cursor?.let { put("cursor", it) }
+        }
+    }
+
+    /** Reads what can be done next with the [WorkItem] [item]. */
+    data class ReadWorkNext(val item: String) : Call("work.next") {
+        override fun params() = buildJsonObject { put("item", item) }
+    }
+
+    /** Commits what the [CommitOffer] named [seen] listed: everything, or with [stagedOnly] its [CommitOffer.staged]. */
+    data class CommitWork(val item: String, val seen: String, val message: String, val stagedOnly: Boolean = false) : Call("work.commit") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            put("message", message)
+            if (stagedOnly) put("staged_only", true)
+        }
+    }
+
+    /** Pushes what the [BranchPush] named [seen] listed, where it said. */
+    data class PushWork(val item: String, val seen: String) : Call("work.push") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+        }
+    }
+
+    /** Opens the pull request the [PullRequestOffer] named [seen] described, in the person's words. */
+    data class OpenPullRequest(
+        val item: String,
+        val seen: String,
+        val title: String,
+        val body: String = "",
+        val draft: Boolean = false,
+    ) : Call("work.open_pull_request") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            put("title", title)
+            if (body.isNotEmpty()) put("body", body)
+            if (draft) put("draft", true)
         }
     }
 

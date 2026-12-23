@@ -8,7 +8,7 @@ use cagents::{
     repository::RepositoryService,
     work::{
         self, Activity, ActivitySource, Comparison, Dirty, Head, HeadComparison, ItemKey, Session,
-        Worktree,
+        Worktree, holders::SendBack,
     },
 };
 
@@ -16,7 +16,7 @@ use super::*;
 
 /// Runs `git` in `directory`, away from the person's configuration, and
 /// returns what it printed.
-fn git(directory: &Path, arguments: &[&str]) -> String {
+pub(in crate::mobile_bridge) fn git(directory: &Path, arguments: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args(arguments)
         .current_dir(directory)
@@ -35,14 +35,14 @@ fn git(directory: &Path, arguments: &[&str]) -> String {
 
 /// A project whose `feature` branch is checked out with two commits of its
 /// own, and whose Git answers for real; GitHub's answers are given.
-struct Computer {
+pub(in crate::mobile_bridge) struct Computer {
     directory: tempfile::TempDir,
     reviews: VecDeque<ReviewAnswer>,
     asked: Vec<ReviewOperation>,
 }
 
 impl Computer {
-    fn new() -> Self {
+    pub(in crate::mobile_bridge) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         git(root, &["init", "--quiet", "--initial-branch=main"]);
@@ -72,19 +72,19 @@ impl Computer {
         }
     }
 
-    fn root(&self) -> &Path {
+    pub(in crate::mobile_bridge) fn root(&self) -> &Path {
         self.directory.path()
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub(in crate::mobile_bridge) fn write(&self, path: &str, text: &str) {
         std::fs::write(self.root().join(path), text).unwrap();
     }
 
-    fn oid(&self, revision: &str) -> String {
+    pub(in crate::mobile_bridge) fn oid(&self, revision: &str) -> String {
         git(self.root(), &["rev-parse", revision])
     }
 
-    fn project(&self) -> Project {
+    pub(in crate::mobile_bridge) fn project(&self) -> Project {
         Project {
             repository: self.root().join(".git"),
             name: "shop".into(),
@@ -97,7 +97,7 @@ impl Computer {
     }
 
     /// The card of the `feature` branch.
-    fn item(&self) -> Item {
+    pub(in crate::mobile_bridge) fn item(&self) -> Item {
         Item {
             project: self.root().join(".git"),
             project_name: "shop".into(),
@@ -134,7 +134,7 @@ impl Computer {
         }
     }
 
-    fn board(&self, items: Vec<Item>) -> Board {
+    pub(in crate::mobile_bridge) fn board(&self, items: Vec<Item>) -> Board {
         Board {
             generated_at_unix_ms: 1,
             stale_after_days: 7,
@@ -282,7 +282,17 @@ fn the_list_is_the_candidates_last_touched_first() {
         error: Some("no network".into()),
     };
 
-    let work = list(&board);
+    let sent = |project: &str, number, state| SentBack {
+        project: computer.root().join(project),
+        number,
+        state,
+    };
+    let sent_back = [
+        sent("another", 7, SendBack::Sent),
+        sent(".git", 8, SendBack::Refused),
+        sent(".git", 7, SendBack::AgentClosed),
+    ];
+    let work = list(&board, &sent_back);
 
     let project = translate::path_text(&computer.root().join(".git"));
     assert_eq!(
@@ -320,6 +330,10 @@ fn the_list_is_the_candidates_last_touched_first() {
                 touched_at: Some(1_792_540_800_000),
                 stale: false,
                 sessions: Vec::new(),
+                sent_back: Some(api::SentBack {
+                    text: "Needs you: its agent is closed".into(),
+                    needs_you: true,
+                }),
             },
             api::WorkItem {
                 id: item_id(&branch),
@@ -334,6 +348,7 @@ fn the_list_is_the_candidates_last_touched_first() {
                 touched_at: Some(60_000),
                 stale: true,
                 sessions: vec![session.to_string()],
+                sent_back: None,
             },
         ]
     );
@@ -343,7 +358,7 @@ fn the_list_is_the_candidates_last_touched_first() {
     board.projects[0].forge = Forge::Unavailable {
         reason: "error connecting to api.github.com".into(),
     };
-    let problem = list(&board).projects.remove(0).problem.unwrap();
+    let problem = list(&board, &[]).projects.remove(0).problem.unwrap();
     assert!(problem.ends_with(" can't reach GitHub."), "{problem}");
     assert!(!problem.contains("api.github.com"), "{problem}");
 
@@ -356,7 +371,7 @@ fn the_list_is_the_candidates_last_touched_first() {
     };
     let mut board = computer.board(vec![elsewhere]);
     board.projects[0].forge = Forge::Pending;
-    let work = list(&board);
+    let work = list(&board, &[]);
     assert_eq!(work.items[0].branch, None);
     assert!(work.projects[0].reading, "GitHub hasn't answered yet");
 }

@@ -26,6 +26,7 @@ import dev.cagents.mobile.protocol.LimitWaitState
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
+import dev.cagents.mobile.protocol.PullRequestOffer
 import dev.cagents.mobile.protocol.PullRequestState
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.ReviewState
@@ -33,6 +34,7 @@ import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
+import dev.cagents.mobile.protocol.SentBack
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.StartAccount
@@ -46,17 +48,12 @@ import dev.cagents.mobile.protocol.TurnOutcome
 import dev.cagents.mobile.protocol.UsageWindow
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.WorkChanges
+import dev.cagents.mobile.protocol.WorkDone
+import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkSize
 import dev.cagents.mobile.protocol.decodeServerLine
 import dev.cagents.mobile.protocol.encodeHello
 import dev.cagents.mobile.protocol.encodeRequest
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -66,6 +63,13 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 /**
  * Holds the app to crates/mobile-api/fixtures/v1.jsonl, the bridge's
@@ -673,6 +677,33 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun whatCanBeDoneNext() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome publish withheld")).welcome.withholds(Feature.Publish))
+        val sentBack = event<Event.WorkUpdated>("event work sent back").work.items.single().sentBack
+        assertEquals(SentBack("Needs you: its agent is closed", needsYou = true), sentBack)
+
+        val next = assertNotNull(assertIs<ServerLine.Ok>(server("ok work next")).next)
+        val commit = assertNotNull(next.commit)
+        assertEquals("invoice-totals", commit.branch)
+        assertEquals("src/totals.rs", commit.files.single().path)
+        assertEquals(2, commit.moreFiles)
+        assertEquals("src/totals.rs", commit.staged.single().path)
+        val push = assertNotNull(next.push)
+        assertEquals("Total invoices by currency", push.commits.single().subject)
+        assertTrue(push.moreCommits && push.creates)
+        assertEquals(listOf("origin", "github.com/acme/shop", "invoice-totals"), listOf(push.remote, push.address, push.remoteBranch))
+        assertEquals(
+            PullRequestOffer("6b7e5a109d2a1f0c", "github.com/acme/shop", "main", "invoice-totals", "Total invoices by currency", "Adding them as one was wrong."),
+            next.pullRequest,
+        )
+        assertEquals("The project has no remote to push to.", next.blocked)
+        assertEquals(WorkNext(), assertIs<ServerLine.Ok>(server("ok work next with nothing")).next)
+
+        val done = assertIs<ServerLine.Ok>(server("ok work done")).done
+        assertEquals(WorkDone("Opened pull request #12.", "https://github.com/acme/shop/pull/12"), done)
+    }
+
+    @Test
     fun clientMessagesEncodeAsRecorded() {
         val session = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
         val shop = "/home/person/shop/.git"
@@ -684,6 +715,12 @@ class RecordedMessagesTest {
             "notifications.watch" to Call.WatchNotifications,
             "notifications.unwatch" to Call.UnwatchNotifications,
             "notification.acknowledge" to Call.AcknowledgeNotification("0b0e7a52-6f6b-4f7c-8a35-5c9f3f0e2d11"),
+            "work.next" to Call.ReadWorkNext(item),
+            "work.commit" to Call.CommitWork(item, "9d2a1f0c6b7e5a10", "Total invoices by currency"),
+            "work.commit of what is staged" to Call.CommitWork(item, "9d2a1f0c6b7e5a10", "Total invoices by currency", stagedOnly = true),
+            "work.push" to Call.PushWork(item, "9d2a1f0c6b7e5a10"),
+            "work.open_pull_request" to
+                Call.OpenPullRequest(item, "9d2a1f0c6b7e5a10", "Total invoices by currency", "Adding them as one was wrong.", draft = true),
             "conversation.watch" to Call.WatchConversation(session),
             "conversation.unwatch" to Call.UnwatchConversation(session),
             "terminal.watch" to Call.WatchTerminal(session),

@@ -30,6 +30,7 @@ mod files;
 mod history;
 mod overview;
 mod presence;
+mod publish;
 mod push;
 mod terminal;
 mod terminal_history;
@@ -92,12 +93,15 @@ pub struct Scope {
     /// It may start work: create worktrees and channels and start agents in
     /// open projects.
     pub start_work: bool,
+    /// It may commit, push and open pull requests.
+    pub publish: bool,
 }
 
 impl From<Allowed> for Scope {
     fn from(allowed: Allowed) -> Self {
         Self {
             start_work: allowed.allows(Ability::StartWork),
+            publish: allowed.allows(Ability::Publish),
         }
     }
 }
@@ -106,9 +110,10 @@ impl Scope {
     /// Refuses a call the person hasn't allowed this phone. Every call passes here
     /// before anything is asked of the daemon.
     fn admit(self, call: &api::Call) -> Result<(), api::Error> {
-        let allowed = match call.access() {
-            api::Access::Read | api::Access::Attend | api::Access::Direct => true,
-            api::Access::StartWork => self.start_work,
+        let (allowed, what) = match call.access() {
+            api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
+            api::Access::StartWork => (self.start_work, "start work"),
+            api::Access::Publish => (self.publish, "commit, push or open pull requests"),
         };
         if allowed {
             return Ok(());
@@ -116,19 +121,22 @@ impl Scope {
         Err(api::Error {
             open_url: None,
             code: api::ErrorCode::NotAllowed,
-            message: "This phone isn't allowed to start work on this computer. Allow it \
-                      from the phone menu in cagents there."
-                .into(),
+            message: format!(
+                "This phone isn't allowed to {what} on this computer. Allow it from the phone \
+                 menu in cagents there."
+            ),
         })
     }
 
     /// The features [`FEATURES`] lists that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
-        if self.start_work {
-            Vec::new()
-        } else {
-            vec![api::Feature::StartWork]
-        }
+        [
+            (self.start_work, api::Feature::StartWork),
+            (self.publish, api::Feature::Publish),
+        ]
+        .into_iter()
+        .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
+        .collect()
     }
 }
 
@@ -352,6 +360,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::TerminalHistory,
     api::Feature::StartChoices,
     api::Feature::Work,
+    api::Feature::Publish,
     api::Feature::Usage,
 ];
 
@@ -783,6 +792,9 @@ struct Bridge {
     fresh_slots: Arc<()>,
     /// Held by each read of a branch or pull request.
     board_slots: Arc<()>,
+    /// Held by a commit, a push or a new pull request: one at a time, so that
+    /// none is judged against what another is changing.
+    publish_slot: Arc<()>,
     /// Held by each read of accounts, or of how a conversation goes on.
     usage_slots: Arc<()>,
     /// Held while a conversation is told how to go on.
@@ -858,6 +870,7 @@ impl Bridge {
             options_slots: Arc::new(()),
             fresh_slots: Arc::new(()),
             board_slots: Arc::new(()),
+            publish_slot: Arc::new(()),
             usage_slots: Arc::new(()),
             limit_slot: Arc::new(()),
             searches: Arc::default(),
@@ -992,6 +1005,41 @@ impl Bridge {
                     )?,
                     move |control, _| request.run(control),
                 )
+            }
+            call @ (api::Call::ReadWorkNext { .. }
+            | api::Call::CommitWork { .. }
+            | api::Call::PushWork { .. }
+            | api::Call::OpenPullRequest { .. }) => {
+                let request = publish::Request::of(call).expect("a step of work");
+                let slot = if request.changes() {
+                    Slot::take(
+                        &self.publish_slot,
+                        1,
+                        "The computer is still committing or pushing other work; try again \
+                         shortly.",
+                    )
+                } else {
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )
+                }?;
+                let daemon = self.welcomed();
+                self.apart(id, "mobile-publish", slot, move |control, _| {
+                    let opens = request.opens_pull_request();
+                    let done = request.run(control)?;
+                    if opens {
+                        // The daemon sees commits and pushes by itself, but
+                        // asks GitHub only now and then.
+                        thread::spawn(move || {
+                            if let Ok(mut control) = daemon.connect() {
+                                board::refresh(&mut control);
+                            }
+                        });
+                    }
+                    Ok(done)
+                })
             }
             api::Call::AcknowledgeNotification { id: notice } => {
                 let notice = uuid::Uuid::parse_str(&notice)

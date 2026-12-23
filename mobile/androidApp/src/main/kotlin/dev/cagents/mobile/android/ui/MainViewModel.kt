@@ -36,7 +36,9 @@ import dev.cagents.mobile.client.SessionMoves
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
+import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WorkStarter
+import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.answerFailure
 import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.describe
@@ -524,6 +526,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun pullRequest(item: String) = controller.pullRequest(item)
     suspend fun workChanges(item: String, range: String?) = controller.workChanges(item, range)
     suspend fun workFile(request: Call.ReadWorkFile) = controller.workFile(request)
+    suspend fun workNext(item: String) = controller.workNext(item)
+    suspend fun takeStep(step: Call) = controller.takeStep(step)
+
+    /** Why a step with a branch wasn't taken, or may not have been, for the person. */
+    internal fun stepFailure(step: WorkStep, e: Exception): StepProblem {
+        val lost = e is ConnectionLost && !e.unsent || e is RequestFailed && e.code == ErrorCode.OutcomeUnknown
+        val unheard = e is ConnectionLost && !e.unsent
+        return StepProblem(step, if (unheard) "The answer was lost, so it may have been done." else explain(e), lost)
+    }
 
     private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
     private val _sectionsOpen = MutableStateFlow(workPrefs.getBoolean("sections_open", false))
