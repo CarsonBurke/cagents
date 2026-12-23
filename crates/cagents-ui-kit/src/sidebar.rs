@@ -45,7 +45,7 @@ use row_interaction::RowInteraction;
 mod attention;
 mod digest;
 pub use attention::{
-    Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
+    Concern as UpdateConcern, Failure, State as AttentionState, Summary as AttentionSummary,
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
@@ -174,9 +174,9 @@ const ROW_TEXT_LINE: f32 = 21.0;
 const ROW_GUTTER: f32 = space::XS;
 const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// The column a live indicator takes at a row's end while it has one. A
-/// spinner, a state's mark, and a one-figure unread or chat count all fit
-/// in it, so indicators line up down the list; a count of ten or more, or
-/// an unread count beside a more urgent mark, widens it towards the title.
+/// spinner, a state's mark, and a one-figure chat count all fit in it, so
+/// indicators line up down the list; a count of ten or more, or a failure's
+/// word and mark, widens it towards the title.
 /// A row with no indicator keeps no room for one: its title runs to the
 /// row's end, and an indicator that arrives ends the title's visible text
 /// earlier without moving anything else in the row.
@@ -848,25 +848,37 @@ pub enum StandIn<'a> {
 /// What the stopped chats a row speaks for left unfinished.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unfinished {
-    /// What the row says beside its title, such as "cut off".
-    pub words: Arc<str>,
+    /// What the row says beside its title of what is no failure. A failure
+    /// has a mark and a word of its own, from the row's
+    /// [`AttentionSummary`].
+    pub words: Option<Arc<str>>,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
+    /// The failures `described` tells of, which a count beside it need not.
+    failures: AttentionSummary,
 }
 
 impl Unfinished {
-    /// `facts` as one row says them, the first of them in its few words.
-    /// `None` when there are none.
+    /// `facts` as one row says them, failures before the rest and the worst
+    /// first. `None` when there are none.
     pub fn of<'a>(
         facts: impl IntoIterator<Item = &'a crate::chat::unfinished::Fact>,
     ) -> Option<Self> {
         /// Chats described before the rest are only counted.
         const DESCRIBED: usize = 3;
-        let mut facts = facts.into_iter();
-        let first = facts.next()?;
+        let mut facts: Vec<_> = facts
+            .into_iter()
+            .map(|fact| (Failure::of(fact), fact))
+            .collect();
+        if facts.is_empty() {
+            return None;
+        }
+        facts.sort_by_key(|(failure, _)| std::cmp::Reverse(*failure));
+        let mut failures = AttentionSummary::default();
         let mut described = String::new();
         let mut more = 0_usize;
-        for (index, fact) in std::iter::once(first).chain(facts).enumerate() {
+        for (index, (failure, fact)) in facts.iter().enumerate() {
+            failures.add(AttentionSummary::default().failing(*failure));
             if index >= DESCRIBED {
                 more += 1;
                 continue;
@@ -886,16 +898,32 @@ impl Unfinished {
             described.push_str(&format!("; and {more} more"));
         }
         Some(Self {
-            words: first.words.as_str().into(),
+            words: facts
+                .iter()
+                .find(|(failure, _)| failure.is_none())
+                .map(|(_, fact)| fact.words.as_str().into()),
             described: described.into(),
+            failures,
         })
     }
 
-    /// The words a row with `attention` shows. An agent at work there, or
-    /// waiting on the user or a usage limit, is what the row shows instead.
+    /// The words a row with `attention` shows. Whatever asks for the user or
+    /// is going on there is what the row shows instead.
     fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
-        this.filter(|_| attention.working == 0 && attention.waiting == 0 && attention.limited == 0)
-            .map(|left| &*left.words)
+        this.filter(|_| {
+            matches!(
+                attention.state(),
+                None | Some(AttentionState::Unread | AttentionState::Background)
+            )
+        })
+        .and_then(|left| left.words.as_deref())
+    }
+
+    /// `attention` in words, without the failures [`Self::described`] says
+    /// more of beside it.
+    fn news(this: Option<&Self>, attention: AttentionSummary) -> String {
+        this.map_or(attention, |left| attention.without(left.failures))
+            .description()
     }
 }
 
@@ -1101,7 +1129,8 @@ impl SidebarChannel {
             background: self.members.agents_in(ChannelMemberState::Background),
             ..AttentionSummary::default()
         };
-        let attention = self.attention.without(described).description();
+        let attention =
+            Unfinished::news(self.unfinished.as_ref(), self.attention.without(described));
         let scheduled = self.scheduled.as_deref().map(scheduled_line);
         let branch = self
             .branch
@@ -1131,10 +1160,10 @@ impl SidebarChannel {
         self.accessible_name = name.into_boxed_str();
     }
 
-    /// What the Attention filter lists a channel for: an unread update, an
-    /// agent waiting for input, a failure or a usage limit.
+    /// What the Attention filter lists a channel for: an agent waiting for
+    /// input, a failure or a usage limit.
     fn needs_attention(&self) -> bool {
-        self.unread || self.attention.needs_attention()
+        self.attention.needs_attention()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3016,8 +3045,11 @@ pub struct SidebarView {
     expanded_directories: BTreeSet<RepoPath>,
     #[serde(default)]
     collapsed_change_directories: Vec<(ChangeTreeScope, Vec<RepoPath>)>,
+    /// Whether the user opened the Attention list's Working section. Views
+    /// saved while it started open hold `in_progress_collapsed`, which says
+    /// `false` whether or not anyone chose it, so it is not read.
     #[serde(default)]
-    in_progress_collapsed: bool,
+    in_progress_open: bool,
     #[serde(default, deserialize_with = "known_or_default")]
     filter: SidebarFilter,
     #[serde(default, deserialize_with = "known_or_default")]
@@ -3240,9 +3272,9 @@ struct NavigationListState {
     /// settings hold, and nothing offers to show checkouts.
     checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
-    /// Whether the Attention list's "In progress" section is folded. It
-    /// starts open.
-    in_progress_collapsed: bool,
+    /// Whether the Attention list's Working section is unfolded. It starts
+    /// folded.
+    in_progress_open: bool,
     /// Whether the window shows its workspace of slots, so a row can be
     /// opened in a new one.
     workspace_slots: bool,
@@ -3555,7 +3587,7 @@ impl NavigationListState {
                 hold.listed.contains(&row)
                     || (live
                         && asks
-                        && (self.in_progress_collapsed || !hold.in_progress.contains(&row)))
+                        && (!self.in_progress_open || !hold.in_progress.contains(&row)))
             }
             None => live,
         }
@@ -3704,18 +3736,39 @@ impl NavigationListState {
     }
 }
 
-/// Count of distinct current-host native chat conversations awaiting a
-/// decision, plus any whose connection dropped and need refreshing.
+/// What the strip above the list counts, each conversation once: those that
+/// ask the person something, those that did when their connection dropped and
+/// need refreshing, and those that failed and were not dealt with since.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecisionSummary {
     pub pending: usize,
     pub needs_refresh: usize,
+    pub failed: usize,
 }
 
+impl DecisionSummary {
+    fn bar(self) -> HeldDecisionBar {
+        HeldDecisionBar {
+            decisions: self.pending > 0 || self.needs_refresh > 0,
+            failed: self.failed > 0,
+            has_caption: self.needs_refresh > 0,
+        }
+    }
+}
+
+/// What the strip above the list lays out; see
+/// [`SidebarState::decision_bar`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct HeldDecisionBar {
-    pub(super) shown: bool,
+    pub(super) decisions: bool,
+    pub(super) failed: bool,
     pub(super) has_caption: bool,
+}
+
+impl HeldDecisionBar {
+    pub(super) fn shown(self) -> bool {
+        self.decisions || self.failed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -3729,13 +3782,16 @@ pub struct SidebarState {
     /// What each card's unread updates say about how its runs ended, where
     /// they say more than that there is news.
     update_concerns: BTreeMap<CardId, UpdateConcern>,
+    /// Chats whose last run went wrong, until they are tried again, carry
+    /// on or are marked as done. The background service keeps them, so they
+    /// outlast reading, this window and a restart.
+    failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
-    /// Distinct current-host native chat conversations awaiting a decision.
     decisions: DecisionSummary,
-    /// Keeps the Attention decision bar's visibility and height frozen while
-    /// the pointer rests on the list so rows below never shift.
+    /// Keeps the strip's parts and height frozen while the pointer rests on
+    /// the list so rows below never shift.
     held_decision_bar: Option<HeldDecisionBar>,
     /// How many automations the system paused until the user acts on them,
     /// such as when their project closed or a precheck stopped them.
@@ -3932,6 +3988,8 @@ pub enum SidebarAction {
     HideReadAttention,
     /// Jumps to the next distinct current-host conversation awaiting a decision.
     NextDecision,
+    /// Opens the next chat whose last run went wrong and was not dealt with.
+    NextFailed,
     /// The pointer came over the project list, or left it. See
     /// [`SidebarState::hover_list`].
     ListHover(bool),

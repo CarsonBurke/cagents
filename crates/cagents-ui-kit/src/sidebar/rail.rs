@@ -6,7 +6,8 @@
 //! count stacked itself under its icon, a spinner sat beside the glyph and a
 //! count wrapped onto a second line, so no two rows had the same silhouette.
 //! Every rail row is now one fixed cell, and its status can only appear at one
-//! of two fixed corners: news at the top right, activity at the bottom right.
+//! of two fixed corners: news at the top right, activity, or a failure beside
+//! more pressing news, at the bottom right.
 //! Badges are drawn over the cell rather than laid out in it, so they never
 //! move the glyph and never wrap. Each kind of news has its own shape as well
 //! as its own colour, the shapes the expanded sidebar uses for the same
@@ -41,7 +42,7 @@ const PILL_HEIGHT: f32 = 14.0;
 /// sits on, so it reads as attached to the glyph rather than drawn on top of
 /// it.
 pub(super) const RING: f32 = 2.0;
-/// Unread news with no count to show, ring included.
+/// Unread news, ring included.
 const DOT: f32 = 10.0;
 /// A status glyph's backing disc, ring included: the warning triangle, the
 /// error mark and the spinner.
@@ -55,9 +56,9 @@ const _: () = assert!(DISC <= CELL_HEIGHT / 2.0);
 /// The top-right badge: the one piece of news most worth acting on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum News {
-    /// Unread updates: an accent pill with their count, or a dot when there
-    /// is none to give.
-    Unread(Option<usize>),
+    /// Unread updates: a dot. An expanded row says it with a bold title,
+    /// which the rail does not draw.
+    Unread,
     /// A problem with the row itself that needs the user: a deletion that
     /// failed, a project that cannot be reached. The expanded sidebar's
     /// warning triangle.
@@ -71,7 +72,7 @@ pub(super) enum News {
     Count(usize),
 }
 
-/// Who is doing the work a bottom-right spinner shows.
+/// What the bottom-right badge shows: whose work goes on, or a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Activity {
     /// An agent, in the expanded sidebar's working colour: the accent, since
@@ -82,6 +83,9 @@ pub(super) enum Activity {
     /// No work now, but an idle chat its provider will run again by itself:
     /// the expanded sidebar's muted loop mark.
     Scheduled,
+    /// A failure, where an agent waiting for the user has the corner above.
+    /// It outranks work going on beside it.
+    Failed,
 }
 
 /// Everything a rail cell may pin to its glyph. Both corners are independent,
@@ -95,18 +99,25 @@ pub(super) struct Badges {
 impl Badges {
     /// The rail's reading of an attention summary. One badge has room for one
     /// thing, so it shows what most needs the user: an agent waiting on them,
-    /// then a failed update, then the unread count. The tooltip and the
+    /// then a failed run, then unread news. Something failed beside an agent
+    /// that waits takes the other corner. The tooltip and the
     /// accessible name still give the whole summary.
     pub fn attention(summary: AttentionSummary) -> Self {
         let news = match summary.state() {
             Some(AttentionState::Unread | AttentionState::Working) | None => {
-                (summary.unread != 0).then_some(News::Unread(Some(summary.unread)))
+                (summary.unread != 0).then_some(News::Unread)
             }
             Some(state) => Some(News::Agent(state)),
         };
+        let failed = summary.failure().is_some()
+            && !matches!(news, Some(News::Agent(AttentionState::Failed)));
         Self {
             news,
-            activity: (summary.working != 0).then_some(Activity::Agent),
+            activity: if failed {
+                Some(Activity::Failed)
+            } else {
+                (summary.working != 0).then_some(Activity::Agent)
+            },
         }
     }
 
@@ -120,7 +131,15 @@ impl Badges {
         self
     }
 
-    /// The Attention list's "In progress" disclosure: how many agents are at
+    /// How many things a tile leads to.
+    pub fn count(count: usize) -> Self {
+        Self {
+            news: Some(News::Count(count)),
+            activity: None,
+        }
+    }
+
+    /// The Attention list's Working disclosure: how many agents are at
     /// work, and while it is folded, that the work goes on.
     pub fn in_progress(count: usize, collapsed: bool) -> Self {
         Self {
@@ -208,13 +227,8 @@ fn ring(theme: &cosmic::Theme) -> Color {
 
 fn news_badge<'a>(news: News) -> Element<'a, SidebarAction> {
     match news {
-        News::Unread(Some(count)) => count_pill(
-            count,
-            design::accent_color,
-            crate::ui_controls::on_accent_color,
-        ),
         News::Count(count) => count_pill(count, design::muted_icon_color, design::rail_tray),
-        News::Unread(None) => widget::container(cosmic::iced::widget::Space::new())
+        News::Unread => widget::container(cosmic::iced::widget::Space::new())
             .width(Length::Fixed(DOT))
             .height(Length::Fixed(DOT))
             .class(theme::Container::custom(|theme| widget::container::Style {
@@ -233,6 +247,8 @@ fn news_badge<'a>(news: News) -> Element<'a, SidebarAction> {
                 .into(),
             design::warning_color,
         ),
+        // Its own box sets it off from the glyph, so it takes the whole disc.
+        News::Agent(state) if state.waits_on_user() => super::attention_mark(state, DISC as u16),
         News::Agent(state) => status_disc(
             super::attention_mark(state, STATUS_GLYPH),
             state.look().tone.color(),
@@ -287,11 +303,13 @@ fn activity_badge<'a>(activity: Activity) -> Element<'a, SidebarAction> {
     let ink: fn(&cosmic::Theme) -> Color = match activity {
         Activity::Agent => design::activity_color,
         Activity::App | Activity::Scheduled => design::muted_icon_color,
+        Activity::Failed => AttentionState::Failed.look().tone.color(),
     };
     let mark = match activity {
         Activity::Scheduled => widget::icon(Icon::Repeat.handle())
             .size(STATUS_GLYPH)
             .into(),
+        Activity::Failed => super::attention_mark(AttentionState::Failed, STATUS_GLYPH),
         Activity::Agent | Activity::App => crate::ui_controls::activity_spinner(SPINNER, ink),
     };
     status_disc(mark, ink)
@@ -431,7 +449,7 @@ mod tests {
             waiting: 0,
             ..AttentionSummary::default()
         });
-        assert_eq!(badges.news, Some(News::Unread(Some(3))));
+        assert_eq!(badges.news, Some(News::Unread));
         assert_eq!(badges.activity, Some(Activity::Agent));
     }
 
@@ -448,13 +466,14 @@ mod tests {
             ..AttentionSummary::default()
         });
         assert_eq!(waiting.news, Some(News::Agent(AttentionState::Waiting)));
-        assert_eq!(waiting.activity, None);
+        assert_eq!(waiting.activity, Some(Activity::Failed));
         let failed = Badges::attention(AttentionSummary {
             unread: 2,
             failed: 1,
             ..AttentionSummary::default()
         });
         assert_eq!(failed.news, Some(News::Agent(AttentionState::Failed)));
+        assert_eq!(failed.activity, None, "one failure shows once");
         let limited = AttentionSummary {
             unread: 2,
             working: 1,

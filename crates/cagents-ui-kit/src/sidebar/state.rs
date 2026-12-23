@@ -185,10 +185,7 @@ impl SidebarState {
         } else if !self.nav.list_hold.is_held() && !model.projects.is_empty() {
             // A list still loading holds nothing worth keeping; the pointer's
             // next move over the loaded list takes the hold.
-            self.held_decision_bar = Some(HeldDecisionBar {
-                shown: self.decisions.pending > 0 || self.decisions.needs_refresh > 0,
-                has_caption: self.decisions.needs_refresh > 0,
-            });
+            self.held_decision_bar = Some(self.decisions.bar());
             let hold = ListHold::capture(model, self, compact);
             self.nav.list_hold.take(hold);
         }
@@ -244,7 +241,8 @@ impl SidebarState {
         model: &'a SidebarModel,
         compact: bool,
     ) -> impl Iterator<Item = InProgressRow<'a>> {
-        (!self.nav.in_progress_collapsed)
+        self.nav
+            .in_progress_open
             .then(|| in_progress_rows(&model.projects, &self.nav, compact))
             .into_iter()
             .flatten()
@@ -268,7 +266,7 @@ impl SidebarState {
                 .iter()
                 .map(|(scope, paths)| (*scope, paths.iter().cloned().collect()))
                 .collect(),
-            in_progress_collapsed: self.nav.in_progress_collapsed,
+            in_progress_open: self.nav.in_progress_open,
             filter: self.nav.filter,
             toggled_sections: self.toggled_sections.clone(),
             panel_open: self.panel_open,
@@ -310,7 +308,7 @@ impl SidebarState {
             nav.collapsed_projects = view.collapsed_projects;
             nav.expanded_worktree_groups = view.expanded_worktree_groups;
             nav.selection = view.selection;
-            nav.in_progress_collapsed = view.in_progress_collapsed;
+            nav.in_progress_open = view.in_progress_open;
         }
         self.toggled_sections = view.toggled_sections;
         self.panel_open = view.panel_open;
@@ -410,12 +408,14 @@ impl SidebarState {
             return;
         }
         let row = self.listed_attention_card(card);
+        // News alone lists no row, so reading it leaves none behind.
+        let listed = self.card_attention(card).needs_attention();
         let mut removed_unread = false;
         self.change_attention(card, |state| {
             removed_unread = state.agent_updates.remove(&card).is_some();
             state.update_concerns.remove(&card);
         });
-        if removed_unread && self.nav.filter == SidebarFilter::Attention {
+        if removed_unread && listed && self.nav.filter == SidebarFilter::Attention {
             self.nav
                 .retain_attention_rows(row, placement, Listing::Read);
         }
@@ -438,6 +438,17 @@ impl SidebarState {
                 self.nav
                     .retain_attention_rows(row, placement, Listing::Handled);
             }
+        }
+    }
+
+    /// Call before recording that `card`'s failure was dealt with: tried
+    /// again, carried on, or marked as done, here or elsewhere. As with an
+    /// answered wait, the Attention filter keeps its rows listed, dimmed.
+    pub fn settle_failed_agent(&mut self, card: CardId, placement: &AttentionPlacement<'_>) {
+        if self.failures.contains_key(&card) && self.nav.filter == SidebarFilter::Attention {
+            let row = self.listed_attention_card(card);
+            self.nav
+                .retain_attention_rows(row, placement, Listing::Handled);
         }
     }
 
@@ -517,12 +528,14 @@ impl SidebarState {
     pub fn forget_card_attention(&mut self, card: CardId) {
         if self.agent_updates.contains_key(&card)
             || self.update_concerns.contains_key(&card)
+            || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
                 state.agent_updates.remove(&card);
                 state.update_concerns.remove(&card);
+                state.failures.remove(&card);
                 state.approval_requests.remove(&card);
                 state.agent_activity.remove(&card);
             });
@@ -705,6 +718,7 @@ impl SidebarState {
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
+        .failing(self.failures.get(&card).copied())
         .limited(activity.is_some_and(|entry| entry.limited))
         .requesting(self.approval_requests.contains(&card))
     }
@@ -714,6 +728,51 @@ impl SidebarState {
             .get(&card)
             .and_then(|entry| entry.owner)
             .or_else(|| self.agent_updates.get(&card).copied().flatten())
+    }
+
+    /// Where `card`'s attention shows when no channel holds it and it
+    /// records no checkout of its own. A chat that failed before this window
+    /// opened has reported nothing here, so the workspace's filing of its
+    /// pane places it.
+    fn attention_place(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
+        self.attention_owner(card).or_else(|| {
+            self.failures
+                .contains_key(&card)
+                .then(|| self.pane_checkouts.get(&card).copied())
+                .flatten()
+        })
+    }
+
+    /// Replaces the chats whose last run went wrong and was not dealt with
+    /// since, by their panes. Reading one changes nothing here. Returns
+    /// whether any card's attention changed.
+    pub fn set_failures(&mut self, failures: BTreeMap<CardId, Failure>) -> bool {
+        if self.failures == failures {
+            return false;
+        }
+        let changed: BTreeSet<_> = self
+            .failures
+            .keys()
+            .chain(failures.keys())
+            .copied()
+            .filter(|card| self.failures.get(card) != failures.get(card))
+            .collect();
+        for card in changed {
+            self.change_attention(card, |state| match failures.get(&card) {
+                Some(&failure) => {
+                    state.failures.insert(card, failure);
+                }
+                None => {
+                    state.failures.remove(&card);
+                }
+            });
+        }
+        true
+    }
+
+    /// The panes of the chats [`Self::set_failures`] was last given.
+    pub fn failed_cards(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.failures.keys().copied()
     }
 
     /// Replaces the cards whose agent waits on the user to review a request
@@ -1044,18 +1103,26 @@ impl SidebarState {
         self.decisions
     }
 
-    pub(super) fn shows_decision_bar(&self) -> bool {
-        if self.nav.filter != SidebarFilter::Attention {
-            return false;
-        }
-        match self.held_decision_bar {
-            Some(held) => held.shown,
-            None => self.decisions.pending > 0 || self.decisions.needs_refresh > 0,
-        }
+    /// What the strip above the list lays out: what is there to act on now,
+    /// or, while the pointer is over the list, what was when it came. The
+    /// strip coming, going or changing height would move the row about to be
+    /// pressed.
+    pub(super) fn decision_bar(&self) -> HeldDecisionBar {
+        self.held_decision_bar
+            .unwrap_or_else(|| self.decisions.bar())
     }
 
-    pub(super) fn held_decision_bar(&self) -> Option<HeldDecisionBar> {
-        self.held_decision_bar
+    /// How many chats need something the strip does not show, because the
+    /// pointer over the list keeps it from appearing. The header's attention
+    /// control counts them meanwhile.
+    pub(super) fn decisions_held_back(&self) -> usize {
+        let bar = self.decision_bar();
+        let decisions = if bar.decisions {
+            0
+        } else {
+            self.decisions.pending + self.decisions.needs_refresh
+        };
+        decisions + if bar.failed { 0 } else { self.decisions.failed }
     }
 
     pub fn set_update_concerns(&mut self, concerns: BTreeMap<CardId, UpdateConcern>) -> bool {
@@ -1399,7 +1466,7 @@ impl SidebarState {
                     .flatten()
                     .map(|owner| owner.0)
             } else {
-                self.attention_owner(card.id)
+                self.attention_place(card.id)
                     .map(|owner| owner.0)
                     .or_else(|| kept.get(&card.id).map(|(project, _)| *project))
             };
@@ -1416,7 +1483,7 @@ impl SidebarState {
             } else if let Some(scope) = &card.scope {
                 roots.get(scope.as_path()).copied().flatten()
             } else {
-                self.attention_owner(card.id).or_else(|| {
+                self.attention_place(card.id).or_else(|| {
                     kept.get(&card.id)
                         .and_then(|(project, worktree)| Some((*project, (*worktree)?)))
                 })
@@ -1616,7 +1683,7 @@ impl SidebarState {
     }
 
     pub fn in_progress_collapsed(&self) -> bool {
-        self.nav.in_progress_collapsed
+        !self.nav.in_progress_open
     }
 
     /// Toggles In progress for a press the application handles, and says
@@ -1629,7 +1696,7 @@ impl SidebarState {
     /// waiting included, so two quick presses leave it as it was however
     /// their probes interleave.
     pub fn toggle_in_progress(&mut self) -> bool {
-        if self.nav.in_progress_collapsed {
+        if !self.nav.in_progress_open {
             self.unfold_in_progress();
         } else {
             self.in_progress_fold_pending = !self.in_progress_fold_pending;
@@ -1643,7 +1710,7 @@ impl SidebarState {
         let pending = std::mem::take(&mut self.in_progress_fold_pending);
         if pending {
             let nav = &mut *self.nav;
-            nav.in_progress_collapsed = true;
+            nav.in_progress_open = false;
             if let Some(hold) = nav.list_hold.get_mut() {
                 hold.in_progress = Default::default();
             }
@@ -1654,8 +1721,8 @@ impl SidebarState {
     /// Unfolds In progress, so a row in it can be shown, and drops any fold
     /// still waiting on its probe.
     pub fn unfold_in_progress(&mut self) {
-        if self.nav.in_progress_collapsed {
-            self.nav.in_progress_collapsed = false;
+        if !self.nav.in_progress_open {
+            self.nav.in_progress_open = true;
         }
         self.in_progress_fold_pending = false;
     }
@@ -2062,7 +2129,7 @@ impl SidebarState {
                 }
             }
             SidebarAction::ToggleInProgress => {
-                if self.nav.in_progress_collapsed {
+                if !self.nav.in_progress_open {
                     self.unfold_in_progress();
                 } else {
                     self.in_progress_fold_pending = true;
@@ -2363,6 +2430,7 @@ impl SidebarState {
             | SidebarAction::OpenAutomations
             | SidebarAction::OpenWork
             | SidebarAction::NextDecision
+            | SidebarAction::NextFailed
             | SidebarAction::Stage { .. }
             | SidebarAction::ContinueOperation { .. }
             | SidebarAction::SkipOperation { .. }

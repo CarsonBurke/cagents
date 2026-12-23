@@ -447,6 +447,8 @@ pub(super) struct FilteredProject<'a> {
     pub(super) menus: ProjectMenus<'a>,
     pub(super) nav: &'a NavigationListState,
     pub(super) drawn_followed_card: Option<CardId>,
+    /// Where the project's name gives way when it does not fit.
+    pub(super) name_edge: crate::ui_controls::FadeEdge,
 }
 
 /// Cache each visible row's rank once. Newly created channels precede the
@@ -544,9 +546,8 @@ pub(super) fn navigation_search_ranks(
 }
 
 /// The rail has room only for rows worth a glance: a search's matches, where
-/// the user is, what the Attention list holds (news, and an agent a usage
-/// limit still stops after its news is read), live agents, deletions, and
-/// rows the Attention list keeps in place. Drawing and keyboard order both
+/// the user is, news, what the Attention list holds, live agents, deletions,
+/// and rows the Attention list keeps in place. Drawing and keyboard order both
 /// ask this, so the two cannot disagree about which rows exist.
 pub(super) fn compact_rail_shows_channel(
     nav: &NavigationListState,
@@ -562,6 +563,7 @@ pub(super) fn compact_rail_shows_channel(
             nav,
             row,
             channel.needs_attention()
+                || channel.unread
                 || channel.activity.is_some()
                 || nav.retained_in_attention(row),
             channel.attention.waits_on_user()
@@ -608,7 +610,9 @@ pub(super) fn compact_rail_shows_worktree(
         || rail_holds(
             nav,
             SelectionRow::Worktree(project, worktree.id),
-            nav.has_agent_update(project, worktree.id) || activity.is_some(),
+            nav.worktree_attention(project, worktree.id)
+                .state()
+                .is_some(),
             activity.is_some_and(crate::agent::ActivityState::waits_on_user),
         )
 }
@@ -674,7 +678,7 @@ pub fn visible_selection_rows(
             }
         }
     }
-    if !nav.in_progress_collapsed {
+    if nav.in_progress_open {
         rows.extend(
             in_progress_rows(&model.projects, nav, compact)
                 .into_iter()
@@ -725,6 +729,7 @@ pub(super) fn filtered_projects<'a>(
                         menus,
                         nav,
                         drawn_followed_card,
+                        name_edge: Default::default(),
                     },
                 );
             }
@@ -792,6 +797,7 @@ pub(super) fn filtered_projects<'a>(
                 menus,
                 nav,
                 drawn_followed_card,
+                name_edge: Default::default(),
             })
         })
         .collect();
@@ -955,7 +961,7 @@ pub(super) struct ListHold {
     pub(super) in_progress: crate::interaction::hover_hold::Held<SelectionRow>,
     /// The channel and worktree rows the compact rail drew.
     pub(super) rail: BTreeSet<SelectionRow>,
-    /// Whether the list closed with its "Hide read" control.
+    /// Whether the list closed with its "Hide handled" control.
     pub(super) hide_read: bool,
 }
 
@@ -1163,7 +1169,7 @@ pub(super) fn in_progress_rows<'a>(
             }),
         );
     }
-    let Some(hold) = nav.list_hold.get().filter(|_| !nav.in_progress_collapsed) else {
+    let Some(hold) = nav.list_hold.get().filter(|_| nav.in_progress_open) else {
         return rows;
     };
     // Held rows keep their slots whatever their agents have done since;
@@ -1321,14 +1327,14 @@ pub(super) fn search_text(
     query: &str,
     size: f32,
     class: theme::Text,
-    heading: bool,
+    weight: TitleWeight,
 ) -> crate::ui_controls::FadeText<'static> {
     crate::ui_controls::fade_text(label.to_owned())
         .size(size)
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
             ROW_TEXT_LINE.into(),
         ))
-        .font(search_label_font(heading))
+        .font(search_label_font(weight))
         .class(class)
         .highlight(
             &search_highlight_ranges(label, query),
@@ -1342,20 +1348,38 @@ pub(super) fn search_label(
     query: &str,
     size: f32,
     class: theme::Text,
-    heading: bool,
+    weight: TitleWeight,
 ) -> Element<'static, SidebarAction> {
-    search_text(label, query, size, class, heading)
+    search_text(label, query, size, class, weight)
         .width(Length::Fill)
         .into()
 }
 
+/// How strong a row's title is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TitleWeight {
+    Row,
+    /// A row with something in it nobody read yet: told by its title, so it
+    /// shows whatever mark the row's end has.
+    Unread,
+    /// A project's name.
+    Heading,
+}
+
+impl TitleWeight {
+    pub(super) fn news(unread: bool) -> Self {
+        if unread { Self::Unread } else { Self::Row }
+    }
+}
+
 /// A search label's font; its matches are set in its bold.
-pub(super) fn search_label_font(heading: bool) -> cosmic::iced::Font {
+pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
+    use cosmic::iced::font::Weight;
     cosmic::font::Font {
-        weight: if heading {
-            cosmic::iced::font::Weight::Medium
-        } else {
-            cosmic::iced::font::Weight::Normal
+        weight: match weight {
+            TitleWeight::Row => Weight::Normal,
+            TitleWeight::Unread => Weight::Bold,
+            TitleWeight::Heading => Weight::Medium,
         },
         ..cosmic::font::default()
     }
