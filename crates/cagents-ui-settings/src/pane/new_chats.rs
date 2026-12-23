@@ -137,7 +137,7 @@ fn start_with<'a>(chats: &NewChats) -> Setting<'a, Action> {
         interaction::radio(
             widget::button::custom(
                 widget::row::with_children(vec![
-                    ui_controls::choice_mark(choice),
+                    ui_controls::radio_mark(choice),
                     widget::column::with_children(vec![
                         design::body(title).width(Length::Fill).into(),
                         design::description(detail).into(),

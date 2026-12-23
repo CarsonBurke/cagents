@@ -67,7 +67,7 @@ pub fn choice_radio<'a, Message: Clone + 'a>(
 
 /// The mark alone, for a control that holds a choice's words as well and
 /// tells assistive technology which it is ([`crate::interaction::radio`]).
-pub fn choice_mark<'a, Message: 'a>(choice: Choice) -> Element<'a, Message> {
+pub fn radio_mark<'a, Message: 'a>(choice: Choice) -> Element<'a, Message> {
     Element::new(Mark { choice })
 }
 
