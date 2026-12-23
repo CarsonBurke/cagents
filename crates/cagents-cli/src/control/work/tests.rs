@@ -203,7 +203,7 @@ fn card_json_states_each_fact_once() {
 #[test]
 fn rows_name_every_fact_a_card_carries() {
     assert_eq!(
-        row(&item(), None, Some(Path::new("/repo")), NOW),
+        row(&item(), None, None, Some(Path::new("/repo")), NOW),
         [
             "fix/main-12-login (pinned)".to_owned(),
             "repo".into(),
@@ -218,12 +218,12 @@ fn rows_name_every_fact_a_card_carries() {
         ]
     );
     // Across projects, a worktree keeps its whole path.
-    assert_eq!(row(&item(), None, None, NOW)[9], "/repo/.worktrees/login");
+    assert_eq!(row(&item(), None, None, None, NOW)[9], "/repo/.worktrees/login");
     // A detached worktree is named by that path, in its own cell.
     let mut detached = item();
     detached.key = ItemKey::Worktree("/repo/.worktrees/login".into());
     detached.pinned = false;
-    let cells = row(&detached, None, Some(Path::new("/repo")), NOW);
+    let cells = row(&detached, None, None, Some(Path::new("/repo")), NOW);
     assert_eq!([&cells[0], &cells[9]], ["(detached)", ".worktrees/login"]);
 }
 
@@ -944,7 +944,7 @@ fn non_utf8_card_json_preserves_the_action_identifier_and_escaped_label() {
     assert_eq!(raw["branch"], r"legacy-\xFF");
     assert_ne!(raw["card"], text["card"]);
     assert_ne!(raw["branch"], text["branch"]);
-    assert_eq!(row(&invalid, None, None, 0)[0], r"legacy-\xFF");
+    assert_eq!(row(&invalid, None, None, None, 0)[0], r"legacy-\xFF");
 }
 
 /// #7377: a project with many snapshots lists a page of them, newest
