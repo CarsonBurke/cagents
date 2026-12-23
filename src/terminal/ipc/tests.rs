@@ -659,6 +659,7 @@ fn managed_image_identity_roundtrips_prompt_and_snapshot_with_json_legacy_defaul
         path: attachment.path.to_str().unwrap().into(),
         description: reference.label(),
         reference: Some(reference.clone()),
+        steered: false,
     };
     let response = ServerResponse::ChatSnapshot {
         chat_id: TerminalId::new(),

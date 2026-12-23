@@ -3056,7 +3056,7 @@ impl Cagents {
                     return if self.work_ui.shows_worktrees() {
                         self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
                     } else if self.work_ui.shows_candidates() {
-                        self.update_candidates_ui(crate::candidates_ui::Action::Filter(open))
+                        self.update_candidates_ui(crate::candidates_ui::Action::Find)
                     } else if self.work_ui.shows_agents() {
                         self.update_agents_ui(crate::agents_ui::Action::Filter(open))
                     } else {
@@ -3075,6 +3075,10 @@ impl Cagents {
                             && matches!(self.cards.get(&card), Some(CardRuntime::Terminal(_)))
                         {
                             return self.handle_terminal_find(terminal_ui::Action::Open(card));
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Some(card) = self.workspace.focused() {
+                            return self.update_browser_view(card, browser_view::Action::OpenFind);
                         }
                         Task::none()
                     }

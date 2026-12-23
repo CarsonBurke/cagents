@@ -41,7 +41,7 @@ restart the UI while your agents keep working.
   on Linux, `Cmd+Shift+Space` on macOS) powered by `cagents-dictate`.
 - **Parallel worktrees and candidates.** Create a worktree from a branch name or
   Linear issue. See which agents are working, waiting, or have unread output,
-  and review work agents file for review in
+  and go through every branch and pull request they leave you in
   [Candidates](docs/user-guide.md#candidates) (`Ctrl+Shift+K` / `Cmd+Shift+K`).
 - **Review in place.** Read diffs, stage changes, commit, browse branch history,
   and review pull requests with GitHub's viewed marks kept in sync.

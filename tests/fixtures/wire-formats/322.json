@@ -6917,6 +6917,10 @@
                     "Container": "cagents::chat::ImageReference"
                   }
                 }
+              ],
+              [
+                "steered",
+                "Bool"
               ]
             ]
           }
@@ -18913,10 +18917,6 @@
               "Container": "cagents::work::Size"
             }
           }
-        ],
-        [
-          "record",
-          "Str"
         ]
       ]
     },

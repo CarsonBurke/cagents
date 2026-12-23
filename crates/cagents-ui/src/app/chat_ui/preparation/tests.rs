@@ -1353,6 +1353,7 @@ fn managed_image_actual_worker_uses_receipt_label_and_preserves_diagnostics() {
             path: path.into(),
             description: description.into(),
             reference: Some(reference.clone()),
+            steered: false,
         };
         let (mut runtime, _handle) = literal_runtime(content.clone());
         let (run, shared) = job(&runtime.preparation);
@@ -1427,6 +1428,7 @@ fn literal_image_worker_native_fields_keep_catalog_and_shared_remote_uri() {
         path: "/tmp/very-long-path/image.png".into(),
         description: description.clone(),
         reference: None,
+        steered: false,
     });
     let (run, shared) = job(&runtime.preparation);
     let output = std::thread::spawn(move || execute(shared, permit()).unwrap())
@@ -1537,6 +1539,7 @@ fn literal_image_worker_native_fields_keep_catalog_and_shared_remote_uri() {
         path: remote.clone(),
         description: String::new(),
         reference: None,
+        steered: false,
     };
     let prepared = std::thread::spawn(move || {
         literal_content::Prepared::new(&content, &AtomicBool::new(false))

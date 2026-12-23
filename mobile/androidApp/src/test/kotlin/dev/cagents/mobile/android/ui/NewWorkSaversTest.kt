@@ -3,6 +3,7 @@ package dev.cagents.mobile.android.ui
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.SaverScope
 import dev.cagents.mobile.client.CheckoutChoice
+import dev.cagents.mobile.client.ModelPick
 import dev.cagents.mobile.client.StartChoices
 import dev.cagents.mobile.protocol.Surface
 import kotlin.test.Test
@@ -20,6 +21,8 @@ class NewWorkSaversTest {
         assertEquals(tab, NewWorkTarget.Saver.roundTrip(tab))
         val channel = NewWorkTarget("sheet-2", "/home/person/shop/.git")
         assertEquals(channel, NewWorkTarget.Saver.roundTrip(channel))
+        val anywhere = NewWorkTarget("sheet-3", project = null)
+        assertEquals(anywhere, NewWorkTarget.Saver.roundTrip(anywhere))
         assertNull(NewWorkTarget.Saver.roundTrip(null))
     }
 
@@ -29,15 +32,9 @@ class NewWorkSaversTest {
             StartChoices(),
             StartChoices(Surface.Chat, "claude", "acceptEdits", CheckoutChoice.New),
             StartChoices(Surface.Terminal, "omp", null, CheckoutChoice.Worktree("fix/totals")),
+            StartChoices(provider = "claude", account = "claude/system", model = ModelPick("opus", "high")),
+            // The provider's own default, chosen over the model the computer remembers.
+            StartChoices(model = ModelPick(null, null)),
         ).forEach { assertEquals(it, ChoicesSaver.roundTrip(it)) }
-    }
-
-    @Test
-    fun aLongFirstMessageStaysOutOfTheSavedState() {
-        val short = "Fix the invoice totals."
-        assertEquals(short, with(SmallText) { scope.save(short) })
-        // Binder's limit is shared by all the app's saved state: the run keeps a long one instead.
-        assertNull(with(SmallText) { scope.save("x".repeat(32 * 1024 + 1)) })
-        assertNull(with(SmallText) { scope.save("é".repeat(16 * 1024 + 1)) })
     }
 }

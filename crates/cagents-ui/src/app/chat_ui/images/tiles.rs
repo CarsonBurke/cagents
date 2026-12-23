@@ -42,6 +42,7 @@ pub(in crate::app::chat_ui) fn file_name(content: &ItemContent) -> Option<&str> 
         path,
         description,
         reference,
+        ..
     } = content
     else {
         return None;
@@ -331,6 +332,7 @@ mod tests {
                 sha256: String::new(),
                 extension: "png".into(),
             }),
+            steered: false,
         };
         for (content, file, named) in [
             (

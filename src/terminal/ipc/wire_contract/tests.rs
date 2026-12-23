@@ -1,9 +1,14 @@
 use super::*;
 use crate::terminal_ipc::{
-    ClientRequest, PROTOCOL_VERSION, ServerMessage, ServerResponse, decoding_from, encoding_for,
+    ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
+    decoding_from, encoding_for,
 };
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
+
+fn traced() -> Shapes {
+    Shapes::trace::<ClientEnvelope, ServerEnvelope>().unwrap_or_else(|error| panic!("{error}"))
+}
 
 #[test]
 fn candidate_steward_trigger_downgrades_to_manual_before_protocol_318() {
@@ -315,6 +320,19 @@ fn this_protocols_wire_format_is_recorded() {
          positional, so bump PROTOCOL_VERSION, record the new protocol with {RECORD}=1, and \
          prove or retire each OlderClient:\n{}",
         changed.join("\n")
+    );
+    // `differences` ignores type names, but the exceptions made for older
+    // clients are looked up by them, and the daemon's proof reads this
+    // recording rather than the types.
+    let names = |shapes: &Shapes| shapes.containers.keys().cloned().collect::<BTreeSet<_>>();
+    assert!(
+        recorded == current,
+        "the wire format is unchanged, but protocol {PROTOCOL_VERSION}'s recording names its \
+         types differently. Record it again with {RECORD}=1; PROTOCOL_VERSION stays. Only one \
+         of the two has: {:?}",
+        names(&recorded)
+            .symmetric_difference(&names(&current))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -997,13 +1015,12 @@ fn an_agents_names_reach_an_older_client_only_as_names_it_knows() {
 }
 
 /// What cards say of their work is new to an older client, which is sent the
-/// card it knows; what someone here recorded about it may grow fields without
-/// a new protocol, and one this side can't read costs only itself.
+/// card it knows.
 #[test]
 fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
     use crate::{
         terminal_ipc::WORK_DESCRIPTIONS,
-        work::{Column, Filed, Item, ItemKey, PullRequest, PullRequestState, Record, Size},
+        work::{Column, Item, ItemKey, PullRequest, PullRequestState, Size},
     };
 
     let size = Some(Size {
@@ -1047,15 +1064,9 @@ fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
         subject: Some("fix: keep the query on a redirect".into()),
         summary: Some("Signing in lost the page asked for.".into()),
         size,
-        record: Record {
-            filed: Some(Filed {
-                id: uuid::Uuid::new_v4(),
-                title: "Keep the query on a redirect".into(),
-            }),
-        },
     };
     // An older client's encoding is today's of a card without them, cut
-    // before them: three absent, and an empty record.
+    // before them: three absent.
     let older = WORK_DESCRIPTIONS - 1;
     let pull_request = item.pull_request.as_ref().unwrap();
     let known = PullRequest {
@@ -1080,13 +1091,12 @@ fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
         subject: None,
         summary: None,
         size: None,
-        record: Record::default(),
         ..described.clone()
     };
     assert_eq!(
         [
             encoding_for(older, || postcard::to_stdvec(&described)).unwrap(),
-            b"\0\0\0\x02{}".to_vec()
+            vec![0, 0, 0]
         ]
         .concat(),
         postcard::to_stdvec(&known).unwrap()
@@ -1095,30 +1105,6 @@ fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
     let bytes = postcard::to_stdvec(&(&item, 9u32)).unwrap();
     let (seen, following): (Item, u32) = postcard::from_bytes(&bytes).unwrap();
     assert_eq!((&seen, following), (&item, 9));
-
-    // The record is the card's last field, as JSON in a string.
-    let recorded = serde_json::to_string(&item.record).unwrap();
-    let start = bytes
-        .windows(recorded.len())
-        .position(|window| window == recorded.as_bytes())
-        .unwrap();
-    for (json, read) in [
-        (
-            recorded.replacen('{', r#"{"landed":{"by":"me"},"#, 1),
-            item.record.clone(),
-        ),
-        (r#"{"filed":7}"#.to_owned(), Record::default()),
-    ] {
-        let length = |text: &str| postcard::to_stdvec(&text.len()).unwrap();
-        let mut bytes = bytes.clone();
-        bytes.splice(
-            start - length(&recorded).len()..start + recorded.len(),
-            [length(&json), json.into_bytes()].concat(),
-        );
-        let (seen, following): (Item, u32) = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!((seen.record, following), (read, 9));
-        assert_eq!(seen.summary, item.summary);
-    }
 }
 
 #[test]

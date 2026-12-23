@@ -12,6 +12,8 @@ require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixtu
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 here=$(cd "$(dirname "$0")" && pwd)
 ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
+evidence() { "$ne" "$@"; }
+. "$here/lib/palette.sh"
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 prefix=${1:-}
@@ -82,9 +84,7 @@ shot() {
 sleep 2
 # The command palette opens the same Resume action without depending on
 # the icon-only new-tab control's accessibility name.
-"$ne" drive key ctrl+shift+p
-"$ne" drive type 'Resume conversation'
-"$ne" drive key Return
+palette 'Resume conversation'
 "$ne" drive wait 'Fixture: current agent status' --timeout 30
 # The selected list title is colored and can evade OCR while its preview
 # title is recognized. Focus the search field before submitting its selection.

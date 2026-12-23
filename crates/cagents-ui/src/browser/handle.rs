@@ -46,6 +46,21 @@ pub(crate) enum Command {
     /// See [`BrowserHandle::reload_fresh`].
     FreshReload,
     Stop,
+    Find {
+        text: String,
+        match_case: bool,
+        forward: bool,
+        next: bool,
+    },
+    StopFinding,
+    /// Zooms the page by this many steps, or back to its own size.
+    Zoom(i8),
+    AnswerDialog {
+        id: u64,
+        accept: bool,
+        text: Option<String>,
+        silence: bool,
+    },
     Hibernate,
     Restore,
     Input(BrowserInput),
@@ -388,6 +403,9 @@ enum EventKind {
     Url,
     History,
     Title,
+    Found,
+    Zoomed,
+    Dialog,
     Scroll,
     Load,
     Focus,
@@ -410,6 +428,9 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::UrlChanged(_) => Some(EventKind::Url),
         BrowserEvent::HistoryChanged { .. } => Some(EventKind::History),
         BrowserEvent::TitleChanged(_) => Some(EventKind::Title),
+        BrowserEvent::Found { .. } => Some(EventKind::Found),
+        BrowserEvent::Zoomed(_) => Some(EventKind::Zoomed),
+        BrowserEvent::Dialog(_) => Some(EventKind::Dialog),
         BrowserEvent::ScrollChanged { .. } => Some(EventKind::Scroll),
         BrowserEvent::LoadStateChanged(_) => Some(EventKind::Load),
         BrowserEvent::FocusChanged(_) => Some(EventKind::Focus),
@@ -441,6 +462,8 @@ fn is_critical(event: &BrowserEvent) -> bool {
             | BrowserEvent::Crashed { .. }
             | BrowserEvent::ClosedByContent
             | BrowserEvent::ActiveDocumentChanged
+            // The page waits until it is answered.
+            | BrowserEvent::Dialog(_)
             | BrowserEvent::LifecycleChanged(_)
     )
 }
@@ -670,10 +693,12 @@ impl BrowserHandle {
     /// thread if it is not already running.
     ///
     /// `agent` names the agent's pane this is, whose page runs in the
-    /// agent's profile, apart from the person's.
+    /// agent's profile, apart from the person's. `window` is the window a
+    /// page opened that the card shows.
     pub fn spawn(
         restore: BrowserRestoreState,
         agent: Option<super::AgentPane>,
+        window: Option<super::PageWindow>,
         visible: bool,
         subsurface: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     ) -> Result<Self, BrowserError> {
@@ -703,6 +728,7 @@ impl BrowserHandle {
             restore,
             visible,
             subsurface_factory: subsurface,
+            window,
             teardown,
         };
         engine::register(registration, agent)?;
@@ -745,6 +771,66 @@ impl BrowserHandle {
 
     pub fn stop(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Stop)
+    }
+
+    /// Finds `text` in the page, or, as `next`, goes to the match after the
+    /// selected one, or before it. Answered with [`BrowserEvent::Found`].
+    pub fn find(
+        &self,
+        text: String,
+        match_case: bool,
+        forward: bool,
+        next: bool,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::Find {
+            text,
+            match_case,
+            forward,
+            next,
+        })
+    }
+
+    pub fn stop_finding(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::StopFinding)
+    }
+
+    /// Shows the page one step larger (`1`) or smaller (`-1`), or at its own
+    /// size (`0`). Answered with [`BrowserEvent::Zoomed`].
+    pub fn zoom(&self, step: i8) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::Zoom(step))
+    }
+
+    /// Answers the page's dialog `id`, which waits for it, with `text` for a
+    /// prompt. To `silence` the page dismisses its later ones unseen.
+    pub fn answer_dialog(
+        &self,
+        id: u64,
+        accept: bool,
+        text: Option<String>,
+        silence: bool,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::AnswerDialog {
+            id,
+            accept,
+            text,
+            silence,
+        })
+    }
+
+    /// The answers to dialogs sent to the page since this was last asked.
+    #[cfg(test)]
+    pub(crate) fn sent_dialog_answers(&self) -> Vec<(u64, bool, Option<String>, bool)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::AnswerDialog {
+                    id,
+                    accept,
+                    text,
+                    silence,
+                } => Some((id, accept, text, silence)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Answers the page's context menu `id`, which waits for it.
