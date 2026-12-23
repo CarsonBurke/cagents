@@ -76,6 +76,9 @@ data class ConnectionSettings(
     /** [computer] as a short name that fits in a notification tag, a link or a push registration. */
     val computerId: String get() = idOf(computer)
 
+    /** The preferences its notifications' state is in: the one computer from before there could be several keeps its own. */
+    val pushFile: String get() = if (ownPins) "push-$computerId" else "push"
+
     companion object {
         const val DEFAULT_COMMAND = "cagents daemon bridge --mobile"
 

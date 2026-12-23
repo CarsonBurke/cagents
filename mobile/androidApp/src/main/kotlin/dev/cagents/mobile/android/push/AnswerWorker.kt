@@ -12,6 +12,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import dev.cagents.mobile.android.BuildConfig
+import dev.cagents.mobile.android.ComputerLink
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.SshBridgeTransport
@@ -19,7 +20,6 @@ import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.NotAnswered
 import dev.cagents.mobile.client.NotifiedAnswer
-import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.giveAnswer
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -32,17 +32,17 @@ class AnswerWorker(context: Context, params: WorkerParameters) : CoroutineWorker
     override suspend fun doWork(): Result {
         val answer = inputData.getString(ANSWER)?.let(NotifiedAnswer::decode) ?: return Result.success()
         val graph = applicationContext.graph
-        val settings = graph.settings.settings.value
+        val link = graph.computers.byId(answer.computer)
         val notifications = graph.agentNotifications
-        // Paired with another computer since, which asks nothing of the kind.
-        if (settings.computerId != answer.computer) {
+        // It went to that computer or to none.
+        if (link == null) {
             notifications.answered(answer)
             return Result.success()
         }
         notifications.sending(answer)
         // A run cut short may have reached the computer.
         val rerun = runAttemptCount > 0
-        val computer = computerName(settings.name, graph.controller.state.value.welcome?.host, settings.host)
+        val computer = link.name
         if (answer.expired(System.currentTimeMillis())) {
             notifications.notAnswered(
                 answer,
@@ -52,7 +52,7 @@ class AnswerWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             return Result.success()
         }
         try {
-            give(answer)
+            give(link, answer)
             notifications.answered(answer)
         } catch (e: CancellationException) {
             // Android stopped it, and runs it again.
@@ -65,11 +65,10 @@ class AnswerWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         return Result.success()
     }
 
-    private suspend fun give(answer: NotifiedAnswer) {
-        val graph = applicationContext.graph
-        if (graph.controller.state.value.live) {
+    private suspend fun give(link: ComputerLink, answer: NotifiedAnswer) {
+        if (link.controller.state.value.live) {
             try {
-                return graph.controller.answer(answer)
+                return link.controller.answer(answer)
             } catch (e: ConnectionLost) {
                 if (!e.unsent) throw e
                 // It closed just then, as in the background.
@@ -77,8 +76,8 @@ class AnswerWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         }
         val transport = SshBridgeTransport(
             phoneKey = { PhoneKey.get(applicationContext) },
-            settings = { graph.settings.settings.value },
-            hostKeys = graph.hostKeys,
+            settings = { link.settings.value },
+            hostKeys = applicationContext.graph.hostKeys,
         )
         giveAnswer(transport, answer, ControllerConfig().clientName, BuildConfig.VERSION_NAME)
     }

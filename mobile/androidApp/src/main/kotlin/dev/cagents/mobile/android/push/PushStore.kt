@@ -12,12 +12,12 @@ import kotlinx.coroutines.flow.asStateFlow
 data class Offer(val instance: String, val vapid: String?)
 
 /**
- * Notifications' saved state: the person's switch, the subscription and
+ * Notifications' saved state for one computer, in the preferences [file]: the person's switch, the subscription and
  * what the computer acknowledged, the wakes received, and the alerts shown.
  * The push service, the worker and the app all use one in a process.
  */
-class PushStore(context: Context) : WakeLedgerStore {
-    private val prefs: SharedPreferences = context.getSharedPreferences("push", Context.MODE_PRIVATE)
+class PushStore(context: Context, file: String) : WakeLedgerStore {
+    private val prefs: SharedPreferences = context.getSharedPreferences(file, Context.MODE_PRIVATE)
 
     private val _enabled = MutableStateFlow(prefs.getBoolean(ENABLED, false))
     val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
@@ -115,6 +115,10 @@ class PushStore(context: Context) : WakeLedgerStore {
         set(value) {
             prefs.edit().putStringSet(SHOWN, value).apply()
         }
+
+    /** Forgets it all, as once the computer is removed from the phone. */
+    @Synchronized
+    fun clear() = prefs.edit().clear().apply()
 
     private fun readOffer(): Offer? = prefs.getString(OFFER_INSTANCE, null)?.let { Offer(it, prefs.getString(OFFER_VAPID, null)) }
 

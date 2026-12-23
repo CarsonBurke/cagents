@@ -11,6 +11,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import dev.cagents.mobile.android.BuildConfig
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.graph
@@ -24,15 +25,19 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 
 /**
- * Checks the computer after a push wake, on a connection of its own, and
+ * Checks one computer after a push wake, on a connection of its own, and
  * brings the agents' notifications in line with what it finds; see [WakeCheck].
  */
 class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val graph = applicationContext.graph
-        val store = graph.pushStore
-        val settings = graph.settings.settings.value
-        if (!graph.push.wanted()) {
+        // A check queued before the phone could follow several computers names none.
+        val asked = inputData.getString(COMPUTER)
+        val link = (if (asked == null) graph.computers.all.value.singleOrNull() else graph.computers.byId(asked)) ?: return Result.success()
+        val store = link.pushStore
+        val controller = link.controller
+        val settings = link.settings.value
+        if (!link.push.wanted()) {
             // Turned off or blocked since: nothing to show.
             store.update { it.checked(it.received) }
             return Result.success()
@@ -64,25 +69,25 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 }
             },
             showUnknown = { inApp ->
-                graph.agentNotifications.showUnknown(computer, inApp, offline = { !graph.controller.state.value.live })
+                graph.agentNotifications.showUnknown(computer, inApp, offline = { !controller.state.value.live })
             },
             showLive = {
-                val state = graph.controller.state.value
+                val state = controller.state.value
                 val sessions = state.sessions?.takeIf { state.live }
                 if (sessions != null) {
                     val seen = SeenAlerts.read(graph.attentionPrefs, computer)
                     graph.agentNotifications.show(computer, sessions, state.notices, seen)
                 } else {
                     // The connection closed since, as the background grace ran out.
-                    graph.agentNotifications.showUnknown(computer, inApp = false, offline = { !graph.controller.state.value.live })
+                    graph.agentNotifications.showUnknown(computer, inApp = false, offline = { !controller.state.value.live })
                 }
             },
             inForeground = { graph.inForeground },
-            live = { graph.controller.state.value.live },
+            live = { controller.state.value.live },
             now = System::currentTimeMillis,
         ).run()
         Log.i(TAG, "Checked after a wake in ${SystemClock.elapsedRealtime() - started} ms: $outcome")
-        if (outcome is WakeCheck.Outcome.Later) schedule(applicationContext, outcome.delay)
+        if (outcome is WakeCheck.Outcome.Later) schedule(applicationContext, computer, outcome.delay)
         return Result.success()
     }
 
@@ -95,16 +100,17 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
     companion object {
         private const val WORK = "wake-check"
+        private const val COMPUTER = "computer"
         private const val TAG = "cagents-push"
 
         /** Like the foreground controller's, so the computer sees the same app. */
         private val CLIENT_NAME = ControllerConfig().clientName
 
         /**
-         * Checks soon after a wake: at once, expedited, or after [delay] to
+         * Checks [computer], a computer ID, soon after it woke the phone: at once, expedited, or after [delay] to
          * keep checks apart.
          */
-        fun enqueue(context: Context, delay: Duration) = schedule(context, delay)
+        fun enqueue(context: Context, computer: String, delay: Duration) = schedule(context, computer, delay)
 
         /**
          * Expedited unless delayed, which expedited work can't be. Queued
@@ -112,8 +118,8 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
          * it: one under way may have read the wakes before this one came.
          * A check that finds nothing left to check ends at once.
          */
-        private fun schedule(context: Context, delay: Duration) {
-            val request = OneTimeWorkRequestBuilder<WakeWorker>().apply {
+        private fun schedule(context: Context, computer: String, delay: Duration) {
+            val request = OneTimeWorkRequestBuilder<WakeWorker>().setInputData(workDataOf(COMPUTER to computer)).apply {
                 if (delay > Duration.ZERO) {
                     setInitialDelay(delay.inWholeMilliseconds, TimeUnit.MILLISECONDS)
                 } else {
@@ -121,7 +127,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 }
             }.build()
             WorkManager.getInstance(context).enqueueUniqueWork(
-                WORK,
+                "$WORK/$computer",
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
                 request,
             )

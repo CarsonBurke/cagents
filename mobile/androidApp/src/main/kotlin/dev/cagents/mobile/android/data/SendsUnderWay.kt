@@ -48,13 +48,16 @@ class SendsUnderWay(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** Those kept for [computer], oldest first. Any other's are forgotten, as its drafts are. */
+    /** Those kept for [computer], oldest first. Old ones, whichever computer's, are forgotten. */
     fun load(computer: String): List<SentMessage> {
         val (kept, stale) = store.all().entries.map { it.key to decode(it.value) }
-            .partition { (_, message) -> message != null && message.computer == computer && now() - message.at <= MAX_AGE_MS }
+            .partition { (_, message) -> message != null && now() - message.at <= MAX_AGE_MS }
         if (stale.isNotEmpty()) forget(stale.map { it.first })
-        return kept.mapNotNull { it.second }.sortedBy { it.at }
+        return kept.mapNotNull { it.second }.filter { it.computer == computer }.sortedBy { it.at }
     }
+
+    /** Forgets those to [computer], as once it is removed from the phone. */
+    fun forgetAll(computer: String) = forget(load(computer).map { it.key })
 
     /** Keeps [message], on disk before it returns. */
     suspend fun keep(message: SentMessage) = withContext(writer) { put(message) }

@@ -6,6 +6,7 @@ import dev.cagents.mobile.client.WakeCheck
 import dev.cagents.mobile.client.WakeKind
 import org.unifiedpush.android.connector.FailedReason
 import org.unifiedpush.android.connector.PushService
+import org.unifiedpush.android.connector.UnifiedPush
 import org.unifiedpush.android.connector.data.PushEndpoint
 import org.unifiedpush.android.connector.data.PushMessage
 
@@ -16,12 +17,14 @@ import org.unifiedpush.android.connector.data.PushMessage
  */
 class WakePushService : PushService() {
     override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
-        graph.push.onNewEndpoint(endpoint, instance)
+        val link = graph.computers.byId(instance)
+        // For one removed since: its messages would wake the phone for nothing.
+        if (link == null) UnifiedPush.unregister(this, instance) else link.push.onNewEndpoint(endpoint, instance)
     }
 
     override fun onMessage(message: PushMessage, instance: String) {
-        // One for a computer the phone was paired with before; that registration is being undone.
-        if (!graph.push.isCurrent(instance)) return
+        // Not from a computer the phone was paired with before; that registration is being undone.
+        val link = graph.computers.byId(instance)?.takeIf { it.push.isCurrent(instance) } ?: return
         // Only a wake the computer encrypted, of a kind this app knows; a newer computer may send others.
         val kind = WakeKind.of(message.content.decodeToString()).takeIf { message.decrypted }
         if (kind == null) {
@@ -29,16 +32,16 @@ class WakePushService : PushService() {
             return
         }
         Log.i(TAG, "Woken: $kind")
-        val ledger = graph.pushStore.update { it.woken(kind) }
-        WakeWorker.enqueue(this, ledger.waitBeforeCheck(System.currentTimeMillis(), WakeCheck.GAP))
+        val ledger = link.pushStore.update { it.woken(kind) }
+        WakeWorker.enqueue(this, instance, ledger.waitBeforeCheck(System.currentTimeMillis(), WakeCheck.GAP))
     }
 
     override fun onRegistrationFailed(reason: FailedReason, instance: String) {
-        graph.push.onRegistrationFailed(reason, instance)
+        graph.computers.byId(instance)?.push?.onRegistrationFailed(reason, instance)
     }
 
     override fun onUnregistered(instance: String) {
-        graph.push.onUnregistered(instance)
+        graph.computers.byId(instance)?.push?.onUnregistered(instance)
     }
 
     private companion object {

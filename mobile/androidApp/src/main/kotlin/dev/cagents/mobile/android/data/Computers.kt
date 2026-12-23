@@ -72,9 +72,6 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             .first { candidate -> all.none { it.key == candidate } }
     }
 
-    /** With only the one that shows. */
-    fun onlyCurrent(): Computers = Computers(listOfNotNull(current), current?.key)
-
     /** Calls the computer [key] [name], or, when that is blank, leaves its name. */
     fun naming(key: String, name: String): Computers {
         val clean = name.trim().ifEmpty { return this }
