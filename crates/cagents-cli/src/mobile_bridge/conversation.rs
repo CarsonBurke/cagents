@@ -48,6 +48,8 @@ pub enum Command {
     Chat {
         id: u64,
         command: chat::Command,
+        /// What a message is delivered once under.
+        key: Option<chat::DeliveryKey>,
     },
     Detail {
         id: u64,
@@ -61,6 +63,7 @@ pub enum Command {
         images: Vec<api::ImageUpload>,
         files: files::Taken,
         mode: api::SendMode,
+        key: Option<chat::DeliveryKey>,
         slot: Arc<()>,
     },
     RefreshReadCheckpoint {
@@ -515,8 +518,8 @@ impl Connection {
             };
             let handled = match input {
                 Err(()) | Ok(Input::Command(Command::Stop)) => return End::Phone,
-                Ok(Input::Command(Command::Chat { id, command })) => {
-                    self.command(&mut followed, id, command, None)
+                Ok(Input::Command(Command::Chat { id, command, key })) => {
+                    self.command(&mut followed, id, command, key, None)
                 }
                 Ok(Input::Command(Command::Detail { id, request, slot })) => {
                     self.detail(&followed, id, request, slot)
@@ -527,6 +530,7 @@ impl Connection {
                     images,
                     files,
                     mode,
+                    key,
                     slot,
                 })) => {
                     let staged = files.attachments();
@@ -536,7 +540,7 @@ impl Connection {
                                 _slot: slot,
                                 files: files.sent(),
                             };
-                            self.command(&mut followed, id, command, Some(attached))
+                            self.command(&mut followed, id, command, key, Some(attached))
                         }
                         Err(error) => {
                             // Staged again before the phone hears, so it can
@@ -687,6 +691,7 @@ impl Connection {
         followed: &mut Followed,
         id: u64,
         command: chat::Command,
+        key: Option<chat::DeliveryKey>,
         attached: Option<Attached>,
     ) -> Result<(), End> {
         let command = match admissible(&followed.snapshot, followed.provider, command) {
@@ -700,10 +705,16 @@ impl Connection {
             }
         };
         let changes = !matches!(command, chat::Command::LoadEarlier);
-        match self.request(ClientRequest::ChatCommand {
-            chat_id: self.chat_id,
-            command,
-        }) {
+        let chat_id = self.chat_id;
+        let request = match key {
+            Some(delivery) => ClientRequest::ChatDeliver {
+                chat_id,
+                command,
+                delivery,
+            },
+            None => ClientRequest::ChatCommand { chat_id, command },
+        };
+        match self.request(request) {
             Ok(request_id) => {
                 self.pending.insert(
                     request_id,

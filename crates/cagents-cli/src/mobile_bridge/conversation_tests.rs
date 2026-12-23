@@ -232,6 +232,7 @@ fn finish_watch(removed: bool) {
     assert!(watch.send(Command::Chat {
         id: 7,
         command: chat::Command::Interrupt,
+        key: None,
     }));
     let interrupt = daemon.receive();
     assert!(matches!(
@@ -343,6 +344,7 @@ fn refresh_read_checkpoint(transient_read: bool) {
     assert!(watch.send(Command::Chat {
         id: 2,
         command: chat::Command::Interrupt,
+        key: None,
     }));
     let interrupt = daemon.receive();
     assert!(matches!(
@@ -414,14 +416,16 @@ fn refresh_read_checkpoint(transient_read: bool) {
 
         // Commands can still use the watch while the actor waits to publish
         // its scheduled reread, and no extra presentation request races them.
+        let key = uuid::Uuid::new_v4();
         assert!(watch.send(Command::Chat {
             id: 6,
             command: chat::Command::Interrupt,
+            key: Some(key),
         }));
         let pending_command = daemon.receive();
         assert!(matches!(
             pending_command.request,
-            ClientRequest::ChatCommand { .. }
+            ClientRequest::ChatDeliver { delivery, .. } if delivery == key
         ));
         daemon.notify(ServerMessage::ChatChanged { chat_id });
         let presentation = daemon.receive();
@@ -566,7 +570,8 @@ fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands(
 
     assert!(watch.send(Command::Chat {
         id: 2,
-        command: chat::Command::Interrupt
+        command: chat::Command::Interrupt,
+        key: None,
     }));
     assert!(watch.send(Command::Detail {
         id: 3,
@@ -587,6 +592,7 @@ fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands(
         }],
         files: files::Taken::default(),
         mode: api::SendMode::Send,
+        key: None,
         slot: upload_slot.clone(),
     }));
     drop(watch);

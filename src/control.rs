@@ -1577,6 +1577,12 @@ impl ControlClient {
         self.supports(terminal::ipc::capabilities::Capability::LimitWaits)
     }
 
+    /// Whether this daemon can say what became of a message whose answer was
+    /// lost ([`Self::chat_sent`]).
+    pub fn tells_what_was_sent(&self) -> bool {
+        self.supports(terminal::ipc::capabilities::Capability::ChatSent)
+    }
+
     /// Each waiting session's first pending request, whole, as
     /// [`terminal::ipc::named::ChatPendingRequests`] reads it; `None` from a
     /// daemon that didn't negotiate it.

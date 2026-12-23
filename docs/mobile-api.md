@@ -254,6 +254,7 @@ Decide by features, never by comparing `server_version`.
 | `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to allow it. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
 | `attach_files` | `file.stage`, `file.discard` and `conversation.send_files`: up to 5 files that aren't images, such as a log or a PDF, with one message. See [Files](#files). |
 | `resume_uploads` | `file.resume`: a file whose connection dropped goes on from what the computer has. See [Files](#files). |
+| `message_keys` | The welcome's `service`, a message's `key`, and `message.outcome`: finding out what became of a message whose answer was lost. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
@@ -356,6 +357,7 @@ Detail requests return one page in the request's `ok` reply.
 | `file.resume` | `upload`, `name`, `total`, `sha256` | Asks how much of a file the computer has from an earlier connection, answered as `received`. Needs `resume_uploads`. |
 | `file.discard` | `uploads` | Drops files staged on this connection that no message will carry. |
 | `conversation.send_files` | `session`, `text`, `mode`, `images`, `files` | Sends 1 to 5 staged files, and up to 5 PNGs as `conversation.send_images` takes them, with a message when the conversation has `can_attach_image` set. |
+| `message.outcome` | `key`, `service` | Asks what became of a message sent with that `key`. Needs `message_keys`. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
 | `conversation.compact` | `session` | Summarises the history to free context. |
 | `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
@@ -945,6 +947,35 @@ on this connection as far as that, and counts toward what the connection holds.
 A file whose bytes don't match its `sha256` at the end is refused and forgotten,
 so asking again answers 0. The computer keeps what arrived for a day, until a
 message has taken the file or until `file.discard`.
+
+### Messages whose answer was lost
+
+A connection can end between a message and its answer, and a phone can end
+with it. With `message_keys`, a client gives each message a `key`, a fresh UUID
+in the params of `conversation.send`, `conversation.send_image`,
+`conversation.send_images` or `conversation.send_files`, and keeps it with the
+welcome's `service` before it sends. The computer delivers a message at most
+once under its key. On any later connection the client asks:
+
+```json
+{"type":"request","id":95,"op":"message.outcome","params":{"key":"0d5f…","service":"…"}}
+{"type":"ok","id":95,"message":"not_sent"}
+```
+
+| `message` | Meaning |
+| --- | --- |
+| `sent` | The conversation has it. |
+| `not_sent` | The conversation never got it, and the computer now refuses it under that key, so it can't arrive late. It is safe to send again under a new key. |
+| `pending` | The provider was given it and has yet to answer. Ask again. |
+| `unknown` | It may have been sent. The person should look at the chat before sending it again. |
+
+`service` names what the connection sends to: hand it back as it came. Only
+the same service can say `not_sent`; asked after a restart of the computer's
+background service, a message it has no record of is `unknown`. Treat a value
+you don't know as `unknown`.
+
+Without `message_keys` a message whose answer was lost may have been sent, and
+only the conversation shows it. An older computer ignores `key`.
 
 ### Terminal screens
 
