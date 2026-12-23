@@ -11,8 +11,9 @@ use crate::terminal_ipc::named::{
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
     NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
     PrepareTerminalTranscript, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    StartAgent, StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing, StartAgent,
+    StartAgentReply, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.

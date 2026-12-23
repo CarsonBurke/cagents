@@ -519,9 +519,14 @@ fn choose_provider(
             Provider::Muse,
             Provider::Omp,
         ];
-        author_provider.into_iter().chain(providers).find(|provider| {
-            provider.has_native_chat() && settings.uses_provider(*provider) && installed[provider]
-        })
+        author_provider
+            .into_iter()
+            .chain(providers)
+            .find(|provider| {
+                provider.has_native_chat()
+                    && settings.uses_provider(*provider)
+                    && installed[provider]
+            })
     };
     provider.ok_or_else(|| {
         "No enabled native provider is installed. Choose a provider for the feedback session."

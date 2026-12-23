@@ -2349,8 +2349,7 @@ fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
         (Provider::Claude, None)
     );
     let claude = serde_json::to_value(Provider::Claude).unwrap();
-    let (provider, said) =
-        chosen_harness(&snapshot(json!({"signed_out": [claude]}))).unwrap();
+    let (provider, said) = chosen_harness(&snapshot(json!({"signed_out": [claude]}))).unwrap();
     assert_eq!(provider, Provider::Codex);
     assert_eq!(
         said.as_deref(),
@@ -2365,7 +2364,9 @@ fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
         CHOOSE_PROVIDER
     );
     assert_eq!(
-        chosen_harness(&json!({"installed": {}})).unwrap_err().message,
+        chosen_harness(&json!({"installed": {}}))
+            .unwrap_err()
+            .message,
         CHOOSE_PROVIDER
     );
 }

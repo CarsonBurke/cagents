@@ -295,13 +295,24 @@ impl Replaced {
             Subject::NewChats => ("new chats", "start", "use"),
         };
         match self {
-            Self::Harness { chosen, why, used } => {
-                format!(
+            Self::Harness { chosen, why, used } => match subject {
+                Subject::ThisOne => format!(
                     "{}, so {who} {starts} on {}.",
                     why.reason(*chosen),
                     used.label()
-                )
-            }
+                ),
+                // The choice stands, and holds again once this is mended.
+                Subject::NewChats => format!(
+                    "{}. New chats start on {} until {}.",
+                    why.reason(*chosen),
+                    used.label(),
+                    match why {
+                        Unavailable::TurnedOff => "you turn it on",
+                        Unavailable::NotInstalled => "it is",
+                        Unavailable::SignedOut => "you sign in",
+                    }
+                ),
+            },
             Self::Model {
                 provider,
                 chosen,
@@ -886,11 +897,7 @@ mod tests {
         // Neither a looser mode, nor planning, nor one that denies what it
         // would ask about, nor a guess at a mode this build can't rank.
         for (provider, chosen, offered) in [
-            (
-                Provider::Codex,
-                "readOnly",
-                &["workspaceWrite", "yolo"][..],
-            ),
+            (Provider::Codex, "readOnly", &["workspaceWrite", "yolo"][..]),
             (
                 Provider::Claude,
                 "manual",
@@ -950,6 +957,10 @@ mod tests {
         assert_eq!(
             harness.sentence(Subject::ThisOne),
             "Claude Code is signed out, so this chat starts on Codex."
+        );
+        assert_eq!(
+            harness.sentence(Subject::NewChats),
+            "Claude Code is signed out. New chats start on Codex until you sign in."
         );
         let model = Replaced::Model {
             provider: Provider::Codex,

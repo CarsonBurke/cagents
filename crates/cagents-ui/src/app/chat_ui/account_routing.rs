@@ -605,14 +605,13 @@ impl Cagents {
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
         let defaults = self.new_chat_defaults();
-        let (model, reasoning) = remembered_model(
-            &defaults,
-            &self.chat_ui.rejected_draft_models,
-            provider,
-        )
-        .map_or((None, None), |(model, reasoning)| {
-            supported_draft_preference(provider, catalog, model, reasoning)
-        });
+        let (model, reasoning) =
+            remembered_model(&defaults, &self.chat_ui.rejected_draft_models, provider).map_or(
+                (None, None),
+                |(model, reasoning)| {
+                    supported_draft_preference(provider, catalog, model, reasoning)
+                },
+            );
         draft_snapshot(
             provider,
             models,
@@ -2540,10 +2539,7 @@ impl Cagents {
         let provider = runtime.session.launch.provider;
         let recipe = &runtime.session.launch.recipe;
         let device = crate::device::is_remote();
-        let inherited = recipe
-            .environment
-            .get(REMEMBERED_DRAFT_PERMISSION)
-            .cloned();
+        let inherited = recipe.environment.get(REMEMBERED_DRAFT_PERMISSION).cloned();
         let preview = &mut runtime.draft_permission;
         if inherited
             .as_deref()

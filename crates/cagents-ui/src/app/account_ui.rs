@@ -848,6 +848,27 @@ impl State {
             .filter(|account| self.listed(account))
     }
 
+    /// The launches of `provider` whose policy can forbid a new chat a
+    /// permission mode: one for each of its accounts, in `directory`.
+    pub(super) fn policy_recipes(&self, provider: Provider, directory: &Path) -> Vec<LaunchRecipe> {
+        let recipe = || crate::new_agents::policy_recipe(provider, directory);
+        let mut recipes: Vec<_> = self
+            .of(provider)
+            .map(|account| {
+                let mut bound = recipe();
+                // One whose home can't be bound reads as this process's.
+                match account.account.bind_home(&mut bound) {
+                    Ok(()) => bound,
+                    Err(_) => recipe(),
+                }
+            })
+            .collect();
+        if recipes.is_empty() {
+            recipes.push(recipe());
+        }
+        recipes
+    }
+
     /// Whether `provider` is in use, rather than turned off in the settings.
     pub(super) fn uses(&self, provider: Provider) -> bool {
         !self.turned_off.contains(&provider)
@@ -872,11 +893,8 @@ impl State {
                 .as_ref()
                 .map(|snapshot| snapshot.status)
         };
-        let signed_out = signed_out(
-            self.of(provider)
-                .map(|account| (provider, status(account))),
-        )
-        .contains(&provider);
+        let signed_out = signed_out(self.of(provider).map(|account| (provider, status(account))))
+            .contains(&provider);
         if let Some(why) = Unavailable::of(
             self.uses(provider),
             self.cli_missing(provider).then_some(false),

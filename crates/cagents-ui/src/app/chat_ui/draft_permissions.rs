@@ -147,14 +147,10 @@ pub(super) fn start_in_permission_mode(session: &mut chat::Session, mode: Option
             return;
         }
     }
-    session
-        .launch
-        .recipe
-        .environment
-        .insert(
-            REMEMBERED_DRAFT_PERMISSION.into(),
-            starts_in.unwrap_or(mode).into(),
-        );
+    session.launch.recipe.environment.insert(
+        REMEMBERED_DRAFT_PERMISSION.into(),
+        starts_in.unwrap_or(mode).into(),
+    );
     clear_draft_permission_override(&mut session.launch.recipe, provider);
 }
 
@@ -373,8 +369,7 @@ pub(super) fn clear_codex_draft_permission_mode(recipe: &mut LaunchRecipe) {
 
 /// What a draft says when it was sent with no permission mode as strict as
 /// the one new chats start in.
-pub(super) const CHOOSE_PERMISSION_MODE: &str =
-    "Choose this chat's permissions to start it. The ones new chats start with aren't available here, and nothing available is known to be as strict.";
+pub(super) const CHOOSE_PERMISSION_MODE: &str = "Choose this chat's permissions to start it. The ones new chats start with aren't available here, and nothing available is known to be as strict.";
 
 /// The words a chat whose first message is still waiting to be sent refuses
 /// to be left with.

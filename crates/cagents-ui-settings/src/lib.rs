@@ -15,8 +15,9 @@ pub use form::{
     settings_update,
 };
 pub use pane::{
-    Action, DefaultChoice, DictationSettings, SettingsContext, UpdateSummary,
-    record_shortcut_button, settings_pane,
+    Action, DefaultChoice, DictationSettings, NewChats, NewChatsAction, NewChatsAgent,
+    NewChatsChoice, NewChatsScope, SettingsContext, UpdateSummary, record_shortcut_button,
+    settings_pane,
 };
 
 cagents::test_binary_setup!();

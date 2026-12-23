@@ -140,7 +140,11 @@ fn a_default_the_person_set_reaches_every_start_of_theirs_and_no_agent_s() {
     }
     let starts = Starts::new(StartWith::Fixed);
     let mode = Some("bypassPermissions".to_owned());
-    let set = (Some("opus".to_owned()), Some("high".to_owned()), mode.clone());
+    let set = (
+        Some("opus".to_owned()),
+        Some("high".to_owned()),
+        mode.clone(),
+    );
     let command = starts.command_line();
     assert_eq!(named(&command), set);
     // The phone names the model it shows, so one it leaves out is the

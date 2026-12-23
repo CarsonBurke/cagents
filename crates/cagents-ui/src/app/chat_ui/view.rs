@@ -9,8 +9,10 @@ mod runtime_view;
 mod schedule;
 mod transcript_memo;
 mod turn_view;
-pub(super) use model_picker::MODEL_LIST;
 use model_picker::*;
+pub(super) use model_picker::{
+    MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
+};
 use request_plan::*;
 pub(super) use request_plan::{PlanView, RequestSurface, pinned_plan, request_view};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
