@@ -2642,7 +2642,6 @@ impl Cagents {
                     && !runtime.composer_has_draft()
                     && runtime.commands.unsent().nth(1).is_none()
                     && runtime.followups.is_empty();
-                runtime.commands.never_delivered(id);
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
                 snapshot.provider_parked = true;
                 snapshot.exited = true;
@@ -2671,10 +2670,13 @@ impl Cagents {
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
-                    runtime.note(match returned.len() {
-                        1 => "Your message wasn't sent. It's back in the composer.",
-                        _ => "Your messages weren't sent. They're back in the composer.",
-                    });
+                    runtime.note(
+                        match returned.len() {
+                            1 => "Your message wasn't sent. It's back in the composer.",
+                            _ => "Your messages weren't sent. They're back in the composer.",
+                        }
+                        .to_owned(),
+                    );
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
