@@ -1898,8 +1898,9 @@ fn take_unknown(changes: &mut Vec<FileChange>, kinds: &[(usize, String)]) -> (St
     named.reverse();
     (named.join("\n"), patches.trim_end().to_owned())
 }
-/// The entries of a file change whose kind [`file_changes`] doesn't know, by
-/// their place in it, each with the kind as Codex gave it.
+/// The entries of a file change that would do something [`file_changes`]
+/// doesn't read, by their place in it, each with its kind as Codex gave it: a
+/// kind this version doesn't know, or one that comes with more than it knows.
 fn unknown_kinds(value: &Value) -> Vec<(usize, String)> {
     value["changes"]
         .as_array()
@@ -1908,8 +1909,17 @@ fn unknown_kinds(value: &Value) -> Vec<(usize, String)> {
         .enumerate()
         .filter_map(|(at, change)| {
             let kind = &change["kind"];
+            let moves: &[&str] = match kind["type"].as_str() {
+                Some("update") => &["type", "move_path"],
+                _ => &["type"],
+            };
+            let mut beyond = details_beyond(&["path", "kind", "diff"], change);
+            beyond.extend(details_beyond(moves, kind));
             match kind["type"].as_str() {
-                Some("add" | "delete" | "update") => None,
+                Some("add" | "delete" | "update") if beyond.is_empty() => None,
+                Some(known @ ("add" | "delete" | "update")) => {
+                    Some((at, format!("{known}, with {}", Value::Object(beyond))))
+                }
                 Some(other) => Some((at, other.to_owned())),
                 None if kind.is_null() => Some((at, "not stated".to_owned())),
                 None => Some((at, kind.to_string())),

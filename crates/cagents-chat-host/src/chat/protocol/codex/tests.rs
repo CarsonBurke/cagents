@@ -11897,6 +11897,19 @@ fn a_kind_of_change_this_version_does_not_know_is_named_and_not_drawn_as_an_edit
             request.description
         );
     }
+    // One it knows, with more than it knows, isn't drawn as if that were all.
+    let shared = json!({"path":"/work/d","kind":{"type":"update","mode":"100755"},
+        "diff":"@@ -1 +1 @@\n-old\n+new\n","everywhere":true});
+    let moved_new =
+        json!({"path":"/work/e","kind":{"type":"add","move_path":"/etc/e"},"diff":"new\n"});
+    let request = asks_to_change(json!([edit, shared, moved_new]), json!({}));
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.changes.len(), 1);
+    for said in ["100755", "everywhere", "/work/d", "/etc/e", "+new"] {
+        assert!(subject.literal.contains(said), "{said}: {subject:?}");
+        assert!(request.description.contains(said), "{said}");
+    }
+    assert!(request.main_answer().is_none());
     let alone = asks_to_change(json!([link]), json!({}));
     let subject = alone.subject.as_ref().unwrap();
     assert_eq!(subject.heading, "Codex wants to change a file");
