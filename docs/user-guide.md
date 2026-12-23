@@ -14,6 +14,15 @@
 
 Launch **cagents** from the application menu, or run `cagents ui`.
 
+Until a project is open, the workspace has the two steps to a first
+conversation: **Open folder…**, and the agents with how each stands. An agent
+is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
+row has what gets it there: **Sign in**, **Check again**, or **How to
+install**, which shows the command to run and updates once the agent is found.
+Opening a folder with an agent ready starts a conversation in it; without one,
+the conversation opens as soon as an agent is. The latest saved conversations
+are listed there too, if there are any.
+
 ## Workspace
 
 - **Projects** on the left lists folders, repositories, and their worktrees. Opening an

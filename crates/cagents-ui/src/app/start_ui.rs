@@ -19,7 +19,7 @@ use crate::ui_controls::{FadeText, button};
 /// The widest the page's one column grows, so its lines stay easy to read.
 const COLUMN_WIDTH: f32 = 600.0;
 /// How many saved conversations the page lists before "Show all".
-const LATEST: usize = 3;
+pub(super) const LATEST: usize = 3;
 /// How many projects the page offers before pointing at the sidebar.
 const PROJECTS: usize = 5;
 /// The column of agents' names, so their states line up.

@@ -214,8 +214,9 @@ impl Cagents {
     }
 
     /// Moves untouched private drafts off providers Accounts now finds
-    /// missing, or signed out while another is ready. Shared drafts keep their provider because another window may have
-    /// unsent work. Their composers offer a model change instead (#4507).
+    /// missing, or signed out while another is ready. Shared drafts keep their
+    /// provider because another window may have unsent work. Their composers
+    /// offer a model change instead (#4507).
     pub(in crate::app) fn move_drafts_off_unusable_providers(&mut self) -> Task<Message> {
         let drafts = self
             .cards
@@ -233,7 +234,8 @@ impl Cagents {
     }
 
     /// Moves a private draft whose CLI is missing, or signed out while another
-    /// is ready, if the window can establish that it has no text, attachments, explicit options, or pending start.
+    /// is ready, if the window can establish that it has no text, attachments,
+    /// explicit options, or pending start.
     pub(super) fn move_draft_off_unusable_provider(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();

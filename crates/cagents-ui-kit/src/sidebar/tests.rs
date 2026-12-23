@@ -14062,6 +14062,12 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
             "the empty state's action must be named {expected:?}"
         );
     }
+
+    // The start page has the button, so the list beside it has only words.
+    for compact in [false, true] {
+        let beside = super::empty(&SidebarState::default().nav, compact, false, true);
+        assert_eq!(button_labels(beside), Vec::<String>::new());
+    }
 }
 
 #[test]

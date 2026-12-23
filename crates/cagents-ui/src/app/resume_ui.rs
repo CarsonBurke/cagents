@@ -1589,12 +1589,12 @@ impl Cagents {
                 if !self.resume_listed_somewhere() || generation != self.resume_ui.generation {
                     return Task::none();
                 }
-                // The first page holds the newest, which is all the start
-                // page lists: the rest of the histories stay unread.
-                let enough = self.resume_ui.on_page && matches!(progress, Progress::Found { .. });
+                // The histories are read newest first, so once the start page
+                // has as many as it lists the rest stay unread.
+                let found = matches!(progress, Progress::Found { .. });
                 let task = self.resume_indexed(progress);
-                if enough {
-                    let state = &mut self.resume_ui;
+                let state = &mut self.resume_ui;
+                if state.on_page && found && state.visible.len() >= super::start_ui::LATEST {
                     state.cancel.store(true, Ordering::Relaxed);
                     if let Some(indexer) = state.indexer.take() {
                         indexer.abort();
