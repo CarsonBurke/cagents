@@ -1,14 +1,14 @@
 //! A pane's inspector as vertical, collapsible sections.
 //!
-//! A chat pane's conversation is its inspector's subject, so it leads with
-//! what that conversation produced: its Work, each pull request it worked on
-//! and each worktree it edited. Then what it runs and what it will do next:
-//! its Agents, the subagents it started, and what is Scheduled to run it
-//! again by itself. Then the pull requests it only Mentioned.
-//! Beneath them, one switch shows the changes or files of the worktree that
-//! work is in, and its header names the branch, so the changes shown never
-//! belong to a worktree the reader has to guess at. An editor pane adds what
-//! its language server found. Each section says how much it holds in its
+//! A chat pane's conversation is its inspector's subject. One switch shows
+//! the changes or files of the worktree its work is in, and that section's
+//! header names the branch, so the changes shown never belong to a worktree
+//! the reader has to guess at. Beneath it is what the conversation produced:
+//! its Work, each pull request it worked on and each worktree it edited. Then
+//! what it runs and what it will do next: its Agents, the subagents it
+//! started, and what is Scheduled to run it again by itself. Then the pull
+//! requests it only Mentioned. An editor pane adds what its language server
+//! found. Each section says how much it holds in its
 //! header, so a collapsed one still reads at a glance.
 //!
 //! Which sections are expanded is the window's, so every pane's inspector
@@ -276,9 +276,9 @@ pub struct Sections {
 }
 
 impl Default for Sections {
-    /// What the conversation did leads, expanded, then a line or two
-    /// summing up its worktree's changes. The file list is a click away
-    /// rather than a tall tree beneath it.
+    /// A line or two summing up the worktree's changes, then what the
+    /// conversation did, expanded. The file list is a click away rather than
+    /// a tall tree above it.
     fn default() -> Self {
         Self {
             environment: false,
