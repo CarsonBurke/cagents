@@ -229,6 +229,11 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, draft)| (*id, draft.clone()))
         .collect::<HashMap<_, _>>();
     crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:kept_chat_unconfirmed"),
+        &ordered_map_json(&StoredKeptUnconfirmed::for_save(&kept_drafts))?,
+    )?;
     let kept_drafts: HashMap<_, _> = kept_drafts
         .into_iter()
         .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))

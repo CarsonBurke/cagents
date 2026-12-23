@@ -366,6 +366,46 @@ impl StoredKeptChatDraft {
     }
 }
 
+/// The messages not confirmed of a closed chat, saved beside its kept draft
+/// as well. A build from before they existed drops them from the draft it
+/// saves again, but leaves this alone.
+#[derive(Serialize, Deserialize)]
+struct StoredKeptUnconfirmed {
+    messages: Vec<crate::model::UnconfirmedMessage>,
+    closed_at_unix_ms: i64,
+}
+
+impl StoredKeptUnconfirmed {
+    fn for_save(drafts: &HashMap<CardId, KeptChatDraft>) -> HashMap<CardId, Self> {
+        drafts
+            .iter()
+            .filter(|(_, draft)| !draft.unconfirmed.is_empty())
+            .map(|(card, draft)| {
+                (
+                    *card,
+                    Self {
+                        messages: draft.unconfirmed.clone(),
+                        closed_at_unix_ms: draft.closed_at_unix_ms,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Gives `drafts` back what such a build dropped from them.
+    fn restore(stored: HashMap<CardId, Self>, drafts: &mut HashMap<CardId, KeptChatDraft>) {
+        for (card, kept) in stored {
+            let draft = drafts.entry(card).or_insert_with(|| KeptChatDraft {
+                closed_at_unix_ms: kept.closed_at_unix_ms,
+                ..KeptChatDraft::default()
+            });
+            if draft.unconfirmed.is_empty() {
+                draft.unconfirmed = kept.messages;
+            }
+        }
+    }
+}
+
 fn encode_submitted_queue(messages: &mut [crate::chat::QueuedMessage]) -> Vec<(usize, bool)> {
     use crate::chat::QueueDelivery;
 

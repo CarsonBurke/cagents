@@ -378,6 +378,30 @@ pub(super) fn load_workspace_manifest_connection(
         readable: device_layouts,
         unread: unread_device_layouts,
     } = load_device_layouts(connection, &id.to_string())?;
+    let mut kept_chat_drafts: HashMap<CardId, KeptChatDraft> = metadata(
+        connection,
+        &format!("workspace:{id}:navigation:kept_chat_drafts"),
+    )?
+    .map(|value| {
+        from_json::<HashMap<CardId, StoredKeptChatDraft>>("workspace closed chat drafts", &value)
+            .map(|drafts| {
+                drafts
+                    .into_iter()
+                    .map(|(card, draft)| (card, draft.restore()))
+                    .collect()
+            })
+    })
+    .transpose()?
+    .unwrap_or_default();
+    if let Some(value) = metadata(
+        connection,
+        &format!("workspace:{id}:navigation:kept_chat_unconfirmed"),
+    )? {
+        StoredKeptUnconfirmed::restore(
+            from_json("workspace closed chats' messages not confirmed", &value)?,
+            &mut kept_chat_drafts,
+        );
+    }
     Ok(Some(WorkspaceManifest {
         id,
         generation: i64_to_u64(generation, "workspace generation")?,
@@ -511,24 +535,7 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace recovered chat prompts", &value))
         .transpose()?
         .unwrap_or_default(),
-        kept_chat_drafts: metadata(
-            connection,
-            &format!("workspace:{id}:navigation:kept_chat_drafts"),
-        )?
-        .map(|value| {
-            from_json::<HashMap<CardId, StoredKeptChatDraft>>(
-                "workspace closed chat drafts",
-                &value,
-            )
-            .map(|drafts| {
-                drafts
-                    .into_iter()
-                    .map(|(card, draft)| (card, draft.restore()))
-                    .collect()
-            })
-        })
-        .transpose()?
-        .unwrap_or_default(),
+        kept_chat_drafts,
         stopping_chats: metadata(
             connection,
             &format!("workspace:{id}:navigation:stopping_chats"),
