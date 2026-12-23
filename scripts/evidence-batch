@@ -60,7 +60,6 @@ from dataclasses import dataclass, field
 ROOT = Path(__file__).resolve().parents[1]
 STATE = Path(os.environ.get("CAGENTS_EVIDENCE_BATCH_STATE") or Path.home() / ".local/state")
 REGISTERED = STATE / "cev-steps" / "batch"
-MAIN = "refs/evidence-batch/main"
 KEYS = ("options", "after-only", "before-only", "optional", "before")
 HEADER = re.compile(r"^#\s*evidence ([a-z-]+):[ \t]*(.*?)\s*$", re.MULTILINE)
 SHOT = re.compile(r"(before|after)-(.+)\.webp")
@@ -130,25 +129,27 @@ def read_steps(name: str, body: str) -> Steps:
     return Steps(name, body, keys)
 
 
-def fetched(reference: str, name: str) -> str:
-    """The origin's commit, without the tracking refs, which other agents' fetches lock."""
-    ours = f"refs/evidence-batch/{name}"
+def fetched(reference: str) -> str:
+    """The origin's commit, through a ref of this process's own: other agents' fetches lock shared ones."""
+    ours = f"refs/evidence-batch/{os.getpid()}"
     git("fetch", "--quiet", "--no-tags", "--refmap=", "origin", f"+{reference}:{ours}")
-    return commit(ours)
+    found = commit(ours)
+    git("update-ref", "-d", ours)
+    return found
 
 
 def head_of(change: str) -> str:
     if change.isdigit():
-        return fetched(f"refs/pull/{change}/head", change)
+        return fetched(f"refs/pull/{change}/head")
     for reference in (f"refs/heads/{change}", f"refs/remotes/origin/{change}"):
         if git("rev-parse", "--verify", "--quiet", reference, check=False):
             return commit(reference)
     raise Refused(f"{change} is neither a pull request's number nor a branch here")
 
 
-def carried(head: str) -> list[Steps]:
+def carried(head: str, main: str) -> list[Steps]:
     """The steps files a branch changes, at its head."""
-    base = git("merge-base", MAIN, head)
+    base = git("merge-base", main, head)
     found = []
     for path in git("diff", "--name-only", "--diff-filter=d", "-z", f"{base}...{head}").split("\0"):
         if path.endswith(".sh"):
@@ -158,13 +159,13 @@ def carried(head: str) -> list[Steps]:
     return found
 
 
-def steps_of(change: str, head: str) -> list[Steps]:
+def steps_of(change: str, head: str, main: str) -> list[Steps]:
     directory = REGISTERED / slug(change)
     if directory.is_dir():
         found = [read_steps(str(path), path.read_text()) for path in sorted(directory.glob("*.sh"))]
         if found:
             return found
-    found = carried(head)
+    found = carried(head, main)
     if not found:
         raise Refused(f"{title(change)} has no steps: its branch changes no .sh file with an `# evidence options:` "
                       f"line, and none is registered. Register one with: scripts/evidence-batch register {change} FILE")
@@ -188,7 +189,7 @@ def register(change: str, files: list[Path]) -> None:
     print(f"registered {', '.join(file.name for file in files)} for {title(change)}")
 
 
-def gather(changes: list[str], after: str | None = None) -> list[Steps]:
+def gather(changes: list[str], main: str, after: str | None = None) -> list[Steps]:
     """Every file to run, once each, with the changes it is for."""
     files: dict[str, Steps] = {}
     refused = []
@@ -198,7 +199,7 @@ def gather(changes: list[str], after: str | None = None) -> list[Steps]:
             if after and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", head, after],
                                         capture_output=True).returncode:
                 raise Refused(f"{title(change)} is at {head[:12]}, which After ({after[:12]}) doesn't contain")
-            for steps in steps_of(change, head):
+            for steps in steps_of(change, head, main):
                 files.setdefault(steps.body, steps).changes.append(change)
         except Refused as error:
             refused.append(str(error))
@@ -461,14 +462,14 @@ def send(host: str, batch: str, paths: list[Path]) -> str | None:
     return f"{host}:~/{directory}"
 
 
-def run(options: argparse.Namespace) -> int:
+def run(options: argparse.Namespace, main: str) -> int:
     after = commit(options.after)
-    before = commit(options.before) if options.before else git("merge-base", MAIN, after)
+    before = commit(options.before) if options.before else git("merge-base", main, after)
     tool = commit(options.tool) if options.tool else after
     if "with-slot)" not in git("show", f"{tool}:scripts/native-evidence", check=False):
         raise Refused(f"{tool[:12]} has no `native-evidence with-slot`, which captures both sides in one slot; "
                       "name a commit that has it, and After's fixtures, with --tool")
-    files = gather(options.changes, after)
+    files = gather(options.changes, main, after)
     directory = STATE / "cev-batch" / options.batch
     directory.mkdir(parents=True, exist_ok=True)
     pairs = [Pair(steps, name, directory, options, after, before, tool)
@@ -501,7 +502,7 @@ def cancel(batch: str) -> int:
     return 1 if any(results) else 0
 
 
-def main(arguments: list[str]) -> int:
+def command(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="evidence-batch", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -531,10 +532,10 @@ def main(arguments: list[str]) -> int:
         if options.command == "register":
             register(options.change, options.files)
             return 0
-        fetched("refs/heads/main", "main")
+        main = fetched("refs/heads/main")
         if options.command == "run":
-            return run(options)
-        for steps in gather(options.changes):
+            return run(options, main)
+        for steps in gather(options.changes, main):
             print(f"{' '.join(map(title, steps.changes))}: {steps.name}  {steps.keys['options']}")
         return 0
     except Refused as error:
@@ -543,4 +544,4 @@ def main(arguments: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(command(sys.argv[1:]))
