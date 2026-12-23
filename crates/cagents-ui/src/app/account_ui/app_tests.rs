@@ -131,7 +131,7 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
     assert!(!tip.contains("Limits"), "{tip}");
 
     answer(&mut app, UsageStatus::NeedsLogin, None, Vec::new());
-    assert_eq!(app.account_ui.provider_status(provider), "Sign in again");
+    assert_eq!(app.account_ui.provider_status(provider), "Signed out");
 }
 
 /// A check saved before cagents read Antigravity's quota does not
@@ -7055,10 +7055,7 @@ fn opening_and_returning_to_accounts_rediscovers_without_starting_a_probe_first(
         &mut app,
         BTreeMap::from([(Provider::Codex, true), (Provider::Claude, true)]),
     );
-    assert_eq!(
-        app.account_ui.provider_status(Provider::Codex),
-        "Installed · sign in to get started"
-    );
+    assert_eq!(app.account_ui.provider_status(Provider::Codex), "Checking…");
     assert!(
         app.account_ui
             .accounts
@@ -7076,7 +7073,7 @@ fn opening_and_returning_to_accounts_rediscovers_without_starting_a_probe_first(
     );
     assert_eq!(
         app.account_ui.provider_status(Provider::Codex),
-        "CLI not found on PATH"
+        "Not installed"
     );
 }
 
@@ -7228,6 +7225,8 @@ fn forgetting_a_running_account_does_not_start_a_hidden_automatic_check() {
     let running = Account::linked(provider, key, directory.path().to_path_buf()).id();
     let waiting = Account::system(provider).id();
     let mut app = context_inspector_test_app(false);
+    // With a project to choose, the start page lists no agents.
+    app.sidebar_model = sidebar::test_support::panel_model();
     app.settings.show_status_bar = true;
     app.refresh_ui.focused = true;
     app.account_ui.set_cli_for_test(provider, true);
@@ -7354,6 +7353,8 @@ fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
         supports_antigravity_resume_policy: true,
         new_agents: None,
         signed_out: Default::default(),
+        turned_off: Default::default(),
+        proven: Default::default(),
     };
     drop(app.update(Message::AccountUi(Action::RemoteLoaded(
         generation.wrapping_sub(1),

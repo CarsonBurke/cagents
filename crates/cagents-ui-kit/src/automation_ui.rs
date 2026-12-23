@@ -37,6 +37,8 @@ pub use formatting::{
 };
 use rows::{Derived, Tracked};
 
+/// Why an automation can't be added while no project is open.
+const NEEDS_PROJECT: &str = "Open a project folder first";
 const PAGE: usize = 50;
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
@@ -61,8 +63,6 @@ const TRIGGERS: [&str; 3] = [
 const PERMISSION_PROMPT: usize = 1;
 /// The editor's index of a run started by a worktree's pull request merging.
 const PULL_REQUEST_MERGED: usize = 2;
-/// The editor's index of a run started by queued candidates (exposed in PR 3).
-const CANDIDATE_STEWARD: usize = 3;
 const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
@@ -187,7 +187,8 @@ pub enum Action {
     Shell(text_editor::Action),
     ShellCursor(text_editor::Cursor),
     Enable,
-    Pause,
+    /// Pauses the automation its button was drawn for.
+    Pause(Uuid),
     RunNow,
     Remove,
     /// Opens the selected built-in in the editor with its current default
@@ -212,7 +213,11 @@ pub enum Action {
     MoreLifecycle,
     Run(Uuid),
     InspectRun(crate::model::RunId),
-    CancelRun,
+    /// Cancels the run its button was drawn for.
+    CancelRun {
+        automation: Uuid,
+        firing: Uuid,
+    },
     OpenSession,
     /// Shows the pane's Commands view, which the application draws.
     ShowCommands,
@@ -685,11 +690,6 @@ impl Draft {
                 self.scope = *scope;
                 return;
             }
-            When::CandidateSteward { scope } => {
-                self.trigger = CANDIDATE_STEWARD;
-                self.scope = *scope;
-                return;
-            }
         };
         self.trigger = 0;
         self.timezone = schedule.timezone.clone();
@@ -810,11 +810,6 @@ impl Draft {
     /// Whether a worktree's pull request merging starts its runs.
     fn runs_on_merges(&self) -> bool {
         self.trigger == PULL_REQUEST_MERGED
-    }
-
-    /// Whether queued candidates start its runs.
-    fn stewards_candidates(&self) -> bool {
-        self.trigger == CANDIDATE_STEWARD
     }
 
     /// A new automation from the built-in `key`'s current default, in the
@@ -970,7 +965,6 @@ impl Draft {
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
-            CANDIDATE_STEWARD => When::CandidateSteward { scope: self.scope },
             _ => When::Schedule(self.schedule()?),
         };
         let account = self
@@ -1003,15 +997,13 @@ impl Draft {
             },
             when,
             visibility: Some(self.visibility),
-            session_mode: if self.reuse && !self.stewards_candidates() {
+            session_mode: if self.reuse {
                 SessionMode::Reuse
             } else {
                 SessionMode::Fresh
             },
-            reuse_minutes: self
-                .reuse_minutes
-                .filter(|_| self.reuse && !self.stewards_candidates()),
-            precheck: if self.precheck && !self.answers_prompts() && !self.stewards_candidates() {
+            reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
+            precheck: if self.precheck && !self.answers_prompts() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
                     timeout_seconds: self
@@ -1662,6 +1654,13 @@ impl State {
         }
     }
 
+    /// The run shown, if it is `firing` of `automation` and can be cancelled.
+    fn cancellable_run(&self, automation: Uuid, firing: Uuid) -> Option<&RunDetail> {
+        self.run.as_ref().filter(|run| {
+            run.firing.automation == automation && run.firing.id == firing && can_cancel_run(run)
+        })
+    }
+
     fn acknowledges_error(&self, action: &Action) -> bool {
         match action {
             Action::Browse
@@ -1672,18 +1671,17 @@ impl State {
             | Action::Run(_) => true,
             Action::Edit
             | Action::Enable
-            | Action::Pause
             | Action::RunNow
             | Action::Remove
             | Action::RestoreDefault => self.selected.is_some(),
+            Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
             Action::AddBuiltin(_) => true,
-            Action::Trigger(index) => self.draft.as_ref().is_some_and(|draft| {
-                *index < TRIGGERS.len()
-                    || (draft.stewards_candidates() && *index == CANDIDATE_STEWARD)
-            }),
+            Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
             Action::Scope(index) => self.draft.is_some() && *index < SCOPES.len(),
             Action::CloseRun => self.run.is_some(),
-            Action::CancelRun => self.run.as_ref().is_some_and(can_cancel_run),
+            Action::CancelRun { automation, firing } => {
+                self.cancellable_run(*automation, *firing).is_some()
+            }
             Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
             Action::CancelEdit
             | Action::Save
@@ -3211,17 +3209,9 @@ impl State {
                     }
                 }
             }
-            Action::Trigger(index)
-                if index < TRIGGERS.len()
-                    || (index == CANDIDATE_STEWARD
-                        && self.draft.as_ref().is_some_and(Draft::stewards_candidates)) =>
-            {
+            Action::Trigger(index) if index < TRIGGERS.len() => {
                 if let Some(draft) = &mut self.draft {
                     draft.trigger = index;
-                    if draft.stewards_candidates() {
-                        draft.reuse = false;
-                        draft.precheck = false;
-                    }
                     // An answering automation runs on a provider that can
                     // read only; the first that can replaces one that can't.
                     if draft.answers_prompts()
@@ -3477,8 +3467,8 @@ impl State {
                     });
                 }
             }
-            Action::Pause => {
-                if let Some(automation) = &self.selected {
+            Action::Pause(id) => {
+                if let Some(automation) = self.selected.as_ref().filter(|it| it.id == id) {
                     return self.request(
                         Pending::Mutate,
                         Request::SetEnabled {
@@ -3561,8 +3551,8 @@ impl State {
                 }
                 self.run = None;
             }
-            Action::CancelRun => {
-                if let Some(run) = self.run.as_ref().filter(|run| can_cancel_run(run)) {
+            Action::CancelRun { automation, firing } => {
+                if let Some(run) = self.cancellable_run(automation, firing) {
                     return self.request(
                         Pending::Mutate,
                         Request::Cancel {
@@ -3891,7 +3881,6 @@ impl State {
             let when = &confirmation.automation.definition.when;
             let answers = when.answers_prompts();
             let merges = matches!(when, When::PullRequestMerged { .. });
-            let stewards = when.stewards_candidates();
             let agent = &confirmation.automation.definition.agent;
             // What its permissions let it do, as the launch settings above
             // show them.
@@ -3917,9 +3906,6 @@ impl State {
                         }
                         Question::EnableAutomation if merges => {
                             "Run this automation when pull requests merge?"
-                        }
-                        Question::EnableAutomation if stewards => {
-                            "Run this automation for queued candidates?"
                         }
                         Question::EnableAutomation => "Enable scheduled execution?",
                         Question::RunAutomationNow => "Run this automation now?",
@@ -3948,8 +3934,6 @@ impl State {
                                 "It stops answering permission prompts."
                             } else if merges {
                                 "It stops running when pull requests merge."
-                            } else if stewards {
-                                "It stops stewarding queued candidates."
                             } else {
                                 "It stops running on its schedule."
                             },
@@ -3968,11 +3952,6 @@ impl State {
                     } else if merges {
                         format!(
                             "{}, it runs once for that merge, told which pull request and worktree. Only a worktree still at the commit that merged counts, and only merges from now on. With no window open, a run can start up to about ten minutes after the merge. Its answers are in Run history. {permissions} Confirm only this displayed launch configuration.",
-                            when.event_summary().unwrap_or_default()
-                        )
-                    } else if stewards {
-                        format!(
-                            "{}. It runs one queued candidate at a time in each candidate's verified checkout with a fresh session, even with every window closed. {permissions} Confirm only this displayed launch configuration.",
                             when.event_summary().unwrap_or_default()
                         )
                     } else {
@@ -4098,11 +4077,16 @@ impl State {
                     if !removed_builtins.is_empty() && !self.rows.is_empty() {
                         listing.push(crate::design::section_heading("Built-in").into());
                         for key in &removed_builtins {
-                            listing.push(button_owned(
+                            let add = button_owned(
                                 format!("Add {}", builtin::name(key).unwrap_or(key)),
                                 Action::AddBuiltin(key),
                                 !busy && self.has_targets && !self.list_settling(),
-                            ));
+                            );
+                            listing.push(if self.has_targets {
+                                add
+                            } else {
+                                crate::interaction::disabled_tooltip(add, NEEDS_PROJECT)
+                            });
                         }
                     }
                     // A read in flight is announced by the header's progress,
@@ -4143,20 +4127,27 @@ impl State {
                     } else {
                         let placeholder = crate::ui_controls::placeholder("No automations yet")
                             .icon(crate::ui_controls::Icon::Alarm.handle())
-                            .detail(
-                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed.",
-                            );
+                            .detail(if self.has_targets {
+                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed."
+                            } else {
+                                "Run an agent on a schedule, or when an agent asks for permission. Open a project folder first: automations run in one."
+                            });
                         Some(match removed_builtins.first() {
-                            Some(key) => placeholder.action(
-                                crate::ui_controls::button::secondary(format!(
+                            Some(key) => {
+                                let add = crate::ui_controls::button::secondary(format!(
                                     "Add {}",
                                     builtin::name(key).unwrap_or(key)
                                 ))
                                 .on_press_maybe(
                                     (!busy && self.has_targets && !self.list_settling())
                                         .then_some(Action::AddBuiltin(key)),
-                                ),
-                            ),
+                                );
+                                placeholder.action(if self.has_targets {
+                                    add
+                                } else {
+                                    add.disabled_reason(NEEDS_PROJECT)
+                                })
+                            }
                             None => placeholder,
                         })
                     };
@@ -4231,7 +4222,7 @@ impl State {
                                 .instead("Enable…", !selected.enabled)
                                 .id(question_opener_id(Question::EnableAutomation))
                                 .on_press_maybe(if selected.enabled {
-                                    (!busy).then_some(Action::Pause)
+                                    (!busy).then_some(Action::Pause(selected.id))
                                 } else {
                                     (!busy && selected.blocked.is_none()).then_some(Action::Enable)
                                 })
@@ -4302,10 +4293,6 @@ impl State {
                                         "Checks merges {} · Its agent starts in {directory}",
                                         scope.label().to_lowercase()
                                     ),
-                                    When::CandidateSteward { scope } => format!(
-                                        "Stewards candidates {} · Runs in each candidate checkout",
-                                        scope.label().to_lowercase()
-                                    ),
                                 }
                             }))
                             .push(
@@ -4373,10 +4360,6 @@ impl State {
                                 matches!(selected.definition.when, When::PullRequestMerged { .. })
                             }) {
                                 "Runs, and their answers, appear here when a worktree's pull request merges while it's enabled."
-                            } else if self.selected.as_ref().is_some_and(|selected| {
-                                selected.definition.when.stewards_candidates()
-                            }) {
-                                "Runs appear here when queued candidates are stewarded while it's enabled."
                             } else {
                                 "Runs appear here when the schedule fires or you choose Run now."
                             }),
@@ -4522,11 +4505,15 @@ impl State {
                 let open_agent = run_agent_for_open(run);
                 content = content.push(
                     widget::row::with_children(vec![
-                        button(
-                            "Cancel run",
-                            Action::CancelRun,
-                            !busy && can_cancel_run(run),
-                        ),
+                        crate::ui_controls::button::secondary("Cancel run")
+                            .id(cancel_run_id(run.firing.id))
+                            .on_press_maybe((!busy && can_cancel_run(run)).then_some(
+                                Action::CancelRun {
+                                    automation: run.firing.automation,
+                                    firing: run.firing.id,
+                                },
+                            ))
+                            .into(),
                         crate::ui_controls::button::secondary("Open agent")
                             .id(open_run_agent_id(run.firing.id))
                             .on_press_maybe(

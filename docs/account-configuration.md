@@ -265,6 +265,65 @@ conversation is a chat too, and naming an account at its launch chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
 account or it is on the provider's default.
 
+When the account runs out during a turn, the chat does not wait for that
+message. It moves to an account with usage left and is asked once to finish the
+turn. One line in the chat says what happened, such as "Continued on Work.
+Personal is out until Tuesday." The move first waits for the chat's subagents,
+open questions and queued messages, and for up to three minutes for commands it
+left running in the background. What cagents scheduled for the chat goes with
+it; a chat whose own provider keeps a wakeup or job stays where it is, since
+the move would cancel it.
+
+Sending a message or closing the chat keeps it from being asked to finish, and
+once it works again Stop stops it as usual. The message goes to an account with
+usage left, and takes the chat there. With none left it stays in the composer,
+and the chat waits for you to send it. A message you lined up before the
+account ran out follows the finished turn. If the chat's process has already ended
+by then, the chat still arrives under the other account and waits for you
+there, or is closed there; a message sent in that moment is refused and stays
+in the composer. The chat does not return to an account before that account's usage
+does.
+
+With no account left to move to, the chat waits for the first that is back and
+then goes on by itself, moving there if it isn't the one it has. The line above
+the composer says when: "Every Claude account is out of usage. Continues by
+itself today at 17:00, when Work resets." A chat whose account was chosen waits
+for that one alone. Where no reset is known, the line says so, and cagents
+reads the accounts' usage every quarter of an hour.
+
+- **Try now** has it go on at once, on an account with room or else on the one
+  it has, whatever cagents last read of that one's usage. If the account is
+  still out, the chat waits again.
+- **Don't continue** keeps it stopped, also after a restart, until you press
+  **Continue by itself again** or, once usage is back, **Start now**. Stop does
+  the same.
+- Sending a message or closing the chat ends the wait. So does closing every
+  pane that shows it or deleting its channel, and a chat that has no process
+  once its directory has been missing for ten minutes.
+
+The wait is saved, so it outlasts the chat's process, the daemon and a reboot.
+The chat keeps its model, effort and permission mode, and is asked to go on
+once. If the daemon ended just as it asked, or the chat's history doesn't show
+whether someone went on with it, the line says to look at its last messages,
+and the chat waits for you to start it. It also waits for you when the usage
+has been back for more than a day, as after a computer was off over a weekend.
+The window lists both above the workspace: **Resume all** starts those whose
+usage came back long ago, together with any an update stopped, while those to
+look at first are only shown to you and started one by one, each in its chat.
+Chats that waited start a few seconds apart, and one that runs out again waits
+for the new reset. After the daemon ended without the computer restarting, a
+chat whose earlier process may still run goes on once you open it.
+
+An agent's run goes on the same way and stays the same run, so whoever waits
+for it gets its real result, hours later if need be. It fails with the limit
+that stopped it when limits have stopped it five times, each within ten minutes
+of the last, when its usage was back for more than a day before it could go on,
+or when you move or reopen its conversation yourself before it goes on.
+
+Codex can refuse a turn at the limit before it begins. An agent's run is then
+sent again whole, since the conversation never had its prompt. Your own chat
+waits for you to send the message again.
+
 The daemon fences the exact idle actor, transfers only that conversation's
 transcript to the alternate home, and requires the provider to confirm the same
 conversation before saving the change and sending the untouched message. Busy

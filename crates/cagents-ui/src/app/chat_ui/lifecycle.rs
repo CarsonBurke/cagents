@@ -153,18 +153,39 @@ impl Cagents {
         self.new_native_chat(self.preferred_chat_provider(), Some(directory))
     }
 
+    /// [`Self::new_native_thread_at`] with `text` written for the person to
+    /// change and send.
+    pub(in crate::app) fn draft_native_thread_at(
+        &mut self,
+        directory: PathBuf,
+        text: &str,
+    ) -> Task<Message> {
+        let (card, opened) =
+            self.place_new_chat(self.preferred_chat_provider(), Some(directory), false);
+        if let Some(CardRuntime::Chat(runtime)) = card.and_then(|card| self.cards.get_mut(&card)) {
+            let mut composer = text_editor::Content::with_text(text);
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            runtime.replace_draft(composer);
+            self.persist();
+        }
+        opened
+    }
+
     pub(super) fn preferred_chat_provider(&self) -> Provider {
         self.available_chat_provider().unwrap_or(Provider::Codex)
     }
 
-    /// The provider a new conversation starts on: the focused or latest open
-    /// conversation's, else Codex, else the first other provider with native
-    /// chat. Each must be turned on, and not known to lack its CLI where this
-    /// window's conversations run, as Accounts reports: a device window
-    /// skips a provider its device doesn't have. `None` when none qualifies.
+    /// The provider a new conversation starts on, as
+    /// [`crate::new_agents::Defaults::harness`] resolves this window's
+    /// defaults: starting with what was used last, the focused or latest
+    /// open conversation's, else the one last used; otherwise the one chosen
+    /// in Settings. One turned off, missing or signed out where this
+    /// window's conversations run, as Accounts reports, gives way to the
+    /// first that can start one. `None` when none can.
     pub(in crate::app) fn available_chat_provider(&self) -> Option<Provider> {
         let available = |provider| self.chat_provider_available(provider);
-        self.workspace
+        let current = self
+            .workspace
             .focused()
             .and_then(|card| self.card_state(card))
             .into_iter()
@@ -180,8 +201,8 @@ impl Cagents {
                     Some(session.launch.provider)
                 }
                 _ => None,
-            })
-            .or_else(|| self.default_chat_provider())
+            });
+        self.new_chat_harness(current).provider
     }
 
     /// Whether `provider` is turned on and not known to lack its CLI where
@@ -191,18 +212,26 @@ impl Cagents {
     }
 
     /// The provider a new conversation starts on when no open conversation
-    /// names one: Codex, else the first other available provider with native
-    /// chat. It depends only on Accounts, so every window of a device agrees.
+    /// names one. It depends only on the defaults and Accounts, so every
+    /// window of a computer agrees.
     pub(in crate::app) fn default_chat_provider(&self) -> Option<Provider> {
-        std::iter::once(Provider::Codex)
-            .chain(crate::account::Account::REPORTED)
-            .find(|provider| provider.has_native_chat() && self.chat_provider_available(*provider))
+        self.new_chat_harness(None).provider
     }
 
-    /// Moves untouched private drafts off providers Accounts now finds missing.
-    /// Shared drafts keep their provider because another window may have
-    /// unsent work. Their composers offer a model change instead (#4507).
-    pub(in crate::app) fn move_drafts_off_missing_providers(&mut self) -> Task<Message> {
+    /// Whether every agent this window could start a conversation on is known
+    /// to be missing or signed out, so a new one would lead nowhere.
+    pub(in crate::app) fn no_agent_usable(&self) -> bool {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| provider.has_native_chat() && self.account_ui.uses(*provider))
+            .all(|provider| self.account_ui.readiness(provider).is_unusable())
+    }
+
+    /// Moves untouched private drafts off providers Accounts now finds
+    /// missing, or signed out while another is ready. Shared drafts keep their
+    /// provider because another window may have unsent work. Their composers
+    /// offer a model change instead (#4507).
+    pub(in crate::app) fn move_drafts_off_unusable_providers(&mut self) -> Task<Message> {
         let drafts = self
             .cards
             .iter()
@@ -214,27 +243,33 @@ impl Cagents {
         Task::batch(
             drafts
                 .into_iter()
-                .map(|card| self.move_draft_off_missing_provider(card)),
+                .map(|card| self.move_draft_off_unusable_provider(card)),
         )
     }
 
-    /// Moves a private draft whose CLI is missing if the window can establish
-    /// that it has no text, attachments, explicit options, or pending start.
-    pub(super) fn move_draft_off_missing_provider(&mut self, card: CardId) -> Task<Message> {
+    /// Moves a private draft whose CLI is missing, or signed out while another
+    /// is ready, if the window can establish that it has no text, attachments,
+    /// explicit options, or pending start.
+    pub(super) fn move_draft_off_unusable_provider(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
         let provider = runtime.session.launch.provider;
         if !runtime.is_draft()
             || draft_choice::get(&runtime.session).is_some()
-            || !self.account_ui.cli_missing(provider)
+            || runtime.draft_mode_chosen
+            || !self.account_ui.readiness(provider).is_unusable()
             || !self.chat_is_unused(card)
             || self.pane_is_shared(card)
         {
             return Task::none();
         }
         match self.default_chat_provider() {
-            Some(replacement) if replacement != provider => {
+            Some(replacement)
+                if replacement != provider
+                    && (self.account_ui.cli_missing(provider)
+                        || self.account_ui.readiness(replacement).is_ready()) =>
+            {
                 self.move_untouched_draft(card, replacement)
             }
             _ => Task::none(),
@@ -275,7 +310,7 @@ impl Cagents {
         let mut session = match fresh_chat_session(provider, id, directory, &account, movable) {
             Ok(session) => session,
             Err(error) => {
-                tracing::debug!(%card, %error, "kept a draft on a missing provider");
+                tracing::debug!(%card, %error, "kept a draft on a provider that can't answer");
                 return Task::none();
             }
         };
@@ -290,10 +325,11 @@ impl Cagents {
             %card,
             from = runtime.session.launch.provider.label(),
             to = provider.label(),
-            "moved an untouched draft off a provider that isn't installed"
+            "restarted an untouched draft as a new one"
         );
         runtime.snapshot = Arc::new(snapshot);
         runtime.unlisted_preference = unlisted;
+        runtime.draft_mode_chosen = false;
         runtime.set_session(session.clone());
         runtime.model_picker = None;
         runtime.close_account_picker();
@@ -306,28 +342,6 @@ impl Cagents {
         self.clear_chat_account_recovery(card);
         self.replace_chat_conversation(card, session);
         Task::batch([self.load_draft_details(target), self.save_snapshot_soon()])
-    }
-
-    /// What the start page says when no provider can start a conversation:
-    /// each one is turned off or, as Accounts found, missing on this
-    /// window's device.
-    pub(in crate::app) fn no_chat_provider_note(&self) -> Option<String> {
-        if self.available_chat_provider().is_some() {
-            return None;
-        }
-        if !Provider::ALL
-            .into_iter()
-            .any(|provider| provider.has_native_chat() && self.account_ui.uses(provider))
-        {
-            return Some(
-                "Every agent is turned off. Turn one on in Settings to start a conversation."
-                    .into(),
-            );
-        }
-        Some(format!(
-            "No agent you use is installed on {}. Install one there, such as Claude Code or Codex, then open Accounts to check again.",
-            conversation_place()
-        ))
     }
 
     /// A start the daemon refused because its provider isn't installed, in
@@ -409,6 +423,9 @@ impl Cagents {
                 self.shared_views.creating_default = None;
                 task
             }
+            // With every agent missing or signed out, the start page says how
+            // to get one going; a composer nothing can answer would hide it.
+            settings::DefaultPane::NativeChat if self.no_agent_usable() => Task::none(),
             settings::DefaultPane::NativeChat => self.new_native_chat_with_lifetime(
                 self.preferred_chat_provider(),
                 Some(directory),
@@ -646,6 +663,13 @@ impl Cagents {
             .filter(|(card, _)| open_cards.contains(card))
             .map(|(card, held)| (*card, held.clone()))
             .collect::<HashMap<_, _>>();
+        let mut chat_unconfirmed = self
+            .chat_ui
+            .unconfirmed
+            .iter()
+            .filter(|(card, _)| open_cards.contains(card))
+            .map(|(card, messages)| (*card, messages.clone()))
+            .collect::<HashMap<_, _>>();
         let open_chat_runtimes = self
             .cards
             .iter()
@@ -669,6 +693,12 @@ impl Cagents {
             let held = runtime.update_held_prompts(holds);
             if !held.is_empty() {
                 chat_update_held.entry(*card).or_default().extend(held);
+            }
+            let unconfirmed = runtime
+                .commands
+                .unconfirmed_to_save(commands::Leaving::Window);
+            if !unconfirmed.is_empty() {
+                chat_unconfirmed.insert(*card, unconfirmed);
             }
             let (draft, attachments) = runtime.persistent_draft_without_update_held(holds);
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
@@ -763,6 +793,9 @@ impl Cagents {
         }
         if chat_update_held != self.durable.chat_update_held {
             Arc::make_mut(&mut self.durable).chat_update_held = chat_update_held;
+        }
+        if chat_unconfirmed != self.durable.chat_unconfirmed {
+            Arc::make_mut(&mut self.durable).chat_unconfirmed = chat_unconfirmed;
         }
         if repository_navigation != self.durable.repository_navigation {
             let durable = Arc::make_mut(&mut self.durable);
@@ -1006,11 +1039,21 @@ impl Cagents {
         directory: Option<PathBuf>,
         ephemeral: bool,
     ) -> Task<Message> {
+        self.place_new_chat(provider, directory, ephemeral).1
+    }
+
+    /// Opens a new conversation's card, and says which, unless it is refused.
+    fn place_new_chat(
+        &mut self,
+        provider: Provider,
+        directory: Option<PathBuf>,
+        ephemeral: bool,
+    ) -> (Option<CardId>, Task<Message>) {
         if self.refuse_launch_in_history_workspace() {
-            return Task::none();
+            return (None, Task::none());
         }
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
-            return cosmic::task::message(Message::OpenRepository);
+            return (None, cosmic::task::message(Message::OpenRepository));
         };
         // The conversation joins the view the window shows, if any, rather
         // than its directory's (see `new_pane_view`), so that view's writes
@@ -1023,10 +1066,10 @@ impl Cagents {
             && (self.durable.active_channel.is_some() || self.worktree_view_scope(view).is_some())
             && self.refuse_workspace_write()
         {
-            return Task::none();
+            return (None, Task::none());
         }
         if self.refuse_in_deleting_worktree(&working_directory) {
-            return Task::none();
+            return (None, Task::none());
         }
         let session = match self.new_draft_session(provider, working_directory.clone()) {
             Ok(session) => session,
@@ -1040,17 +1083,16 @@ impl Cagents {
                     ),
                     error,
                 ));
-                return Task::none();
+                return (None, Task::none());
             }
         };
         let scope = self.new_pane_view_with_redirect(
             &working_directory,
             !ephemeral && self.shared_views.creating_default.is_none(),
         );
-        Task::batch([
-            scope,
-            self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),
-        ])
+        let (card, opened) =
+            self.insert_chat_card_as(session, None, ephemeral, None, None, None, false);
+        (Some(card), Task::batch([scope, opened]))
     }
 
     pub(in crate::app) fn new_draft_session(
@@ -1762,6 +1804,9 @@ impl Cagents {
     /// conversation's first message, once.
     pub(in crate::app) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
         runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
+        if let Some(messages) = self.chat_ui.unconfirmed.remove(&card) {
+            runtime.commands.restore_unconfirmed(messages);
+        }
         let sending_on_close = self.chat_ui.sending_on_close.remove(&card);
         let delivery = self
             .chat_ui
@@ -1820,6 +1865,7 @@ impl Cagents {
         runtime.is_some_and(|runtime| {
             runtime.closed_elsewhere
                 || runtime.has_unsent_words_or_attachments()
+                || !runtime.commands.unconfirmed().is_empty()
                 || runtime.transition_blocker().is_some()
         }) || self
             .chat_ui
@@ -1831,6 +1877,11 @@ impl Cagents {
                 .draft_attachments
                 .get(&card)
                 .is_some_and(|images| !images.is_empty())
+            || self
+                .chat_ui
+                .unconfirmed
+                .get(&card)
+                .is_some_and(|messages| !messages.is_empty())
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared
@@ -1914,6 +1965,7 @@ impl Cagents {
         self.forget_saved_draft_echo(card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
+        self.chat_ui.unconfirmed.remove(&card);
         self.chat_ui.recovered_draft_selections.remove(&card);
     }
 
@@ -1935,6 +1987,17 @@ impl Cagents {
                 .entry(to)
                 .or_default()
                 .extend(held);
+        }
+        if let Some(messages) = self.chat_ui.unconfirmed.remove(&from) {
+            match self.cards.get_mut(&to) {
+                Some(CardRuntime::Chat(runtime)) => runtime.commands.restore_unconfirmed(messages),
+                _ => self
+                    .chat_ui
+                    .unconfirmed
+                    .entry(to)
+                    .or_default()
+                    .extend(messages),
+            }
         }
         let delivery = self.chat_ui.draft_deliveries.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
@@ -2078,6 +2141,14 @@ impl Cagents {
                         .is_some_and(|handle| handle.has_accepted_user_input()))
             {
                 self.chat_ui.draft_models.remove(&card);
+            }
+            let unconfirmed = runtime
+                .commands
+                .unconfirmed_to_save(commands::Leaving::Chat);
+            if unconfirmed.is_empty() {
+                self.chat_ui.unconfirmed.remove(&card);
+            } else {
+                self.chat_ui.unconfirmed.insert(card, unconfirmed);
             }
             let (draft, attachments) = runtime.persistent_draft();
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {

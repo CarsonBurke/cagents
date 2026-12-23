@@ -187,7 +187,7 @@ impl Adapter for Claude {
         Some(step)
     }
 
-    fn metadata_wake(&self) -> Option<super::super::MetadataWake<'_>> {
+    fn metadata_wake(&self) -> Option<super::super::MetadataWake> {
         // A stop held for Claude Code's answer shows within a moment, should
         // the answer be slow to come.
         if let Some(held) = &self.held_stop_notice
@@ -202,24 +202,34 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
-        let mut title = self
+        let title = self
             .titles
             .as_ref()
             .and_then(|titles| titles.metadata_wake());
-        if let Some(history) = &self.history
-            && self
-                .session_id
-                .as_ref()
-                .is_none_or(|id| id == &history.session_id)
-            && let Some(tail) = &history.tail
-        {
-            // The path may name a new title inode while the old writer
-            // still holds the incomplete transcript open.
-            let wake = title.get_or_insert_with(Default::default);
-            wake.watches[1] = tail.watch.as_ref().map(AsFd::as_fd);
-            wake.retry_at = wake.retry_at.into_iter().chain(tail.retry_at).min();
+        let tail = self
+            .history
+            .as_ref()
+            .filter(|history| {
+                self.session_id
+                    .as_ref()
+                    .is_none_or(|id| id == &history.session_id)
+            })
+            .and_then(|history| history.tail.as_ref()?.retry_at)
+            .map(super::super::MetadataWake::retry);
+        title.into_iter().chain(tail).reduce(|a, b| a.with(b))
+    }
+    fn set_visible(&mut self, visible: bool) {
+        if let Some(titles) = &mut self.titles {
+            titles.set_visible(visible);
         }
-        title
+        if visible
+            && let Some(tail) = self
+                .history
+                .as_mut()
+                .and_then(|history| history.tail.as_mut())
+        {
+            tail.retry_at = Some(Instant::now());
+        }
     }
     fn refresh_metadata(&mut self) -> Option<Step> {
         if self
@@ -234,7 +244,6 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
-        // Re-arm the watches before reading any bytes that could race them.
         let title = self.session_id.as_ref().and_then(|id| {
             self.titles
                 .as_mut()?

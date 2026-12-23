@@ -1783,7 +1783,7 @@ fn menu_entries(
             },
         ));
         entries.push(MenuEntry {
-            label: device.map_or(Cow::Borrowed("Open folder"), |device| {
+            label: device.map_or(Cow::Borrowed("Show in file manager"), |device| {
                 Cow::Owned(format!("Browse files on {device}"))
             }),
             icon: Icon::OpenFolder,

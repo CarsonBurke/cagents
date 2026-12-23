@@ -4,6 +4,7 @@ mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
@@ -82,6 +83,12 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
                 "isolated child lost its inherited authority scope"
             );
         }
+        // A failure shows what the daemon logged on its way there.
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init();
         return None;
     }
     use crate::{host::fixture_test, process::CommandSpec};
@@ -170,6 +177,8 @@ printf 'spawn\n' >> "$HOME/../spawns"
 printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
+# Refuses to run under an account a test spoils, or waits there.
+[ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
 n=0
 held=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
@@ -219,12 +228,26 @@ while IFS= read -r frame; do
           *) result='{}' ;;
         esac
       fi
+      # Refuses the setting a test names, under the account it spoils.
+      if [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-setting" ]; then
+        case "$frame" in
+          *"\"subtype\":\"$(cat "$CLAUDE_CONFIG_DIR/refuse-setting")\""*)
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not now"}}\n' "$id"
+            continue
+            ;;
+        esac
+      fi
       case "$frame" in
         # Stay in initialization until the test releases the provider.
         *'"subtype":"initialize"'*)
-          if [ -e "$HOME/../hold-initialize" ]; then
+          if [ -e "$HOME/../hold-initialize" ] || [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/hold-initialize" ]; then
             while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
           fi
+          ;;
+        # Records each permission mode it is given.
+        *'"subtype":"set_permission_mode"'*)
+          mode=${frame#*'"mode":"'}
+          printf '%s\n' "${mode%%'"'*}" >> "$HOME/../permission-modes"
           ;;
         # Report the context usage a test supplies.
         *'"subtype":"get_context_usage"'*)
@@ -272,6 +295,8 @@ while IFS= read -r frame; do
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"
       fi
+      # Refuses whatever it is asked, as an account that is out does.
+      [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
       case "$frame" in
@@ -299,7 +324,36 @@ while IFS= read -r frame; do
         *EXIT_NOW*) exit 3 ;;
         # Refuses the turn as Claude does when the account is out of usage.
         *USAGE_LIMIT*)
-          printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Nov 8, 8am (America/Vancouver)","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$session"
+          case "$frame" in
+            # A subagent goes on in the background until it is released.
+            # A wakeup the provider keeps itself is an hour away.
+            *LIMIT_BEFORE_WAKEUP*)
+              printf '{"type":"assistant","uuid":"set-wakeup","message":{"id":"set-wakeup","role":"assistant","content":[{"type":"tool_use","id":"wakeup","name":"ScheduleWakeup","input":{"delaySeconds":3600,"reason":"watching CI","prompt":"check CI"}}]}}\n'
+              printf '{"type":"user","uuid":"wakeup-set","tool_use_result":{"clampedDelaySeconds":3600,"wasClamped":false},"message":{"content":[{"type":"tool_result","tool_use_id":"wakeup","content":"Next wakeup scheduled"}]}}\n'
+              ;;
+            *LIMIT_BEHIND_SUBAGENT*)
+              printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"limited-child","name":"Agent","input":{"run_in_background":true}}]}}\n'
+              printf '{"type":"user","uuid":"child-launch-result","tool_use_result":{"status":"async_launched","agentId":"limited-agent"},"message":{"content":[{"type":"tool_result","tool_use_id":"limited-child","content":"Launched"}]}}\n'
+              printf '{"type":"system","subtype":"task_started","task_id":"limited-agent","tool_use_id":"limited-child","task_type":"local_agent"}\n'
+              ;;
+          esac
+          limit="You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)"
+          case "$frame" in
+            # As Codex reports a turn it refused before it began.
+            *USAGE_LIMIT_BEFORE_TURN*) limit='Codex RPC error: usage limit reached' ;;
+          esac
+          printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$limit" "$session"
+          case "$frame" in
+            *LIMIT_BEHIND_SUBAGENT*)
+              attempts=0
+              while [ ! -e "$HOME/../subagent-release" ]; do
+                attempts=$((attempts + 1))
+                [ "$attempts" -lt 1000 ] || exit 1
+                sleep 0.01
+              done
+              printf '{"type":"system","subtype":"task_notification","uuid":"limited-child-done","task_id":"limited-agent","tool_use_id":"limited-child","status":"completed","summary":"Done"}\n'
+              ;;
+          esac
           continue
           ;;
       esac
@@ -378,12 +432,47 @@ done
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// A candidate no session wrote, in a channel of `project`.
+fn candidate_in_a_channel(
+    host: &SharedHost,
+    project: &Path,
+) -> (crate::candidates::Candidate, crate::model::ChannelId) {
+    let channel = crate::model::ChannelId::new();
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.to_owned(),
+            title: "Candidate".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let candidate = crate::candidates::Candidate {
+        id: uuid::Uuid::new_v4(),
+        title: "Candidate".into(),
+        description: "Candidate description".into(),
+        project: project.to_owned(),
+        worktree: project.to_owned(),
+        branch: "topic".into(),
+        base_branch: "main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: crate::candidates::State::Open,
+        channel: Some(channel),
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    (candidate, channel)
+}
+
 #[test]
 fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text() {
-    use crate::{
-        candidates::{Candidate, FeedbackDelivery, State as CandidateState},
-        model::ChannelId,
-    };
+    use crate::candidates::FeedbackDelivery;
 
     if isolated("candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text")
         .is_some()
@@ -394,36 +483,8 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
     let root = path.parent().unwrap();
     std::fs::write(root.join("capture-user-frames"), "").unwrap();
     let project = root.join("project");
-    let channel = ChannelId::new();
     let registry = registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .apply(&ModelEdit::CreateChannel {
-            id: channel,
-            repository: project.clone(),
-            title: "Candidate".into(),
-            title_source: Default::default(),
-            checkout: None,
-        })
-        .unwrap();
-    let candidate = Candidate {
-        id: uuid::Uuid::new_v4(),
-        title: "Candidate".into(),
-        description: "Candidate description".into(),
-        project: project.clone(),
-        worktree: project.clone(),
-        branch: "topic".into(),
-        base_branch: "main".into(),
-        author: None,
-        created_ms: 1,
-        updated_ms: 1,
-        state: CandidateState::Open,
-        channel: Some(channel),
-        last_viewed_ms: None,
-        worktree_gone: false,
-        session_ended: false,
-    };
+    let (candidate, channel) = candidate_in_a_channel(&host, &project);
     let feedback_id = uuid::Uuid::new_v4();
     let text = format!(
         "Candidate {}\n\nsrc/lib.rs:4\nPlease simplify this.",
@@ -2114,6 +2175,15 @@ fn release_fixture(host: &SharedHost, run: &Run) {
 }
 
 pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_booted(crate::daemon::read_boot_id().unwrap())
+}
+
+/// The daemon that starts once the computer has restarted.
+pub(in crate::host) fn fixture_after_a_reboot() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_booted("a-later-boot".into())
+}
+
+fn fixture_booted(boot_id: crate::model::BootId) -> (SharedHost, Submit, std::path::PathBuf) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
     let path = root.join("registry.sqlite3");
     let mut registry = Registry::at(&path).unwrap();
@@ -2126,7 +2196,7 @@ pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
         .unwrap();
     let mut state = HostState::new(HostSessionProof {
         host_session_id: HostSessionId::new("execution-fixture"),
-        boot_id: crate::daemon::read_boot_id().unwrap(),
+        boot_id,
         host_incarnation: HostIncarnation::new("incarnation"),
     });
     state.install_model(registry);
@@ -4857,6 +4927,13 @@ fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
     }
     let (host, request, path) = fixture();
     let root = path.parent().unwrap().to_path_buf();
+    // It is no new chat, so the defaults set for those don't reach it.
+    let settings_path = crate::instance::settings_path().unwrap();
+    let mut settings = crate::settings::AppSettings::default();
+    settings.new_agents.start_with = crate::settings::StartWith::Fixed;
+    settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    crate::settings::save(&settings_path, &settings).unwrap();
     let conversation = "f0e49307-af96-4edd-b23f-60b185fe4fea";
     let Destination::New(spec) = &request.destination else {
         unreachable!()
@@ -4894,6 +4971,7 @@ fn a_saved_conversation_goes_on_once_as_an_agent_of_the_person() {
     std::fs::write(&transcript, "").unwrap();
 
     let accepted = submit(&host, &Authority::default(), saved("resume")).unwrap();
+    assert_eq!(accepted.agent.spec.permission_mode, None);
     let run = settled(&host, accepted.run.id);
     assert_eq!(run.state, State::Succeeded, "{run:?}");
     let arguments = std::fs::read_to_string(root.join("claude-arguments")).unwrap();
@@ -7225,8 +7303,51 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
     request.prompt = "USAGE_LIMIT".into();
-    let accepted = submit(&host, &Authority::default(), request).unwrap();
-    settled(&host, accepted.run.id);
+    let accepted = {
+        let courier = super::mailbox::Courier::start(&host).unwrap();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        // The run waits for its account's reset, until its owner ends it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run_is_held(accepted.run.id)
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline, "the limit holds the run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent: accepted.agent.id,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Cancelled);
+        // What waited for the run is over as well.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            courier.wake_and_wait_for_scan();
+            let waits = registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .limit_waits()
+                .unwrap();
+            if waits.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the wait ends with its run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        accepted
+    };
     let session = registry(&host)
         .unwrap()
         .lock()
@@ -9043,6 +9164,55 @@ fn deliver(host: &SharedHost, to: String, body: &str) -> crate::agent_execution:
     handed
 }
 
+/// Leaves the agent a message from cagents itself, for the courier to hand
+/// over.
+fn cagents_says(host: &SharedHost, agent: AgentId) -> crate::model::MessageId {
+    use crate::agent_execution::mailbox::{Message, Party, State as Delivery};
+    let registry = registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    let session = registry.agent(agent).unwrap().session.unwrap().id();
+    let lineage = registry.session_lineage(session).unwrap();
+    let message = Message {
+        id: crate::model::MessageId::new(),
+        from: Party::cagents(),
+        to: Party {
+            lineage: Some(lineage.unwrap_or(crate::agent_execution::Lineage(session))),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Pull request #7 conflicts with main".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: now(),
+    };
+    registry.keep_relayed_message(&message).unwrap();
+    message.id
+}
+
+/// Has the daemon keep its record of its chats, which is written until the
+/// returned value is dropped.
+fn records_chats(host: &SharedHost, root: &Path) -> crate::host::unfinished::Writer {
+    let (chats, writer) = crate::host::unfinished::Handle::at(&root.join("chats.sqlite3")).unwrap();
+    host.services().set_unfinished(Some(chats));
+    writer
+}
+
+/// The person's Stop stands, and nothing of cagents' message is left to give.
+fn assert_stays_stopped(host: &SharedHost, agent: AgentId, message: crate::model::MessageId) {
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    let session = registry.agent(agent).unwrap().session.unwrap().id();
+    assert_eq!(
+        crate::host::unfinished::is_halted(host, &registry, session).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        registry.message(message).unwrap().unwrap().state,
+        crate::agent_execution::mailbox::State::Read
+    );
+    assert!(registry.unfinished_agent_runs(agent).unwrap().is_empty());
+}
+
 fn prompts(root: &Path) -> usize {
     std::fs::read_to_string(root.join("prompts"))
         .unwrap_or_default()
@@ -9877,6 +10047,47 @@ fn a_second_interrupt_reaches_the_same_run_after_withdrawing_a_newer_prompt() {
     );
     assert_eq!(interrupts(), "interrupt\ninterrupt\n");
     close(&host, &owner, agent).unwrap();
+}
+
+/// What cagents itself wrote is no exception to a stop, as a colleague's
+/// message is.
+#[test]
+fn an_interrupt_withdraws_what_cagents_wrote_behind_the_run() {
+    if isolated("an_interrupt_withdraws_what_cagents_wrote_behind_the_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let _chats = records_chats(&host, root);
+    let first = busy_agent(&host, request, root);
+    let agent = first.agent.id;
+    let message = cagents_says(&host, agent);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    let (_, queued) = status(&host, &Authority::default(), agent).unwrap();
+    assert_ne!(queued.id, first.run.id, "it waits as the agent's next run");
+    // The held turn may end before the interrupt; nothing is handed over then.
+    drop(courier);
+
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    let _ = process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    );
+    let withdrawn = settled(&host, queued.id);
+    assert_eq!(withdrawn.state, State::Cancelled, "{withdrawn:?}");
+    assert_eq!(withdrawn.result.diagnostic.as_deref(), Some(WITHDRAWN));
+    settled(&host, first.run.id);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), 1, "the provider never got it");
+    assert_stays_stopped(&host, agent, message);
 }
 
 #[test]

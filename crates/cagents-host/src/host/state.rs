@@ -2343,6 +2343,14 @@ impl HostState {
         self.mail_posted.notify();
         self.model = Some(workspace.model);
         self.services.set_workspace_registry(workspace.workspace);
+        if let Some(execution) = &workspace.execution
+            && let Err(error) = self
+                .services
+                .owed_modes()
+                .load(&execution.lock().unwrap_or_else(|p| p.into_inner()))
+        {
+            tracing::warn!(%error, "cannot read which conversations are to get a permission mode back");
+        }
         self.services.set_execution_registry(workspace.execution);
         self.services.set_mailbox_seal(workspace.mailbox_seal);
         self.services
@@ -2483,6 +2491,9 @@ impl HostState {
             self.watchers_state.notifications_changed();
         }
         self.mobile_chat_ended(id);
+        if let Some(work) = self.services.work() {
+            work.activity_changed(id);
+        }
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
@@ -3916,6 +3927,20 @@ impl HostState {
         }
         let identity = crate::digest::hex(&digest.finalize());
         (tasks.len() as u64, identity)
+    }
+
+    /// The commands agents run in the background, which a stop would end. A
+    /// chat whose provider has ended runs none, whatever it last reported.
+    pub(super) fn running_commands(&self) -> Vec<crate::chat::running_commands::Running> {
+        self.chats
+            .iter()
+            .filter(|(_, record)| record.handle().owns_work())
+            .filter_map(|(&session, record)| {
+                let commands = record.handle().background_commands();
+                (!commands.is_empty())
+                    .then_some(crate::chat::running_commands::Running { session, commands })
+            })
+            .collect()
     }
 
     /// A failed in-process launch can still own a provider without a resident

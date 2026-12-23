@@ -791,6 +791,8 @@ internal fun NewWorkSheet(
                 Hint(if (channelFixed) "The channel is made; the agent starts in it." else "Kept as it was, in case the computer made it.")
             }
 
+            // Above the message, so the field keeps its place over the keyboard as this shows.
+            resolved?.replaced?.takeIf { it.isNotEmpty() }?.let { StandIns(it) }
             // By the composer, so it is in view with what to do about it.
             progress.error?.let { message ->
                 SheetProblem(message)
@@ -978,7 +980,9 @@ internal fun AgentControls(shown: ResolvedStart, computer: String, enabled: Bool
             }
             if (shown.offer.permissionModes.isNotEmpty()) {
                 Control(
-                    "Permissions", shown.permissionMode?.label ?: "${provider.label}'s default", enabled,
+                    "Permissions",
+                    shown.permissionMode?.label ?: if (shown.mustChoosePermissions) "Choose permissions" else "${provider.label}'s default",
+                    enabled,
                     mark = { ControlIcon(DesktopMark.Permission) },
                 ) { pick(Picking.Permissions) }
             }
@@ -1136,7 +1140,8 @@ internal fun StartPicker(
             val own = PickerOption(
                 "", "${provider?.label ?: "The agent"}'s default", "As its own settings on $where choose", shown.permissionMode == null,
             ) { onChoose(choices.copy(permissionMode = null)) }
-                .takeIf { shown.permissionMode == null || modes.none { it.id == shown.offer.defaultPermissionMode } }
+                // Never where that could allow more than the person chose for new chats.
+                .takeIf { !shown.offer.mustChoosePermissionMode && (shown.permissionMode == null || modes.none { it.id == shown.offer.defaultPermissionMode }) }
             PickerPage(
                 "Permissions",
                 listOfNotNull(own) + modes.map { mode ->
@@ -1146,6 +1151,23 @@ internal fun StartPicker(
                 },
                 search = null, onBack, modifier,
             )
+        }
+    }
+}
+
+/** What the chat starts with in place of what the person chose for new chats, until they choose here. */
+@Composable
+internal fun StandIns(replaced: List<String>) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
+    ) {
+        Column(
+            Modifier.padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            replaced.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
         }
     }
 }

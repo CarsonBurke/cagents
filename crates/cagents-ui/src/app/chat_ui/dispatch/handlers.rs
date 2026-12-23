@@ -397,8 +397,8 @@ impl Cagents {
                 let activity = runtime.observed_activity(state);
                 runtime.follow_snapshot(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
-                let reported_limit =
-                    previous != runtime.usage_limit && runtime.usage_limit.is_some();
+                let limit_changed = previous != runtime.usage_limit;
+                let reported_limit = limit_changed && runtime.usage_limit.is_some();
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
@@ -419,8 +419,11 @@ impl Cagents {
                     hydrated,
                 );
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
-                self.sync_decision_inbox_summary();
+                self.sync_decision_inbox_for(target.card, session.id);
                 self.sidebar_state.set_card_limited(target.card, limited);
+                if limit_changed {
+                    self.refresh_limit_rows();
+                }
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
@@ -442,6 +445,11 @@ impl Cagents {
                     refresh_limits,
                     if reported_limit {
                         self.refresh_alternates_for_limit(target)
+                    } else {
+                        Task::none()
+                    },
+                    if limit_changed {
+                        self.ask_limit_wait(target)
                     } else {
                         Task::none()
                     },
@@ -471,13 +479,23 @@ impl Cagents {
             Wake::Limit => {
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let limited = runtime.usage_limit.is_some();
-                let reported_limit = limited && previous != runtime.usage_limit;
+                let limit_changed = previous != runtime.usage_limit;
+                let reported_limit = limited && limit_changed;
+                runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
-                if reported_limit {
-                    self.refresh_alternates_for_limit(target)
-                } else {
-                    Task::none()
+                if limit_changed {
+                    self.refresh_limit_rows();
                 }
+                // The daemon tells of the same limit again when what the
+                // conversation waits for changes.
+                Task::batch([
+                    if reported_limit {
+                        self.refresh_alternates_for_limit(target)
+                    } else {
+                        Task::none()
+                    },
+                    self.ask_limit_wait(target),
+                ])
             }
             // A hidden conversation's row learns this way that it
             // will run again by itself, without its transcript.
@@ -497,10 +515,11 @@ impl Cagents {
                 let activity = runtime.observed_activity(state);
                 runtime.follow_waiting(activity.state);
                 let session = runtime.session.clone();
-                self.decision_inbox.clear_disconnected(session.id);
+                let session_id = session.id;
+                self.decision_inbox.clear_disconnected(session_id);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
-                self.sync_decision_inbox_summary();
+                self.sync_decision_inbox_for(target.card, session_id);
                 self.trim_warm_chats();
                 Task::none()
             }
@@ -510,8 +529,7 @@ impl Cagents {
                 // The reader can accept the first message before its
                 // command callback reaches the UI. Preserve that
                 // execution across EOF, as the command-error path does.
-                let awaiting_first_receipt = runtime.session.launch.provider == Provider::Omp
-                    && runtime.commands.first_prompt_awaits_receipt();
+                let awaiting_first_receipt = runtime.commands.first_prompt_awaits_receipt();
                 if runtime.queued.is_some()
                     && !handle.has_accepted_user_input()
                     && !awaiting_first_receipt
@@ -718,6 +736,7 @@ impl Cagents {
                 runtime.release_followups(runtime.snapshot.turn_generation);
             }
             runtime.error = None;
+            runtime.note_written();
             let _ = runtime.present();
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);

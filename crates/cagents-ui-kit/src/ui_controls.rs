@@ -8,7 +8,7 @@ pub mod button;
 mod checkbox;
 pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
-pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
+pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio, radio_mark};
 mod culled_column;
 mod decorative;
 pub use culled_column::{CulledColumn, culled_column, keep_in_place};
@@ -61,9 +61,8 @@ pub use trailing::{trailing, trailing_keeping};
 mod usage_chart;
 pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
+pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 pub use yielding::yielding;
-mod moment;
-pub use moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
@@ -92,7 +91,7 @@ pub use list_row::{ListRow, list_row, row_label};
 pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
-pub use placeholder::{Placeholder, placeholder};
+pub use placeholder::{Placeholder, open_folder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;
 pub(crate) use popover::whole_pixel_surface;

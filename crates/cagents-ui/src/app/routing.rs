@@ -194,6 +194,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsSearchChanged(_)
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
+        | Message::NewChats(_)
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -217,6 +218,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::SidebarSelection(_) => false,
         Message::CandidatesSelection(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
+        Message::Start(action) => action.is_from_reader(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
         Message::Commands(action) => action.is_from_reader(),
         Message::PromptAnswering(action) => !matches!(
@@ -303,7 +305,9 @@ pub(super) fn background_poll(message: &Message) -> bool {
         message,
         Message::AutomationApproval(
             automation_approval::Action::Tick | automation_approval::Action::Read { .. }
-        ) | Message::AccountUi(account_ui::Action::Tick | account_ui::Action::OmpRead(_))
+        ) | Message::AccountUi(
+            account_ui::Action::Tick | account_ui::Action::Clock | account_ui::Action::OmpRead(_),
+        )
             // The phone's status is read only by its own control and popover.
             | Message::Phone(
                 phone_ui::Action::Tick
@@ -379,6 +383,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
+                | Message::NewChats(_)
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings

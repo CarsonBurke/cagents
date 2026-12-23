@@ -14,7 +14,7 @@ use std::{
         fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 mod output_hangup;
@@ -110,6 +110,42 @@ pub fn wait_for_activity(
             return Ok(true);
         }
     }
+}
+
+/// `poll` that may return up to `slack` after `timeout` milliseconds, so the
+/// kernel can end the wait together with another of its timers instead of
+/// waking the machine for it alone. Activity still ends it at once.
+pub fn poll_with_slack(
+    descriptors: &mut [libc::pollfd],
+    timeout: libc::c_int,
+    slack: Duration,
+) -> io::Result<usize> {
+    // A thread or process started from this thread would inherit its slack,
+    // so it lasts only for the wait. Darwin coalesces timers by itself.
+    #[cfg(target_os = "linux")]
+    let slackened = timeout > 0 && !slack.is_zero() && {
+        let nanoseconds = libc::c_ulong::try_from(slack.as_nanos()).unwrap_or(libc::c_ulong::MAX);
+        // SAFETY: sets only this thread's timer slack.
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, nanoseconds) == 0 }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = slack;
+    // SAFETY: poll sees only the initialized entries borrowed for this call.
+    let ready = unsafe {
+        libc::poll(
+            descriptors.as_mut_ptr(),
+            descriptors.len() as libc::nfds_t,
+            timeout,
+        )
+    };
+    let result = usize::try_from(ready).map_err(|_| io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    if slackened {
+        let default: libc::c_ulong = 0;
+        // SAFETY: as above. Zero restores the thread's own default.
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, default) };
+    }
+    result
 }
 
 /// `openat` relative to `directory`, with creation races settled as Linux
@@ -622,6 +658,24 @@ mod tests {
         sync::{Arc, Barrier},
         thread,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wait_with_slack_leaves_the_thread_its_own_slack() {
+        use std::time::{Duration, Instant};
+
+        // SAFETY: reads only this thread's timer slack.
+        let slack = || unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) };
+        let own = slack();
+        let started = Instant::now();
+        let ready = super::poll_with_slack(&mut [], 20, Duration::from_millis(20)).unwrap();
+        assert_eq!(ready, 0);
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "never early"
+        );
+        assert_eq!(slack(), own);
+    }
 
     /// Racing creators of one name each settle as Linux settles them: every
     /// plain creator opens the file, and exactly one exclusive creator wins.

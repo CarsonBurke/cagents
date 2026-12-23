@@ -14,7 +14,7 @@
 //! starts from the newest items, and what came before them makes the
 //! reading partial, as does history the provider kept back.
 
-use super::transcript::{self, Found};
+use super::transcript::{self, Found, Origin};
 use crate::{
     chat::{DeliveryKind, Item, ItemContent, Role, ToolStatus, runtime::Unread},
     pull_request_signals::{self, Signal},
@@ -65,9 +65,14 @@ impl Items {
             match signals(item, writing) {
                 Some(signals) => {
                     self.held.remove(&item.id);
+                    let origin = Origin {
+                        at_unix_ms: item.at.or(item.started_at),
+                        directory: None,
+                    };
                     out.extend(signals.into_iter().map(|signal| Found {
                         signal,
                         by_subagent: false,
+                        origin: origin.clone(),
                     }));
                 }
                 None if matches!(item.content, ItemContent::Text { .. }) => {
@@ -127,13 +132,7 @@ fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
             if *status != ToolStatus::Succeeded {
                 return Some(Vec::new());
             }
-            let mut signals = changes
-                .iter()
-                .filter_map(|change| transcript::edited(&change.path))
-                .collect::<Vec<_>>();
-            signals.sort_by(|a, b| a.reference.cmp(&b.reference));
-            signals.dedup();
-            signals
+            transcript::edits(changes.iter().map(|change| change.path.as_str()))
         }
         // What another agent reported or wrote to this conversation names
         // the pull requests it worked on; a harness notice does not.

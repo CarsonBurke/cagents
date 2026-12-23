@@ -32,6 +32,31 @@ pub(super) fn unfinished(
     reply::<ChatUnfinished>(frame, proof, ChatUnfinishedReply(answer), Vec::new())
 }
 
+pub(super) fn limit_waits(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<LimitWaits>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Read as the window's notifications are, and decided as the person
+    // acknowledging one.
+    admit_shared_request(
+        host,
+        client_id,
+        &match request.change {
+            None => ClientRequest::ReadNotifications,
+            Some(_) => ClientRequest::AcknowledgeNotification {
+                id: uuid::Uuid::nil(),
+            },
+        },
+    )?;
+    let waits = crate::host::agent_execution::continuation::plan(host, &request)?;
+    reply::<LimitWaits>(frame, proof, waits, Vec::new())
+}
+
 pub(super) fn latest(
     host: &SharedHost,
     client_id: ClientId,
@@ -49,6 +74,49 @@ pub(super) fn latest(
         .unfinished()
         .map(|record| record.latest_since(request));
     reply::<ChatLatest>(frame, proof, ChatLatestReply(answer), Vec::new())
+}
+
+pub(super) fn running_commands(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatRunningCommands = payload::<ChatRunningCommands>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // The commands a stopped chat ran are read the same way.
+    admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+    let running = host
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .running_commands();
+    reply::<ChatRunningCommands>(frame, proof, ChatRunningCommandsReply(running), Vec::new())
+}
+
+pub(super) fn sent(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatSent(question) = payload::<ChatSent>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // The answer can close the key, so it is for the person's windows, which
+    // send messages under keys.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::AcknowledgeNotification { id: question.key },
+    )?;
+    let became = host
+        .services()
+        .chat_deliveries()
+        .map_or(crate::chat::sent::Became::Unknown, |deliveries| {
+            deliveries.became(question.key, question.service == *proof)
+        });
+    reply::<ChatSent>(frame, proof, ChatSentReply(became), Vec::new())
 }
 
 pub(super) fn open_history(

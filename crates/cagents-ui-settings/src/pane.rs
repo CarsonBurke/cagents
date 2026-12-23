@@ -28,6 +28,12 @@ use super::{
     shortcut_conflicts::{self, DraftShortcut},
 };
 
+mod new_chats;
+#[cfg(test)]
+mod new_chats_tests;
+
+pub use new_chats::{NewChats, NewChatsAction, NewChatsAgent, NewChatsChoice, NewChatsScope};
+
 #[derive(Debug, Clone)]
 pub enum Action {
     SelectSettingsCategory(SettingsCategory),
@@ -58,6 +64,7 @@ pub enum Action {
     InstallDictationModel(&'static str),
     FilterByKey,
     RecordShortcut(SettingsField),
+    NewChats(NewChatsAction),
 }
 
 /// One account the pane offers as a provider's default.
@@ -383,6 +390,8 @@ pub struct SettingsContext<'a> {
     /// How wide the workspace's panes are laid out, for saying how many fit
     /// side by side; zero before it is measured.
     pub workspace_width: f32,
+    /// What new chats start with.
+    pub new_chats: NewChats,
 }
 
 /// How the speech models stand, for the Dictation settings.
@@ -769,6 +778,16 @@ fn settings_category_controls<'a>(
                 },
             )
             .keywords("co-author coauthor attribution trailer git commit");
+            let send_back = settings_widgets::toggle(
+                "Send problems back to the agent",
+                "When a pull request you handed over conflicts with its base branch, fails a check or is refused by a reviewer, its agent is told and carries on. This uses your allowance. You hand work over by starting an agent with `cagents agent spawn` or from your phone, not by starting a chat in this window.",
+                draft.send_problems_back,
+                |enabled| Action::SettingsChanged {
+                    field: SettingsField::SendProblemsBack,
+                    value: enabled.to_string(),
+                },
+            )
+            .keywords("PR merge conflict failed check CI review changes requested");
             let hot_panes = setting_input(
                 "At least 1 pane. Extra background panes may hibernate.",
                 &draft.max_hot_cards,
@@ -824,6 +843,11 @@ fn settings_category_controls<'a>(
                     "Commits",
                     "Credit for the commits agents make on this computer.",
                     vec![commit_credit],
+                ),
+                settings_group(
+                    "Pull requests",
+                    "What happens to the pull requests of work you hand to an agent.",
+                    vec![send_back],
                 ),
                 settings_group(
                     "Performance",
@@ -913,8 +937,12 @@ fn settings_category_controls<'a>(
                 "Choose which details appear beneath the chat composer. Keyboard shortcuts still open hidden pickers.",
                 status_bar_toggles,
             );
-            [messages, composer_status_bar]
-                .into_iter()
+            [
+                new_chats::group(&context.new_chats),
+                messages,
+                composer_status_bar,
+            ]
+            .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
         }
@@ -2887,7 +2915,7 @@ mod keyboard_table_tests {
             accounts: Vec::new(),
             providers: account::Account::REPORTED
                 .into_iter()
-                .map(|provider| (provider, "Account available".into()))
+                .map(|provider| (provider, "Ready".into()))
                 .collect(),
             updates: UpdateSummary {
                 status: String::new(),
@@ -2904,6 +2932,7 @@ mod keyboard_table_tests {
             testing_notification: false,
             dictation,
             workspace_width: 0.0,
+            new_chats: NewChats::default(),
         }
     }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    chat::running_commands::will_stop,
     control::{ControlClient, Refusal, RequestError, StopReport, shutdown_outcome_summary},
     terminal::ipc::{ShutdownCapability, ShutdownOutcome},
 };
@@ -12,13 +13,15 @@ pub enum StopMessage {
     Refresh,
     Cancel,
     Finished(Result<ShutdownOutcome, RequestError>),
-    Refreshed(Result<ShutdownCapability, RequestError>),
+    Refreshed(Result<(ShutdownCapability, Vec<String>), RequestError>),
+    /// The commands agents run in the background, read as the dialog opens.
+    Commands(Vec<String>),
     Key(keyboard::Event),
 }
 
 /// What a stop confirmation does, which the dialog keeps saying whenever
 /// Confirm is offered.
-const CONSEQUENCE: &str = "Confirming stops these hosted terminal/chat sessions and all their background subagents. Background work will not resume automatically. Cancel makes no shutdown request.";
+const CONSEQUENCE: &str = "Confirming stops these hosted terminal/chat sessions and all their background subagents and commands. Background work will not resume automatically. Cancel makes no shutdown request.";
 
 /// What the dialog says when the daemon refused to count again; the earlier
 /// result and its Refresh stay as they were.
@@ -41,6 +44,9 @@ fn refused_detail(refusal: Refusal) -> String {
 pub struct DaemonStop {
     core: Core,
     capability: ShutdownCapability,
+    /// What agents run in the background, by what each does, to say what the
+    /// stop loses. Consent stays with the capability's count.
+    commands: Vec<String>,
     pending: bool,
     settled: bool,
     detail: String,
@@ -50,6 +56,15 @@ pub struct DaemonStop {
     /// What the tray that opened this dialog is told once it closes.
     report: Option<StopReport>,
     failed: Arc<AtomicBool>,
+}
+
+impl DaemonStop {
+    /// The commands a stop ends, named while it can still be cancelled.
+    fn commands_lost(&self) -> Option<String> {
+        will_stop(&self.commands)
+            .filter(|_| !self.settled)
+            .map(|commands| format!("{commands}."))
+    }
 }
 
 impl Application for DaemonStop {
@@ -62,6 +77,7 @@ impl Application for DaemonStop {
             Self {
                 core,
                 capability,
+                commands: Vec::new(),
                 pending: false,
                 settled: false,
                 detail: CONSEQUENCE.into(),
@@ -116,7 +132,9 @@ impl Application for DaemonStop {
                 cosmic::task::future(async {
                     StopMessage::Refreshed(
                         tokio::task::spawn_blocking(|| {
-                            Ok(client()?.shutdown_preflight()?.capability)
+                            let mut client = client()?;
+                            let capability = client.shutdown_preflight()?.capability;
+                            Ok((capability, running_commands(&mut client)))
                         })
                         .await
                         .map_err(|error| RequestError::Failed(error.to_string()))
@@ -163,8 +181,9 @@ impl Application for DaemonStop {
                 self.pending = false;
                 let before = self.before_refresh.take().unwrap_or_default();
                 match result {
-                    Ok(capability) => {
+                    Ok((capability, commands)) => {
                         self.capability = capability;
+                        self.commands = commands;
                         self.settled = false;
                         self.report = None;
                         self.detail = "Fresh inventory loaded. Confirm the count below; no shutdown has been requested by this refresh.".into();
@@ -187,6 +206,10 @@ impl Application for DaemonStop {
                 iced::widget::operation::focus(widget::Id::new("daemon-stop.cancel"))
                     .map(cosmic::Action::App)
             }
+            StopMessage::Commands(commands) => {
+                self.commands = commands;
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -208,8 +231,9 @@ impl Application for DaemonStop {
                     self.capability.live_terminals, self.capability.background_subagents
                 ))
                 .into(),
-                crate::design::body(&self.detail).into(),
             ])
+            .push_maybe(self.commands_lost().map(crate::design::body))
+            .push(crate::design::body(&self.detail))
             .spacing(space::L),
             super::dialog_ui::confirmation_actions(
                 crate::ui_controls::button::secondary("Cancel")
@@ -248,6 +272,18 @@ fn client() -> Result<ControlClient, RequestError> {
     Ok(ControlClient::connect(&socket)?)
 }
 
+/// Every chat's background commands. Naming them must not stand in the way of
+/// the stop, so a daemon that cannot say leaves them out.
+fn running_commands(client: &mut ControlClient) -> Vec<String> {
+    client
+        .chat_running_commands()
+        .inspect_err(|error| tracing::debug!(%error, "running commands were not read"))
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|chat| chat.commands)
+        .collect()
+}
+
 pub fn run_daemon_stop_confirmation(
     capability: ShutdownCapability,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -266,7 +302,17 @@ pub fn run_daemon_stop_confirmation(
             let mut core = Core::default();
             core.set_main_window_id(Some(window));
             let (shell, task) = Shell::init((core, (initial.clone(), failed.clone())));
-            (shell, iced::Task::batch([open.discard(), task]))
+            let commands = cosmic::task::future(async {
+                StopMessage::Commands(
+                    tokio::task::spawn_blocking(|| {
+                        client()
+                            .map_or_else(|_| Vec::new(), |mut client| running_commands(&mut client))
+                    })
+                    .await
+                    .unwrap_or_default(),
+                )
+            });
+            (shell, iced::Task::batch([open.discard(), task, commands]))
         },
         Shell::update,
         Shell::view,
@@ -330,7 +376,10 @@ mod tests {
         let unpolled_refresh = app.update(StopMessage::Refresh);
         assert!(app.pending);
         let task = app
-            .update(StopMessage::Refreshed(Ok(app.capability.clone())))
+            .update(StopMessage::Refreshed(Ok((
+                app.capability.clone(),
+                Vec::new(),
+            ))))
             .map(|_| cosmic::Action::App(Message::DismissStatus));
         assert_eq!(
             super::super::tests::focused_element(app.view().map(|_| Message::DismissStatus), task),
@@ -364,11 +413,30 @@ mod tests {
             let mut fresh = app.capability.clone();
             fresh.live_terminals = count + 1;
             fresh.inventory_generation += 1;
-            let _ = app.update(StopMessage::Refreshed(Ok(fresh)));
+            let _ = app.update(StopMessage::Refreshed(Ok((fresh, Vec::new()))));
             assert!(!app.pending);
             assert!(!app.settled);
             assert_eq!(app.capability.live_terminals, count + 1);
         }
+    }
+
+    /// The commands a stop would lose are named while it can still be
+    /// cancelled, and no longer once the dialog reports a result.
+    #[test]
+    fn the_commands_a_stop_would_end_are_named_until_it_is_settled() {
+        let named = Some("2 commands will stop: Run host tests, Build.".to_owned());
+        let mut app = confirmation(3);
+        assert_eq!(app.commands_lost(), None);
+        let commands = vec!["Run host tests".to_owned(), "Build".to_owned()];
+        let _ = app.update(StopMessage::Commands(commands.clone()));
+        assert_eq!(app.commands_lost(), named);
+        let _unpolled = app.update(StopMessage::Confirm);
+        let _ = app.update(StopMessage::Finished(Ok(ShutdownOutcome::Expired)));
+        assert_eq!(app.commands_lost(), None);
+        let _unpolled = app.update(StopMessage::Refresh);
+        let fresh = app.capability.clone();
+        let _ = app.update(StopMessage::Refreshed(Ok((fresh, commands))));
+        assert_eq!(app.commands_lost(), named);
     }
 
     #[test]

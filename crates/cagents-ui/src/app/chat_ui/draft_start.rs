@@ -655,6 +655,13 @@ impl Cagents {
         let mut verify_local = None;
         let mut expected_permission = None;
         if let Some(remembered) = recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION) {
+            if must_choose_draft_permission(provider, &remembered) {
+                return self.decline_send(
+                    target,
+                    SendRefusal::PermissionModeChanged,
+                    CHOOSE_PERMISSION_MODE,
+                );
+            }
             if backend.is_some() {
                 let preview = &runtime.draft_permission;
                 if preview.checking_start.is_some() {
@@ -677,7 +684,7 @@ impl Cagents {
                     return self.decline_send(
                         target,
                         SendRefusal::DevicePermissionUnconfirmed,
-                        "Choose a permission mode before sending. The device couldn't confirm a fallback for this draft.",
+                        CHOOSE_PERMISSION_MODE,
                     );
                 }
                 clear_draft_permission_override(recipe, provider);
@@ -697,19 +704,15 @@ impl Cagents {
                         );
                     }
                     verify_route = Some((shown, account));
-                } else if allowed {
-                    if preview.mode.as_deref() != Some(remembered.as_str()) {
-                        return self.decline_send(target, SendRefusal::PermissionModeChanged, "The device's permission answer changed. Review the mode and send again.");
-                    }
-                    set_draft_permission_mode(recipe, provider, &remembered);
-                } else if provider == Provider::Claude
+                } else if (allowed || provider == Provider::Claude)
                     && let Some(mode) = preview.mode.as_deref()
                     && draft_permission_modes(provider)
                         .iter()
                         .any(|offered| offered == mode)
                 {
-                    // The print transport does not adopt every interactive
-                    // default. Pass the device's displayed choice explicitly.
+                    // The mode the device resolved, which can be stricter than
+                    // the one chosen. An older device answers with Claude's own
+                    // default, which the print transport doesn't always adopt.
                     set_draft_permission_mode(recipe, provider, mode);
                 }
                 expected_permission.clone_from(&preview.mode);
@@ -1018,9 +1021,7 @@ impl Cagents {
         };
         let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
-        if !draft_permission_preserves_authority(provider, Some(&shown), effective)
-            || (resolution.apply_remembered && effective != Some(shown.as_str()))
-        {
+        if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
             return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permission mode. Your message wasn't sent.");
         }
         if let Some(mode) = effective
@@ -1059,7 +1060,6 @@ impl Cagents {
             .unwrap_or(LocalDraftPermissionResolution {
                 mode: None,
                 apply_remembered: false,
-                claude_configured_default: None,
             });
             action(Action::LocalDraftStartPermissionChecked(
                 Box::new(LocalDraftStartPermission {
@@ -1149,9 +1149,7 @@ impl Cagents {
         let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
         if let Some(shown_mode) = shown.as_deref() {
-            if !draft_permission_preserves_authority(provider, Some(shown_mode), effective)
-                || (resolution.apply_remembered && effective != Some(shown_mode))
-            {
+            if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
                 let note = if account.is_some() {
                     "The available account couldn't keep this draft's permission mode. Your message wasn’t sent."
                 } else {
@@ -1172,7 +1170,11 @@ impl Cagents {
             return self.decline_send(
                 target,
                 SendRefusal::PermissionModeChanged,
-                "The account's permission policy changed. Choose a permission mode, then send again.",
+                if resolution.mode.is_none() {
+                    CHOOSE_PERMISSION_MODE
+                } else {
+                    "The account's permission policy changed. Choose a permission mode, then send again."
+                },
             );
         }
         if resolution.apply_remembered
@@ -1183,12 +1185,9 @@ impl Cagents {
         {
             set_draft_permission_mode(&mut checkpoint.candidate.launch.recipe, provider, mode);
         } else {
+            // A mode read from the provider's configuration that a draft
+            // doesn't offer, which that configuration keeps.
             clear_draft_permission_override(&mut checkpoint.candidate.launch.recipe, provider);
-            if provider == Provider::Claude
-                && let Some(mode) = resolution.claude_configured_default.as_deref()
-            {
-                chat::apply_claude_permission_mode(&mut checkpoint.candidate.launch.recipe, mode);
-            }
         }
         if checkpoint.automatic_account
             && matches!(provider, Provider::Claude | Provider::Codex)
@@ -1216,6 +1215,7 @@ impl Cagents {
         reason.record(target.card, target.generation);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.note_attempt(note);
+            runtime.keep_refused_send();
         } else {
             let pane = self.pane_name(target.card);
             self.status = Some(TransientNotice::warning(
@@ -1613,6 +1613,7 @@ impl Cagents {
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
         self.commit_chat_session(target.card, pending.candidate.clone());
+        let used = self.remember_chat_harness(pending.candidate.launch.provider);
         let pane_start = crate::terminal_ipc::PaneChatStart {
             registry: pending.registry,
             card: target.card,
@@ -1625,14 +1626,17 @@ impl Cagents {
             match self.first_send_admission(target.card, scope) {
                 super::super::shared_views::FirstSendAdmission::Admitted => {}
                 super::super::shared_views::FirstSendAdmission::Waiting => {
-                    return self.hold_first_send(target, pane_start, scope.clone());
+                    return Task::batch([
+                        used,
+                        self.hold_first_send(target, pane_start, scope.clone()),
+                    ]);
                 }
                 super::super::shared_views::FirstSendAdmission::Refused => {
-                    return self.refuse_first_send(target, scope);
+                    return Task::batch([used, self.refuse_first_send(target, scope)]);
                 }
             }
         }
-        self.start_chat_with_admission(
+        let start = self.start_chat_with_admission(
             target.card,
             pending.candidate,
             chat::Intent::Start,
@@ -1642,7 +1646,8 @@ impl Cagents {
             Some(pane_start),
             None,
             false,
-        )
+        );
+        Task::batch([used, start])
     }
 
     pub(in crate::app) fn chat_update_resume_advanced(
@@ -2005,13 +2010,19 @@ impl Cagents {
                 .collect();
             let message =
                 commands::Outgoing::new(text, attachments, PromptMode::Send, &runtime.snapshot);
-            return self.chat_send_step(
+            let task = self.chat_send_step(
                 target,
                 command,
                 Carrying::Followups(ids, message),
                 None,
                 LatestReader::Follow,
             );
+            // Saved to send on their own, they would go again from the next
+            // window, were this one to close before its next save.
+            if self.durable.chat_update_held.contains_key(&target.card) {
+                self.persist();
+            }
+            return task;
         }
         let provider = runtime.session.launch.provider;
         let Some(queued) = runtime.queued.as_mut() else {
@@ -2198,12 +2209,22 @@ impl Cagents {
                 let arrived = runtime
                     .handle()
                     .is_some_and(|handle| handle.has_accepted_user_input());
-                if !arrived
-                    && !(provider == Provider::Omp
-                        && chat::failure::DeliveryOutcome::parse(&error)
-                            .is_some_and(|outcome| outcome.unknown))
-                {
+                let unknown = chat::failure::DeliveryOutcome::parse(&error)
+                    .is_some_and(|outcome| outcome.unknown);
+                if !arrived && !unknown {
                     return self.revert_chat_draft(target, Some(error));
+                }
+                // The agent may be at work on it, so the conversation stays,
+                // with the message shown as not confirmed.
+                if unknown
+                    && (!arrived || provider == Provider::Omp)
+                    && let Some((outgoing, command)) = pending.take_message()
+                {
+                    runtime.commands.hold_unconfirmed(outgoing, command);
+                    runtime.let_go_as_unconfirmed(&mut pending);
+                    runtime.refresh();
+                    self.persist();
+                    return self.ask_unconfirmed(target);
                 }
                 Some(Some(error))
             }
@@ -2219,45 +2240,20 @@ impl Cagents {
             .take()
             .map(|queued| (queued.prompt.text().to_owned(), queued.prompt.attachments));
         let _ = runtime.present();
-        let unconfirmed = provider == Provider::Omp
-            && error.as_deref().is_some_and(|error| {
-                chat::failure::DeliveryOutcome::parse(error).is_some_and(|outcome| outcome.unknown)
-            });
         // A delivery report about a message that arrived anyway says
         // nothing more the reader can act on.
-        if let Some(error) = error {
-            match chat::failure::DeliveryOutcome::parse(&error) {
-                Some(outcome) if outcome.unknown && provider == Provider::Omp => {
-                    runtime.note(error);
-                }
-                None => runtime.note(format!(
-                    "The first message arrived, but its sending reported: {error}"
-                )),
-                Some(_) => {}
-            }
+        if let Some(error) = error
+            && chat::failure::DeliveryOutcome::parse(&error).is_none()
+        {
+            runtime.note(format!(
+                "The first message arrived, but its sending reported: {error}"
+            ));
         }
         if let Some((text, attachments)) = text {
-            if unconfirmed {
-                if let Some(command) = pending.take_first_receipted_prompt() {
-                    let mut outgoing = commands::Outgoing::new(
-                        text,
-                        attachments,
-                        PromptMode::Send,
-                        &runtime.snapshot,
-                    );
-                    outgoing.written = runtime.next_written;
-                    runtime.next_written += 1;
-                    runtime
-                        .commands
-                        .hold_unconfirmed(outgoing, command, false, None);
-                    runtime.prepare_local_prompt();
-                }
-            } else {
-                runtime.remember_with_attachments(text, attachments);
-            }
+            runtime.remember_with_attachments(text, attachments);
         }
         runtime.refresh();
-        if !unconfirmed && let Some((prompt, has_image)) = pending.first_prompt {
+        if let Some((prompt, has_image)) = pending.first_prompt {
             self.name_channel_from_prompt(target, &prompt, has_image);
         }
         Task::none()
@@ -2325,7 +2321,7 @@ impl Cagents {
         runtime.snapshot = Arc::new(snapshot);
         runtime.forget_transcript();
         let unsent = runtime.commands.abandon();
-        runtime.commands.forget_unconfirmed();
+        runtime.commands.forget_unconfirmed_of_failed_start();
         runtime.restore_outgoing(unsent);
         runtime.set_disconnected(false);
         runtime.error = error;
@@ -3093,9 +3089,19 @@ impl Cagents {
                 &source,
                 source.launch.session_id.as_deref(),
             ));
-            if step == Some(QueuedStep::Prompt) && command.awaits_prompt_receipt(Provider::Omp) {
-                pending.keep_first_receipted_prompt(&command);
-            }
+        }
+        if step == Some(QueuedStep::Prompt)
+            && let Some(queued) = &runtime.queued
+        {
+            let mut message = commands::Outgoing::new(
+                queued.prompt.text().to_owned(),
+                queued.prompt.attachments.clone(),
+                PromptMode::Send,
+                &runtime.snapshot,
+            );
+            message.written = runtime.next_written;
+            runtime.next_written += 1;
+            pending.carry_first_prompt(message);
         }
         match command {
             Command::Seek { .. } => runtime.window_held = true,
@@ -3238,7 +3244,23 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }
+        if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
+            runtime.commands.goes_to(dispatch.id, service);
+        }
         run_chat_command(target, dispatch, handle)
+    }
+
+    /// Asks the daemon what became of `target`'s messages that it has yet to
+    /// be asked about, instead of ever sending one again by itself.
+    pub(super) fn ask_unconfirmed(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let questions = runtime.commands.ask_unconfirmed();
+        if questions.is_empty() {
+            return Task::none();
+        }
+        ask_what_became(target, self.card_endpoint(target.card), questions)
     }
 }
 
@@ -3519,7 +3541,7 @@ impl Cagents {
         self.unfold_emptied_queues();
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {
-            self.note_unlisted_models(Some(target.card));
+            self.note_draft_stand_ins(Some(target.card));
         }
         task
     }

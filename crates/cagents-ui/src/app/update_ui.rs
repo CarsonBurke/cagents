@@ -1204,6 +1204,7 @@ impl Cagents {
         ]);
         if !working
             || !session.interrupted_subagents.is_empty()
+            || preview.stopped_commands(session).is_some()
             || review.warns_about_agent_run
             || session.settles_terminal_input()
         {

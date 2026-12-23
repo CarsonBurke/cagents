@@ -126,13 +126,17 @@ pub(in crate::host) fn interactive<R: From<ServerResponse>>(
         }
         // Stopping a run whose provider is still starting withdraws its prompt;
         // otherwise its dispatcher would deliver it once the provider is ready.
-        // The provider has no turn yet, so the interrupt stops there.
+        // The provider has no turn yet, so the interrupt stops there. That the
+        // person stopped it is noted first: a message the withdrawn run was
+        // made of goes back to the courier.
         if let ClientRequest::ChatCommand {
             command: Command::Interrupt,
             ..
         } = &request
-            && withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?
+            && dispatch.is_some()
         {
+            super::continuation::interrupted(host, id);
+            withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
         }
     }

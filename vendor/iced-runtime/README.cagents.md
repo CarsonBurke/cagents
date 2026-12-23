@@ -40,3 +40,9 @@ application has moved the focus its content needs into it.
 `iced_core::widget::Tree::restore_cached_named_states`, which stops before the
 children of nodes marked `Tree::isolated_named`. See
 `vendor/iced-core/README.cagents.md`.
+
+## What invalidated a layout (#8946)
+
+`State::Updated` carries where the layout was first invalidated in place of
+whether it was, and `State::layout_invalidation` returns it. See
+`vendor/iced-core/README.cagents.md`.

@@ -1540,23 +1540,35 @@ impl Runtime {
     /// their way the provider has not taken yet, and the held follow-ups,
     /// each part on its own line, every attachment once.
     pub(super) fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
-        self.unsent_with(queued, |_| true)
+        self.unsent_with(queued, commands::Leaving::Chat, |_| true)
     }
 
-    /// [`Self::unsent_with_held`], with only the held follow-ups `kept`.
+    /// [`Self::unsent_with_held`] as `leaving` saves it, with only the held
+    /// follow-ups `kept`.
     pub(super) fn unsent_with(
         &self,
         queued: Option<&Queued>,
+        leaving: commands::Leaving,
         kept: impl Fn(&Followup) -> bool,
     ) -> (String, Vec<Attachment>) {
+        let kept = |followup: &Followup| {
+            kept(followup)
+                && !self
+                    .commands
+                    .followup_left_unconfirmed(followup.id, leaving)
+        };
         let followups =
-            self.followups.iter().any(&kept).then(|| {
+            self.followups.iter().any(kept).then(|| {
                 combine_followups(self.followups.iter().filter(|followup| kept(followup)))
             });
         let held = queued
             .map(|queued| &queued.prompt)
             .into_iter()
-            .chain(self.commands.unsent().map(|outgoing| &outgoing.prompt))
+            .chain(
+                self.commands
+                    .unsent_to_save(leaving)
+                    .map(|outgoing| &outgoing.prompt),
+            )
             .map(|prompt| (prompt.text(), prompt.attachments.as_slice()))
             .chain(
                 followups
@@ -1685,6 +1697,8 @@ impl Runtime {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
             draft_model_chosen: false,
+            draft_mode_chosen: false,
+            replaced_default: None,
             unlisted_preference: None,
             moved_with_model: None,
             target,
@@ -1705,6 +1719,7 @@ impl Runtime {
             closed_elsewhere: false,
             files_elsewhere: None,
             usage_limit: None,
+            limit_wait: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -1714,6 +1729,8 @@ impl Runtime {
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
+            send_refused: false,
+            send_waits: false,
             update_holds: false,
             followups_stopped: false,
             followups_go: None,
@@ -2889,10 +2906,6 @@ impl Runtime {
 
     pub(in crate::app) fn inherits_remembered_draft_permission(&self) -> bool {
         self.is_draft()
-            && matches!(
-                self.session.launch.provider,
-                Provider::Claude | Provider::Codex
-            )
             && self
                 .session
                 .launch
@@ -3031,6 +3044,24 @@ impl Runtime {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
         }
+    }
+
+    /// What to say of the agent while its account has no usage left.
+    pub(in crate::app) fn out_of_usage(&self) -> Option<String> {
+        crate::agents_ui::out_of_usage(
+            self.usage_limit.as_ref()?,
+            self.session.launch.provider,
+            self.source_now_ms().unwrap_or_default(),
+        )
+    }
+
+    /// The same for the row that speaks for its chat.
+    pub(in crate::app) fn limit_fact(&self) -> Option<crate::chat::unfinished::Fact> {
+        crate::agents_ui::limit_fact(
+            self.usage_limit.as_ref()?,
+            self.session.launch.provider,
+            self.source_now_ms().unwrap_or_default(),
+        )
     }
 
     pub(in crate::app) fn reported_account_limit(&self) -> bool {

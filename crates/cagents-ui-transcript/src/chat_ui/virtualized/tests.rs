@@ -386,6 +386,100 @@ fn empty_virtual_windows_settle_and_reenter_after_native_scroll() {
     }
 }
 
+/// A code block or table scrolls sideways inside the transcript, and stays
+/// mounted for a while once it is out of view. Which of its rows it mounts
+/// must not depend on where the layout is placed: a layout pass measures from
+/// its own corner and the window from another, and if they disagree each frame
+/// lays the window out again to no end.
+#[test]
+fn a_nested_scrollable_out_of_view_mounts_the_same_rows_wherever_it_is_placed() {
+    let renderer = crate::tests::headless_renderer();
+    let id = Id::unique();
+    let rows = (0..300)
+        .map(|index| {
+            Row::new(index + 1, 1, 20.0, None, || {
+                widget::Space::new().width(800.0).height(20.0).into()
+            })
+        })
+        .collect();
+    let mut element: Element<'static, Message> =
+        widget::scrollable(widget::column::with_children(vec![
+            widget::Space::new().height(1_000.0).into(),
+            widget::scrollable(column(rows, Default::default()))
+                .direction(iced::widget::scrollable::Direction::Horizontal(
+                    Default::default(),
+                ))
+                .into(),
+            widget::Space::new().height(5_000.0).into(),
+        ]))
+        .id(id.clone())
+        .width(600.0)
+        .height(400.0)
+        .into();
+    let mut tree = Tree::new(&element);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0));
+    let mut node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    // Out of view below, in view, and out of view above.
+    for (offset, first, last) in [(0.0, 0, 31), (3_000.0, 69, 151), (7_100.0, 274, 300)] {
+        let mut scroll = operation::scrollable::scroll_to::<()>(
+            id.clone(),
+            operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(offset),
+            },
+        );
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut scroll);
+        for _ in 0..4 {
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut UpdateViewport::default(),
+            );
+            node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+        }
+        for origin in [Vector::ZERO, Vector::new(530.0, 90.0)] {
+            let mut observation = UpdateViewport::default();
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::with_offset(origin, &node),
+                &renderer,
+                &mut observation,
+            );
+            assert!(
+                !observation.changed,
+                "at {offset}, placed at {origin:?}, it asks for other rows"
+            );
+        }
+        let mut mounted = Mounted::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut mounted);
+        assert_eq!(mounted.0, Some(first..last), "at {offset}");
+    }
+}
+
+/// The rows a column has mounted.
+#[derive(Default)]
+struct Mounted(Option<std::ops::Range<usize>>);
+
+impl Operation for Mounted {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        visit(self);
+    }
+    fn custom(&mut self, _: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
+        if let Some(state) = value.downcast_ref::<State>() {
+            self.0 = Some(state.realized.clone());
+        }
+    }
+}
+
 /// A transcript builds its column again for every frame. Rebuilt with the
 /// same rows, it corrects the offsets of the rows that changed; with
 /// different rows, it indexes them again. Either way an offscreen row's

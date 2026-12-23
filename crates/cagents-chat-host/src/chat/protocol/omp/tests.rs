@@ -6930,7 +6930,7 @@ fn history_recovery_loads_the_active_snapshot_before_enabling_commands() {
                 assert_eq!(adapter.initialization_pending(), !branched);
                 let probe = if code == "session_busy" {
                     assert!(refused.writes.is_empty());
-                    let at = adapter.metadata_wake().unwrap().retry_at.unwrap();
+                    let at = adapter.metadata_wake().unwrap().at;
                     assert!(
                         adapter
                             .history_wake(at - Duration::from_millis(1))
@@ -6942,7 +6942,7 @@ fn history_recovery_loads_the_active_snapshot_before_enabling_commands() {
                     let waiting = adapter.receive(still_busy).unwrap();
                     assert!(waiting.writes.is_empty());
                     assert!(!stored.ready);
-                    let at = adapter.metadata_wake().unwrap().retry_at.unwrap();
+                    let at = adapter.metadata_wake().unwrap().at;
                     write(&adapter.history_wake(at).unwrap(), "get_state")
                 } else {
                     write(&refused, "get_state")
@@ -7017,9 +7017,9 @@ fn history_recovery_timeout_closes_first_attach_and_allows_refresh_after_branch(
         adapter
             .receive(page_failure(&page, "session_busy"))
             .unwrap();
-        let at = adapter.metadata_wake().unwrap().retry_at.unwrap();
+        let at = adapter.metadata_wake().unwrap().at;
         let probe = write(&adapter.history_wake(at).unwrap(), "get_state");
-        let deadline = adapter.metadata_wake().unwrap().retry_at.unwrap();
+        let deadline = adapter.metadata_wake().unwrap().at;
         let timeout = adapter.history_wake(deadline).unwrap();
         assert!(adapter.metadata_wake().is_none());
         assert!(timeout.writes.is_empty());

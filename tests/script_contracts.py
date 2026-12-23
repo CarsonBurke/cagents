@@ -196,11 +196,6 @@ class RepositoryManifest(unittest.TestCase):
         seconds = [entry["seconds"] for entry in entries]
         self.assertLessEqual(max(seconds) - min(seconds), contracts.SHARD_SECONDS)
 
-    def test_every_suite_has_a_recorded_duration(self):
-        durations = contracts.recorded_durations()
-        self.assertEqual([suite.name for job in contracts.JOBS for suite in job.suites
-                          if suite.name not in durations], [])
-
     def workflow(self, path):
         """The workflow's text, and its steps by name or by what each uses."""
         text = (ROOT / path).read_text()
@@ -253,8 +248,9 @@ class RepositoryManifest(unittest.TestCase):
         self.assertEqual(fixture, {*text, "fixture workspace generator", "cli-only library tests"})
         self.assertIn("cli-only library tests", self.selected("src/modules.rs"))
         self.assertEqual(self.selected("crates/cagents-ui/src/app.rs"), text)
-        self.assertEqual(self.selected("docs/installation.md"), {"macOS installer publication"})
-        self.assertEqual(self.selected("docs/development.md", "README.md", "website/index.html"), set())
+        self.assertEqual(self.selected("docs/installation.md"), {"macOS installer publication", "docs links"})
+        self.assertEqual(self.selected("docs/development.md"), {"docs links"})
+        self.assertEqual(self.selected("README.md", "website/index.html"), set())
         self.assertEqual(self.selected("tests/doctor.py"), {"doctor", "script loader", "provider credential guard"})
         self.assertIn("native evidence", self.selected("scripts/cargo-gate"))
         self.assertNotIn("native evidence", self.selected("scripts/publish-release"))

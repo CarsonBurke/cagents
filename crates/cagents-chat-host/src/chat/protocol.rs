@@ -1,5 +1,6 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
 use super::{Command, Event, Launch};
+use crate::agent_execution::ProviderEvent;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -668,6 +669,9 @@ pub struct Step {
     /// Written in order before the next incoming frame is processed.
     pub writes: Vec<Value>,
     pub events: Vec<Event>,
+    /// The frame only counted what the provider has thought so far, which it
+    /// may send instead of the thinking itself.
+    pub thinking_progress: bool,
     /// Persisted rows discovered at an established position after opening.
     pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
@@ -680,6 +684,47 @@ pub struct Step {
     /// into the same run. Each begins an exchange of its own rather than
     /// steering the work before it.
     pub follow_ups: Vec<String>,
+    /// The `session/prompt` in `writes` whose input the adapter keeps
+    /// recoverable until [`Adapter::queued_turn_written`].
+    pub held_prompt: Option<HeldPrompt>,
+}
+
+/// A prompt by its request ID, whose input the adapter holds until the actor
+/// has written its full frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldPrompt {
+    /// Begins a turn with what was queued. The step's events start with the
+    /// new queue listing, followed by the transcript items and turn-start
+    /// state, and the items leave the transcript if the frame never goes.
+    Turn(u64),
+    /// Goes into the running turn. The transcript shows its messages only
+    /// once the agent reads them.
+    Steer(u64),
+}
+
+impl Step {
+    /// Whether this is only more of a message's text or thinking, with the
+    /// session and run that providers name on every frame. Every tool call,
+    /// hook, request and turn boundary is another kind of event, or none this
+    /// build knows, so a call that is about to start a command is something for
+    /// which this is false.
+    pub(in crate::chat) fn only_text(&self) -> bool {
+        let mut text = self.thinking_progress;
+        self.writes.is_empty()
+            && self.events.iter().all(|event| match event {
+                Event::TextDelta { .. } | Event::SubagentTextDelta { .. } => {
+                    text = true;
+                    true
+                }
+                Event::Session { title: None, .. }
+                | Event::Execution {
+                    event: ProviderEvent::Scope,
+                    ..
+                } => true,
+                _ => false,
+            })
+            && text
+    }
 }
 
 #[derive(Debug)]
@@ -733,19 +778,32 @@ pub enum HeldStop {
     Dropped,
 }
 
-/// When an adapter's local metadata can be read again, independently of
+/// When an adapter's local metadata should be read again, independently of
 /// provider messages on the transport.
-#[derive(Default)]
-pub struct MetadataWake<'a> {
-    pub watches: [Option<std::os::fd::BorrowedFd<'a>>; 2],
-    pub retry_at: Option<std::time::Instant>,
+#[derive(Clone, Copy, Debug)]
+pub struct MetadataWake {
+    pub at: std::time::Instant,
+    /// How much later will do as well, for the kernel to join this wake with
+    /// another.
+    pub slack: std::time::Duration,
 }
 
-impl MetadataWake<'_> {
+impl MetadataWake {
+    /// One wake for both checks: when the first is due, and no later than
+    /// either allows.
+    pub fn with(self, other: Self) -> Self {
+        let at = self.at.min(other.at);
+        let latest = (self.at + self.slack).min(other.at + other.slack);
+        Self {
+            at,
+            slack: latest.saturating_duration_since(at),
+        }
+    }
+
     pub fn retry(at: std::time::Instant) -> Self {
         Self {
-            retry_at: Some(at),
-            ..Self::default()
+            at,
+            slack: std::time::Duration::ZERO,
         }
     }
 }
@@ -1097,14 +1155,18 @@ pub trait Adapter: Send {
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
         Err("Provider has no queued turn to prepare".into())
     }
-    /// The transport accepted the full successor prompt frame. This makes
-    /// the input ineligible for replay, independent of provider consumption.
+    /// The transport accepted the full frame of a [`HeldPrompt`]. A turn's
+    /// input is ineligible for replay from here, independent of provider
+    /// consumption. A steer can now be read by the agent.
     fn queued_turn_written(&mut self, _request: u64) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None
     }
-    fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
+    /// The conversation came on screen, or left it. One on screen should show
+    /// what the provider's files say now.
+    fn set_visible(&mut self, _visible: bool) {}
+    fn metadata_wake(&self) -> Option<MetadataWake> {
         None
     }
     fn refresh_metadata(&mut self) -> Option<Step> {

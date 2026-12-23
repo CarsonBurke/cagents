@@ -151,6 +151,7 @@ pub(super) struct SidebarProjectsProps {
     modal_open: bool,
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
+    beside_start_page: bool,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
@@ -174,6 +175,7 @@ impl SidebarProjectsProps {
             modal_open,
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
+            beside_start_page: model.beside_start_page,
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
@@ -1177,13 +1179,13 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     } else {
                         // Nothing needs the user, though agents are still at work.
                         widget::column::with_children(vec![
-                            empty(nav, compact, modal_open),
+                            empty(nav, compact, modal_open, props.beside_start_page),
                             in_progress,
                         ])
                         .into()
                     }
                 }
-                None => empty(nav, compact, modal_open),
+                None => empty(nav, compact, modal_open, props.beside_start_page),
             },
             nav.filter,
             sticky_viewport,
@@ -1407,10 +1409,13 @@ pub(super) fn error<'a>(
     .into()
 }
 
+const NO_PROJECTS: &str = "Your project folders appear here.";
+
 pub(super) fn empty(
     nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
+    beside_start_page: bool,
 ) -> Element<'static, SidebarAction> {
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let (icon_name, title, detail, action_label, action) = if searching {
@@ -1425,8 +1430,8 @@ pub(super) fn empty(
         match nav.filter {
             SidebarFilter::All => (
                 Icon::OpenFolder,
-                "No projects",
-                "Open a folder to add a project.",
+                NO_PROJECTS,
+                "",
                 "Open folder",
                 SidebarAction::OpenRepositoryPicker,
             ),
@@ -1439,21 +1444,37 @@ pub(super) fn empty(
             ),
         }
     };
+    let first_folder = !searching && nav.filter == SidebarFilter::All;
+    if first_folder && beside_start_page {
+        // The start page has the button that opens a folder.
+        return if compact {
+            cosmic::iced::widget::Space::new().into()
+        } else {
+            no_projects(None)
+        };
+    }
     if compact {
         return icon_action(
             icon_name,
-            format!("{title}. {detail} {action_label}"),
+            if first_folder {
+                action_label.to_owned()
+            } else {
+                format!("{title}. {detail} {action_label}")
+            },
             gated(action, modal_open),
             stable_id("empty.action"),
         );
     }
-    let action_icon = if searching {
-        Icon::Clear
-    } else if nav.filter == SidebarFilter::All {
-        Icon::OpenFolder
-    } else {
-        Icon::Tree
-    };
+    if first_folder {
+        return no_projects(Some(
+            crate::ui_controls::button::secondary(action_label)
+                .icon(icon_name)
+                .width(Length::Fill)
+                .on_press_maybe(gated(action, modal_open))
+                .id(stable_id("empty.action")),
+        ));
+    }
+    let action_icon = if searching { Icon::Clear } else { Icon::Tree };
     let action_button =
         crate::ui_controls::icon_button(action_icon, format!("{action_label} · {detail}"))
             .on_press_maybe(gated(action, modal_open))
@@ -1469,6 +1490,23 @@ pub(super) fn empty(
     .padding(space::M)
     .width(Length::Fill)
     .into()
+}
+
+/// What the list says before there is a project, and the button that opens
+/// one where nothing beside the list has it.
+fn no_projects(
+    open: Option<crate::ui_controls::button::Button<'static, SidebarAction>>,
+) -> Element<'static, SidebarAction> {
+    let mut content = vec![
+        design::caption(NO_PROJECTS)
+            .class(theme::Text::Custom(design::muted_text))
+            .into(),
+    ];
+    content.extend(open.map(Into::into));
+    widget::container(widget::column::with_children(content).spacing(space::S))
+        .padding(space::M)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Which of the two grids a navigation row sits on.
@@ -2817,7 +2855,7 @@ fn root_left_unfinished(project: &SidebarProject, nav: &NavigationListState) -> 
     project.kind == ProjectKind::Folder
         && nav
             .row_unfinished(ChatRow::Worktree(project.id, folder_root(project)))
-            .is_some()
+            .is_some_and(|left| left.settles)
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
@@ -3920,7 +3958,7 @@ pub(super) fn channel_view(
                 channel.id,
                 inert,
                 selection_count,
-                channel.unfinished.is_some(),
+                channel.unfinished.as_ref().is_some_and(|left| left.settles),
                 new_slot,
             ),
             deletion,
@@ -4113,7 +4151,7 @@ pub(super) fn card_view(
             crate::interaction::tooltip(control, tip),
             card.id,
             modal_open,
-            unfinished.is_some(),
+            unfinished.is_some_and(|left| left.settles),
             new_slot,
         )),
         SelectionRow::Card(card.id),
@@ -4365,14 +4403,15 @@ fn in_progress_row(
             channel.id,
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
-            channel.unfinished.is_some(),
+            channel.unfinished.as_ref().is_some_and(|left| left.settles),
             nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
             card.id,
             modal_open,
-            nav.row_unfinished.contains_key(&ChatRow::Card(card.id)),
+            nav.row_unfinished(ChatRow::Card(card.id))
+                .is_some_and(|left| left.settles),
             nav.opens_in_new_slot(SelectionRow::Card(card.id)),
         ),
     };
@@ -4563,7 +4602,7 @@ pub(super) struct ChannelContextCommand(
 );
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
-pub(super) const MARK_DONE_LABEL: &str = "Mark as done";
+pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
 
 /// What a row's menu calls opening it in a new slot of the workspace.
 const NEW_SLOT_LABEL: &str = "Open in new slot";
@@ -4959,7 +4998,10 @@ pub(super) fn worktree_view(
             github_ready,
             ProjectMenus { primary, ..menus },
             selection_count,
-            row_state.unfinished.is_some(),
+            row_state
+                .unfinished
+                .as_ref()
+                .is_some_and(|left| left.settles),
         ),
         deletion,
         compact,

@@ -22,6 +22,7 @@ cagents-os = { path = "../cagents-os" }
 jiff.workspace = true
 libc.workspace = true
 pulldown-cmark.workspace = true
+regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true

@@ -1031,6 +1031,30 @@ pub fn admission_block(
     })
 }
 
+/// When every allowance `model` draws on that `account` has spent is back,
+/// where its usage says so. However old that usage is, the reset it named
+/// still holds.
+#[cfg(feature = "host")]
+pub fn refusal_ends(
+    account: &super::Account,
+    reading: &super::cache::RoutingEntry,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<u64> {
+    let variant = CommandVariant {
+        provider: account.provider,
+        model,
+        effort: reasoning_effort,
+    };
+    let windows = reading.entry.snapshot.windows.iter().filter(|window| {
+        window.kind != WindowKind::Scoped
+            || model_scope(account.provider, window).is_some()
+                && command_window_kind(&variant, None, window).is_some()
+    });
+    resets_after_exhaustion(windows, now)
+}
+
 /// Whether what `account`'s provider last reported says it refuses `model`
 /// now: the account is spent or signed out, or that model's own allowance is
 /// spent.
@@ -1165,48 +1189,18 @@ pub fn select_cached<'e>(
         decision: None,
     };
     let provider = preferred.provider;
-    let pool = match (provider, model) {
-        (crate::agent::Provider::Antigravity, Some(model)) => {
-            let Some(pool) = AntigravityPool::for_model(model) else {
-                return unrouted(preferred);
-            };
-            Some((pool, model))
-        }
-        _ => None,
-    };
     let entry = |account: &super::Account| account.cache_key().and_then(|key| entries.get(&key));
-    let alternates = registry
-        .accounts(homes)
-        .into_iter()
-        .filter(|candidate| candidate.provider == provider && candidate.id() != preferred.id())
-        .filter(|candidate| {
-            let Some(reading) = entry(candidate) else {
-                return false;
-            };
-            let snapshot = &reading.entry.snapshot;
-            let evidence = match pool {
-                Some((pool, model)) => {
-                    matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
-                        && snapshot.ordinary_usage_allowed != Some(false)
-                        && reading
-                            .antigravity_quota(candidate)
-                            .is_some_and(|quota| quota.offers(model, reasoning_effort))
-                        && pool.remaining(snapshot, now).is_some_and(|left| left > 0.0)
-                }
-                None => available(snapshot, now),
-            };
-            evidence
-                && candidate
-                    .registry_key()
-                    .and_then(|key| registry.find(key))
-                    .is_none_or(|registered| {
-                        reading
-                            .entry
-                            .identity
-                            .as_ref()
-                            .is_some_and(|identity| !registered.conflicts_with(identity))
-                    })
-        });
+    let alternates = confirmed(
+        registry,
+        homes,
+        provider,
+        entries,
+        now,
+        model,
+        reasoning_effort,
+    )
+    .into_iter()
+    .filter(|candidate| candidate.id() != preferred.id());
     let mut candidates: Vec<super::Account> = std::iter::once(preferred.clone())
         .chain(alternates)
         .collect();
@@ -1241,6 +1235,175 @@ pub fn select_cached<'e>(
             .unwrap_or(preferred);
         return unrouted(chosen);
     }
+    // Refused everywhere: the launch path of the first, which is the preferred
+    // account unless it was passed over, reports why.
+    best(
+        &candidates,
+        entries,
+        load,
+        evidence,
+        proposal,
+        now,
+        model,
+        reasoning_effort,
+    )
+    .unwrap_or_else(|| unrouted(candidates[0].clone()))
+}
+
+/// The accounts of `provider` that positive, current provider evidence shows
+/// can take this work: signed in, as the login the registry names, and with
+/// allowance for the requested model.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn confirmed(
+    registry: &super::registry::Registry,
+    homes: Option<&super::home::Homes>,
+    provider: crate::agent::Provider,
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Vec<super::Account> {
+    let pool = match (provider, model) {
+        (crate::agent::Provider::Antigravity, Some(model)) => {
+            let Some(pool) = AntigravityPool::for_model(model) else {
+                return Vec::new();
+            };
+            Some((pool, model))
+        }
+        _ => None,
+    };
+    registry
+        .accounts(homes)
+        .into_iter()
+        .filter(|candidate| candidate.provider == provider)
+        .filter(|candidate| {
+            let Some(reading) = candidate.cache_key().and_then(|key| entries.get(&key)) else {
+                return false;
+            };
+            let snapshot = &reading.entry.snapshot;
+            let evidence = match pool {
+                Some((pool, model)) => {
+                    matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
+                        && snapshot.ordinary_usage_allowed != Some(false)
+                        && reading
+                            .antigravity_quota(candidate)
+                            .is_some_and(|quota| quota.offers(model, reasoning_effort))
+                        && pool.remaining(snapshot, now).is_some_and(|left| left > 0.0)
+                }
+                None => available(snapshot, now),
+            };
+            evidence
+                && candidate
+                    .registry_key()
+                    .and_then(|key| registry.find(key))
+                    .is_none_or(|registered| {
+                        reading
+                            .entry
+                            .identity
+                            .as_ref()
+                            .is_some_and(|identity| !registered.conflicts_with(identity))
+                    })
+        })
+        .collect()
+}
+
+/// Where work that `left` can take no more of goes on: the reader's default
+/// where that can take it, and otherwise the account with the most room among
+/// those that can. `None` where no other account is known to have room.
+#[cfg(feature = "host")]
+#[allow(clippy::too_many_arguments)]
+pub fn select_elsewhere<'e>(
+    registry: &super::registry::Registry,
+    homes: Option<&super::home::Homes>,
+    provider: crate::agent::Provider,
+    left: &std::collections::BTreeSet<AccountId>,
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
+    proposal: Proposal,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<Selected> {
+    let mut candidates: Vec<_> = confirmed(
+        registry,
+        homes,
+        provider,
+        entries,
+        now,
+        model,
+        reasoning_effort,
+    )
+    .into_iter()
+    .filter(|candidate| !left.contains(&candidate.id()))
+    .filter(|candidate| {
+        candidate
+            .cache_key()
+            .and_then(|key| entries.get(&key))
+            .is_some_and(|reading| !refuses(candidate, reading, now, model, reasoning_effort))
+    })
+    .collect();
+    // One known not to offer the model gives way where another is known to,
+    // also where that is only the account the work ran on.
+    if let Some(model) = model {
+        let offers = |account: &super::Account| {
+            entries
+                .get(&account.cache_key()?)
+                .and_then(|reading| reading.offers(model, now))
+        };
+        let listed: Vec<_> = candidates
+            .iter()
+            .map(offers)
+            .chain(
+                registry
+                    .accounts(homes)
+                    .iter()
+                    .filter(|account| left.contains(&account.id()))
+                    .map(offers),
+            )
+            .collect();
+        let mut passed_over = super::observations::passed_over(&listed).into_iter();
+        candidates.retain(|_| !passed_over.next().unwrap_or_default());
+    }
+    if !registry.automatic(provider)
+        && let Some(default) = candidates
+            .iter()
+            .find(|account| registry.is_default(account))
+    {
+        return Some(Selected {
+            account: default.clone(),
+            score: None,
+            decision: None,
+        });
+    }
+    best(
+        &candidates,
+        entries,
+        load,
+        evidence,
+        proposal,
+        now,
+        model,
+        reasoning_effort,
+    )
+}
+
+/// The account among `candidates` with the most room for this work, unless
+/// each of them would refuse it.
+#[cfg(any(feature = "ui", feature = "host"))]
+#[allow(clippy::too_many_arguments)]
+fn best<'e>(
+    candidates: &[super::Account],
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
+    proposal: Proposal,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<Selected> {
+    let provider = candidates.first()?.provider;
+    let entry = |account: &super::Account| account.cache_key().and_then(|key| entries.get(&key));
     let ids: Vec<AccountId> = candidates.iter().map(super::Account::id).collect();
     let loads: Vec<Vec<capacity::Session>> = ids.iter().map(load).collect();
     let catalogs: Vec<_> = candidates
@@ -1282,14 +1445,8 @@ pub fn select_cached<'e>(
         effort: reasoning_effort,
     };
     let evaluation = route_command(&[variant], &accounts, None, proposal, now);
-    // Refused everywhere: the launch path of the first, which is the preferred
-    // account unless it was passed over, reports why.
-    let Some(chosen) = evaluation.chosen() else {
-        return unrouted(candidates[0].clone());
-    };
-    let Some(index) = ids.iter().position(|id| *id == chosen.account) else {
-        return unrouted(preferred);
-    };
+    let chosen = evaluation.chosen()?;
+    let index = ids.iter().position(|id| *id == chosen.account)?;
     let predictions: Vec<super::forecasts::Prediction> = evaluation
         .candidates
         .iter()
@@ -1305,7 +1462,7 @@ pub fn select_cached<'e>(
             })
         })
         .collect();
-    Selected {
+    Some(Selected {
         account: candidates[index].clone(),
         score: match &chosen.outcome {
             Ok(RoutingBasis::Capacity(score)) => Some(score.clone()),
@@ -1316,7 +1473,7 @@ pub fn select_cached<'e>(
             autonomous: proposal.autonomous,
             accounts: predictions,
         }),
-    }
+    })
 }
 
 /// The account automatic selection chose, and its capacity where it was

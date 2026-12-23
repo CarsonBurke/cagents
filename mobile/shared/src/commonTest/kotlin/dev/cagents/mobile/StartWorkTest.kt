@@ -468,7 +468,7 @@ class StartWorkTest {
     fun theModelShownIsTheModelSentEvenOnARetry() = runTest {
         val (controller, connection) = connected("start_work")
         val starter = WorkStarter(controller, newId)
-        val codex = StartProvider("codex", "Codex", listOf(Surface.Chat), listOf(PermissionMode("workspaceWrite")), "workspaceWrite", "gpt-5.5", "high")
+        val codex = StartProvider("codex", "Codex", listOf(Surface.Chat), listOf(PermissionMode("workspaceWrite")), "workspaceWrite", model = "gpt-5.5", reasoning = "high")
         val shown = StartChoices().resolve(WorkOptions(listOf(codex)))
         assertEquals("gpt-5.5 · High", modelLabel(shown))
         val request = assertNotNull(shown.request(PROJECT, "c1", "", "", "Fix the invoice totals."))
@@ -632,6 +632,37 @@ class StartWorkTest {
         assertEquals("default" to "low", request.model to request.reasoning)
         // A model gone since falls back to the computer's.
         assertEquals("haiku", StartChoices(model = ModelPick("gone", "high")).resolve(choosable).model)
+    }
+
+    @Test
+    fun whatStandsInForAChoiceIsSaidUntilThePersonChooses() {
+        val replaced = WorkOptions(
+            listOf(claude.copy(models = listOf(opus), modelReplaced = "No haiku.", permissionModeReplaced = "No bypass.")),
+            defaultProvider = "claude",
+            defaultProviderReplaced = "No Codex.",
+        )
+        val shown = StartChoices().resolve(replaced)
+        assertEquals(listOf("No Codex.", "No haiku.", "No bypass."), shown.replaced)
+        assertNotNull(shown.request(PROJECT, "c1", "", "", "Fix it."))
+        // Each goes with its own choice, even of what stood in.
+        val model = StartChoices().withModel(shown.offer.modelRow("opus"), shown)
+        assertEquals(listOf("No Codex.", "No bypass."), model.resolve(replaced).replaced)
+        val mode = model.copy(permissionMode = "acceptEdits")
+        assertEquals(listOf("No Codex."), mode.resolve(replaced).replaced)
+        assertEquals(emptyList(), mode.copy(provider = "claude").resolve(replaced).replaced)
+        // A choice the computer no longer offers is none.
+        assertEquals(shown.replaced, StartChoices(permissionMode = "gone", model = ModelPick("gone", null)).resolve(replaced).replaced)
+    }
+
+    @Test
+    fun nothingStartsWhileOnlyFreerPermissionsAreLeft() {
+        val freer = WorkOptions(listOf(claude.copy(defaultPermissionMode = null, permissionModeReplaced = "Choose.", mustChoosePermissionMode = true)))
+        val shown = StartChoices().resolve(freer)
+        assertTrue(shown.mustChoosePermissions)
+        assertNull(shown.request(PROJECT, "c1", "", "", "Fix it."))
+        val chosen = StartChoices(permissionMode = "acceptEdits").resolve(freer)
+        assertFalse(chosen.mustChoosePermissions)
+        assertEquals("acceptEdits", chosen.request(PROJECT, "c1", "", "", "Fix it.")?.permissionMode)
     }
 
     @Test

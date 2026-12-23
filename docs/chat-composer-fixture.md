@@ -396,6 +396,12 @@ result, rewrites the plan with what was asked for under `## Revised`, and
 proposes it again in the same turn; the turn's result lists each refused
 proposal in `permission_denials`.
 
+For an agent that really does work, put an executable `fixture-work` in the
+config directory. Each turn is then that program's: it runs step by step in the
+conversation's directory and prints the frames to play, in the form below,
+until one ends the turn. The comment above `work_turn` lists what it is given.
+[`factory-day.py`](fixtures.md#a-day-of-ten-things-handed-over) uses it.
+
 To replay a provider stream exactly, write `fixture-frames.jsonl`: one
 stream-json frame per line, emitted in order on every turn before its answer.
 `@TURN@` in any string becomes the turn number, so IDs stay unique across
@@ -477,6 +483,10 @@ For multiple synthetic accounts, put an `auth status --json` response in each
 account's `fixture-auth-status.json`, such as
 `{"loggedIn":true,"email":"account-one@example.test","subscriptionType":"pro"}`.
 The fixture reads it from the marked home named by `CLAUDE_CONFIG_DIR`.
+Signing in from the app leaves that answer as it is, unless
+`fixture-auth-after-login.json` is beside it: `claude auth login` then puts
+that one in its place. So `{"loggedIn":false}` in the first and an account in
+the second shows an agent that isn't signed in until someone signs in.
 Give each account a distinct email so the app treats
 the homes as separate sign-ins, and put its usage response in that home's
 `fixture-usage.json`. Without an auth file, the fixture keeps its default

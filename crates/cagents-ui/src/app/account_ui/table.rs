@@ -534,7 +534,8 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
             &Sort::LABELS[..],
             Sort::ALL.iter().position(|sort| *sort == state.table.sort),
             |index| Message::AccountUi(Action::Sort(Sort::ALL[index])),
-        ),
+        )
+        .name("Sort accounts"),
         "Sort accounts",
     );
     let add_button = crate::ui_controls::button::secondary("Add account")
@@ -941,7 +942,7 @@ fn heading<'a>(
     // a card under it says so itself.
     if let Some(notice) = notice {
         name.push(crate::ui_controls::FadeText::caption(notice).into());
-        if missing && super::install_url(provider).is_some() {
+        if missing {
             name.push(
                 crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
                     .on_press(action(Action::Install(provider)))
@@ -1171,7 +1172,7 @@ fn group<'a>(
                 .width(Length::Fill)
                 .into(),
         ];
-        if missing && super::install_url(provider).is_some() {
+        if missing {
             notice.push(
                 crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
                     .on_press(Message::AccountUi(Action::Install(provider)))

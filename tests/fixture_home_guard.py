@@ -81,6 +81,7 @@ CASES = (
     Case("omp-child-errors.py", "HOME"),
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
+    Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
     Case("claude-steered-history.py", "HOME", "steered-history"),
@@ -97,7 +98,7 @@ CASES = (
 )
 
 SCENES = (
-    "agents-view-scene.sh",
+    "account-continue-scene.sh", "agents-view-scene.sh",
     "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
@@ -132,6 +133,7 @@ NOT_APPLICABLE = {
     "model-picker-scene.sh": "all writes go through native-evidence env/cli",
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
     "file-drag-source.py": "window that offers the given URIs to a drag; reads and writes no files",
+    "neutral-host-name.c": "library that only answers the host name; opens no files",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
     "activity-timeline-scene/frames.py": "writes only the frames path the guarded scene gives it",
@@ -415,6 +417,12 @@ class Home(unittest.TestCase):
                                "commit", "--quiet", "--allow-empty", "--message", "Fixture project")):
                 result = self.run_command(["git", *arguments], cwd=self.home / "project")
                 self.assertEqual(result.returncode, 0, result.stderr)
+        elif mode == "day-work":
+            # What each offline agent runs, before it was given a task.
+            (self.home / "ledger.jsonl").touch()
+            history = self.home / "conversation.jsonl"
+            history.touch()
+            command.extend(("work", str(history), "1", "1"))
         elif mode == "continuity":
             command = [sys.executable, "-I", "-B", str(self.install_claude_continuity()), "--version"]
         elif mode == "acp-queue-custody":
@@ -569,6 +577,12 @@ class FixtureDevice(Home):
     def test_the_command_reads_as_one_remote_shell_line(self):
         result = self.ssh_command("fixture-device", "printf '%s|' a 'b c'")
         self.assertEqual((result.returncode, result.stdout), (0, "a|b c|"), result.stderr)
+
+    def test_a_refused_login_says_only_what_ssh_would(self):
+        said = "me@fixture-device: Permission denied (publickey,password).\n"
+        (self.device / "refuses").write_text(said)
+        result = self.ssh_command("fixture-device", "true")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (255, "", said))
 
     def test_a_slow_link_paces_what_reaches_the_device(self):
         (self.device / "link-bytes-per-second").write_text("2000")

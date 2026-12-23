@@ -31,7 +31,8 @@ fn same_scope(left: &LaunchAccountScope, right: &LaunchAccountScope) -> bool {
 
 /// A prepared successor carries the same issued recipe. Get its private
 /// overlay from the authenticated final receipt of the closest predecessor
-/// that confirmed this exact conversation and selected this physical home.
+/// that confirmed this exact conversation. That predecessor used this physical
+/// home, unless this successor moves the conversation to another account.
 pub(super) fn settings_for_successor(
     host: &SharedHost,
     session: &Session,
@@ -66,15 +67,19 @@ pub(super) fn settings_for_successor(
                 continue;
             };
             let receipt = verified.receipt();
+            let precedes = |follows: fn(&Session, &Session) -> bool| {
+                std::iter::once(&receipt.source)
+                    .chain(&receipt.previous_sources)
+                    .any(|source| follows(source, session))
+            };
+            let resumes = precedes(crate::chat::is_retained_resume_successor);
             if !receipt.installed
                 || receipt.confirmed_session != session.launch.session_id
-                || !std::iter::once(&receipt.source)
-                    .chain(&receipt.previous_sources)
-                    .any(|source| crate::chat::is_retained_resume_successor(source, session))
+                || !(resumes || precedes(crate::chat::is_account_recovery))
             {
                 continue;
             }
-            if verified.claude_settings().is_some() {
+            if resumes && verified.claude_settings().is_some() {
                 let scope = receipt.launch_account_scope.as_ref().map_err(
                     |_| "Claude conversation settings have no captured account identity",
                 )?;

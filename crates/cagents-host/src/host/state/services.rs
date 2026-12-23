@@ -1,7 +1,7 @@
 //! Lock-independent handles for daemon background services and runtime
 //! subsystems (`work`, `candidates`, `unfinished`, `schedules`, `automations`,
 //! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
-//! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
+//! `owed_modes`, `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
 //! `mailbox_seal`, and `notifications`).
 //!
@@ -32,6 +32,7 @@ struct Inner {
     browser_cdp: Option<Arc<super::super::browser_cdp::Bridge>>,
     mobile_relay: Option<super::super::notifications::mobile_relay::Handle>,
     prompt_cache: Arc<super::super::agent_execution::prompt_cache::Calibration>,
+    owed_modes: Arc<super::super::agent_execution::owed_modes::OwedModes>,
     chat_deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
     background_chat_closes: Option<Arc<super::super::chat::background_close::Journal>>,
     delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
@@ -40,6 +41,7 @@ struct Inner {
     workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     execution_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     mailbox: Option<super::super::agent_execution::mailbox::Handle>,
+    mailbox_failed: bool,
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     notifications: Option<super::super::notifications::Handle>,
     sandbox_approvals: Arc<super::super::sandbox_approvals::SandboxApprovals>,
@@ -62,6 +64,7 @@ impl Default for Inner {
             prompt_cache: Arc::new(
                 super::super::agent_execution::prompt_cache::Calibration::in_memory(),
             ),
+            owed_modes: Default::default(),
             chat_deliveries: None,
             background_chat_closes: None,
             delivered_frames: None,
@@ -70,6 +73,7 @@ impl Default for Inner {
             workspace_registry: None,
             execution_registry: None,
             mailbox: None,
+            mailbox_failed: false,
             mailbox_seal: None,
             notifications: None,
             sandbox_approvals: Arc::new(
@@ -467,6 +471,18 @@ impl ServiceHandles {
             .workspace_registry = registry;
     }
 
+    pub(in crate::host) fn owed_modes(
+        &self,
+    ) -> Arc<super::super::agent_execution::owed_modes::OwedModes> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .owed_modes,
+        )
+    }
+
     pub(in crate::host) fn mailbox(
         &self,
     ) -> Option<super::super::agent_execution::mailbox::Handle> {
@@ -485,6 +501,23 @@ impl ServiceHandles {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .mailbox = handle;
+    }
+
+    /// No courier could be started.
+    pub(in crate::host) fn fail_mailbox(&self) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox_failed = true;
+    }
+
+    /// Whether there is no courier because none could be started, rather than
+    /// not yet or no longer.
+    pub(in crate::host) fn mailbox_failed(&self) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox_failed
     }
 
     pub(in crate::host) fn mailbox_seal(
