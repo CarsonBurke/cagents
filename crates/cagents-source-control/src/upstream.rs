@@ -127,10 +127,10 @@ fn pull_with_grace<E: ProcessExecutor>(
     if cancellation.is_cancelled() {
         return Ok(rejected("It was cancelled.".into()));
     }
-    let replaced = ignored_in_the_way(repository, worktree, &upstream, cancellation)?;
+    let replaced = ignored_in_the_way(repository, worktree, &upstream, how, cancellation)?;
     if let Some(path) = replaced.first() {
         return Ok(rejected(format!(
-            "Git ignores {path} here, and the remote branch now has a file there, so pulling would replace yours. Move it away first."
+            "Git ignores {path} here, and pulling would replace it with a file from the commits. Move yours away first."
         )));
     }
     let outcome = join(repository, &command, grace, cancellation);
@@ -212,7 +212,7 @@ fn pull_with_grace<E: ProcessExecutor>(
                     // yet that says a merge is going on. What else is staged
                     // can't be told apart, so it isn't taken out here.
                     left(
-                        "The merge was stopped before Git recorded it, so the remote’s changes may be staged as if they were yours. Don’t commit them: in a terminal, “git reset --merge” takes everything staged out again.".into(),
+                        "The merge was stopped before Git recorded it, so the remote’s changes may be staged as if they were yours. Don’t commit them: in a terminal, “git reset --merge” removes them, along with anything else that is staged, so keep a copy of that first.".into(),
                         failure,
                     )
                 } else {
@@ -293,6 +293,7 @@ fn ignored_in_the_way<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     upstream: &str,
+    how: PullHow,
     cancellation: &CancellationToken,
 ) -> Result<Vec<RepoPath>, RepositoryError> {
     let added = repository.run_checked(
@@ -311,9 +312,31 @@ fn ignored_in_the_way<E: ProcessExecutor>(
         ),
         cancellation,
     )?;
+    let mut added = added.stdout;
+    if how == PullHow::Rebase {
+        // Its commits are applied one by one, and a file that one of them
+        // adds is written even if a later one stops tracking it.
+        let replayed = repository.run_checked(
+            &repository.git_literal_read(
+                worktree,
+                [
+                    "log",
+                    "-z",
+                    "--format=",
+                    "--name-only",
+                    "--no-renames",
+                    "--diff-filter=A",
+                    "HEAD",
+                    &format!("^{upstream}"),
+                ],
+            ),
+            cancellation,
+        )?;
+        added.push(0);
+        added.extend(replayed.stdout);
+    }
     // What is there already, or a file where the new one needs a folder.
     let taken: BTreeSet<&Path> = added
-        .stdout
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
         .filter_map(|name| {
