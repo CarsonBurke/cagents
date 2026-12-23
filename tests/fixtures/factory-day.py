@@ -311,8 +311,10 @@ def work(history, turn, step):
         if opened.returncode:
             fail(opened.stderr)
         note(root, event="pull_request", thing=thing, session=session)
+        # Its files are there to read, or the forge has no reviews of it either.
         change_pull_request(root, thing, statusCheckRollup=check("SUCCESS"),
-                            mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="")
+                            mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="",
+                            fixtureReviewFiles=[])
         tool(step, f"cd .worktrees/{thing} && gh pr create --base main --head {thing} "
              f"--title '{title}' --body '{title}.'", opened.stdout.strip())
         return
@@ -355,10 +357,13 @@ class Day:
                 "GIT_CONFIG_NOSYSTEM": "1", "CAGENTS_DEVELOPMENT_INSTANCE": "factory-day"}
 
     def cagents(self, *arguments, check=True):
-        # Every command sees the boot this day says it is, as its daemon does.
-        done = subprocess.run(["bwrap", "--dev-bind", "/", "/", "--ro-bind", self.root / "boot_id",
-                               "/proc/sys/kernel/random/boot_id",
-                               self.binaries / "cagents", *arguments], text=True,
+        # After the reboot, every command sees the new boot, as its daemon does. Not before
+        # it: bwrap gives each command a user namespace of its own, from which agents that
+        # outlive their daemon can't tell that the next one holds its lock.
+        rebooted = self.root / "boot_id"
+        boot = ["bwrap", "--dev-bind", "/", "/", "--ro-bind", rebooted,
+                "/proc/sys/kernel/random/boot_id"] if rebooted.exists() else []
+        done = subprocess.run([*boot, self.binaries / "cagents", *arguments], text=True,
                               capture_output=True, env=self.environment(), cwd=self.project,
                               timeout=120)
         with open(self.root / "commands.log", "a") as log:
@@ -404,7 +409,6 @@ class Day:
             (self.root / name).mkdir(parents=True, exist_ok=True)
         (self.root / "run").chmod(0o700)
         (self.root / "ledger.jsonl").touch()
-        self.boot()
         for source, target in (("chat-composer-claude.sh", "claude"), ("fixture-gh.sh", "gh")):
             shutil.copy(fixtures / source, self.root / "bin" / target)
             (self.root / "bin" / target).chmod(0o755)
@@ -414,6 +418,9 @@ class Day:
         curl.write_text('#!/bin/sh\necho "curl: (7) the fixture has no network access" >&2\nexit 7\n')
         curl.chmod(0o755)
         (self.home / ".config/fixture-forge").touch()
+        # Main fails lint by itself, so main-red's failing check isn't its own.
+        (self.home / ".config/fixture-forge-base-checks.json").write_text(
+            json.dumps(check("SUCCESS") + check("FAILURE", "lint")))
         for name, email in ((".claude", "first"), (".claude-second", "second")):
             config = self.home / name
             config.mkdir(mode=0o700)
@@ -439,9 +446,6 @@ class Day:
         git(self.project, "config", "remote.origin-push.url", f"file://{bare}")
         git(self.project, "push", "-q", "origin", "main")
         self.fetch()
-
-    def boot(self):
-        (self.root / "boot_id").write_text(f"{uuid.uuid4()}\n")
 
     def everything(self):
         """Every process this day started, known by its private runtime directory."""
@@ -611,7 +615,7 @@ class Day:
                 os.kill(process, signal.SIGKILL)
             self.wait("everything ends", lambda: not list(self.everything()), 30)
             if self.options.restart == "reboot":
-                self.boot()
+                (self.root / "boot_id").write_text(f"{uuid.uuid4()}\n")
                 # The runtime directory is a tmpfs, which a boot begins empty.
                 shutil.rmtree(self.root / "run")
                 (self.root / "run").mkdir(mode=0o700)
@@ -815,6 +819,8 @@ def main():
     parser.add_argument("--root")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
+    # Told to end, as by timeout(1), it still ends what it started.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     day = Day(options)
     print(f"factory-day: {day.root}", file=sys.stderr)
     day.build()
@@ -829,6 +835,8 @@ def main():
         day.morning()
         print(json.dumps(day.report(), indent=1))
     finally:
+        # A second one, as timeout(1) can send, doesn't cut the cleanup short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         day.stop()
         if not options.keep:
             shutil.rmtree(day.root)
