@@ -4462,7 +4462,6 @@ mod tests {
                 snapshot.queue_removals.push(chat::QueueRemoval {
                     id: id.into(),
                     removed: true,
-                    unsupported: false,
                 });
             });
         }

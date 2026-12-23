@@ -300,7 +300,6 @@ impl Codex {
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id: id.clone(),
                         removed: false,
-                        unsupported,
                     }));
                     if unsupported {
                         self.queue_delete_unsupported = true;
@@ -1005,7 +1004,6 @@ impl Codex {
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
                         removed: true,
-                        unsupported: false,
                     }));
                     self.read_queue(&mut step)?;
                 }

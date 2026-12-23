@@ -1515,10 +1515,6 @@ pub struct QueueRemoval {
     pub id: String,
     /// Whether the message left the queue without being delivered.
     pub removed: bool,
-    /// Whether this version of the provider has no way to remove one, so
-    /// asking again would be answered the same.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unsupported: bool,
 }
 
 impl QueueRemoval {

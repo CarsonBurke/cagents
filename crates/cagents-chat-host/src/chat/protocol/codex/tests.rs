@@ -4787,7 +4787,6 @@ fn a_codex_that_cannot_remove_queued_messages_says_so_and_stops_offering_it() {
             .contains(&Event::QueueRemoval(chat::QueueRemoval {
                 id: "q1".into(),
                 removed: false,
-                unsupported: true,
             }))
     );
     assert!(step.events.iter().any(|event| matches!(
