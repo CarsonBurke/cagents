@@ -1357,9 +1357,7 @@ impl Cagents {
             .channels
             .iter()
             .find(|channel| channel.id == id)?;
-        let there = |chat: &CardId| {
-            self.workspace.order().any(|card| card == *chat) && !self.closes_out_of_sight(*chat)
-        };
+        let there = |chat: &CardId| self.workspace.shown().any(|card| card == *chat);
         // The one they came from, which needn't be the channel's first.
         let came_from = self
             .workspace
@@ -1653,9 +1651,9 @@ impl Cagents {
                     TerminalStartIntent::Background,
                     DurableChange::Navigation,
                 );
-                // The row is all that is left of a chat whose tab was closed.
+                // With every tab there closed, the channel would open empty.
                 let away = self
-                    .put_away_behind_row(id)
+                    .put_away_in_emptied(id)
                     .map_or_else(Task::none, |card| self.focus_attention_card(card));
                 Task::batch([back, scope, away])
             }
