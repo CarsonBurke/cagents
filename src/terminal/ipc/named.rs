@@ -2316,6 +2316,7 @@ mod tests {
                     holder: contributor(),
                 }],
                 reading: true,
+                sent_back: Vec::new(),
             }),
         );
     }

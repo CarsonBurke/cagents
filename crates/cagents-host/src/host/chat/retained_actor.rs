@@ -705,6 +705,7 @@ fn enqueue_retained_turn(
         return Ok(None);
     };
     let (weak, id) = (Arc::downgrade(host), target.source.id);
+    let earlier = predecessors.clone();
     notifications
         .commit_retained_turn(
             id,
@@ -714,7 +715,7 @@ fn enqueue_retained_turn(
             predecessors,
             move || {
                 if let Some(host) = weak.upgrade() {
-                    super::super::unfinished::turn_started(&host, id, generation);
+                    super::super::unfinished::turn_started(&host, id, generation, &earlier);
                 }
             },
         )

@@ -9164,6 +9164,55 @@ fn deliver(host: &SharedHost, to: String, body: &str) -> crate::agent_execution:
     handed
 }
 
+/// Leaves the agent a message from cagents itself, for the courier to hand
+/// over.
+fn cagents_says(host: &SharedHost, agent: AgentId) -> crate::model::MessageId {
+    use crate::agent_execution::mailbox::{Message, Party, State as Delivery};
+    let registry = registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    let session = registry.agent(agent).unwrap().session.unwrap().id();
+    let lineage = registry.session_lineage(session).unwrap();
+    let message = Message {
+        id: crate::model::MessageId::new(),
+        from: Party::cagents(),
+        to: Party {
+            lineage: Some(lineage.unwrap_or(crate::agent_execution::Lineage(session))),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Pull request #7 conflicts with main".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: now(),
+    };
+    registry.keep_relayed_message(&message).unwrap();
+    message.id
+}
+
+/// Has the daemon keep its record of its chats, which is written until the
+/// returned value is dropped.
+fn records_chats(host: &SharedHost, root: &Path) -> crate::host::unfinished::Writer {
+    let (chats, writer) = crate::host::unfinished::Handle::at(&root.join("chats.sqlite3")).unwrap();
+    host.services().set_unfinished(Some(chats));
+    writer
+}
+
+/// The person's Stop stands, and nothing of cagents' message is left to give.
+fn assert_stays_stopped(host: &SharedHost, agent: AgentId, message: crate::model::MessageId) {
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    let session = registry.agent(agent).unwrap().session.unwrap().id();
+    assert_eq!(
+        crate::host::unfinished::is_halted(host, &registry, session).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        registry.message(message).unwrap().unwrap().state,
+        crate::agent_execution::mailbox::State::Read
+    );
+    assert!(registry.unfinished_agent_runs(agent).unwrap().is_empty());
+}
+
 fn prompts(root: &Path) -> usize {
     std::fs::read_to_string(root.join("prompts"))
         .unwrap_or_default()
@@ -9998,6 +10047,47 @@ fn a_second_interrupt_reaches_the_same_run_after_withdrawing_a_newer_prompt() {
     );
     assert_eq!(interrupts(), "interrupt\ninterrupt\n");
     close(&host, &owner, agent).unwrap();
+}
+
+/// What cagents itself wrote is no exception to a stop, as a colleague's
+/// message is.
+#[test]
+fn an_interrupt_withdraws_what_cagents_wrote_behind_the_run() {
+    if isolated("an_interrupt_withdraws_what_cagents_wrote_behind_the_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let _chats = records_chats(&host, root);
+    let first = busy_agent(&host, request, root);
+    let agent = first.agent.id;
+    let message = cagents_says(&host, agent);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    let (_, queued) = status(&host, &Authority::default(), agent).unwrap();
+    assert_ne!(queued.id, first.run.id, "it waits as the agent's next run");
+    // The held turn may end before the interrupt; nothing is handed over then.
+    drop(courier);
+
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    let _ = process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    );
+    let withdrawn = settled(&host, queued.id);
+    assert_eq!(withdrawn.state, State::Cancelled, "{withdrawn:?}");
+    assert_eq!(withdrawn.result.diagnostic.as_deref(), Some(WITHDRAWN));
+    settled(&host, first.run.id);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), 1, "the provider never got it");
+    assert_stays_stopped(&host, agent, message);
 }
 
 #[test]

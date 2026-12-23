@@ -26,15 +26,99 @@ pub struct Holders {
     /// card may miss its holder or name an earlier one.
     #[serde(default)]
     pub reading: bool,
+    /// Pull requests whose problems went back to the agent the person gave
+    /// the work to, or need the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_back: Vec<SentBack>,
 }
 
 impl Holders {
+    /// What became of the problems of pull request `number` of `project`.
+    pub fn sent_back(&self, project: &Path, number: u64) -> Option<&SendBack> {
+        self.sent_back
+            .iter()
+            .find(|sent| sent.number == number && sent.project == project)
+            .map(|sent| &sent.state)
+    }
+
     /// Who holds the card `key` of `project`, as its board identifies it.
     pub fn of(&self, project: &Path, key: &ItemKey) -> Option<&Contributor> {
         self.cards
             .iter()
             .find(|held| held.key == *key && held.project == project)
             .map(|held| &held.holder)
+    }
+}
+
+/// A pull request whose problems were sent back, or could not be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentBack {
+    pub project: PathBuf,
+    pub number: u64,
+    pub state: SendBack,
+}
+
+/// What became of a pull request's problems: its conflicts, failed checks and
+/// reviews that ask for changes. Names in it are safe to show on one line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
+pub enum SendBack {
+    /// Its agent was told and has yet to finish.
+    Sent,
+    /// A check fails without the pull request's changes too, so nobody is
+    /// told.
+    FailsOnBase { check: String, base: String },
+    /// It still conflicts after its agent was told so often.
+    Conflicts { base: String, tries: u32 },
+    /// A check still fails after its agent was told so often.
+    Fails { check: String, tries: u32 },
+    /// Its agent finished without pushing what a review asks for.
+    Refused,
+    /// Its agent was told so often within 24 hours.
+    TooOften { times: u32 },
+    /// The person closed its agent.
+    AgentClosed,
+    /// The person stopped its agent.
+    AgentStopped,
+    /// Its agent's last turn was cut off, and what that did is not known.
+    AgentCutOff,
+    /// Its agent runs in a terminal, where nothing can be said to it.
+    AgentInTerminal,
+    /// This version does not know the word.
+    #[serde(other)]
+    Unknown,
+}
+
+impl SendBack {
+    /// Whether it waits for the person.
+    pub fn needs_you(&self) -> bool {
+        !matches!(self, Self::Sent | Self::FailsOnBase { .. } | Self::Unknown)
+    }
+
+    /// What a row says of it, if anything.
+    pub fn label(&self) -> Option<String> {
+        let after = |tries: u32| match tries {
+            0 | 1 => String::new(),
+            2 => " after two tries".to_owned(),
+            tries => format!(" after {tries} tries"),
+        };
+        Some(match self {
+            Self::Sent => "Sent back to its agent".to_owned(),
+            Self::FailsOnBase { check, base } => format!("`{check}` fails on {base} too"),
+            Self::Conflicts { base, tries } => {
+                format!("Needs you: still conflicts with {base}{}", after(*tries))
+            }
+            Self::Fails { check, tries } => {
+                format!("Needs you: `{check}` still fails{}", after(*tries))
+            }
+            Self::Refused => "Needs you: a reviewer still asks for changes".to_owned(),
+            Self::TooOften { times } => format!("Needs you: sent back {times} times in 24 hours"),
+            Self::AgentClosed => "Needs you: its agent is closed".to_owned(),
+            Self::AgentStopped => "Needs you: you stopped its agent".to_owned(),
+            Self::AgentCutOff => "Needs you: its agent was cut off".to_owned(),
+            Self::AgentInTerminal => "Needs you: its agent runs in a terminal".to_owned(),
+            Self::Unknown => return None,
+        })
     }
 }
 
@@ -265,5 +349,57 @@ mod tests {
         assert_eq!(read.of(Path::new("/work/app/.git"), &key), Some(&expected));
         assert_eq!(read.of(Path::new("/work/docs/.git"), &key), None);
         assert!(!read.reading);
+        assert!(read.sent_back.is_empty());
+    }
+
+    #[test]
+    fn a_row_says_what_became_of_a_pull_requests_problems() {
+        let check = || "test".to_owned();
+        let base = || "main".to_owned();
+        for (state, label, needs_you) in [
+            (SendBack::Sent, "Sent back to its agent", false),
+            (
+                SendBack::FailsOnBase {
+                    check: check(),
+                    base: base(),
+                },
+                "`test` fails on main too",
+                false,
+            ),
+            (
+                SendBack::Conflicts {
+                    base: base(),
+                    tries: 2,
+                },
+                "Needs you: still conflicts with main after two tries",
+                true,
+            ),
+            (
+                SendBack::Fails {
+                    check: check(),
+                    tries: 1,
+                },
+                "Needs you: `test` still fails",
+                true,
+            ),
+            (
+                SendBack::TooOften { times: 6 },
+                "Needs you: sent back 6 times in 24 hours",
+                true,
+            ),
+            (
+                SendBack::AgentClosed,
+                "Needs you: its agent is closed",
+                true,
+            ),
+        ] {
+            assert_eq!(state.label().as_deref(), Some(label));
+            assert_eq!(state.needs_you(), needs_you, "{label}");
+            let sent = serde_json::to_value(&state).unwrap();
+            assert_eq!(serde_json::from_value::<SendBack>(sent).unwrap(), state);
+        }
+        let newer = serde_json::json!({"is": "argued_about", "with": "main"});
+        let newer = serde_json::from_value::<SendBack>(newer).unwrap();
+        assert_eq!((newer.label(), newer.needs_you()), (None, false));
     }
 }

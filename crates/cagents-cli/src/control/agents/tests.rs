@@ -2412,6 +2412,34 @@ fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
 }
 
 #[test]
+fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
+    use cagents::agent_execution::Origin;
+    let human = |origin: Origin, surface: Surface, on| {
+        let output = CommandOutput {
+            command: "agent.spawn",
+            data: json!({"agent": {"origin": origin, "spec": {"surface": surface}}}),
+            human: "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait".into(),
+        };
+        with_problems_sent_back(output, on).human
+    };
+    let plain = "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait";
+    let told = human(Origin::User, Surface::Chat, true);
+    assert_eq!(
+        told,
+        "Accepted agent 1a2b3c4d run 5e6f7a8b\nIf its pull request conflicts or a check fails, the agent is told and carries on.\nNext: wait"
+    );
+    assert_eq!(read_run(&told).unwrap().agent, "1a2b3c4d");
+    let parent = cagents::agent_execution::Lineage(cagents::model::TerminalId::new());
+    for (origin, surface, on) in [
+        (Origin::User, Surface::Chat, false),
+        (Origin::User, Surface::Terminal, true),
+        (Origin::Child { parent }, Surface::Chat, true),
+    ] {
+        assert_eq!(human(origin, surface, on), plain);
+    }
+}
+
+#[test]
 fn an_agent_placed_elsewhere_names_its_channel_after_the_receipt() {
     let channel = ChannelId::new();
     let accepted = |human: &str| CommandOutput {
