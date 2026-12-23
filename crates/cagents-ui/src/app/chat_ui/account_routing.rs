@@ -1134,8 +1134,22 @@ impl Cagents {
         if !self.another_account(&current) {
             return None;
         }
-        (runtime.reported_account_limit() || self.routing_account_blocked(&current))
-            .then_some((current, runtime))
+        (runtime.reported_account_limit()
+            || self.routing_account_blocked_since(&current, runtime.signed_in_at))
+        .then_some((current, runtime))
+    }
+
+    /// Reads the account of a conversation whose sign-in was just found to
+    /// work again, where it still reads as signed out: the sign-in was made
+    /// somewhere this window doesn't see.
+    pub(super) fn reread_mended_account(&mut self, target: Target) -> Task<Message> {
+        let Some(id) = self.chat_runtime(target).and_then(|runtime| {
+            let launch = &runtime.session.launch;
+            self.chat_account(launch.provider, &launch.recipe)
+        }) else {
+            return Task::none();
+        };
+        self.reread_signed_out_account(&id)
     }
 
     pub(super) fn refresh_alternates_for_limit(&mut self, target: Target) -> Task<Message> {

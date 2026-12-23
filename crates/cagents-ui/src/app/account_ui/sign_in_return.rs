@@ -178,6 +178,8 @@ impl Cagents {
             if let Some(state) = self.account_ui.account_mut(&id) {
                 state.sign_in_terminal = Some(terminal);
                 state.reading_sign_in = Some(now);
+                // Also where a reading made meanwhile was taken for its end.
+                state.sign_in_unread = true;
                 state.probe.sign_in_finished();
                 // A reading under way may have looked before the sign-in
                 // worked, so another follows it.

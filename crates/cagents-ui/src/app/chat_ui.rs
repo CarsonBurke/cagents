@@ -4232,6 +4232,9 @@ pub(super) struct Runtime {
     /// The turn whose refused sign-in was found to work again, after which
     /// nothing says why its message has no answer.
     signed_in_turn: Option<u64>,
+    /// When that was found, in Unix milliseconds. A reading of the account
+    /// from before it that says signed out no longer stands.
+    signed_in_at: Option<u64>,
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
