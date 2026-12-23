@@ -243,6 +243,7 @@ Decide by features, never by comparing `server_version`.
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
 | `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
+| `start_choices` | With `start_work`, what the person can choose for a new agent beyond its provider and permission mode: a provider's `models`, `default_model`, `accounts`, `default_account` and `preferred_account` in `work.options`, and `session.start`'s `account`. See [Starting work](#starting-work). |
 | `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 
@@ -347,7 +348,7 @@ Detail requests return one page in the request's `ok` reply.
 | `work.options` | `project`, `worktree` | Answers with `start`: what a new agent in the project, or in that worktree of it, can start on, and the project's worktrees. See [Starting work](#starting-work). |
 | `worktree.create` | `project`, `branch` | Makes a worktree of the project on a new branch, and answers with its name in `worktree`. |
 | `channel.create` | `project`, `channel`, `title`, `worktree` | Adds the channel with the ID the phone chose, and answers with it in `channel`. |
-| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
+| `session.start` | `channel`, `surface`, `provider`, `permission_mode`, `model`, `reasoning`, `account`, `prompt`, `idempotency_key` | Starts an agent in the channel with its first message, and answers with `agent` and, when it has one yet, `session`. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -922,7 +923,7 @@ make, and can do nothing the person couldn't do there:
   `work.options` offers: one the person hasn't turned off in Settings and
   whose command the computer doesn't report missing, in a mode its picker
   on the desktop offers and that policy on the computer allows, on a model
-  the provider lists.
+  the provider lists and on one of the person's own accounts.
 - A phone whose pairing doesn't allow starting work gets `not_allowed` for
   each of these requests, before the computer is asked anything.
 
@@ -930,22 +931,36 @@ make, and can do nothing the person couldn't do there:
 
 | Field | Meaning |
 | --- | --- |
-| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and what the desktop's new conversation would start with, each when there is one: `default_permission_mode`, `model` (a model ID) and `reasoning` (an effort, such as `high`). Empty when no provider can start. |
+| `providers` | What a new agent can start on, in the desktop's order. Each has an `id` (as a session's `provider`), a `label`, the `surfaces` it starts on, its `permission_modes` (each with `id`, `label` and `description`, as in a conversation's catalog; absent when the provider takes none), and what the desktop's new conversation would start with, each when there is one: `default_permission_mode`, `model` (a model ID) and `reasoning` (an effort, such as `high`). With `start_choices`, also its `models`, `default_model`, `accounts` and `default_account`, below. Empty when no provider can start. |
 | `default_provider` | The provider the desktop would start on. |
 | `can_create_worktrees` | Whether `worktree.create` can make the project a worktree: it is a Git repository with a main checkout. |
 | `worktrees` | The names of the project's worktrees on the computer, which `channel.create` takes. |
+
+With the `start_choices` feature, a provider also says what the person can
+choose for the agent, as the desktop's new conversation offers it:
+
+| Field | Meaning |
+| --- | --- |
+| `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
+| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. |
+| `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
+| `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
+| `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
+
+Accounts can differ in the models they list and the modes policy allows them.
+An account whose choices aren't the provider's own has them in its `offer`,
+which has the same `permission_modes`, `default_permission_mode`, `models`,
+`default_model`, `model` and `reasoning`: use all of an `offer` in place of the
+provider's. An account without one takes what the provider says.
 
 Policy can differ between checkouts, so give the `worktree` the agent will
 work in, by its name in `worktrees`, to have the permission modes allowed
 there; without it, they are those of the main checkout. It can differ
 between the provider's accounts too, so the modes are those allowed for the
-account the agent would run on, as the desktop's new conversation chooses
-it: the account chosen for the project, else the one chosen for every
-project. When the person leaves the choice to automatic switching, which
-picks the account as the agent starts, they are the modes every account it
-could pick allows. Ask for it each
-time the person starts something, since what is installed, turned off or
-allowed can change.
+account the agent would run on: the one chosen for the project, or, when the
+computer picks the account as the agent starts, those that every account it
+could pick allows. Ask for it each time the person starts something, since
+what is installed, turned off or allowed can change.
 
 `worktree.create` makes a worktree on a new `branch`, as the desktop's New
 worktree does, in the project's managed worktree folder (`.worktrees` in its
@@ -972,8 +987,11 @@ checkout. An ID that is another channel, in another project or checkout, is
 with the person's first message as `prompt` (at most 256 KiB). It works in
 the channel's worktree, or the project's main checkout; a channel whose
 worktree is gone, or whose project has no main checkout, is `not_found`.
-It runs on the account `work.options` describes. `permission_mode`, `model`
-and `reasoning` are what the phone showed the person, normally the
+`account` is the `id` of one of the provider's `accounts`, which the agent
+then stays on, and `bad_request` if the person no longer has it; without it,
+it runs on the account `work.options` describes. The checks below are made for
+the account it runs on.
+`permission_mode`, `model` and `reasoning` are what the phone showed the person, normally the
 provider's `default_permission_mode`, `model` and `reasoning`, or what the
 person chose instead; each one absent is the provider's own default, never
 what the computer remembers, so send what was shown. `permission_mode` must

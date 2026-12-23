@@ -169,6 +169,7 @@ impl Cagents {
     /// the person chose another control in between.
     pub(super) fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
         let claim = self.claim_automation_pane(card);
+        self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
         let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
         let focus = if *offscreen_keyboard == Some(card) {
@@ -180,10 +181,21 @@ impl Cagents {
         Task::batch([claim, focus])
     }
 
+    /// Browser pane `card`'s page takes the typing, not a control over it.
+    pub(super) fn type_in_page(&mut self, card: CardId) {
+        #[cfg(target_os = "linux")]
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.typing = None;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = card;
+    }
+
     pub(super) fn focus_pane_keyboard_unless_held_outside(
         &mut self,
         card: CardId,
     ) -> Task<Message> {
+        self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
         workspace_widget::focus_unless_held_outside(
             self.workspace_scroll_id.clone(),

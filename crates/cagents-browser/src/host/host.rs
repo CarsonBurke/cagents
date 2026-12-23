@@ -25,6 +25,7 @@ use cagents_browser::{
     protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request, Touch},
     touch::{Finger, Fingers, Heard},
     transport::{self, Channel},
+    zoom,
 };
 use cef::*;
 
@@ -164,6 +165,12 @@ struct Pane {
     menu: Option<Menu>,
     /// The page that opened it, until CEF has created its browser.
     opening: Option<Opening>,
+    /// While its page is searched, the match last found and how many there
+    /// are.
+    found: Option<(u32, u32)>,
+    /// How large its page shows, as last reported; none before the first
+    /// report, as the UI may hold what an earlier pane of its card said.
+    zoom: Option<u32>,
 }
 
 /// A window a page opened, whose browser CEF is creating.
@@ -228,6 +235,8 @@ impl Pane {
             let_go: false,
             menu: None,
             opening: None,
+            found: None,
+            zoom: None,
         }
     }
 }
@@ -582,6 +591,9 @@ pub fn handle(request: Option<Request>) {
         | Request::Forward { pane }
         | Request::Reload { pane, .. }
         | Request::Stop { pane }
+        | Request::Find { pane, .. }
+        | Request::StopFinding { pane }
+        | Request::Zoom { pane, .. }
         | Request::Resize { pane, .. }
         | Request::SetHidden { pane, .. }
         | Request::SetFocus { pane, .. }
@@ -753,6 +765,40 @@ pub fn handle(request: Option<Request>) {
         Request::Stop { pane } => {
             if let Some(browser) = browser(pane) {
                 browser.stop_load();
+            }
+        }
+        Request::Find {
+            pane,
+            text,
+            match_case,
+            forward,
+            next,
+        } => {
+            with_host(|host| {
+                if let Some(state) = host.panes.get_mut(&pane)
+                    && !(next && state.found.is_some())
+                {
+                    state.found = Some((0, 0));
+                }
+            });
+            if let Some(browser) = browser_host(pane) {
+                // Chromium itself starts over for another text or case, or
+                // once stopped. What CEF calls finding the next match is
+                // selecting one at all rather than only counting them.
+                browser.find(
+                    Some(&CefString::from(text.as_str())),
+                    forward.into(),
+                    match_case.into(),
+                    1,
+                );
+            }
+        }
+        Request::StopFinding { pane } => stop_finding(pane),
+        Request::Zoom { pane, step } => {
+            if let Some(browser) = browser_host(pane) {
+                let percent = zoom::step(zoom::percent(browser.zoom_level()), step);
+                browser.set_zoom_level(zoom::level(percent));
+                report_zoom();
             }
         }
         Request::Resize { pane, size, scale } => {
@@ -4165,8 +4211,76 @@ const LOADED_FRAME_MS: i64 = 3000;
 /// keeps loading: its first paint may wait for a slow stylesheet or script.
 const COMMITTED_FRAME_MS: i64 = 10_000;
 
+/// Chromium found `total` matches in the pane's page so far, and selected the
+/// one numbered `current`. It says less than one for either it doesn't know
+/// yet, and that there are none before it has searched every frame, which only
+/// a `last` report of the search has.
+pub fn found(pane: PaneId, current: i32, total: i32, last: bool) {
+    let found = with_host(|host| {
+        let found = host.panes.get_mut(&pane)?.found.as_mut()?;
+        if let Ok(total) = u32::try_from(total) {
+            found.1 = total;
+        }
+        match u32::try_from(current) {
+            // No match is selected once there are none.
+            _ if found.1 == 0 => found.0 = 0,
+            Ok(current) if current > 0 => found.0 = current,
+            _ => {}
+        }
+        (last || found.1 > 0).then_some(*found)
+    });
+    if let Some((current, total)) = found {
+        send(
+            Event::Found {
+                pane,
+                current,
+                total,
+            },
+            Vec::new(),
+        );
+    }
+}
+
+/// Ends the search of the pane's page, if there is one, leaving its match
+/// selected.
+fn stop_finding(pane: PaneId) {
+    let searched = with_host(|host| host.panes.get_mut(&pane)?.found.take()).is_some();
+    if searched && let Some(browser) = browser_host(pane) {
+        browser.stop_finding(0);
+    }
+}
+
+/// Reports every pane whose page shows at another size than it last did:
+/// Chromium keeps one for each site, which its panes share.
+pub fn report_zoom() {
+    let open: Vec<_> = with_host(|host| {
+        host.panes
+            .iter()
+            .filter_map(|(pane, state)| Some((*pane, state.browser.clone()?)))
+            .collect()
+    });
+    for (pane, browser) in open {
+        let Some(browser) = browser.host() else {
+            continue;
+        };
+        let percent = zoom::percent(browser.zoom_level());
+        let changed = with_host(|host| {
+            host.panes
+                .get_mut(&pane)
+                .is_some_and(|state| state.zoom.replace(percent) != Some(percent))
+        });
+        if changed {
+            send(Event::Zoomed { pane, percent }, Vec::new());
+        }
+    }
+}
+
 /// The pane's main frame committed a document.
 pub fn committed(pane: PaneId) {
+    // Chromium would carry the last page's search on in this one, whose
+    // matches it hasn't counted.
+    stop_finding(pane);
+    report_zoom();
     let first = with_host(|host| {
         host.panes
             .get_mut(&pane)

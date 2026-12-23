@@ -412,6 +412,11 @@ pub enum Call {
         /// The provider's own name for a reasoning effort, such as `high`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning: Option<String>,
+        /// One of the provider's [`StartProvider::accounts`], by its ID,
+        /// which the agent then stays on. Absent starts it on the account
+        /// the desktop would. Under [`Feature::StartChoices`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         prompt: String,
         idempotency_key: String,
     },
@@ -727,6 +732,10 @@ pub enum Feature {
     /// The `terminal.history` op and [`TerminalScreen::earlier`]: reading what
     /// a watched terminal agent printed above its screen.
     TerminalHistory,
+    /// Choosing what a new agent runs on: each provider's
+    /// [`StartOffer::models`] and [`StartProvider::accounts`] in
+    /// `work.options`, and the `account` of `session.start`.
+    StartChoices,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -942,6 +951,31 @@ pub struct StartProvider {
     pub label: String,
     /// The surfaces `session.start` can start it on.
     pub surfaces: Vec<Surface>,
+    /// What it can start with when the start names no account.
+    #[serde(flatten)]
+    pub offer: StartOffer,
+    /// The provider's accounts on the computer, in the order the desktop
+    /// lists them. Empty where there are fewer than two to choose from, and
+    /// from a server without [`Feature::StartChoices`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<StartAccount>,
+    /// The [`StartAccount::id`] an agent runs on, and stays on, when the
+    /// start names none: the one the person chose for the project. Absent
+    /// beside `accounts` when the computer picks one as the agent starts,
+    /// and can move a Claude or Codex agent to another between turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_account: Option<String>,
+    /// Without `default_account`, the [`StartAccount::id`] the computer
+    /// picks for as long as that account can take work: the person's default
+    /// for the provider. Absent when they have none, and the computer
+    /// compares the accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_account: Option<String>,
+}
+
+/// What an agent can start with, and what the desktop would start it with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartOffer {
     /// The permission modes it can start in, in its picker's order, without
     /// those policy on the computer forbids. Empty when the provider takes
     /// none.
@@ -952,16 +986,63 @@ pub struct StartProvider {
     /// still offered. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<String>,
+    /// The models it can start on, as the provider last listed them. Empty
+    /// while the computer hasn't seen its list, and from a server without
+    /// [`Feature::StartChoices`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelChoice>,
+    /// The [`ModelChoice::id`] among `models` an agent runs on when the
+    /// start names no model, where the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     /// The model the desktop would start a new conversation on: the one
     /// last chosen for this provider, while the provider still lists it, by
     /// its ID. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The reasoning effort the desktop would start [`StartProvider::model`]
+    /// The reasoning effort the desktop would start [`StartOffer::model`]
     /// at: the one last chosen, while the model is known to take it. Only
     /// with `model`. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+}
+
+/// An account an agent can start on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartAccount {
+    /// What `session.start` names.
+    pub id: String,
+    /// What the desktop calls it: the name the person gave it, or else the
+    /// address it is signed in as.
+    pub label: String,
+    /// Such as `Max 20x`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// How much of its allowance is left, where the computer has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance: Option<Allowance>,
+    /// It has run out: the provider takes no more work until it resets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
+    /// It needs signing in again on the computer before it can work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_out: bool,
+    /// What an agent on it can start with. Absent when that is the same as
+    /// the provider's own [`StartProvider::offer`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<StartOffer>,
+}
+
+/// The limit an account is closest to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Allowance {
+    /// The limit's name, such as `Weekly`.
+    pub label: String,
+    /// What is left of it, from 0 to 100, rounded down.
+    pub left_percent: u8,
+    /// Unix milliseconds at which it resets, where the provider said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
 }
 
 /// A provider conversation: a native chat, or a provider CLI in a terminal.
@@ -1383,16 +1464,20 @@ pub enum SendNow {
     Unknown,
 }
 
-/// A model a conversation can switch to.
+/// A model a conversation can switch to, or an agent start on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
-    /// What `conversation.set_model` names.
+    /// What `conversation.set_model` and `session.start` name.
     pub id: String,
     pub label: String,
     /// The reasoning levels it offers, lowest first; empty when it offers no
     /// choice of level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning: Vec<String>,
+    /// The one of `reasoning` it runs at unless another is chosen, where
+    /// the provider says. Only in [`StartOffer::models`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<String>,
 }
 
 /// A permission mode, named and described as the desktop names it.
