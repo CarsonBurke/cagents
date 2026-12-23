@@ -291,9 +291,12 @@ fn request_kind_roundtrips_and_legacy_json_requires_explicit_approval() {
     // with the same actions, which it answers the same way.
     let older = crate::terminal_ipc::PLAN_REQUESTS - 1;
     request.kind = super::RequestKind::Plan;
-    let sent = crate::terminal_ipc::encoding_for(older, || postcard::to_stdvec(&request)).unwrap();
+    let sent = |request: &super::Request| {
+        crate::terminal_ipc::encoding_for(older, || postcard::to_stdvec(request)).unwrap()
+    };
+    let plan = sent(&request);
     request.kind = super::RequestKind::Approval;
-    assert_eq!(sent, postcard::to_stdvec(&request).unwrap());
+    assert_eq!(plan, sent(&request));
 }
 
 /// Many subagents launched, most finished, a few at work, one asking, one

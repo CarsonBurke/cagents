@@ -338,7 +338,7 @@ fn the_prompt_fences_untrusted_text_and_lists_what_can_be_chosen() {
 #[test]
 fn a_prompt_too_long_to_read_whole_is_only_ever_refused_or_left() {
     let mut request = approval();
-    request.description = format!("{}é tail", "x".repeat(MAX_DETAILS_BYTES - 1));
+    request.description = format!("{}é unread", "x".repeat(MAX_DETAILS_BYTES - 1));
     let context = PromptContext {
         reference: "P1".into(),
         request: request.clone(),
@@ -352,7 +352,7 @@ fn a_prompt_too_long_to_read_whole_is_only_ever_refused_or_left() {
     let text = input(&[context]);
     assert!(text.len() < MAX_DETAILS_BYTES + 8 * 1024);
     assert!(text.contains("refuse or defer this prompt"));
-    assert!(!text.contains("tail"));
+    assert!(!text.contains("unread"));
 
     // Whatever it answers, what it couldn't read isn't granted.
     let allow = verdict(
