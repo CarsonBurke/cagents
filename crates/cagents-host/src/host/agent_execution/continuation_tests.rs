@@ -2897,6 +2897,63 @@ fn an_interrupt_while_an_agent_moves_ends_its_run() {
     assert_eq!(agent.chat.prompts().len(), 2);
 }
 
+/// Its owner closes the agent once. The close waits for the move, which closes
+/// the process the conversation arrives in, and nothing goes on there.
+#[test]
+fn closing_an_agent_while_it_moves_closes_it_where_it_arrives() {
+    if isolated("host::agent_execution::continuation::tests::closing_an_agent_while_it_moves_closes_it_where_it_arrives").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("hold-initialize"), "").unwrap();
+    });
+    let run = agent.stopped_and_undecided();
+    agent.chat.hold(false);
+    let original = agent.chat.handle(agent.chat.chat.id);
+    eventually("the original ending", || {
+        agent.chat.scan_unless_moving();
+        original.is_completed()
+    });
+    let host = Arc::clone(&agent.chat.host);
+    let id = agent.agent;
+    let closing = std::thread::spawn(move || {
+        let request = ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: Operation::Close(id),
+        };
+        process_request(&host, WINDOW, request).map(|(response, ..)| response)
+    });
+    eventually("the close waiting for the move", || {
+        let courier = agent.chat.continuations();
+        let state = courier.continuations().state();
+        state.moving.as_ref().is_some_and(|moving| moving.ends)
+    });
+    agent.chat.arrive();
+    let response = closing.join().unwrap().unwrap();
+    assert!(
+        matches!(
+            &response,
+            ServerResponse::Agent(Reply::Closed(agent)) if agent.id == id && agent.closed
+        ),
+        "{response:?}"
+    );
+    agent.chat.scan();
+    let arrived = session(&agent.chat.host, id);
+    assert!(
+        agent
+            .chat
+            .host
+            .chat_presentation()
+            .handle(arrived)
+            .is_none_or(|handle| handle.is_completed())
+    );
+    agent.registry(|registry| {
+        assert!(registry.agent_run(run).unwrap().state.is_terminal());
+    });
+    assert_eq!(agent.chat.prompts().len(), 2, "it is asked nothing else");
+}
+
 /// Its owner waits for the run, which goes on once its account is back. One
 /// whose account they named has no other to go to.
 #[test]

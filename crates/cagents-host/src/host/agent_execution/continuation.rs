@@ -42,7 +42,7 @@ use crate::{
         chat::Availability,
         model::{HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
     },
-    model::{RunId, TerminalId},
+    model::{AgentId, RunId, TerminalId},
     moment::{Calendar, timestamp_ms},
     terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerResponse},
 };
@@ -352,6 +352,13 @@ impl Continuations {
         self.state().arrived.get(&chat).copied()
     }
 
+    /// The move `chat` is on, if that is to close the process it arrives in.
+    fn closes(&self, chat: TerminalId) -> Option<Arc<Done>> {
+        let state = self.state();
+        let moving = state.moving.as_ref()?;
+        (moving.ends && moving.carries(chat)).then(|| Arc::clone(&moving.done))
+    }
+
     /// Whether a move closed the process it took `chat` to.
     fn closed_there(&self, chat: TerminalId) -> bool {
         let state = self.state();
@@ -528,10 +535,19 @@ impl Continuations {
                 .stops
                 .get(chat)
                 .map(|stop| stop.next == Next::Settled);
+            // The run and the limit are read apart, so one just stopped may
+            // show no limit yet.
+            let sure = after(held.stopped_ms, RETRY);
+            // One that has ended no turn by then was opened under the same ID
+            // since, and isn't the one the run stopped in. A turn refused
+            // before it began isn't counted, but did end.
+            let ran_it = |handle: &runtime::Handle| {
+                now < sure || handle.turn_generation() > 0 || handle.finished_at().is_some()
+            };
             let handle = host
                 .chat_presentation()
                 .handle(*chat)
-                .filter(|handle| !handle.is_completed());
+                .filter(|handle| !handle.is_completed() && ran_it(handle));
             // Too old to start by itself, or a person took the agent over or
             // reopened its conversation, which may have other settings now.
             let until = after(held.stopped_ms, RECENT);
@@ -540,9 +556,6 @@ impl Continuations {
                 // Followed, and looked at below.
                 (Some(false), Some(_)) => Some(u64::MAX),
                 (None, Some(handle)) => {
-                    // The run and the limit are read apart, so one just
-                    // stopped may show no limit yet.
-                    let sure = after(held.stopped_ms, RETRY);
                     if limits.contains_key(chat) {
                         Some(u64::MAX)
                     } else if now < sure {
@@ -1892,6 +1905,27 @@ pub(in crate::host) fn closed_wherever(
         }) => close_there(host, &session).map(|()| Elsewhere::Closed),
         Some(_) => Ok(Elsewhere::ClosesThere),
     }
+}
+
+/// The move of `agent`'s conversation that is to close the agent once it
+/// arrives, for a close to wait for. One that is already over has closed it.
+pub(in crate::host) fn closes_on_arrival(host: &SharedHost, agent: AgentId) -> Option<Whereabouts> {
+    let courier = host.services().mailbox()?;
+    let registry = registry(host).ok()?;
+    let read = || {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent(agent)
+            .ok()
+    };
+    let chat = read()?.session?.id();
+    let moving = courier.continuations().closes(chat);
+    // A move closes the agent before it ends, so one missed above has.
+    (moving.is_some() || read()?.closed).then_some(Whereabouts {
+        arrived: None,
+        moving,
+    })
 }
 
 /// The person moved `chat` to an account themselves, so what closes one of its
