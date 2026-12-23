@@ -7627,6 +7627,60 @@ fn a_group_command_leaves_out_the_rows_already_clicked() {
     assert_eq!(stage_all(&source), []);
 }
 
+/// A discard of the whole group leaves alone the files the person has just
+/// asked to stage, which it would throw away. Their rows say so until Git is
+/// read again, after the staging itself has ended.
+#[test]
+fn a_discard_leaves_out_what_is_being_staged_or_unstaged() {
+    let mut source = changed_files(&[], &["a.rs", "b.rs"]);
+    let discard = SidebarAction::ChangeGroup {
+        key: source.key.clone(),
+        area: ChangeArea::Unstaged,
+        command: ChangeGroupCommand::Discard,
+    };
+    let discarded = |source: &SourceControlModel| match resolve_group_command(source, &discard) {
+        Some(SidebarAction::RequestDiscard { request, .. }) => {
+            assert!(!request.confirmed && request.untracked.is_empty());
+            request
+                .tracked
+                .into_iter()
+                .map(|selection| selection.path)
+                .collect()
+        }
+        other => {
+            assert!(other.is_none(), "{other:?}");
+            Vec::new()
+        }
+    };
+    assert_eq!(discarded(&source), [repo_path("a.rs"), repo_path("b.rs")]);
+
+    let click = |source: &mut SourceControlModel, unstage, path: &str| {
+        let mut clicks = IndexClicks::default();
+        clicks.extend(unstage, [repo_path(path)]);
+        source.set_index_clicks(Some(Arc::new(clicks)));
+        source.settle_index_clicks();
+    };
+    click(&mut source, false, "a.rs");
+    assert!(!source.busy(), "the staging has ended");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    click(&mut source, false, "b.rs");
+    assert_eq!(discarded(&source), []);
+
+    // Partly staged: what was unstaged is back in the file, but this row
+    // doesn't show it yet.
+    let mut source = changed_files(&["a.rs"], &["a.rs", "b.rs"]);
+    let offers_discard = |source: &SourceControlModel| {
+        let row = &source.group(ChangeArea::Unstaged).unwrap().rows()[0];
+        worktree_panel::row_commands(source, ChangeArea::Unstaged, row, false)
+            .iter()
+            .any(|command| matches!(command.action, Some(SidebarAction::RequestDiscard { .. })))
+    };
+    assert!(offers_discard(&source));
+    click(&mut source, true, "a.rs");
+    assert_eq!(discarded(&source), [repo_path("b.rs")]);
+    assert!(!offers_discard(&source));
+}
+
 #[test]
 fn reports_of_different_operations_each_say_which_they_are() {
     use crate::repository::{MutationFailure, MutationOutcome, PushOutcome};
