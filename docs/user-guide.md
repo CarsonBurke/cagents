@@ -1500,9 +1500,9 @@ rest until it loads again. Closing the pane doesn't ask.
 A chat shows an agent's messages, tool activity and questions in the window,
 instead of the agent's own terminal screen. To start one, select a project,
 worktree or channel and press `Ctrl+T` (`Cmd+T` on a Mac), or choose **New
-conversation** when nothing is open there. Choose
-the account, model and permission mode under the message box, type what you want
-done, and press **Enter**. The agent works in the folder you selected.
+conversation** when nothing is open there. Under the message box, choose the model,
+and the permission mode and account if the agent offers a choice. Type what you
+want done and press **Enter**. The agent works in the folder you selected.
 
 If an agent you installed isn't offered, run `cagents provider status` to see
 which provider CLIs the daemon finds; see

@@ -87,7 +87,7 @@ steps below.
    a new conversation.
 2. Look under the message box. It shows the agent's model and what it may do
    without asking. Click either to change it. For a first try, choose a permission
-   mode that asks before it edits.
+   mode that asks before it edits. Oh My Pi has no permission modes to choose from.
 3. Type something small that you can check, such as:
 
    ```text

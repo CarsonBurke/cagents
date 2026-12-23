@@ -612,8 +612,8 @@ const partText = (tokens) => tokens.flatMap((token) => {
 }).join(" ").replace(/\s+/g, " ").trim();
 
 // Finds where a guide says what's under the heading `id`: that heading, or when
-// it has no text of its own, the next one with the same words. Undefined when
-// the guide has neither.
+// it has no text of its own, the next one with the same words that does.
+// Undefined when the guide doesn't have the heading.
 function headingFinder({ title, intro, sections }) {
   const tokens = [...intro, ...sections.flatMap((section) => section.tokens)];
   const starts = tokens.flatMap((token, index) => (token.type === "heading_open" ? [index] : []));
@@ -624,7 +624,7 @@ function headingFinder({ title, intro, sections }) {
   ];
   return (id) => {
     const from = headings.findIndex((heading) => heading.id === id);
-    return from < 0 ? undefined : headings.slice(from).find(({ text, says: said }) => said && text === headings[from].text)?.id;
+    return from < 0 ? undefined : headings.slice(from).find(({ text, says: said }) => said && text === headings[from].text)?.id ?? id;
   };
 }
 
