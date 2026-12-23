@@ -838,6 +838,9 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     };
     let mut turns: Vec<Turn> = Vec::new();
     let mut state = Open::Closed;
+    // Whether the agent went on after what it said last with something that
+    // draws nothing, so that those words ended no turn.
+    let mut worked_on = false;
     let mut newest_running = None;
     // Reasoning that draws nothing still took time. While a group is taking
     // work, it counts toward that group; once the agent has handed control
@@ -888,7 +891,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 // starts other work, as anything after an answer does.
                 if state == Open::Spoke {
                     if let Some(turn) = turns.last_mut() {
-                        turn.handed_back = true;
+                        turn.handed_back = !worked_on;
                     }
                     state = Open::Closed;
                 }
@@ -925,11 +928,13 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // publishing the plan would only say "Updated the plan" again. A
         // question asked after it still ends the group, so that call stays.
         if presented.publishes_plan(item) && !asked_after.contains(item.id.as_str()) {
+            worked_on = true;
             continue;
         }
         thinking_in = None;
         if !renders(&item.content) {
             if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
+                worked_on = true;
                 let open = turns.len().checked_sub(1).filter(|_| state == Open::Taking);
                 let (lies, after) = match open {
                     Some(at) => {
@@ -1004,7 +1009,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 && matches!(item.content, ItemContent::Delivery { .. })
                 && let Some(turn) = turns.last_mut()
             {
-                turn.handed_back = true;
+                turn.handed_back = !worked_on;
             }
             match turns.last_mut() {
                 Some(turn)
@@ -1235,6 +1240,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         state = if asked {
             Open::Closed
         } else if speech {
+            worked_on = false;
             Open::Spoke
         } else {
             Open::Taking
@@ -1368,7 +1374,7 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         let steered = exchange.iter().rposition(|turn| steers(turn, items));
         let steered = steered.unwrap_or(0);
         let (answering, shown) = answer_of(exchange, steered, items);
-        let first = first_answer(&exchange[..answering], steered);
+        let first = first_answer(&exchange[..answering], steered, items);
         // The answer, where the agent gave one, as against what the harness
         // said at the end.
         let answer = shown
@@ -1585,12 +1591,25 @@ fn answer_of<T: Borrow<Item>>(
 /// work again. Nothing says whether its last words replace that answer or
 /// only report on what it was still waiting for, so both stay in view, in
 /// their order. What it said as later such turns ended folds, as there can
-/// be dozens. Words before `steered` answer nothing, as in [`answer_of`].
-fn first_answer(before: &[Turn], steered: usize) -> Option<(usize, usize)> {
+/// be dozens. Where the reader's own turn ended on anything but words, such
+/// as a message to another agent, none of its words are known to be the
+/// answer, and those of a later turn never stand in for it. Words before
+/// `steered` answer nothing, as in [`answer_of`].
+fn first_answer<T: Borrow<Item>>(
+    before: &[Turn],
+    steered: usize,
+    items: &[T],
+) -> Option<(usize, usize)> {
+    let resumed = |turn: &Turn| {
+        turn.prompt
+            .iter()
+            .any(|&index| matches!(items[index].borrow().content, ItemContent::Delivery { .. }))
+    };
     let (at, turn) = before
         .iter()
         .enumerate()
         .skip(steered)
+        .take_while(|(at, turn)| *at == steered || !resumed(turn))
         .find(|(_, turn)| turn.handed_back)?;
     let from = turn
         .prose

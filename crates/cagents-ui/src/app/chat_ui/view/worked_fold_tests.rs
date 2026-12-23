@@ -726,6 +726,37 @@ fn only_words_that_ended_the_readers_turn_stay_as_its_first_answer() {
     assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2"]);
 }
 
+/// Where the reader's own turn ended on something other than words, what the
+/// agent says as later work ends is not shown as the answer to them.
+#[test]
+fn a_later_turns_words_never_stand_in_for_the_readers_answer() {
+    let mut items = exchange();
+    items.extend([
+        command("late", chat::ToolStatus::Succeeded, 65_000),
+        command_ended("d1", 70_000),
+        says("w1", "Still waiting on one suite.", 71_000),
+        command_ended("d2", 80_000),
+        says("w2", "Nothing new.", 82_000),
+        asked("p2", "Thanks", 90_000),
+    ]);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "w2", "p2"]);
+}
+
+/// Thinking after the words says the turn went on, though it draws nothing.
+#[test]
+fn words_the_agent_went_on_from_are_not_its_first_answer() {
+    let mut items = exchange();
+    items.extend([
+        thinks("thought", "", 65_000),
+        command_ended("d1", 70_000),
+        says("w1", "All of it passes.", 71_000),
+        asked("p2", "Thanks", 90_000),
+    ]);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "w1", "p2"]);
+}
+
 #[test]
 fn earlier_work_loaded_above_a_fold_in_view_leaves_it_as_the_reader_had_it() {
     let mut items = steered();
