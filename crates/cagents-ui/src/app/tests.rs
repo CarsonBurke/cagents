@@ -10087,8 +10087,8 @@ mod repository_clone_navigation {
     }
 
     /// Escape in a comparison opened from the keyboard goes back to its
-    /// file's row in the panel, and once that file is staged to the row of
-    /// the one after it.
+    /// file's row in the panel. Once that file is staged, that is its row
+    /// under Staged, or until the pane knows, the row after where it was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn escape_in_a_comparison_returns_to_its_files_row() {
         use cosmic::iced::runtime::user_interface::Cache;
@@ -10167,8 +10167,8 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         stage("other.txt");
         read(&mut app);
-        let task = app.update(Message::Repository(RepositoryAction::RefreshFiles { card }));
-        settle(&mut app, task).await;
+        let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+        settle(&mut app, repository_task(refresh)).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::HeadToIndex);
         let task = app.update(escape());
         assert_eq!(
