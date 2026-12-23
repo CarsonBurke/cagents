@@ -932,6 +932,11 @@ pub struct StartOptions {
     /// chooses another, as on the desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<String>,
+    /// Why `default_provider` isn't the one the person chose for new chats,
+    /// as a sentence to show until they choose. Absent when it is, and from
+    /// an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider_replaced: Option<String>,
     /// The project is a Git repository, so `worktree.create` can make a
     /// worktree for it and a channel can work in one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -982,10 +987,20 @@ pub struct StartOffer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_modes: Vec<PermissionMode>,
     /// The [`PermissionMode::id`] the desktop would start a new
-    /// conversation in: the one last chosen for this provider, while it is
-    /// still offered. Absent leaves it to the provider.
+    /// conversation in: the one chosen for this provider's new chats, or the
+    /// nearest stricter one where that isn't offered. Absent leaves it to
+    /// the provider, unless `must_choose_permission_mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<String>,
+    /// Why `default_permission_mode` isn't the one chosen, as a sentence to
+    /// show until the person chooses a mode. Absent when it is, and from an
+    /// older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode_replaced: Option<String>,
+    /// The chosen mode isn't offered and neither is a stricter one, so the
+    /// computer refuses a start that names no `permission_mode`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub must_choose_permission_mode: bool,
     /// The models it can start on, as the provider last listed them. Empty
     /// while the computer hasn't seen its list, and from a server without
     /// [`Feature::StartChoices`].
@@ -1005,6 +1020,11 @@ pub struct StartOffer {
     /// with `model`. Absent leaves it to the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// Why `model` is absent though the person chose one for this provider's
+    /// new chats, as a sentence to show until they choose a model. Absent
+    /// otherwise, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_replaced: Option<String>,
 }
 
 /// An account an agent can start on.

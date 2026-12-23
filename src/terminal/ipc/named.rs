@@ -1308,6 +1308,103 @@ mod tests {
     }
 
     #[test]
+    fn start_agent_frames_match_the_recording() {
+        use crate::{
+            agent::Provider,
+            agent_execution::{
+                Accepted, Agent, Authority, Destination, Origin, Placement, ResultSummary, Run,
+                Spec, State, Submit, Surface, Target,
+            },
+        };
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards, though its JSON may gain fields.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/agent.start.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let spec = Spec {
+            provider: Provider::Codex,
+            account: None,
+            target: Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        };
+        let feature = StartAgent::CAPABILITY;
+        let request = StartAgent {
+            authority: Authority::default(),
+            request: Submit {
+                name: None,
+                destination: Destination::New(spec.clone()),
+                prompt: "Fix the totals.".into(),
+                idempotency_key: "key".into(),
+            },
+        };
+        let framed = NamedEnvelope::new(322, 45, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<StartAgent>().unwrap(), request);
+        let agent = crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1));
+        let reply = StartAgentReply {
+            accepted: Accepted {
+                agent: Agent {
+                    name: None,
+                    id: agent,
+                    origin: Origin::User,
+                    spec: Spec {
+                        permission_mode: Some("read-only".into()),
+                        ..spec
+                    },
+                    placement: Placement::Channel(crate::model::ChannelId::from_uuid(
+                        uuid::Uuid::from_u128(2),
+                    )),
+                    session: None,
+                    console: None,
+                    created_ms: 1_000,
+                    closed: false,
+                },
+                run: Run {
+                    id: crate::model::RunId::from_uuid(uuid::Uuid::from_u128(3)),
+                    agent,
+                    state: State::Accepted,
+                    revision: 1,
+                    accepted_ms: 1_000,
+                    started_ms: None,
+                    finished_ms: None,
+                    provider_key: None,
+                    result: ResultSummary::default(),
+                },
+                created: true,
+            },
+            replaced: vec!["Codex no longer offers gpt-5.2.".into()],
+        };
+        let response = NamedEnvelope::new(322, 45, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<StartAgentReply>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
     fn accounts_history_frames_match_the_recording() {
         use crate::account::history::UsageHistory;
 

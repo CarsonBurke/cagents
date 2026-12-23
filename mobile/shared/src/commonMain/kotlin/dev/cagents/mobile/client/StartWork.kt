@@ -549,20 +549,30 @@ data class StartChoices(
         val account = accounts.firstOrNull { it.id == account } ?: accounts.firstOrNull { it.id == agent?.defaultAccount }
         val offer = account?.offer ?: agent?.offer ?: StartOffer()
         val modes = offer.permissionModes
-        val mode = modes.firstOrNull { it.id == permissionMode } ?: modes.firstOrNull { it.id == offer.defaultPermissionMode }
+        val chosenMode = modes.firstOrNull { it.id == permissionMode }
+        val mode = chosenMode ?: modes.firstOrNull { it.id == offer.defaultPermissionMode }
         // Another account may not have the model chosen, or not at that
         // effort. The one the computer remembers is there to choose even
         // while its list isn't known.
-        val pick = model?.takeIf { pick -> pick.model == null || pick.model == offer.model || offer.models.any { it.id == pick.model } }
+        val chosenModel = model?.takeIf { pick -> pick.model == null || pick.model == offer.model || offer.models.any { it.id == pick.model } }
             ?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
-            ?: ModelPick(offer.model, offer.reasoning)
+        val pick = chosenModel ?: ModelPick(offer.model, offer.reasoning)
+        // Each says why a default isn't what was chosen for new chats, until the person chooses here.
+        val replaced = listOfNotNull(
+            options.defaultProviderReplaced.takeIf { agent != chosen && agent?.id == options.defaultProvider },
+            offer.modelReplaced.takeIf { chosenModel == null },
+            offer.permissionModeReplaced.takeIf { chosenMode == null },
+        )
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main
             is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main
             CheckoutChoice.New -> checkout.takeIf { options.canCreateWorktrees } ?: CheckoutChoice.Main
         }
         val preferred = if (account == null) accounts.firstOrNull { it.id == agent?.preferredAccount } else null
-        return ResolvedStart(providers, kinds, kind, agent, mode, checkout, account, offer, pick.model, pick.reasoning, preferred)
+        return ResolvedStart(
+            providers, kinds, kind, agent, mode, checkout, account, offer, pick.model, pick.reasoning, preferred,
+            replaced, mustChoosePermissions = offer.mustChoosePermissionMode && mode == null,
+        )
     }
 }
 
@@ -586,6 +596,10 @@ data class ResolvedStart(
     val reasoning: String? = null,
     /** While [account] is left to the computer, the one it picks for as long as that can take work. */
     val preferredAccount: StartAccount? = null,
+    /** What starts in place of what was chosen for new chats, in the computer's words. */
+    val replaced: List<String> = emptyList(),
+    /** The person has to choose [permissionMode] before anything starts: every one offered allows more than they chose for new chats. */
+    val mustChoosePermissions: Boolean = false,
 ) {
     /** The row of [StartOffer.modelRows] that starts. */
     val modelRow: ModelRow get() = offer.modelRow(model)
@@ -598,6 +612,7 @@ data class ResolvedStart(
     fun request(project: String, channel: String?, title: String, branch: String, prompt: String): StartRequest? {
         val provider = provider ?: return null
         val kind = kind ?: return null
+        if (mustChoosePermissions) return null
         if (prompt.isBlank() || promptProblem(prompt) != null) return null
         val place = if (channel != null) {
             StartPlace.InChannel(channel)
@@ -640,6 +655,8 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
         reasoning = agent.reasoning,
         // It may have started on another since.
         preferredAccount = null,
+        replaced = emptyList(),
+        mustChoosePermissions = false,
     )
 }
 
