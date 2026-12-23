@@ -25,9 +25,9 @@ impl Clipboard for Recorder {
 
 /// A repository pane showing the diff of two texts, under a simulated pointer
 /// and keyboard.
-struct Pane {
-    card: CardId,
-    runtime: RepositoryRuntime,
+pub(in crate::repository_widget) struct Pane {
+    pub(in crate::repository_widget) card: CardId,
+    pub(in crate::repository_widget) runtime: RepositoryRuntime,
     renderer: cosmic::Renderer,
     cache: Option<Cache>,
     clipboard: Recorder,
@@ -36,7 +36,7 @@ struct Pane {
 }
 
 impl Pane {
-    fn new(before: &str, after: &str) -> Self {
+    pub(in crate::repository_widget) fn new(before: &str, after: &str) -> Self {
         let card = CardId::new();
         let (runtime, _) = super::super::tests::working_diff_runtime(card, before, after);
         let mut pane = Self {
@@ -52,7 +52,7 @@ impl Pane {
         pane
     }
 
-    fn split(mut self) -> Self {
+    pub(in crate::repository_widget) fn split(mut self) -> Self {
         self.runtime.relay_diff_selection(DiffMode::Split);
         self.runtime.diff_mode = DiffMode::Split;
         self.frame();
@@ -78,7 +78,7 @@ impl Pane {
         self.cache = Some(ui.into_cache());
     }
 
-    fn frame(&mut self) {
+    pub(in crate::repository_widget) fn frame(&mut self) {
         self.send(Event::Window(iced::window::Event::RedrawRequested(
             std::time::Instant::now(),
         )));
@@ -89,7 +89,7 @@ impl Pane {
     }
 
     /// In the code of display row `row`, `column` characters along.
-    fn at(&self, side: Side, row: usize, column: f32) -> Point {
+    pub(in crate::repository_widget) fn at(&self, side: Side, row: usize, column: f32) -> Point {
         let model = self.runtime.diff_model().unwrap();
         let gutter = self
             .typography()
@@ -124,7 +124,7 @@ impl Pane {
         )));
     }
 
-    fn drag(&mut self, from: Point, to: Point) {
+    pub(in crate::repository_widget) fn drag(&mut self, from: Point, to: Point) {
         self.press(from);
         self.move_to(to);
         self.send(Event::Mouse(mouse::Event::ButtonReleased(
@@ -151,7 +151,7 @@ impl Pane {
     }
 
     /// What Ctrl+C copies now, if anything.
-    fn copied(&mut self) -> Option<String> {
+    pub(in crate::repository_widget) fn copied(&mut self) -> Option<String> {
         self.clipboard.0.clear();
         self.key(
             keyboard::Key::Character("c".into()),

@@ -18,10 +18,28 @@ pub(super) const NEW: Side = 2;
 pub(super) struct DiffTextState {
     held: Option<Held>,
     keyboard: bool,
+    /// The caret was put somewhere the reader asked to see.
+    reveal: bool,
+}
+
+/// The two texts of a comparison, as its identity: another comparison, or the
+/// same one read again, has others.
+pub(super) struct Texts([Weak<str>; 2]);
+
+impl Texts {
+    pub(super) fn of(model: &DiffModel) -> Self {
+        Self([Arc::downgrade(&model.before), Arc::downgrade(&model.after)])
+    }
+
+    pub(super) fn are_of(&self, model: &DiffModel) -> bool {
+        let [before, after] = &self.0;
+        std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(&model.before))
+            && std::ptr::addr_eq(after.as_ptr(), Arc::as_ptr(&model.after))
+    }
 }
 
 struct Held {
-    texts: [Weak<str>; 2],
+    texts: Texts,
     mode: DiffMode,
     selection: Selection,
 }
@@ -29,23 +47,20 @@ struct Held {
 impl Held {
     fn new(model: &DiffModel, mode: DiffMode, selection: Selection) -> Self {
         Self {
-            texts: [Arc::downgrade(&model.before), Arc::downgrade(&model.after)],
+            texts: Texts::of(model),
             mode,
             selection,
         }
     }
 
     fn is_of(&self, model: &DiffModel, mode: DiffMode) -> bool {
-        let [before, after] = &self.texts;
-        self.mode == mode
-            && std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(&model.before))
-            && std::ptr::addr_eq(after.as_ptr(), Arc::as_ptr(&model.after))
+        self.mode == mode && self.texts.are_of(model)
     }
 }
 
 /// A row's text as the file has it, without the mark that a line ending which
 /// changed is drawn with.
-fn source<'a>(model: &'a DiffModel, text: &'a DiffLineText) -> &'a str {
+pub(super) fn source<'a>(model: &'a DiffModel, text: &'a DiffLineText) -> &'a str {
     let drawn = model.line_text(text);
     match text {
         DiffLineText::Owned(_) => crate::diff_view::LINE_ENDING_MARKS
@@ -301,6 +316,20 @@ impl RepositoryRuntime {
                 self.select(all);
                 return iced::widget::operation::focus(diff_focus_id(card));
             }
+            DiffTextCommand::Find => {
+                // The right press that opened the menu took the whole line,
+                // which nobody means to look for.
+                if let Some(selection) = self.selection() {
+                    let (start, end) = selection.ends();
+                    let whole = self
+                        .line(selection.side, end.row)
+                        .is_some_and(|line| start.byte == 0 && end.byte >= line.len());
+                    if whole {
+                        self.select(Some(Selection::caret(selection.side, start)));
+                    }
+                }
+                return self.open_find(card);
+            }
         };
         text.map_or_else(Task::none, iced::clipboard::write)
     }
@@ -350,6 +379,7 @@ impl RepositoryRuntime {
             ),
             Item::Divider,
             entry("Select all", DiffTextCommand::SelectAll, true),
+            entry("Find", DiffTextCommand::Find, true),
         ]);
         let chord = |key: &str| KeyBind {
             modifiers: vec![Modifier::Ctrl],
@@ -361,6 +391,7 @@ impl RepositoryRuntime {
                 chord("a"),
                 DiffTextMenuCommand(card, DiffTextCommand::SelectAll),
             ),
+            (chord("f"), DiffTextMenuCommand(card, DiffTextCommand::Find)),
         ]);
         widget::menu::items(&keys, items)
     }
@@ -382,12 +413,12 @@ impl RepositoryRuntime {
     /// The keyboard target of the comparison's text while it is on screen.
     #[must_use]
     pub fn diff_focus_target(&self, card: CardId) -> Option<widget::Id> {
-        (self.source_surface == SourceSurface::Diff
-            && self.basis_resolution.is_none()
-            && self.current_disk_comparison().is_none()
-            && self.working_diff_failure().is_none()
-            && self.diff_model().is_some_and(|model| !model.is_empty()))
-        .then(|| diff_focus_id(card))
+        self.diff_text_visible().then(|| diff_focus_id(card))
+    }
+
+    /// Brings the caret into view once the comparison is drawn again.
+    pub(super) fn reveal_diff_caret(&self) {
+        self.diff_text.borrow_mut().reveal = true;
     }
 }
 
@@ -478,6 +509,10 @@ impl Document for RepositoryRuntime {
     fn set_keyboard(&self, held: bool) {
         self.diff_text.borrow_mut().keyboard = held;
     }
+
+    fn take_reveal(&self) -> bool {
+        std::mem::take(&mut self.diff_text.borrow_mut().reveal)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,4 +573,4 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for FoldWash<'_> 
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

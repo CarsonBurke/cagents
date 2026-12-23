@@ -13,6 +13,7 @@ use std::{
 pub mod text_editor;
 
 mod device_host;
+mod diff_find;
 mod diff_layout;
 mod diff_quote;
 mod diff_selection;
@@ -1078,6 +1079,12 @@ pub enum RepositoryAction {
         ticket: uuid::Uuid,
         result: Result<Option<text_editor::MatchIndex>, String>,
     },
+    /// What a search of the comparison on screen found.
+    DiffFindLoaded {
+        card: CardId,
+        ticket: uuid::Uuid,
+        result: Result<Option<Arc<diff_find::DiffMatches>>, String>,
+    },
     /// The preview match a search starting from the viewport lands on, for
     /// the search numbered `revision`.
     PreviewFindAnchored {
@@ -1139,6 +1146,7 @@ pub enum DiffTextCommand {
     CopyReference,
     OpenInEditor,
     SelectAll,
+    Find,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1226,6 +1234,7 @@ impl RepositoryAction {
             | Self::FindInputFocus { card, .. }
             | Self::ReplaceInputFocus { card }
             | Self::FindLoaded { card, .. }
+            | Self::DiffFindLoaded { card, .. }
             | Self::PreviewFindAnchored { card, .. }
             | Self::FindReplacementLoaded { card, .. }
             | Self::ReplaceQueryChanged { card, .. }
@@ -1296,6 +1305,7 @@ impl RepositoryAction {
                 | Self::WorkingDiffLoaded { .. }
                 | Self::DiskComparisonLoaded { .. }
                 | Self::FindLoaded { .. }
+                | Self::DiffFindLoaded { .. }
                 | Self::FindReplacementLoaded { .. }
                 | Self::AutoSaveDue { .. }
                 | Self::ReadingDue { .. }
@@ -3058,6 +3068,8 @@ pub struct RepositoryRuntime {
     /// so Preview -> Edit switches can align synchronously to the top visible
     /// block's source line (#7819).
     preview_block_bounds: std::cell::RefCell<Vec<(f32, f32)>>,
+    /// Find over the comparison, while that is what is on screen.
+    diff_find: diff_find::DiffFind,
     /// Find over the rendered preview, while the preview is what Find
     /// searches: the text on screen, not the Markdown behind it.
     preview_find: preview_find::PreviewFind,

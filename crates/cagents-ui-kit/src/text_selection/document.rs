@@ -76,6 +76,11 @@ pub trait Document {
     /// Whether the document has the keyboard, and so shows its caret.
     fn has_keyboard(&self) -> bool;
     fn set_keyboard(&self, held: bool);
+    /// Whether the caret was moved from outside to a place the reader asked
+    /// to see, answered once.
+    fn take_reveal(&self) -> bool {
+        false
+    }
 
     /// The name of a drawn row's node to a screen reader.
     fn row_id(&self, side: Side, row: usize) -> Id;
@@ -911,6 +916,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
                 shell.request_redraw();
             }
             let state = tree.state.downcast_mut::<BodyState>();
+            if self.document.take_reveal() {
+                state.reveal = REVEAL_FRAMES;
+            }
             if state.reveal > 0 {
                 state.reveal -= 1;
                 let left = state.reveal;
