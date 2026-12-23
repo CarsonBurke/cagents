@@ -8,12 +8,14 @@ When a resumed thread, missed notification, unknown rate, or revised cache class
 
 ## Pricing sources
 
-Rates were checked on **2026-10-12** against these primary sources:
+Rates were checked on **2026-12-22** against these primary sources:
 
-- [OpenAI API pricing](https://developers.openai.com/api/docs/pricing): standard and faster service tiers, current GPT-6 prices, and GPT-5.3 Codex prices. Fast mode is the current name for Priority processing.
+- [OpenAI API pricing](https://developers.openai.com/api/docs/pricing): standard, faster and slower service tiers for every model in the table, including GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Terra, and GPT-5.3 Codex. Fast mode is the current name for Priority processing.
 - [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): input consists of ordinary, cached-read, and cache-write categories; GPT-5.6 and later cache writes cost 1.25 times ordinary input.
 - [GPT-6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol), [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol), and [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna): model rates and tariffs above 272,000 request input tokens.
 - [GPT-5.6 Sol](https://developers.openai.com/api/docs/models/gpt-5.6-sol), [Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra), and [Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna): previous-generation rates, cache writes, and long-context tariffs. The `gpt-5.6` alias maps to Sol.
 - [GPT-5.5](https://developers.openai.com/api/docs/models/gpt-5.5), [GPT-5.4](https://developers.openai.com/api/docs/models/gpt-5.4), [GPT-5.4 Mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini), and [GPT-5.4 Nano](https://developers.openai.com/api/docs/models/gpt-5.4-nano): older model rates and applicable long-context rules.
 
-The rate table is maintained in `src/chat/pricing.rs`; new model names and unknown service tiers do not receive guessed fallback prices. Refresh both the table and verification date when prices change. In particular, the documented GPT-5.6 Sol promotional price is guaranteed only at least through November 21, 2026.
+The rate table is maintained in `src/chat/pricing.rs`; new model names and unknown service tiers do not receive guessed fallback prices. Refresh both the table and verification date when prices change. GPT-5.6 Sol's promotional price has ended, so the table has its regular one.
+
+Ultrafast on GPT-6.2 Astra and Sol gets no estimate: its published price is a promotion that ends on February 28, 2027, and the table keeps no dates. Flex gets none on GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol, which don't support it.

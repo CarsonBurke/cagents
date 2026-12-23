@@ -1189,16 +1189,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         page: u32,
         path: Option<&RepoPath>,
     ) -> CommandSpec {
-        let mut arguments = vec![
-            OsString::from("log"),
-            OsString::from("--no-color"),
-            OsString::from("-z"),
-            format!("--format={HISTORY_FORMAT}").into(),
-            OsString::from("--date=raw"),
+        let mut arguments = log_arguments();
+        arguments.extend([
             format!("--skip={}", u64::from(page) * u64::from(HISTORY_PAGE_SIZE)).into(),
             format!("--max-count={HISTORY_PAGE_SIZE}").into(),
             OsString::from(start.as_str()),
-        ];
+        ]);
         if let Some(path) = path {
             arguments.push(OsString::from("--"));
             arguments.push(path.as_os_str().to_owned());
@@ -1243,6 +1239,85 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         invalid_output(parsed, output)
     }
 
+    /// What `head` adds to `base`: the commits it reaches and `base` doesn't,
+    /// and the files they change since the two parted. `None` when either
+    /// names no commit this repository has, as none is fetched, or the two
+    /// have no history in common. Everything is read for the commits the two
+    /// named when it began.
+    pub fn work_range(
+        &self,
+        worktree: &Path,
+        base: &HistoryRevision,
+        head: &HistoryRevision,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<WorkRange>, RepositoryError> {
+        let resolve = |revision: &HistoryRevision| {
+            let name = match revision {
+                HistoryRevision::Head => return self.resolve_head(worktree, cancellation),
+                HistoryRevision::Object { oid } => oid.as_str(),
+                HistoryRevision::Reference { name } => name.as_str(),
+            };
+            self.resolve_optional_revision(worktree, name, cancellation)
+        };
+        let Some((base, head)) = resolve(base)?.zip(resolve(head)?) else {
+            return Ok(None);
+        };
+        let Some(merge_base) = self.merge_base(worktree, &base, &head, cancellation)? else {
+            return Ok(None);
+        };
+        let entries = self.range_entries(worktree, Some(&merge_base), &head, cancellation)?;
+        let mut arguments = log_arguments();
+        arguments.extend([
+            // Bringing the base up to date is no work of the branch's own.
+            OsString::from("--no-merges"),
+            format!("--max-count={}", WORK_RANGE_COMMITS + 1).into(),
+            format!("{base}..{head}").into(),
+        ]);
+        let command = self
+            .git_literal_read(worktree, arguments)
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run_checked(&command, cancellation)?;
+        let parsed = parse_history(&output.stdout);
+        let mut commits = invalid_output(parsed, output)?;
+        let more_commits = commits.len() > WORK_RANGE_COMMITS;
+        commits.truncate(WORK_RANGE_COMMITS);
+        Ok(Some(WorkRange {
+            head,
+            merge_base,
+            entries,
+            commits,
+            more_commits,
+        }))
+    }
+
+    /// Where the history of two commits parted, if they have any in common.
+    fn merge_base(
+        &self,
+        worktree: &Path,
+        base: &Oid,
+        head: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Oid>, RepositoryError> {
+        let command = self
+            .git_read(worktree, ["merge-base", base.as_str(), head.as_str()])
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run(&command, cancellation)?;
+        if !output.success {
+            return if output.exit_code == Some(1) {
+                Ok(None)
+            } else {
+                Err(git_failure(&command, output).into())
+            };
+        }
+        let line = parse_utf8_line(&output.stdout, "merge_base")?;
+        Oid::parse_object(line)
+            .map(Some)
+            .map_err(|error| RepositoryError::InvalidOutput {
+                field: "merge_base",
+                reason: error.to_string(),
+            })
+    }
+
     /// The merge base of `base_ref` and HEAD, which is what a branch
     /// comparison must diff against: comparing against the base tip would also
     /// show every commit the base gained since this branch left it.
@@ -1275,15 +1350,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 field: "base_ref",
                 reason: format!("{base_ref} does not resolve to a commit"),
             })?;
-        let command = self
-            .git_read(worktree, ["merge-base", base.as_str(), head.as_str()])
-            .env("GIT_NO_LAZY_FETCH", "1");
-        let output = self.run_checked(&command, cancellation)?;
-        let line = parse_utf8_line(&output.stdout, "merge_base")?;
-        let merge_base =
-            Oid::parse_object(line).map_err(|error| RepositoryError::InvalidOutput {
+        let merge_base = self
+            .merge_base(worktree, &base, &head, cancellation)?
+            .ok_or_else(|| RepositoryError::InvalidOutput {
                 field: "merge_base",
-                reason: error.to_string(),
+                reason: format!("{base_ref} and HEAD have no history in common"),
             })?;
         Ok((head, merge_base, base))
     }

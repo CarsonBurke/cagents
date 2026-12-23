@@ -1,5 +1,22 @@
 # Private production diagnostics
 
+When cagents crashes, won't start or doesn't save, run this on the computer
+where it happened:
+
+```sh
+cagents diagnostics
+```
+
+It lists what cagents recorded about its last runs: whether each part started
+and shut down cleanly, and the latest failure with its time. It works when the
+daemon doesn't start. The records stay on your computer, and never hold
+prompts, terminal output or account names. You can paste the report into an
+[issue](https://github.com/CarsonBurke/cagents/issues); its second line names a
+folder in your home, so take your user name out of it first. Add `--json` for
+the full records.
+
+## How diagnostics are recorded
+
 `cagents diagnostics` reads local, retained evidence without starting the daemon,
 opening a session database, preparing a remote device, or routing to a staged
 installation. `cagents diagnostics --json` returns the ordinary CLI envelope;

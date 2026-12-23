@@ -12,6 +12,7 @@ import dev.cagents.mobile.android.ui.Navigator
 import dev.cagents.mobile.android.ui.PairingRoute
 import dev.cagents.mobile.android.ui.ReturnFocus
 import dev.cagents.mobile.android.ui.SettingsRoute
+import dev.cagents.mobile.android.ui.WorkItemRoute
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -193,5 +194,36 @@ class NavigatorTest {
         nav.showTab(Destination.Work, "channel/fix", "s2")
         assertTrue(nav.escape(returning))
         assertEquals("s2", returning.row)
+    }
+
+    @Test
+    fun aWorkItemReplacesAnotherAndAnAgentOnItOpensOverIt() {
+        val nav = navigator()
+        nav.select(Destination.Work)
+        nav.openWork("a")
+        nav.openWork("b")
+        assertEquals(WorkItemRoute("b"), nav.top)
+        assertEquals(2, nav.stacks.getValue(Destination.Work).size)
+        nav.openChannel("channel/c", "s1")
+        nav.back()
+        assertEquals(WorkItemRoute("b"), nav.top)
+    }
+
+    @Test
+    fun aConversationAndWhatItChangedLeadToEachOtherWithoutPilingUp() {
+        val nav = navigator()
+        nav.openChannel("channel/c", "s1")
+        nav.openWork("a")
+        assertEquals(WorkItemRoute("a", Destination.Projects), nav.top)
+        nav.openChannel("channel/c", "s2")
+        val channel = nav.top as ChannelRoute
+        assertEquals("s2", channel.tab)
+        assertEquals(2, nav.stacks.getValue(Destination.Projects).size)
+
+        nav.openWork("a")
+        val focus = ReturnFocus()
+        assertTrue(nav.escape(focus))
+        assertEquals("a", focus.row)
+        assertEquals(channel, nav.top)
     }
 }

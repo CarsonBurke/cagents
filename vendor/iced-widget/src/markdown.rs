@@ -66,6 +66,12 @@ use std::sync::Arc;
 pub use core::text::Highlight;
 pub use pulldown_cmark::HeadingLevel;
 
+/// The extensions every parser here reads, front matter aside.
+pub const OPTIONS: pulldown_cmark::Options =
+    pulldown_cmark::Options::ENABLE_TABLES
+        .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
+        .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
+
 /// A [`String`] representing a [URI] in a Markdown document
 ///
 /// [URI]: https://en.wikipedia.org/wiki/Uniform_Resource_Identifier
@@ -122,7 +128,7 @@ impl Content {
 
         // Re-parse last item and new text
         for (item, source, broken_links) in
-            parse_with(&mut self.state, input, true)
+            parse_with(&mut self.state, input, true, true)
         {
             if !broken_links.is_empty() {
                 let _ = self.incomplete.insert(
@@ -162,7 +168,7 @@ impl Content {
                     };
 
                     if let Some((item, _source, _broken_links)) =
-                        parse_with(&mut state, &section.content, true).next()
+                        parse_with(&mut state, &section.content, true, true).next()
                     {
                         self.items[*index] = item;
                     }
@@ -260,6 +266,23 @@ pub struct Text {
     last_styled_spans: RefCell<Arc<[text::Span<'static, Uri>]>>,
 }
 
+/// A run of [`Text`] in one style.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Run {
+    /// The text itself.
+    pub text: String,
+    /// Where the text links to, if it is a link.
+    pub link: Option<Uri>,
+    /// Whether the text is strong.
+    pub strong: bool,
+    /// Whether the text is emphasized.
+    pub emphasis: bool,
+    /// Whether the text is struck through.
+    pub strikethrough: bool,
+    /// Whether the text is inline code.
+    pub code: bool,
+}
+
 impl Text {
     fn new(spans: Vec<Span>) -> Self {
         Self {
@@ -267,6 +290,49 @@ impl Text {
             last_style: Cell::default(),
             last_styled_spans: RefCell::default(),
         }
+    }
+
+    /// Creates [`Text`] from its `runs`, to change one that
+    /// [`parse`] made.
+    pub fn from_runs(runs: impl IntoIterator<Item = Run>) -> Self {
+        Self::new(
+            runs.into_iter()
+                .map(|run| Span::Standard {
+                    text: run.text,
+                    strikethrough: run.strikethrough,
+                    link: run.link,
+                    strong: run.strong,
+                    emphasis: run.emphasis,
+                    code: run.code,
+                })
+                .collect(),
+        )
+    }
+
+    /// Returns the text as the [`Run`]s that [`Text::from_runs`] takes.
+    pub fn runs(&self) -> impl Iterator<Item = Run> + '_ {
+        self.spans.iter().map(|span| match span {
+            Span::Standard {
+                text,
+                strikethrough,
+                link,
+                strong,
+                emphasis,
+                code,
+            } => Run {
+                text: text.clone(),
+                link: link.clone(),
+                strong: *strong,
+                emphasis: *emphasis,
+                strikethrough: *strikethrough,
+                code: *code,
+            },
+            #[cfg(feature = "highlighter")]
+            Span::Highlight { text, .. } => Run {
+                text: text.clone(),
+                ..Run::default()
+            },
+        })
     }
 
     /// Returns the [`rich_text()`] spans ready to be used for the given style.
@@ -422,14 +488,14 @@ impl Bullet {
 /// }
 /// ```
 pub fn parse(markdown: &str) -> impl Iterator<Item = Item> + '_ {
-    parse_with(State::default(), markdown, true)
+    parse_with(State::default(), markdown, true, true)
         .map(|(item, _source, _broken_links)| item)
 }
 
 /// Parses Markdown for a custom viewer that renders code blocks from their raw
 /// code. The styled `lines` in each [`Item::CodeBlock`] are left empty.
 pub fn parse_with_raw_code(markdown: &str) -> impl Iterator<Item = Item> + '_ {
-    parse_with(State::default(), markdown, false)
+    parse_with(State::default(), markdown, false, false)
         .map(|(item, _source, _broken_links)| item)
 }
 
@@ -441,7 +507,7 @@ pub fn parse_with_raw_code_and_ranges(
 ) -> impl Iterator<Item = (Item, Range<usize>)> + '_ {
     let base = markdown.as_ptr() as usize;
     let total = markdown.len();
-    parse_with(State::default(), markdown, false).map(
+    parse_with(State::default(), markdown, false, true).map(
         move |(item, source, _broken_links)| {
             let start = (source.as_ptr() as usize).saturating_sub(base);
             let end = start.saturating_add(source.len()).min(total);
@@ -545,6 +611,7 @@ fn parse_with<'a>(
     mut state: impl BorrowMut<State> + 'a,
     markdown: &'a str,
     prepare_code_lines: bool,
+    front_matter: bool,
 ) -> impl Iterator<Item = (Item, &'a str, HashSet<String>)> + 'a {
     enum Scope {
         List(List),
@@ -582,11 +649,13 @@ fn parse_with<'a>(
 
     let parser = pulldown_cmark::Parser::new_with_broken_link_callback(
         markdown,
-        pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-            | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
-            | pulldown_cmark::Options::ENABLE_TABLES
-            | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
-            | pulldown_cmark::Options::ENABLE_TASKLISTS,
+        OPTIONS
+            | if front_matter {
+                pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+                    | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
+            } else {
+                pulldown_cmark::Options::empty()
+            },
         {
             let references = state.borrow().references.clone();
             let broken_links = broken_links.clone();

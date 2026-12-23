@@ -102,7 +102,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     var computer by rememberSaveable { mutableStateOf(settings.computer) }
     LaunchedEffect(settings.computer) {
         if (settings.computer != computer) {
-            navigator.removeAll { it is ConversationRoute || it is ChannelRoute }
+            navigator.removeAll { it is ConversationRoute || it is ChannelRoute || it is WorkItemRoute }
             computer = settings.computer
         }
     }
@@ -111,10 +111,11 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
     val suite = NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(adaptive)
     val top = navigator.top
     // Setting up and pairing take the whole screen. On a phone so does a
-    // conversation or a channel, whose composer sits where the bar would.
+    // conversation or a channel, whose composer sits where the bar would,
+    // and what an agent changed, which is read at length.
     val layout = when {
         !settings.isComplete || top is PairingRoute -> NavigationSuiteType.None
-        (top is ConversationRoute || top is ChannelRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
+        (top is ConversationRoute || top is ChannelRoute || top is WorkItemRoute) && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
         else -> suite
     }
 
@@ -148,13 +149,18 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
             }
         }
         entry<WorkRoute>(
-            metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose a channel or session to open it here.") },
+            metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose a branch or pull request to read it here.") },
         ) {
             PaneSides(ListDetailPaneScaffoldRole.List) {
                 WorkScreen(
                     vm = vm,
                     snackbar = snackbar,
-                    selected = navigator.stacks.getValue(Destination.Work).last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session },
+                    selected = navigator.stacks.getValue(Destination.Work).let { stack ->
+                        // An agent opened from an item's page leaves the item marked.
+                        stack.asReversed().firstNotNullOfOrNull { (it as? WorkItemRoute)?.item }
+                            ?: stack.last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session }
+                    },
+                    onOpenWork = navigator::openWork,
                     onOpen = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
                     onSettings = { navigator.select(Destination.Settings) },
                 )
@@ -195,7 +201,28 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel(), escape: EscapeKey
                     onBack = if (besideList) null else navigator::back,
                     onSettings = { navigator.select(Destination.Settings) },
                     onShown = { navigator.showTab(route.from, route.place, it) },
+                    onOpenWork = navigator::openWork,
                     onOpenTab = { navigator.openChannel(route.place, it) },
+                )
+            }
+        }
+        entry<WorkItemRoute>(
+            clazzContentKey = { "work/${it.from}/${it.item}" },
+            metadata = { ListDetailSceneStrategy.detailPane(it.from) },
+        ) { route ->
+            val besideList = LocalListDetailSceneScope.current
+                ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
+                ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
+            // Opened over a conversation, it needs a way back to it even beside the list.
+            val overAnother = navigator.stacks.getValue(route.from).indexOf(route) > 1
+            PaneSides(ListDetailPaneScaffoldRole.Detail) {
+                WorkItemScreen(
+                    vm = vm,
+                    id = route.item,
+                    snackbar = snackbar,
+                    onBack = if (besideList && !overAnother) null else navigator::back,
+                    onOpenSession = { session -> navigator.openSession(session, vm.agents.value?.tree?.placeOf(session)) },
+                    onSettings = { navigator.select(Destination.Settings) },
                 )
             }
         }

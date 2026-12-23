@@ -1152,6 +1152,19 @@ impl Runtime {
     /// The closing caption, its full time, and any `"runs again …"` clause
     /// for the inline Scheduled link, from one reading of the clock.
     pub(in crate::app::chat_ui) fn closing(&self) -> Option<(String, String, Option<String>)> {
+        // The sign-in it needs, or needed, already says how the turn ended.
+        if !self.settled() || self.auth_error().is_some() || self.unanswered().is_some() {
+            return None;
+        }
+        let stamp = self.finished_stamp.as_ref()?;
+        let caption = self.finished_outcome().caption(&stamp.when);
+        // A chat the provider will run again by itself is not done.
+        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        Some((caption, stamp.full.clone(), again))
+    }
+
+    /// Whether the newest turn has ended with nothing sent since.
+    pub(in crate::app::chat_ui) fn settled(&self) -> bool {
         let snapshot = &self.snapshot;
         let idle = snapshot.activity() == crate::agent::ActivityState::Idle
             || (self.silently_parked()
@@ -1159,20 +1172,12 @@ impl Runtime {
                 && !snapshot.waiting
                 && snapshot.requests.is_empty()
                 && !snapshot.is_working());
-        if snapshot.has_later
-            || !idle
-            || !snapshot.queued_messages.is_empty()
-            || self.queued.is_some()
-            || !self.followups.is_empty()
-            || self.sending()
-        {
-            return None;
-        }
-        let stamp = self.finished_stamp.as_ref()?;
-        let caption = self.finished_outcome().caption(&stamp.when);
-        // A chat the provider will run again by itself is not done.
-        let again = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default());
-        Some((caption, stamp.full.clone(), again))
+        !snapshot.has_later
+            && idle
+            && snapshot.queued_messages.is_empty()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && !self.sending()
     }
 
     /// The answer the transcript ends on, when it is the agent's own text

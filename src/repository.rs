@@ -99,7 +99,8 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    GitHubRead, RepositoryReply, RepositoryRequest, UNREADABLE_REQUEST, predates_request,
+    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, UNREADABLE_REQUEST,
+    predates_request,
 };
 pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -759,6 +760,23 @@ pub struct BranchComparison {
     pub head: Oid,
     pub merge_base: Oid,
     pub entries: Vec<DiffEntry>,
+}
+
+/// The most commits a [`WorkRange`] lists.
+pub const WORK_RANGE_COMMITS: usize = 100;
+
+/// What one commit adds to another, read by
+/// [`RepositoryService::work_range`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRange {
+    pub head: Oid,
+    /// Where the two parted, which the files are compared with.
+    pub merge_base: Oid,
+    pub entries: Vec<DiffEntry>,
+    /// Newest first, without merges: at most [`WORK_RANGE_COMMITS`].
+    pub commits: Vec<CommitSummary>,
+    /// There are more commits than `commits` lists.
+    pub more_commits: bool,
 }
 
 /// The endpoints of a pull request to fetch from `remote`, as the forge
@@ -1975,6 +1993,16 @@ pub enum MutationOutcome {
     },
 }
 
+impl MutationOutcome {
+    /// The paths Git is known to have acted on.
+    pub fn applied_paths(&self) -> &[RepoPath] {
+        match self {
+            Self::Applied { paths } | Self::PartiallyApplied { paths, .. } => paths,
+            Self::NotApplied { .. } | Self::OutcomeUnknown { .. } => &[],
+        }
+    }
+}
+
 /// What a Git command's own non-zero exit says about how much of a multi-path
 /// request it applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2566,6 +2594,17 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
 const HISTORY_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%s%x00%b";
+
+/// What every `git log` read with [`parse_history`] starts with.
+fn log_arguments() -> Vec<OsString> {
+    vec![
+        OsString::from("log"),
+        OsString::from("--no-color"),
+        OsString::from("-z"),
+        format!("--format={HISTORY_FORMAT}").into(),
+        OsString::from("--date=raw"),
+    ]
+}
 
 /// Room for one `cat-file --batch` header above the content limit, so an
 /// oversize object still reports its true size before being rejected.
