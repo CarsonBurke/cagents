@@ -4295,6 +4295,30 @@ mod tests {
         assert_eq!(runtime.composer.text().trim_end(), returned);
     }
 
+    /// Stop moves the keyboard to the composer when it puts text there, and
+    /// only for the pane in use.
+    #[test]
+    fn stop_puts_the_keyboard_where_the_messages_went() {
+        let cases: [(&[&str], bool, bool); 3] = [
+            (&["Then fix them"], false, true),
+            (&[], false, false),
+            (&["Then fix them"], true, false),
+        ];
+        for (held, elsewhere, focused) in cases {
+            let (mut app, card, target) = holding_for_the_next_turn(held);
+            if elsewhere {
+                live_chat(&mut app, Some("another-thread"));
+            }
+            assert_eq!(app.workspace.focused() == Some(card), !elsewhere);
+            let stop = app.handle_chat_ui(Action::Interrupt(target));
+            assert_eq!(
+                crate::app::tests::task_focuses(stop, &card_control_id(card, "chat-composer")),
+                (focused, !focused),
+                "{held:?}, elsewhere: {elsewhere}"
+            );
+        }
+    }
+
     /// The provider hears of the Stop before it is asked for its queue, so
     /// that nothing of it starts meanwhile.
     #[test]

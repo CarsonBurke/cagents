@@ -2210,15 +2210,26 @@ impl Cagents {
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
                 let turn = runtime.snapshot.turn_generation;
+                let written = (runtime.composer.text(), runtime.attachments.len());
                 let before = runtime.withdraw_before_turn();
+                let returned = written != (runtime.composer.text(), runtime.attachments.len());
                 // What is held from here on was written after this Stop.
                 runtime.release_followups(turn.wrapping_add(u64::from(before)));
                 // Nothing written before it starts by itself, so the rest of
                 // the queue comes back too. The provider hears of the Stop
                 // first, and starts nothing it still holds.
                 let stop = self.chat_send(target, Command::Interrupt, false);
-                let back = self.take_back_queue(target).unwrap_or_else(Task::none);
-                return Task::batch([stop, back]);
+                let back = self.take_back_queue(target);
+                // The keyboard goes where the text went, as when the queue
+                // is taken back without a Stop.
+                let focus = if (returned || back.is_some())
+                    && self.workspace.focused() == Some(target.card)
+                {
+                    dictation::focus_composer(target)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([stop, focus, back.unwrap_or_else(Task::none)]);
             }
             Action::SendQueuedNow(target) => {
                 let Some(runtime) = self
