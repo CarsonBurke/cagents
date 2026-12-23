@@ -558,11 +558,14 @@ pub struct ControlClient {
     /// The newest device reading pushed while a correlated response was
     /// pending; each is complete, so only the newest matters.
     observed_device_stats: Option<(u64, crate::device_stats::DeviceStats)>,
-    /// Native chats this connection is attached to, whose change and activity
+    /// Native chats this connection has attached to, whose change and activity
     /// notifications the daemon interleaves with responses.
     ///
     /// Attaching is only how this client earns the right to close a chat; it
-    /// reads nothing from the chat's notifications, so they are dropped.
+    /// reads nothing from the chat's notifications, so they are dropped. The
+    /// daemon can send one it was already preparing after it answers a Detach
+    /// or a close, such as the chat's usage limit, so an ID is remembered for
+    /// the connection's lifetime, as `terminal_streams` are.
     attached_chats: BTreeSet<TerminalId>,
     /// Terminal streams this connection successfully requested. Their payloads
     /// are not retained, but queued notifications can outlive a Detach reply,
@@ -2094,7 +2097,7 @@ impl ControlClient {
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ControlError> {
         let id = session.id;
-        self.attached_chats.insert(id);
+        let first = self.attached_chats.insert(id);
         let result = match self.request_strict(ClientRequest::ChatAttach {
             session: session.clone(),
         }) {
@@ -2107,16 +2110,14 @@ impl ControlClient {
                 &response,
             )),
             Err(error @ ControlError::Remote { .. }) => {
-                self.attached_chats.remove(&id);
+                if first {
+                    self.attached_chats.remove(&id);
+                }
                 return Err(error);
             }
             Err(error) => return Err(error),
         };
-        let detached = self.request_strict(ClientRequest::ChatDetach { chat_id: id });
-        if matches!(detached, Ok(ServerResponse::Detached)) {
-            self.attached_chats.remove(&id);
-        }
-        match detached {
+        match self.request_strict(ClientRequest::ChatDetach { chat_id: id }) {
             Ok(ServerResponse::Detached) => result,
             Ok(response) => Err(unexpected_response("chat history detachment", &response)),
             Err(error) => Err(error),
@@ -2168,7 +2169,7 @@ impl ControlClient {
         // The daemon subscribes this connection before it answers the
         // attachment, so the chat's notifications can arrive ahead of that
         // answer.
-        self.attached_chats.insert(chat_id);
+        let first = self.attached_chats.insert(chat_id);
         let (closed, sent) = match self.request_strict(ClientRequest::ChatAttach { session }) {
             Ok(ServerResponse::ChatAttached {
                 session: attached, ..
@@ -2191,25 +2192,20 @@ impl ControlClient {
             ),
             // The daemon refuses an attachment before it subscribes anyone.
             Err(error @ ControlError::Remote { .. }) => {
-                self.attached_chats.remove(&chat_id);
+                if first {
+                    self.attached_chats.remove(&chat_id);
+                }
                 return Err(ChatCloseError::not_sent(error));
             }
             Err(error) => return Err(ChatCloseError::not_sent(error)),
         };
-        let detached = match &closed {
-            // The daemon removed the chat, and every notification about it,
-            // before answering.
-            Ok(_) => true,
-            // The daemon answered, so the connection is still in step and can
-            // stop the notifications of a chat it did not close.
-            Err(ControlError::Remote { .. } | ControlError::UnexpectedResponse { .. }) => matches!(
-                self.request_strict(ClientRequest::ChatDetach { chat_id }),
-                Ok(ServerResponse::Detached)
-            ),
-            Err(_) => false,
-        };
-        if detached {
-            self.attached_chats.remove(&chat_id);
+        // The daemon answered without closing the chat, so the connection is
+        // still in step and can stop its notifications.
+        if matches!(
+            &closed,
+            Err(ControlError::Remote { .. } | ControlError::UnexpectedResponse { .. })
+        ) {
+            let _ = self.request_strict(ClientRequest::ChatDetach { chat_id });
         }
         closed.map_err(|error| ChatCloseError { error, sent })
     }
