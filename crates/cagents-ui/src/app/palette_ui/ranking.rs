@@ -179,6 +179,8 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         }
         Message::ResumeConversation(_) => &[
             "resume",
+            "resume conversation",
+            "conversation",
             "history",
             "old chats",
             "past chats",

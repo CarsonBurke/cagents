@@ -521,7 +521,7 @@ fn an_update_that_lost_a_console_names_its_agent() {
         failure(3)
             .notice
             .message
-            .ends_with(" In all, 3 saved sessions couldn't be verified.")
+            .ends_with(" In all, 3 saved chats and terminals couldn't be verified.")
     );
 }
 

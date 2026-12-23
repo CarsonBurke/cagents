@@ -694,6 +694,7 @@ mod tests {
                 Ok(column)
             );
         }
+        assert_eq!("started".parse::<Column>(), Ok(Column::InProgress));
         assert!("done".parse::<Column>().is_err());
     }
 

@@ -84,9 +84,13 @@ impl FromStr for Column {
     type Err = String;
 
     /// Accepts the identifier with either separator, so `in-review` and
-    /// `in_review` both name the same column.
+    /// `in_review` both name the same column, and `started`, as the board
+    /// shows the column whose identifier is `in_progress`.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        if normalized == "started" {
+            return Ok(Self::InProgress);
+        }
         Self::ALL
             .into_iter()
             .find(|column| column.as_str() == normalized)

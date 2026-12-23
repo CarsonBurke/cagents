@@ -1374,7 +1374,7 @@ impl Cagents {
             })
             .rows(
                 [
-                    ("Thread", workspace_widget::GlobalShortcut::NewThread),
+                    ("Chat", workspace_widget::GlobalShortcut::NewThread),
                     ("Terminal", workspace_widget::GlobalShortcut::NewTerminal),
                     ("Editor", workspace_widget::GlobalShortcut::NewEditor),
                 ]

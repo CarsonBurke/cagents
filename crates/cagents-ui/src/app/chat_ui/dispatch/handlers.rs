@@ -763,7 +763,7 @@ impl Cagents {
                 Some(if runtime.submit_modes().contains(&PromptMode::Steer) {
                     "The agent is working. Send your message while it works, or when it's done."
                 } else {
-                    "The agent is working. Queue your message, or send it when it's done."
+                    "The agent is working. Choose Send when it's done, or wait until it is."
                 })
             }
             _ => None,

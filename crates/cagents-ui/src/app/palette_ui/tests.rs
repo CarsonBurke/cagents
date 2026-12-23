@@ -1060,6 +1060,12 @@ fn palette_filters_commands_without_changing_workspace() {
             "{query}"
         );
     }
+    let _ = app.update_palette(Action::Query("resume conversation".into()));
+    assert!(
+        app.palette_entries()
+            .iter()
+            .any(|(_, _, message)| matches!(message, Message::ResumeConversation(_)))
+    );
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), before);
     let _ = app.update_palette(Action::Close);
     assert!(!app.palette.is_open());

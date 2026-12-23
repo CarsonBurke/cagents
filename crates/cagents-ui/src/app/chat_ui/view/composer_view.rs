@@ -641,7 +641,7 @@ impl Runtime {
                                     (
                                         Icon::Jump,
                                         "Reads messages when it's done".into(),
-                                        "Switch to its next step".into(),
+                                        "Read at its next step".into(),
                                         Some(
                                             "Reads messages when it's done. Press to read them at its next step instead",
                                         ),
@@ -650,7 +650,7 @@ impl Runtime {
                                     (
                                         Icon::Jump,
                                         "Reads messages at its next step".into(),
-                                        "Switch to when it's done".into(),
+                                        "Read when it's done".into(),
                                         Some(
                                             "Reads messages at its next step. Press to read them when it's done instead",
                                         ),

@@ -24,12 +24,12 @@ pub enum ReadOnlyReason {
 /// daemon still running from before an update writes the older one.
 const FOLDER_MISSING: [(&str, &str); 2] = [
     (
-        "This chat ran in ",
+        "This conversation ran in ",
         ", which no longer exists. Restore that folder to continue it.",
     ),
     (
         "The saved working directory ",
-        " is unavailable. Chat history is read-only.",
+        " is unavailable. Conversation history is read-only.",
     ),
 ];
 
@@ -89,7 +89,7 @@ mod tests {
     fn an_older_daemon_still_says_which_folder_is_missing() {
         assert_eq!(
             ReadOnlyReason::from(
-                "The saved working directory /work/shed is unavailable. Chat history is read-only."
+                "The saved working directory /work/shed is unavailable. Conversation history is read-only."
             ),
             ReadOnlyReason::FolderMissing("/work/shed".into())
         );
@@ -99,7 +99,7 @@ mod tests {
     fn any_other_reason_keeps_its_words() {
         for words in [
             "This automation run has finished.",
-            "The saved working directory is unavailable. Chat history is read-only.",
+            "The saved working directory is unavailable. Conversation history is read-only.",
             "",
         ] {
             let reason = ReadOnlyReason::from(words);
@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(
             written,
             serde_json::json!({"ReadOnlyHistory": {
-                "reason": "This chat ran in /work/shed, which no longer exists. Restore that folder to continue it."
+                "reason": "This conversation ran in /work/shed, which no longer exists. Restore that folder to continue it."
             }})
         );
         assert_eq!(

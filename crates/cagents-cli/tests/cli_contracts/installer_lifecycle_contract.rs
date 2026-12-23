@@ -1991,10 +1991,7 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
                 let receipt: serde_json::Value =
                     serde_json::from_slice(&fs::read(&outcome).unwrap()).unwrap();
                 assert_eq!(receipt["outcome"]["state"], "no_source");
-                assert!(
-                    !String::from_utf8_lossy(&output.stdout)
-                        .contains("background service is running")
-                );
+                assert!(!String::from_utf8_lossy(&output.stdout).contains("daemon is running"));
                 return;
             }
         }

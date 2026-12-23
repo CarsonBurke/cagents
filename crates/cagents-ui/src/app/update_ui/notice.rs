@@ -264,7 +264,9 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
             // The agents named can be only some of what wasn't found.
             let all = missing
                 .filter(|&missing| missing > 1)
-                .map(|missing| format!(" In all, {missing} saved sessions couldn't be verified."))
+                .map(|missing| {
+                    format!(" In all, {missing} saved chats and terminals couldn't be verified.")
+                })
                 .unwrap_or_default();
             let headline = format!("{summary}. Press Retry in the pane to reconnect.{all}");
             (summary, headline)

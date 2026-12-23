@@ -16039,13 +16039,13 @@ fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
             false,
             false,
             false,
-            "Queue your message, or send it when it's done.",
+            "Choose Send when it's done, or wait until it is.",
         ),
         (
             true,
             false,
             true,
-            "Queue your message, or send it when it's done.",
+            "Choose Send when it's done, or wait until it is.",
         ),
     ] {
         let (mut app, card, target) = live_app(Some("thread"));
@@ -19134,7 +19134,8 @@ fn lose_folder(app: &mut Cagents, card: CardId, source: &chat::Session, reason: 
 fn a_missing_folder_is_named_with_the_way_to_continue() {
     for reason in [
         String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into())),
-        "The saved working directory /work/shed is unavailable. Chat history is read-only.".into(),
+        "The saved working directory /work/shed is unavailable. Conversation history is read-only."
+            .into(),
     ] {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let source = reading_saved_history(&mut app, card);
@@ -19143,7 +19144,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.stopped(false, false).guidance,
-            "This chat ran in /work/shed, which no longer exists. Restore that folder to continue it."
+            "This conversation ran in /work/shed, which no longer exists. Restore that folder to continue it."
         );
         assert_eq!(
             runtime.way_back("send", false).as_deref(),

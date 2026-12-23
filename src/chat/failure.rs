@@ -244,7 +244,7 @@ pub fn answers_one_send(message: &str) -> bool {
 /// owner of the conversation or a history the other account can't take. The
 /// reason varies, so it follows in [`account_switch_refused`] and the notice
 /// keeps it under Details.
-pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This chat's account can't be used right now, and cagents couldn't move the chat to another account.";
+pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This conversation's account can't be used right now, and cagents couldn't move the conversation to another account.";
 /// The next step under [`ACCOUNT_SWITCH_REFUSED`]: the message is still in the
 /// composer, and whether sending again can help depends on the reason.
 pub const ACCOUNT_SWITCH_REFUSED_ACTION: &str = "Check the details before sending again.";
@@ -511,7 +511,7 @@ impl<'a> Failure<'a> {
             ),
             (FailureKind::OutOfMemory, _) => (
                 format!("{program} stopped because the computer ran out of memory"),
-                "Free up some memory, then resume the chat.",
+                "Free up some memory, then resume the conversation.",
             ),
             (FailureKind::CommandOutOfMemory, _) => (
                 // Its step reads "failed", as the agent reported it: this
@@ -535,7 +535,7 @@ impl<'a> Failure<'a> {
                 },
                 // The actor is still running: nothing was lost, and a read
                 // it missed is asked for again until it answers.
-                "This can happen while the computer is very busy. The chat is kept, and this clears once it answers.",
+                "This can happen while the computer is very busy. The conversation is kept, and this clears once it answers.",
             ),
         };
         if let Some(reset) = &reset {
@@ -582,7 +582,7 @@ impl<'a> Failure<'a> {
 }
 
 pub const MISSING_CLAUDE_TRANSCRIPT: &str =
-    "The saved Claude transcript is missing. Restore it to reopen this chat.";
+    "The saved Claude transcript is missing. Restore it to reopen this conversation.";
 
 pub fn missing_claude_transcript(diagnostic: &str) -> String {
     format!("{MISSING_CLAUDE_TRANSCRIPT}\n\n{diagnostic}")
@@ -1042,19 +1042,19 @@ delivery_outcomes! {
     refused send UNCONFIRMED_INPUT: "Claude couldn't accept this in time, so it was not sent.", "Try again.";
     /// The caller stopped waiting while the outcome is still unknown.
     unknown send UNACKNOWLEDGED_INPUT: "Claude hasn't confirmed this yet.",
-        "It may still go through, so check the chat before trying again.";
+        "It may still go through, so check the conversation before trying again.";
     /// An answer whose outcome is still unknown when its caller stops waiting.
     unknown send UNACKNOWLEDGED_ANSWER: "Claude hasn't confirmed this answer yet.",
-        "It may still go through, so check the chat before answering again.";
+        "It may still go through, so check the conversation before answering again.";
     /// A stop whose outcome is still unknown when its caller stops waiting.
     unknown send UNACKNOWLEDGED_STOP: "Claude hasn't confirmed the stop yet.",
-        "It may still take effect, so check the chat before trying again.";
+        "It may still take effect, so check the conversation before trying again.";
     /// A delivery whose acknowledgement was lost before it could be saved.
     unknown send LOST_DELIVERY_OUTCOME: "The outcome of this message could not be confirmed.",
-        "It may have gone through. Check the chat before sending it again.";
+        "It may have gone through. Check the conversation before sending it again.";
     /// The outcome of work already admitted could not be recorded.
     unknown send DELIVERY_HISTORY_UNAVAILABLE: "Message delivery history is unavailable.",
-        "Check the chat before sending this message again.";
+        "Check the conversation before sending this message again.";
     /// The daemon could not check or reserve the key before sending the message.
     refused send DELIVERY_NOT_SENT: "Message delivery history is unavailable, so your message wasn't sent.",
         "Try sending it again in a moment.";
@@ -1064,16 +1064,16 @@ delivery_outcomes! {
     /// Every new input while Claude has not settled an unconfirmed one for a
     /// long while. It lifts on its own once Claude settles it.
     refused send UNSETTLEABLE_INPUT: "Claude still hasn't confirmed an earlier request, so this was not sent.",
-        "Try again later. If this keeps happening, close and reopen the chat.";
+        "Try again later. If this keeps happening, close and reopen the conversation.";
     /// Every new input once Claude has refused, for good, to settle an
     /// unconfirmed one, or cannot settle inputs at all.
     refused conversation UNRESOLVABLE_INPUT: "Claude can't settle an earlier request, so this was not sent.",
-        "Close and reopen the chat to continue.";
+        "Close and reopen the conversation to continue.";
     /// Pending inputs once the proxy stopped before their outcome was known.
-    unknown conversation STOPPED_INPUT: "Claude's chat process stopped before confirming this, so it may or may not have gone through.",
-        "Check the chat before trying again.";
+    unknown conversation STOPPED_INPUT: "Claude's conversation process stopped before confirming this, so it may or may not have gone through.",
+        "Check the conversation before trying again.";
     /// A new input while the proxy reattaches to its helper.
-    refused send RECONNECTING_INPUT: "Claude is still reconnecting to this chat, so this was not sent.",
+    refused send RECONNECTING_INPUT: "Claude is still reconnecting to this conversation, so this was not sent.",
         "Try again in a moment.";
     /// A new input beyond the requests already waiting.
     refused send CROWDED_INPUT: "Too many requests are waiting for Claude, so this was not sent.",
@@ -1086,50 +1086,50 @@ delivery_outcomes! {
         "Shorten it or split it into smaller messages.";
     /// A request from a window the conversation stopped serving, as when it
     /// restarted and the window has not reconnected to the new one yet.
-    refused send DETACHED_REQUEST: "This window isn't connected to the chat right now, so this was not sent.",
-        "Reconnect the chat, then try again.";
+    refused send DETACHED_REQUEST: "This window isn't connected to the conversation right now, so this was not sent.",
+        "Reconnect the conversation, then try again.";
     /// A request to an agent whose conversation restarted when the agent
     /// could not safely move to the new one, as when nothing proved the
     /// earlier one had stopped.
-    refused send UNFOLLOWED_RESTART: "This chat restarted, and its agent couldn't safely move to the new one, so this was not sent.",
-        "Try again. If this keeps happening, close and reopen the chat.";
+    refused send UNFOLLOWED_RESTART: "This conversation restarted, and its agent couldn't safely move to the new one, so this was not sent.",
+        "Try again. If this keeps happening, close and reopen the conversation.";
     /// An input to a helper whose conversation is closing.
-    refused conversation CLOSING_INPUT: "Claude's chat is closing, so this was not sent.",
-        "Reopen the chat to continue.";
+    refused conversation CLOSING_INPUT: "Claude's conversation is closing, so this was not sent.",
+        "Reopen the conversation to continue.";
     /// An input to a helper handing its conversation to an updated daemon.
-    refused send HANDOVER_INPUT: "Claude's chat is moving to the updated cagents service, so this was not sent.",
+    refused send HANDOVER_INPUT: "Claude's conversation is moving to the updated cagents service, so this was not sent.",
         "Try again in a moment.";
     /// An input after the helper lost track of earlier outcomes.
-    refused conversation DISCONTINUOUS_INPUT: "Claude can't confirm earlier work in this chat, so this was not sent.",
-        "Start a new chat to continue.";
+    refused conversation DISCONTINUOUS_INPUT: "Claude can't confirm earlier work in this conversation, so this was not sent.",
+        "Start a new conversation to continue.";
     /// An input whose frame arrived altered.
     refused send DAMAGED_INPUT: "This request was damaged on its way to Claude, so it was not sent.",
         "Try again.";
     /// An intact input that the helper's protocol does not describe.
-    refused conversation UNSUPPORTED_INPUT: "Claude's chat process doesn't support this request, so it was not sent.",
-        "Close and reopen the chat to continue.";
+    refused conversation UNSUPPORTED_INPUT: "Claude's conversation process doesn't support this request, so it was not sent.",
+        "Close and reopen the conversation to continue.";
     /// Any input once the proxy has stopped.
-    refused conversation UNAVAILABLE_INPUT: "Claude's chat process is no longer reachable, so this was not sent.",
-        "Close and reopen the chat to continue.";
+    refused conversation UNAVAILABLE_INPUT: "Claude's conversation process is no longer reachable, so this was not sent.",
+        "Close and reopen the conversation to continue.";
     /// A send that needed an automatic account switch the daemon refused
     /// while it finished another operation. The conversation stayed on its
     /// account, and the message is still in the composer, so sending again
     /// is the retry.
-    refused send ACCOUNT_SWITCH_BUSY: "Your message wasn't sent. This chat's account can't be used right now, and the background service was busy finishing something else, so it couldn't move the chat to another account.",
+    refused send ACCOUNT_SWITCH_BUSY: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon was busy finishing something else, so it couldn't move the conversation to another account.",
         "Send again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
     /// the connection but never answered it. Nothing was asked of it, so the
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
-    refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This chat's account can't be used right now, and the background service didn't respond in time to move the chat to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
+        "Send again, or restart the daemon if this keeps happening.";
     /// A send that needed an automatic account switch, when no daemon could
     /// be reached to ask: its socket was missing or refused the connection,
     /// the connection closed before its handshake, or it speaks another
     /// protocol. Nothing was asked, so the conversation stayed on its
     /// account; a daemon that is gone or mismatched has its own banner.
-    refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This chat's account can't be used right now, and the background service couldn't be reached to move the chat to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon couldn't be reached to move the conversation to another account.",
+        "Send again, or restart the daemon if this keeps happening.";
 }
 
 impl DeliveryOutcome {
@@ -1168,7 +1168,7 @@ mod tests {
             DeliveryOutcome::parse(delivery::UNACKNOWLEDGED_INPUT),
             Some(DeliveryOutcome {
                 summary: "Claude hasn't confirmed this yet.",
-                action: "It may still go through, so check the chat before trying again.",
+                action: "It may still go through, so check the conversation before trying again.",
                 unknown: true,
                 notice: true,
             })

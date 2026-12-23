@@ -231,7 +231,7 @@ fn a_delivery_outcome_notice_shows_its_own_next_step_once() {
     assert_eq!(outcome.summary, "Claude hasn't confirmed this yet.");
     assert_eq!(
         outcome.guidance,
-        "It may still go through, so check the chat before trying again."
+        "It may still go through, so check the conversation before trying again."
     );
     // An outcome is recognised only by its whole text, so the notice's
     // summary and next step are everything its details would show: they
