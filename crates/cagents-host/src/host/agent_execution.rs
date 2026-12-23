@@ -3362,7 +3362,12 @@ pub(super) fn close_owned(
                         .map_err(|error| error.message)?
                 };
                 if let Some(target) = hosted {
-                    super::chat::close_captured(host, target).map_err(|error| error.message)?;
+                    // Its process can end long before this has closed it.
+                    super::unfinished::ask_agent_to_stop(host, session.id, true);
+                    super::chat::close_captured(host, target).map_err(|error| {
+                        super::unfinished::ask_agent_to_stop(host, session.id, false);
+                        error.message
+                    })?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     super::chat::close_retained_native(host, session)?;
                 } else if lost_with_earlier_boot(host, &agent, pending.as_ref()) {

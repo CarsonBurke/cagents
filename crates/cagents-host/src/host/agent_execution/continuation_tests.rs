@@ -2686,7 +2686,7 @@ fn session(host: &SharedHost, agent: AgentId) -> TerminalId {
 
 /// The computer shuts down while the agent works. It goes on as the same run
 /// once cagents runs again, looks at what it had done first, and has the
-/// permission mode a person chose for it meanwhile.
+/// permission mode it had by then.
 #[test]
 fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     if isolated("host::agent_execution::continuation::tests::an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had").is_some() {
@@ -2701,6 +2701,12 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
         agent.chat.root.join("turn-open").exists()
     });
     agent.chat.keep_history(&[]);
+    // Its mode is read from it too, as an approved plan changes that as well.
+    with_registry(&agent.chat.host, |registry| {
+        registry.choose_agent_mode(agent.agent, None)
+    })
+    .unwrap();
+    keep_modes(&agent.chat.host);
     // The next look must not find it before the daemon is gone.
     agent.chat.courier = None;
     cut_off_at_exit(&agent.chat.host);

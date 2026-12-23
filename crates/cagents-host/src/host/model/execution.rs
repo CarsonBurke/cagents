@@ -671,7 +671,8 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
         .ok_or("Agent run revision exhausted")?;
     let id = run.id.to_string();
     tx.execute(
-        "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3 WHERE id = ?1",
+        "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3, stop_asked = 0
+         WHERE id = ?1",
         params![id, run.revision, encode(&run)?],
     )?;
     let resumption =

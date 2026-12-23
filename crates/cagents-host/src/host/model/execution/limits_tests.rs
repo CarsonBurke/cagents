@@ -588,6 +588,25 @@ fn a_run_someone_else_decides_about_is_only_interrupted() {
     }
 }
 
+/// Work someone asked to stop doesn't start again because its process ended
+/// before it had. One whose provider refused to stop still goes on.
+#[test]
+fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
+    for refused in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        registry.ask_agent_to_stop(chat, true).unwrap();
+        if refused {
+            registry.ask_agent_to_stop(chat, false).unwrap();
+        }
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        assert_eq!(registry.agent_run_was_cut_off(run).unwrap(), refused);
+        let state = registry.agent_run(run).unwrap().state;
+        assert_eq!(state == State::Interrupted, !refused);
+    }
+}
+
 /// An older daemon would send a cut off run on as one a limit stopped.
 #[test]
 fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {

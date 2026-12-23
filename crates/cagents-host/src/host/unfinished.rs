@@ -1007,13 +1007,35 @@ pub(super) fn stopping(
     let stopping = chat
         .zip(unfinished.as_ref())
         .filter(|(chat, unfinished)| unfinished.stop(*chat, handle.turn_generation()));
+    if let Some(chat) = chat {
+        ask_agent_to_stop(host, chat, true);
+    }
     let interrupted = interrupt();
-    if let Some((chat, unfinished)) = stopping
-        && matches!(interrupted, Err(Rejection::Refused(_)))
-    {
-        unfinished.not_stopping(chat);
+    if matches!(interrupted, Err(Rejection::Refused(_))) {
+        if let Some((chat, unfinished)) = stopping {
+            unfinished.not_stopping(chat);
+        }
+        if let Some(chat) = chat {
+            ask_agent_to_stop(host, chat, false);
+        }
     }
     interrupted
+}
+
+/// Saves whether the agent in `chat`, if one is, was asked to stop, so that a
+/// daemon that starts before it has doesn't have it go on. The caller doesn't
+/// hold the registry.
+pub(super) fn ask_agent_to_stop(host: &HostLock, chat: TerminalId, asked: bool) {
+    let Some(registry) = host.services().execution_registry() else {
+        return;
+    };
+    let saved = registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ask_agent_to_stop(chat, asked);
+    if let Err(error) = saved {
+        tracing::warn!(%chat, %error, "cannot save that an agent was asked to stop");
+    }
 }
 
 /// `id` was just put in `chats`: what it does now, which nothing announced

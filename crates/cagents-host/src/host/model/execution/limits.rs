@@ -112,12 +112,13 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
     .map_err(|error| error.to_string())
 }
 
-/// A run can be cut off rather than stopped at a limit, and an agent keeps the
-/// permission mode a person chose for it.
+/// A run can be cut off rather than stopped at a limit, unless it was asked to
+/// stop first, and an agent keeps the permission mode it had.
 pub(in crate::host::model) fn migrate_cuts(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "ALTER TABLE agent_run_limits ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
-         ALTER TABLE agent_policies ADD COLUMN permission_mode TEXT;",
+         ALTER TABLE agent_policies ADD COLUMN permission_mode TEXT;
+         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;",
     )
     .map_err(|error| error.to_string())
 }
@@ -154,7 +155,8 @@ pub(in crate::host::model) fn downgrade_cuts(tx: &Transaction<'_>) -> Result<(),
              WHERE run IN (SELECT run FROM agent_run_limits WHERE cut = 1);
          DELETE FROM agent_run_limits WHERE cut = 1;
          ALTER TABLE agent_run_limits DROP COLUMN cut;
-         ALTER TABLE agent_policies DROP COLUMN permission_mode;",
+         ALTER TABLE agent_policies DROP COLUMN permission_mode;
+         ALTER TABLE agent_runs DROP COLUMN stop_asked;",
     )
     .map_err(|error| error.to_string())
 }
@@ -282,7 +284,9 @@ pub(super) fn hold(
         return Ok(None);
     }
     let stops = match stopped(tx, run.id)? {
-        Some(last) if now_ms < last.stopped_ms.saturating_add(RECURS_WITHIN_MS) => last.stops + 1,
+        Some(last) if !last.cut && now_ms < last.stopped_ms.saturating_add(RECURS_WITHIN_MS) => {
+            last.stops + 1
+        }
         _ => 1,
     };
     if stops > MOST_STOPS {
@@ -322,7 +326,7 @@ pub(super) fn cut_off(
     run: &Run,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? {
+    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? || stop_asked(tx, run.id)? {
         return Ok(None);
     }
     let agent = read_agent(tx, run.agent)?;
@@ -358,6 +362,15 @@ pub(super) fn cut_off(
         ],
     )?;
     Ok(Some(run))
+}
+
+/// Whether someone asked that `run` stop, which it had not when last heard of.
+fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Whether the daemon decides what `agent` does next in its conversation.
@@ -547,8 +560,61 @@ impl Registry {
         Ok(cut)
     }
 
-    /// The permission mode a person chose for `agent`, after it was started
-    /// with another.
+    /// Someone asks the agent in `chat` to stop, or, where `asked` is false,
+    /// its provider refused to. What it does now doesn't go on by itself if
+    /// its process ends before it has stopped.
+    pub(in crate::host) fn ask_agent_to_stop(
+        &mut self,
+        chat: TerminalId,
+        asked: bool,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE agent_runs SET stop_asked = ?2
+                 WHERE state IN ('running', 'waiting') AND stop_asked != ?2
+                   AND agent IN (SELECT id FROM agents WHERE session_id = ?1)",
+                params![chat.to_string(), asked],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Each agent in a turn, with its conversation and the permission mode
+    /// saved for it.
+    pub(in crate::host) fn working_agent_modes(
+        &self,
+    ) -> Result<Vec<(AgentId, TerminalId, Option<String>)>, String> {
+        let rows = self
+            .db
+            .prepare_cached(
+                "SELECT DISTINCT a.id, a.session_id, p.permission_mode
+                 FROM agent_runs r JOIN agents a ON a.id = r.agent
+                 LEFT JOIN agent_policies p ON p.agent = a.id
+                 WHERE r.state IN ('running', 'waiting') AND a.session_id IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
+            .map(|(agent, chat, mode)| {
+                Ok((
+                    agent.parse().map_err(|_| "Invalid stored agent ID")?,
+                    chat.parse().map_err(|_| "Invalid stored session ID")?,
+                    mode,
+                ))
+            })
+            .collect()
+    }
+
+    /// The permission mode `agent` had when last at work, or that a person
+    /// chose for it since.
     pub(in crate::host) fn agent_chosen_mode(
         &self,
         agent: AgentId,
@@ -564,8 +630,8 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Keeps `mode` as the one a person chose for `agent`, for a process that
-    /// starts when nothing else knows it.
+    /// Keeps `mode` as the one `agent` has, for a process that starts when
+    /// nothing else knows it.
     pub(in crate::host) fn choose_agent_mode(
         &mut self,
         agent: AgentId,
