@@ -25,3 +25,13 @@ impl FileRevision {
         self.device == other.device && self.inode == other.inode
     }
 }
+
+/// When a file was last written, in Unix milliseconds.
+pub(super) fn modified_unix_ms(metadata: &Metadata) -> Option<u64> {
+    let since_epoch = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(since_epoch.as_millis()).ok()
+}

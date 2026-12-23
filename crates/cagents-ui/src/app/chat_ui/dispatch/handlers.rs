@@ -394,8 +394,8 @@ impl Cagents {
                 let activity = runtime.observed_activity(state);
                 runtime.follow_snapshot(activity.state);
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
-                let reported_limit =
-                    previous != runtime.usage_limit && runtime.usage_limit.is_some();
+                let limit_changed = previous != runtime.usage_limit;
+                let reported_limit = limit_changed && runtime.usage_limit.is_some();
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
@@ -405,7 +405,7 @@ impl Cagents {
                 // channel names, including secondary conversations. Only
                 // the current primary may publish a channel suggestion.
                 let observed_name = self.observe_channel_name(target, &snapshot);
-                let title = observed_name.as_ref().map(|(title, _)| title.clone());
+                let title = observed_name.clone();
                 if needs_name && let Some((name, source)) = observed_name {
                     self.publish_observed_channel_name(target, name, source);
                 }
@@ -418,11 +418,14 @@ impl Cagents {
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
                 self.sync_decision_inbox_summary();
                 self.sidebar_state.set_card_limited(target.card, limited);
+                if limit_changed {
+                    self.refresh_candidate_halts();
+                }
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
                 self.trim_warm_chats();
-                if title.is_some_and(|title| self.apply_reported_title(target.card, title))
+                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
                     || queue_changed
                     || restored_waiting
                     || draft_echo_settled
@@ -468,8 +471,13 @@ impl Cagents {
             Wake::Limit => {
                 let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                 let limited = runtime.usage_limit.is_some();
-                let reported_limit = limited && previous != runtime.usage_limit;
+                let limit_changed = previous != runtime.usage_limit;
+                let reported_limit = limited && limit_changed;
+                runtime.release_refused_send();
                 self.sidebar_state.set_card_limited(target.card, limited);
+                if limit_changed {
+                    self.refresh_candidate_halts();
+                }
                 if reported_limit {
                     self.refresh_alternates_for_limit(target)
                 } else {
@@ -715,6 +723,7 @@ impl Cagents {
                 runtime.release_followups(runtime.snapshot.turn_generation);
             }
             runtime.error = None;
+            runtime.note_written();
             let _ = runtime.present();
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);

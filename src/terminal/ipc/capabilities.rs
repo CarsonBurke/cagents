@@ -33,7 +33,6 @@ pub enum Capability {
     TerminalHookActivity,
     CandidateRevision,
     CandidateList,
-    CandidateSteward,
     DeviceAccountsHistory,
     AutomationRunDetail,
     AutomationOpenPane,
@@ -61,8 +60,11 @@ pub enum Capability {
     ChatUnfinished,
     MobileSessionsV2,
     SessionListingV2,
+    ChatLatest,
     DeviceAccountModels,
     UsageReport,
+    WorkHolders,
+    WorkShow,
 }
 
 impl Capability {
@@ -87,7 +89,6 @@ impl Capability {
         Self::TerminalHookActivity,
         Self::CandidateRevision,
         Self::CandidateList,
-        Self::CandidateSteward,
         Self::DeviceAccountsHistory,
         Self::AutomationRunDetail,
         Self::AutomationOpenPane,
@@ -115,8 +116,11 @@ impl Capability {
         Self::ChatUnfinished,
         Self::MobileSessionsV2,
         Self::SessionListingV2,
+        Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::UsageReport,
+        Self::WorkHolders,
+        Self::WorkShow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -141,7 +145,6 @@ impl Capability {
             Self::TerminalHookActivity => "terminal.hook_activity.v1",
             Self::CandidateRevision => "candidate.revision.v1",
             Self::CandidateList => "candidate.list.v1",
-            Self::CandidateSteward => "candidate.steward.v1",
             Self::DeviceAccountsHistory => "device.accounts.history.v1",
             Self::AutomationRunDetail => "automation.run_detail.v1",
             Self::AutomationOpenPane => "automation.open_pane.v1",
@@ -169,8 +172,11 @@ impl Capability {
             Self::ChatUnfinished => "chat.unfinished.v1",
             Self::MobileSessionsV2 => "mobile.sessions.v2",
             Self::SessionListingV2 => "agent.session_listing.v2",
+            Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::UsageReport => "usage.report.v1",
+            Self::WorkHolders => "work.holders.v1",
+            Self::WorkShow => "work.show.v1",
         }
     }
 

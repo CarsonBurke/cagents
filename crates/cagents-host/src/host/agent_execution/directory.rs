@@ -4,8 +4,7 @@
 mod hosted;
 
 use hosted::hosted_sessions;
-pub(super) use hosted::live_session;
-pub(in crate::host) use hosted::{Live, live_sessions, tally};
+pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
 
 use super::{SharedHost, caller, registry};
 use crate::host::model::SessionDirectorySnapshot;
@@ -22,7 +21,7 @@ use crate::{
     },
     model::{ChannelId, TerminalId},
     project_location::{Placement, place_among},
-    workspace_model::ModelProject,
+    workspace_model::{ModelProject, NEW_CHAT, is_unnamed_chat},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -300,7 +299,7 @@ pub(super) fn list(
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
-    let (model, agents, scopes, delegations, lineages, succession, channel_history) = {
+    let (model, agents, scopes, delegations, lineages, succession, channel_history, names) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.with_session_directory(|model| {
@@ -385,6 +384,10 @@ pub(super) fn list(
                     }
                 }
             }
+            let names = live
+                .iter()
+                .map(|entry| Ok((entry.id, registry.saved_names(entry.id)?)))
+                .collect::<Result<HashMap<_, _>, String>>()?;
             Ok((
                 model,
                 agents,
@@ -393,9 +396,18 @@ pub(super) fn list(
                 lineages,
                 succession,
                 channel_history,
+                names,
             ))
         })?
     };
+    // A chat's saved title may be the name Muse picked for it.
+    for entry in &mut live {
+        if let (Some(launch), Some(title)) = (saved.get(&entry.id), &entry.title)
+            && let Some(title) = crate::agent::muse::instead_of_own_name(launch, title)
+        {
+            entry.title = Some(title).filter(|title| !is_unnamed_chat(title, launch.provider));
+        }
+    }
     let lineage = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
     // A plain shell is listed only where it matters: as the caller, or as the
     // session that owns a listed agent.
@@ -528,13 +540,14 @@ pub(super) fn list(
                 .then(|| lineage_channel.clone())
                 .flatten(),
             provider: live.provider,
-            // Channel metadata supplies a fallback when the provider has no
-            // title, except where it would name the caller's own channel, or
-            // every member of one alike. A terminal agent's own title comes
-            // last. The terminal pane prefers a meaningful title set by the
-            // terminal itself.
-            title: live
-                .title
+            // The name its tab has. A terminal agent without one is listed
+            // by its channel's, except where that would name the caller's own
+            // channel or every member of one alike, and last by its
+            // terminal's title.
+            title: names
+                .get(&live.id)
+                .and_then(|names| live.name(names))
+                .or_else(|| (live.surface == Surface::Chat).then(|| NEW_CHAT.to_owned()))
                 .or_else(|| {
                     channel
                         .filter(|channel| !members && Some(*channel) != caller_channel)
@@ -749,7 +762,9 @@ fn saved_chats(
                 id: session.id,
                 surface: Surface::Chat,
                 provider: Some(session.launch.provider),
-                title: Some(pane.shown_title().to_owned()).filter(|title| !title.is_empty()),
+                title: Some(pane.title.clone()).filter(|title| {
+                    !title.trim().is_empty() && !is_unnamed_chat(title, session.launch.provider)
+                }),
                 terminal_title: None,
                 state: ActivityState::Idle,
                 background: None,

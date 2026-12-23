@@ -530,9 +530,7 @@ fn terminal_ordinals_survive_an_unrelated_tab_closing() {
     let before = app.card_chrome[&survivor].title.clone();
     assert!(before.ends_with("(3)"), "{before}");
     assert_eq!(
-        app.card_chrome[&survivor]
-            .terminal_ordinal_suffix
-            .as_deref(),
+        app.card_chrome[&survivor].number_suffix.as_deref(),
         Some(" (3)")
     );
     Arc::make_mut(&mut app.durable).cards.remove(0);
@@ -563,13 +561,13 @@ fn only_terminals_titled_alike_show_their_numbers() {
     let mut app = tab_fixture(3, 1600.0);
     let ids: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
     for id in &ids {
-        assert!(app.card_chrome[id].terminal_ordinal_suffix.is_some());
+        assert!(app.card_chrome[id].number_suffix.is_some());
     }
     // An agent names its tab; the shells beside it keep their numbers.
     app.apply_reported_title(ids[0], "agy · casmi".into());
     drop(app.sync_scoped_chrome(&[ids[0]]));
     assert_eq!(app.card_chrome[&ids[0]].title, "agy · casmi");
-    assert_eq!(app.card_chrome[&ids[0]].terminal_ordinal_suffix, None);
+    assert_eq!(app.card_chrome[&ids[0]].number_suffix, None);
     assert!(app.card_chrome[&ids[1]].title.ends_with(" (2)"));
     // Once no other tab shares its title, a shell's number goes too.
     app.apply_reported_title(ids[1], "Offline-mode cleanup".into());
@@ -579,7 +577,7 @@ fn only_terminals_titled_alike_show_their_numbers() {
         .zip(["agy · casmi", "Offline-mode cleanup", "Terminal"])
     {
         assert_eq!(app.card_chrome[id].title, title);
-        assert_eq!(app.card_chrome[id].terminal_ordinal_suffix, None);
+        assert_eq!(app.card_chrome[id].number_suffix, None);
     }
     // Titled alike again, both show the numbers they always had, and
     // the scoped pass agrees with the full one.
@@ -1945,6 +1943,43 @@ fn a_header_tooltip_does_not_hide_the_notices_popup() {
     for id in ["tooltip", "notices"] {
         assert!(shown.0.contains(&Id::new(id)), "{id} is drawn");
     }
+}
+
+/// #2203: the window controls show only icons, so each says what it does.
+#[test]
+fn the_window_controls_say_what_they_do() {
+    use iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+
+    let renderer = crate::app::tests::headless_renderer();
+    let names = |maximized: bool| -> Vec<Option<String>> {
+        let mut header: Element<'static, Message> = widget::header_bar()
+            .maximized(maximized)
+            .on_minimize(Message::NativeWindowAction(cosmic::app::Action::Minimize))
+            .on_maximize(Message::NativeWindowAction(cosmic::app::Action::Maximize))
+            .on_close(Message::NativeWindowAction(cosmic::app::Action::Close))
+            .into();
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(800.0, 600.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|node| node.node().role() == Role::Button)
+            .map(|node| node.node().label().map(str::to_owned))
+            .collect()
+    };
+    let named = |labels: [&str; 3]| labels.map(|label| Some(label.to_owned()));
+    assert_eq!(names(false), named(["Minimize", "Maximize", "Close"]));
+    assert_eq!(names(true), named(["Minimize", "Restore", "Close"]));
 }
 
 #[test]

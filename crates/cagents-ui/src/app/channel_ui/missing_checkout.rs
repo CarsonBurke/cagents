@@ -478,7 +478,7 @@ impl Cagents {
         let footer = missing
             .detail
             .filter(|_| details_open)
-            .map(|detail| notice_surface_details(detail));
+            .map(notice_surface_details);
         notice_surface_with_footer(
             severity,
             design::body(text).width(Length::Fill).into(),

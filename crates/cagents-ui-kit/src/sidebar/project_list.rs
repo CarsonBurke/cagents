@@ -4601,7 +4601,7 @@ pub(super) struct ChannelContextCommand(
 );
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
-pub(super) const MARK_DONE_LABEL: &str = "Mark as done";
+pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
 
 /// What a row's menu calls opening it in a new slot of the workspace.
 const NEW_SLOT_LABEL: &str = "Open in new slot";

@@ -2058,6 +2058,35 @@ fn resident_naming_does_not_need_a_helper_socket() {
     assert_eq!(actor.conversation_title().unwrap(), (None, None));
     assert!(!actor.0.socket.exists());
 }
+/// Muse's own names and a title a provider withdrew were saved as the
+/// channel's, which gives them up only when told there is none.
+#[test]
+fn a_helper_says_that_the_provider_withdrew_its_title() {
+    let fixture = resident_fixture();
+    let report = || {
+        let reply = serde_json::to_value(fixture.server.resident().unwrap()).unwrap();
+        serde_json::from_value::<Resident>(reply).unwrap()
+    };
+    assert!(!RemoteActor::naming_of(&report()).provider_cleared);
+    fixture
+        .server
+        .actor
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .provider_title_cleared = true;
+    let naming = RemoteActor::naming_of(&report());
+    assert!(naming.provider_cleared && naming.provider.is_none());
+
+    let mut older = serde_json::to_value(report()).unwrap();
+    older
+        .as_object_mut()
+        .unwrap()
+        .remove("provider_title_cleared");
+    let older = serde_json::from_value::<Resident>(older).unwrap();
+    assert!(!RemoteActor::naming_of(&older).provider_cleared);
+}
 /// The daemon asks for this state after every update of a conversation, so
 /// wording notices for it would read the response's Markdown each time.
 #[test]

@@ -659,6 +659,17 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
         "{failing}"
     );
+    // GitHub was asked whether it conflicts, and doesn't know yet.
+    set(&mut item, |pull_request| {
+        pull_request.created_at = Some("2026-10-20T00:00:00Z".to_owned());
+    });
+    let checking = name(&item);
+    assert!(
+        checking.contains(
+            "#48, 2 checks fail, Checks: 2 failing, 3 passed, Checking for merge conflicts, "
+        ),
+        "{checking}"
+    );
     set(&mut item, |pull_request| {
         pull_request.mergeable = Some(false);
     });
@@ -667,6 +678,19 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
         "{conflicting}"
     );
+    set(&mut item, |pull_request| {
+        pull_request.mergeable = Some(true);
+        pull_request.review = Some(work::Review::ChangesRequested);
+    });
+    let reviewed = name(&item);
+    assert!(
+        reviewed.contains("#48, Changes requested, Checks: 2 failing, 3 passed, 3 files"),
+        "{reviewed}"
+    );
+    set(&mut item, |pull_request| {
+        pull_request.mergeable = Some(false);
+        pull_request.review = None;
+    });
     item.sessions = vec![work::Session {
         id: TerminalId::new(),
         provider: Some(Provider::Claude),
@@ -685,6 +709,213 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     set(&mut item, |pull_request| pull_request.read = None);
     let lapsed = name(&item);
     assert!(lapsed.contains(", Labels stay upright"), "{lapsed}");
+    set(&mut item, |pull_request| pull_request.mergeable = None);
+    let lapsed = name(&item);
+    assert!(!lapsed.contains("merge conflicts"), "{lapsed}");
+}
+
+/// A chat nobody asked to stop, as the daemon says it.
+fn cut_off(at_ms: Option<u64>) -> Halt {
+    Halt::Stopped(crate::chat::unfinished::Fact {
+        kind: crate::chat::unfinished::CUT_OFF.into(),
+        words: "cut off".into(),
+        unfinished: true,
+        at_ms,
+        detail: Some("1 command was still running: Run the tests".into()),
+        pull_request: None,
+    })
+}
+
+fn row_name(state: &State) -> String {
+    accessible_nodes(state)
+        .iter()
+        .find(|node| node.node().role() == Role::ListBoxOption)
+        .and_then(|node| node.node().label().map(str::to_owned))
+        .expect("the row")
+}
+
+/// An agent that can't go on is said on its row: the one in the worktree, or
+/// the one that filed the work, whose exited chat the board no longer lists.
+/// Another at work there speaks for the row instead.
+#[test]
+fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
+    let mut filed_work = candidate(1, "Filed", NOW);
+    filed_work.project = "/atlas/.git".into();
+    filed_work.branch = "feat/labels".into();
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    let state = |item: &Item, halts: &[(TerminalId, Halt)]| {
+        let mut state = viewing(
+            board(&["atlas"], vec![item.clone()]),
+            vec![filed_work.clone()],
+        );
+        state.set_halts(halts.iter().cloned().collect());
+        state
+    };
+    let limit = Halt::OutOfUsage("Out of usage until 17:00".into());
+
+    let author = state(&item, &[(session(1), cut_off(None))]);
+    let name = row_name(&author);
+    assert!(
+        name.starts_with("Open Filed, local, Cut off. Open its chat to carry on, "),
+        "{name}"
+    );
+    let stranger = state(&item, &[(session(2), cut_off(None))]);
+    assert!(!row_name(&stranger).contains("Cut off"));
+
+    let agent = |id, state| work::Session {
+        id: session(id),
+        provider: Some(Provider::Claude),
+        title: None,
+        state,
+        background: None,
+    };
+    // A limit is told from work even where the provider still says it works.
+    item.sessions = vec![agent(2, ActivityState::Working)];
+    let limited = state(&item, &[(session(2), limit.clone())]);
+    let name = row_name(&limited);
+    assert!(name.contains(", Out of usage until 17:00, "), "{name}");
+    assert!(!name.contains("an agent is working"), "{name}");
+    let both = state(
+        &item,
+        &[(session(1), cut_off(None)), (session(2), limit.clone())],
+    );
+    assert!(row_name(&both).contains(", Cut off. "));
+    item.sessions = vec![agent(2, ActivityState::Idle)];
+    let mut two = state(
+        &item,
+        &[(session(1), cut_off(None)), (session(2), cut_off(None))],
+    );
+    two.update(Action::SelectAll);
+    let Some(Effect::Settle(mut settled)) = two.update(Action::SettleSelected).pop() else {
+        panic!("both stopped");
+    };
+    settled.sort();
+    assert_eq!(settled, [session(1), session(2)]);
+    item.sessions = vec![agent(2, ActivityState::Approval)];
+    let asking = row_name(&state(&item, &[(session(2), limit.clone())]));
+    assert!(asking.contains("Waiting for your permission"), "{asking}");
+    assert!(!asking.contains("Out of usage"), "{asking}");
+
+    // Tried again, it is at work before the daemon takes its record back.
+    item.sessions = vec![agent(2, ActivityState::Working)];
+    let again = row_name(&state(&item, &[(session(2), cut_off(None))]));
+    assert!(again.contains("an agent is working"), "{again}");
+    assert!(!again.contains("Cut off"), "{again}");
+    // A command it left running doesn't make up for a turn that ended early.
+    item.sessions = vec![agent(2, ActivityState::LeftRunning)];
+    assert!(row_name(&state(&item, &[(session(2), cut_off(None))])).contains(", Cut off. "));
+
+    item.sessions = vec![agent(3, ActivityState::Working)];
+    let carried_on = state(&item, &[(session(1), cut_off(None))]);
+    assert!(!row_name(&carried_on).contains("Cut off"));
+}
+
+/// An agent that filed several pieces of work stopped on one of them.
+#[test]
+fn a_stop_marks_only_the_work_its_agent_was_last_on() {
+    let by_one = |id: u128, created_ms| Candidate {
+        project: "/atlas/.git".into(),
+        worktree: format!("/trees/atlas-{id}").into(),
+        branch: id.to_string(),
+        author: candidate(1, "", 0).author,
+        ..candidate(id, &format!("Work {id}"), created_ms)
+    };
+    let filed = vec![by_one(1, NOW - 2), by_one(2, NOW - 1), by_one(3, NOW)];
+    let marked = |items: Vec<Item>, filed: &[Candidate]| {
+        let mut state = viewing(board(&["atlas"], items), filed.to_vec());
+        state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+        let mut marked: Vec<_> = state
+            .rows
+            .iter()
+            .filter(|row| state.halt(row).is_some())
+            .map(|row| row.title.clone())
+            .collect();
+        marked.sort();
+        marked
+    };
+    let items = || ["1", "2", "3"].map(|name| branch("atlas", name, "wip", 1));
+    // Once it exits, the last it filed is all there is to go by.
+    assert_eq!(marked(items().to_vec(), &filed), ["Work 3"]);
+    let there = || work::Session {
+        id: session(1),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+        background: None,
+    };
+    // It went back to the first, or on to work nobody filed.
+    let mut back = items();
+    back[0].sessions = vec![there()];
+    assert_eq!(marked(back.to_vec(), &filed), ["Work 1"]);
+    let mut on = items().to_vec();
+    let mut unfiled = branch("atlas", "4", "Work 4", 1);
+    unfiled.sessions = vec![there()];
+    on.push(unfiled);
+    assert_eq!(marked(on.clone(), &filed), ["Work 4"]);
+    // The main checkout is where it filed from, not other work.
+    on[3].worktree.as_mut().unwrap().primary = true;
+    assert!(marked(on, &filed).contains(&"Work 3".to_owned()));
+}
+
+/// Its agent having stopped doesn't hide what blocks the work.
+#[test]
+fn a_row_says_both_that_its_agent_stopped_and_what_blocks_the_work() {
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    item.pull_request = Some(work::PullRequest {
+        read: Some(work::Read {
+            at_unix_ms: NOW,
+            reader: 1,
+        }),
+        ..pull_request(48, "Labels")
+    });
+    item.sessions = vec![work::Session {
+        id: session(2),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+        background: None,
+    }];
+    let name = |change: fn(&mut work::PullRequest), halt: Halt| {
+        let mut item = item.clone();
+        change(item.pull_request.as_mut().unwrap());
+        let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
+        state.set_halts(HashMap::from([(session(2), halt)]));
+        row_name(&state)
+    };
+    let conflicting = name(
+        |pull_request| pull_request.mergeable = Some(false),
+        cut_off(None),
+    );
+    assert!(
+        conflicting.contains(", Cut off, Has merge conflicts, "),
+        "{conflicting}"
+    );
+    assert_eq!(conflicting.matches("merge conflicts").count(), 1);
+    let reviewed = name(
+        |pull_request| pull_request.review = Some(work::Review::ChangesRequested),
+        Halt::OutOfUsage("Out of usage".into()),
+    );
+    assert!(
+        reviewed.contains(", Out of usage, Changes requested, "),
+        "{reviewed}"
+    );
+}
+
+/// The person can be done with what an agent left without opening its chat.
+#[test]
+fn the_selected_work_whose_agents_stopped_is_marked_as_done() {
+    let mut state = listed(vec![candidate(1, "One", 10), candidate(2, "Two", 20)]);
+    state.set_halts(HashMap::from([
+        (session(1), cut_off(None)),
+        (session(2), Halt::OutOfUsage("Out of usage".into())),
+    ]));
+    assert!(state.update(Action::SettleSelected).is_empty());
+    state.update(Action::SelectAll);
+    let effects = state.update(Action::SettleSelected);
+    assert!(
+        matches!(&effects[..], [Effect::Settle(chats)] if *chats == [session(1)]),
+        "{effects:?}"
+    );
 }
 
 /// A page on `candidate`, read once.

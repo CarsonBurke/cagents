@@ -367,7 +367,7 @@ impl Cagents {
                     (Vec::new(), Vec::new())
                 };
                 let channel_name = self.observe_channel_name(target, &snapshot);
-                let title = channel_name.as_ref().map(|(title, _)| title.clone());
+                let title = channel_name.clone();
                 let (state, background) = handle.take_activity();
                 let activity = Activity::new(session.launch.provider, state);
                 handle.take_observed();
@@ -593,7 +593,7 @@ impl Cagents {
                     self.restore_completed_chat_queues(target.card, completed, true);
                 // The draft that now holds them and the queue saved
                 // without them are written together.
-                if title.is_some_and(|title| self.apply_reported_title(target.card, title))
+                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
                     || restored_waiting
                     || draft_echo_settled
                 {
@@ -617,10 +617,11 @@ impl Cagents {
                 {
                     runtime.usage_limit = handle.limit();
                     runtime.set_agent_addresses(handle.agent_addresses());
-                    self.sidebar_state
-                        .set_card_limited(target.card, runtime.usage_limit.is_some());
+                    let limited = runtime.usage_limit.is_some();
+                    self.sidebar_state.set_card_limited(target.card, limited);
                     self.sidebar_state
                         .set_card_schedule(target.card, handle.schedule());
+                    self.refresh_candidate_halts();
                 }
                 // A new request can reject before its first Changed
                 // wake reaches this window. Historical reopen alone

@@ -39,6 +39,10 @@ pub struct Summary {
     /// The name the reader or the provider gave it, if any.
     pub name: Option<String>,
     pub first_prompt: Option<String>,
+    /// The title its requests give it: that of the first that names a task,
+    /// else of the first with words. A device's older daemon sends none.
+    #[serde(default)]
+    pub request: Option<String>,
     pub last_prompt: Option<String>,
     pub last_reply: Option<String>,
     /// Messages the reader wrote, and replies the provider gave.
@@ -49,20 +53,13 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// The conversation's title: its name, or what it was first asked. A
-    /// prompt too short to read as a task, such as "Restore me", still names
-    /// the conversation better than its provider does.
+    /// The conversation's title: its name, or what it was asked, as its chat
+    /// calls it.
     pub fn title(&self) -> Option<String> {
-        self.name.clone().or_else(|| {
-            let prompt = self.first_prompt.as_deref()?;
-            crate::workspace_model::channel_title_from_prompt(prompt).or_else(|| {
-                prompt
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .and_then(crate::workspace_model::channel_title)
-            })
-        })
+        self.name
+            .clone()
+            .or_else(|| self.request.clone())
+            .or_else(|| crate::workspace_model::request_title(self.first_prompt.as_deref()?))
     }
 
     pub fn messages(&self) -> u32 {
@@ -310,6 +307,7 @@ fn boundary(file: &mut std::fs::File, scan: &Scan) -> Option<u64> {
 
 /// A hash of the bytes just before `offset`, which confirms that a file read
 /// that far only grew since.
+#[cfg(feature = "host")]
 pub(crate) fn tail_hash(file: &mut std::fs::File, offset: u64) -> Option<u64> {
     hash_between(file, offset.saturating_sub(BOUNDARY_BYTES), offset)
 }
@@ -765,6 +763,7 @@ impl<'a> Records<'a> {
         if found.first_prompt.is_none() {
             found.first_prompt = Some(excerpt.clone());
         }
+        crate::workspace_model::title_from_next_request(&mut found.request, &prompt, has_image);
         let room = ASKED_CHARS.saturating_sub(found.asked.chars().count());
         if room > 0 {
             if !found.asked.is_empty() {

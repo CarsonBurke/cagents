@@ -16,6 +16,7 @@ pub mod draft_permission;
 pub mod edit_preview;
 pub mod failure;
 pub mod fresh;
+pub mod latest;
 pub mod managed_permission;
 pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -65,7 +66,7 @@ pub use continuity::{
     OwnedCodexListener, is_account_recovery, is_confirmed_identity_update,
     is_first_stable_identity_update, is_prepared_resume, is_retained_resume_commit,
     is_retained_resume_successor, is_unstarted_resume_successor, is_upgrade_identity_learning,
-    is_upgrade_recovery, recorded_codex_socket, valid_acp_session_id,
+    is_upgrade_recovery, recorded_codex_socket, runs_elsewhere, valid_acp_session_id,
 };
 mod file_change;
 #[allow(unused_imports)]
@@ -180,6 +181,10 @@ pub const ACP_SIGN_IN_PREFIX: &str = "Authentication required";
 /// turn because the login has no usage allowance, such as Muse's 402 for a
 /// login without a subscription. The provider's own reason follows.
 pub const ACP_NO_ALLOWANCE_PREFIX: &str = "No usage allowance: ";
+
+/// What the error of a request that Codex refused starts with. A turn it
+/// refused never began, so its message isn't in the conversation.
+pub const CODEX_REFUSED_PREFIX: &str = "Codex RPC error: ";
 
 /// The provider's reason, when `message` is an ACP conversation's report of
 /// a login with no usage allowance: only the adapter's own words begin one.
@@ -1256,6 +1261,10 @@ pub struct Snapshot {
     /// Off the client wire for the same reason as the count.
     #[serde(skip)]
     pub worked_at_exit: Option<bool>,
+    /// What it was last asked and last said, as this process saw it. Off the
+    /// client wire for the same reason as the commands.
+    #[serde(skip)]
+    pub latest: std::sync::Arc<latest::Latest>,
     /// Whether the provider takes commands, so that what waits to be sent
     /// can wait for it rather than for a refusal.
     pub ready: bool,
@@ -2959,6 +2968,53 @@ pub const CONTINUE_AFTER_UPDATE: &str = "cagents was updated while you were work
 /// The summary of the notice that stands for [`CONTINUE_AFTER_UPDATE`].
 pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents update";
 
+/// What the daemon asks a conversation it moved to another account, because
+/// the one it was on ran out during a turn. [`continue_on_account`] puts the
+/// line the reader sees before it.
+///
+/// A message sent in the moment before the move is in the conversation
+/// without an answer, which only the conversation itself can tell.
+pub const CONTINUE_ON_ACCOUNT: &str = "cagents moved this conversation to another account because the one it was using ran out of usage, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again. If a message above has no answer yet, answer it.";
+
+/// What the daemon asks an agent whose turn a usage limit stopped, once that
+/// limit has lifted where the agent is.
+pub const CONTINUE_PAST_LIMIT: &str = "Your account ran out of usage, and that stopped your turn before it finished. There is usage again. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again.";
+
+/// The summary of the notice that stands for [`CONTINUE_PAST_LIMIT`].
+pub const CONTINUED_PAST_LIMIT_NOTICE: &str = "Carried on now that there is usage again";
+
+/// The sentence every prompt [`internal_prompt`] recognizes contains, for a
+/// search of encoded items that opens only those that may hold one.
+pub const CARRY_ON: &str =
+    "Check what you had already done, then carry on with the task from where you left off.";
+
+/// The prompt that carries a conversation on after a move to another
+/// account. `notice` is one line and says what happened to a reader; `ended`
+/// is how many background commands ended with the account's process.
+#[cfg(feature = "host")]
+pub fn continue_on_account(notice: &str, ended: usize) -> String {
+    let ended = match ended {
+        0 => String::new(),
+        1 => "\n\nThe move ended a command you had running in the background. Start it again if you still need it.".into(),
+        ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
+    };
+    format!("{notice}\n\n{CONTINUE_ON_ACCOUNT}{ended}")
+}
+
+/// The line a reader sees for a prompt of cagents' own, and the words it
+/// stands for.
+fn internal_notice(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
+    if text == CONTINUE_AFTER_UPDATE {
+        return Some((CONTINUED_AFTER_UPDATE_NOTICE, text));
+    }
+    if text == CONTINUE_PAST_LIMIT {
+        return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
+    }
+    let (notice, words) = text.split_once("\n\n")?;
+    (!notice.contains('\n') && words.starts_with(CONTINUE_ON_ACCOUNT)).then_some((notice, words))
+}
+
 /// A prompt cagents itself sent a conversation, as the notice a reader sees
 /// in its place: the person did not write it, so it must not read as their
 /// message. Its words stay in the notice's body for whoever opens it.
@@ -2976,15 +3032,16 @@ pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
     else {
         return None;
     };
-    if item.role != Role::User || text.trim() != CONTINUE_AFTER_UPDATE {
+    if item.role != Role::User {
         return None;
     }
+    let (summary, body) = internal_notice(text)?;
     Some(ItemContent::Delivery {
         kind: DeliveryKind::Notice,
         from: String::new(),
         sender: String::new(),
-        summary: CONTINUED_AFTER_UPDATE_NOTICE.into(),
-        body: CONTINUE_AFTER_UPDATE.into(),
+        summary: summary.into(),
+        body: body.into(),
     })
 }
 
@@ -4251,27 +4308,32 @@ pub fn claude_command_parts(content: &str) -> Option<(&str, &str, &str)> {
     Some((name, arguments, rest))
 }
 
-#[cfg(feature = "host")]
+/// A provider-independent title inferred from what the person asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// A provider-independent title inferred from user content on the daemon.
 pub enum OpeningTitle {
+    /// It opened with something no words describe, such as a document.
     Conversation,
     Image,
+    /// The short form of a request; see `workspace_model::request_title`.
     Prompt(String),
 }
 
-#[cfg(feature = "host")]
 impl OpeningTitle {
     pub fn text(&self) -> &str {
         match self {
-            Self::Conversation => "Conversation",
+            Self::Conversation => crate::workspace_model::UNNAMED_CONVERSATION,
             Self::Image => "Image conversation",
             Self::Prompt(title) => title,
         }
     }
 
+    /// Whether a later message that names a task may still replace it: it
+    /// opened with a greeting, a picture or anything else that names none.
     pub fn provisional(&self) -> bool {
-        !matches!(self, Self::Prompt(_))
+        match self {
+            Self::Conversation | Self::Image => true,
+            Self::Prompt(title) => !crate::workspace_model::names_task(title),
+        }
     }
 
     pub fn from_text(text: &str) -> Option<Self> {
@@ -4281,10 +4343,10 @@ impl OpeningTitle {
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
         // What cagents or another agent sent names nothing the person asked.
-        if text.is_empty() || mailbox_prompt(text) || text == CONTINUE_AFTER_UPDATE {
+        if text.is_empty() || mailbox_prompt(text) || internal_notice(text).is_some() {
             return None;
         }
-        let title = crate::workspace_model::channel_title_from_prompt_with_images(text, has_image)
+        let title = crate::workspace_model::request_title_with_images(text, has_image)
             .map(Self::Prompt)
             .unwrap_or_else(|| {
                 if crate::workspace_model::image_placeholder_prompt(text) {
@@ -4310,14 +4372,13 @@ impl OpeningTitle {
             _ => None,
         };
         if let Some(candidate) = candidate
-            && (current.is_none() || !candidate.provisional())
+            && (matches!(current, None | Some(Self::Conversation)) || !candidate.provisional())
         {
             *current = Some(candidate);
         }
     }
 }
 
-#[cfg(feature = "host")]
 fn mailbox_prompt(text: &str) -> bool {
     crate::agent_execution::mailbox::looks_like_delivery(text)
 }

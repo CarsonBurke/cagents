@@ -580,6 +580,10 @@ pub enum Update {
     /// reads a retained helper's from its resident metadata.
     #[serde(skip)]
     BackgroundCommands(Vec<String>),
+    /// The chat was asked something, or came to rest; see
+    /// [`super::Snapshot::latest`]. For the daemon alone, as the commands are.
+    #[serde(skip)]
+    Latest(Arc<super::latest::Latest>),
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {
@@ -607,6 +611,15 @@ pub struct ConversationNaming {
 }
 
 impl ConversationNaming {
+    fn of(state: &super::Snapshot) -> Self {
+        Self {
+            session: state.session_id.clone(),
+            provider: state.title.clone(),
+            provider_cleared: state.provider_title_cleared,
+            opening: state.opening_title.clone(),
+        }
+    }
+
     pub fn title(&self) -> Option<(String, crate::model::ChannelTitleSource)> {
         use crate::model::ChannelTitleSource::{Prompt, Provider};
         self.provider
@@ -616,6 +629,8 @@ impl ConversationNaming {
             .or_else(|| {
                 self.opening
                     .as_ref()
+                    // Nothing it opened with says what it is about.
+                    .filter(|title| !matches!(title, super::OpeningTitle::Conversation))
                     .map(|title| (title.text().to_owned(), Prompt))
             })
     }

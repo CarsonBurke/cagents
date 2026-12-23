@@ -734,6 +734,7 @@ impl Cagents {
             Action::RetryOpeningName(card, conversation, due) => {
                 return self.retry_opening_name(card, conversation, due, Instant::now());
             }
+            Action::MuseTitles(titles) => self.retitle_muse_panes(titles),
             Action::DraftPermissionResolved(target, read, reading) => {
                 let starting = self.chat_start_pending(target.card);
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
@@ -1501,6 +1502,11 @@ impl Cagents {
                     let rescroll = !matches!(action, text_editor::Action::Scroll { .. })
                         && runtime.completion.restart(action.is_edit());
                     runtime.composer_action(action);
+                    if runtime.send_refused && !runtime.composer_has_draft() {
+                        // The message that was refused is gone.
+                        runtime.send_refused = false;
+                        let _ = runtime.present();
+                    }
                     if rescroll {
                         return Task::batch([stop, view::completion_scroll(target, 0.0)]);
                     }

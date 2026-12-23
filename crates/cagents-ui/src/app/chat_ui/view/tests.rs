@@ -7170,7 +7170,6 @@ fn lay_out_with_status_bar(
         runtime.send_refusal(true).map(|(_, note)| note),
         true,
         None,
-        None,
         Vec::new(),
         1.0,
     );

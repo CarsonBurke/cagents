@@ -182,14 +182,6 @@ fn sessions(
     model: &mut Option<WorkspaceModel>,
 ) -> Result<api::Event, ControlError> {
     let members = read_sessions(control)?;
-    let labels: HashMap<_, _> = if members
-        .iter()
-        .any(|member| member.session.delegation.is_some())
-    {
-        control.read_agent_labels()?.1.into_iter().collect()
-    } else {
-        HashMap::new()
-    };
     // The daemon announces a sessions change for every model edit, so
     // a renamed, reordered or new channel reaches the phone too. The
     // sidebar's arrangement refines the list: without it the phone
@@ -207,7 +199,7 @@ fn sessions(
     };
     let sessions = members
         .iter()
-        .map(|member| translate::session(member, &labels, &mut name))
+        .map(|member| translate::session(member, &mut name))
         .collect();
     let projects = model.map(|model| translate::projects(model, &mut name));
     Ok(api::Event::Sessions(api::Sessions { sessions, projects }))

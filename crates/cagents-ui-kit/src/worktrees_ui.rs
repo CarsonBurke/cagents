@@ -235,6 +235,9 @@ fn shown_sessions(sessions: &[Session]) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Menu {
     Project(ProjectId),
+    /// A folder project's root row: its project's actions, opened from the
+    /// row rather than from the heading above it.
+    Folder(ProjectId),
     Worktree(ProjectId, WorktreeId),
 }
 
@@ -522,7 +525,8 @@ impl State {
 
     fn lists(&self, menu: Menu) -> bool {
         self.entries.iter().any(|entry| match (entry, menu) {
-            (Entry::Project { id, .. }, Menu::Project(project)) => *id == project,
+            (Entry::Project { id, .. }, Menu::Project(project))
+            | (Entry::Folder { id, .. }, Menu::Folder(project)) => *id == project,
             (
                 Entry::Worktree {
                     id, worktree_id, ..
@@ -939,7 +943,8 @@ impl<'a> View<'a> {
             entries
                 .iter()
                 .find(|entry| match (entry, menu) {
-                    (Entry::Project { id, .. }, Menu::Project(project)) => *id == project,
+                    (Entry::Project { id, .. }, Menu::Project(project))
+                    | (Entry::Folder { id, .. }, Menu::Folder(project)) => *id == project,
                     (
                         Entry::Worktree {
                             id, worktree_id, ..
@@ -1153,7 +1158,11 @@ impl<'a> View<'a> {
                     .into(),
             );
         }
-        title.push(self.project_menu(project));
+        title.push(self.project_menu(
+            project,
+            Menu::Project(project.id),
+            format!("{} actions", project.name),
+        ));
         widget::container(
             widget::row::with_children(title)
                 .spacing(space::S)
@@ -1171,10 +1180,17 @@ impl<'a> View<'a> {
         .into()
     }
 
-    fn project_menu(&self, project: &'a SidebarProject) -> Element<'a, Action> {
-        let menu = Menu::Project(project.id);
+    /// A project's actions, opened by a control named `label`. `menu` is
+    /// where they open from: the project's heading, or a folder project's
+    /// own row.
+    fn project_menu(
+        &self,
+        project: &'a SidebarProject,
+        menu: Menu,
+        label: String,
+    ) -> Element<'a, Action> {
         let open = self.state.menu == Some(menu);
-        let anchor = icon_button(Icon::More, format!("{} actions", project.name))
+        let anchor = icon_button(Icon::More, label)
             .compact()
             .id(menu.control_id("actions"))
             .selected(open)
@@ -1382,6 +1398,12 @@ impl<'a> View<'a> {
             ));
         }
         title.push(widget::Space::new().width(Length::Fill).into());
+        let menu = Menu::Folder(project.id);
+        title.push(self.project_menu(
+            project,
+            menu,
+            format!("{} project folder actions", project.name),
+        ));
         let mut details = vec![
             design::caption("Not a Git repository, so it has no worktrees")
                 .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -1406,7 +1428,6 @@ impl<'a> View<'a> {
             name.push_str(", current");
         }
         push_panes(&mut name, agents.len());
-        let menu = Menu::Project(project.id);
         let selected = current || self.state.menu == Some(menu);
         let button = widget::button::custom(lines)
             .name(name)

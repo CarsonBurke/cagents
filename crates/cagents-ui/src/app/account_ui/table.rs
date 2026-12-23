@@ -534,7 +534,8 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
             &Sort::LABELS[..],
             Sort::ALL.iter().position(|sort| *sort == state.table.sort),
             |index| Message::AccountUi(Action::Sort(Sort::ALL[index])),
-        ),
+        )
+        .name("Sort accounts"),
         "Sort accounts",
     );
     let add_button = crate::ui_controls::button::secondary("Add account")
