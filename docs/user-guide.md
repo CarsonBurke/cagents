@@ -243,7 +243,8 @@ remembers the order and which sections are expanded.
   upstream.
 - **Source control** and **Files** share one section, titled for the view shown,
   behind a switch in its header. In a chat it shows a worktree of the chat's work
-  and names its branch, and folding it folds it in every chat in the window. In a
+  and names its branch, after the number of the pull request in **Work** it
+  belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no conversation, it opens by default, and
   folding it there folds it in that pane until cagents restarts. A folder that is
   not a Git worktree has only **Files**.

@@ -1489,8 +1489,26 @@ impl Cagents {
         let panel = shows_panel.then(|| self.workspace_panel_for(card, view, source, listed));
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
-                spoken = Some(format!("{title}, {branch}"));
-                title = branch.into();
+                // Work names a pull request by its title and number, so the
+                // number is what says which of its rows this belongs to. It
+                // leads, to outlast the branch in a narrow inspector.
+                let number = key.as_ref().and_then(|key| {
+                    self.pull_request_inspector
+                        .conversation(card)?
+                        .pull_request_on(&branch, |path| {
+                            self.sidebar_model.worktree_at(path).as_ref() == Some(key)
+                        })
+                });
+                (title, spoken) = match number {
+                    Some(number) => (
+                        format!("#{number} · {branch}").into(),
+                        Some(format!("{title}, #{number}, {branch}")),
+                    ),
+                    None => {
+                        let spoken = format!("{title}, {branch}");
+                        (branch.into(), Some(spoken))
+                    }
+                };
                 tip = Some(about);
                 // The Uncommitted pill beneath counts the changes.
                 (count, description) = (None, None);
@@ -2206,6 +2224,31 @@ pub(super) mod tests {
             .chain(accessible.children())
             .filter_map(|node| node.node().label().map(ToOwned::to_owned))
             .collect()
+    }
+
+    /// Work lists a pull request by its title and number, so Source control
+    /// leads its branch with the number of the row it belongs to. A branch
+    /// on a row of its own is named the same in both already.
+    #[test]
+    fn source_control_names_the_pull_request_whose_row_it_belongs_to() {
+        use crate::work::Relation;
+        use pull_request_ui::tests::{edited, working_app};
+        let header = |worktree| {
+            let (mut app, panes) = working_app(&[(4, Relation::Created)], vec![worktree]);
+            app.context_sections.set_open(Section::Workspace, true);
+            let pane = app.workspace_pane(panes.chat, app.work_summary(panes.chat).scope);
+            (pane.title.into_owned(), pane.spoken.unwrap())
+        };
+        assert_eq!(
+            header(edited("/repo/main", Some(4))),
+            ("#4 · main".into(), "Source control, #4, main".into())
+        );
+        let unnumbered = ("main".to_owned(), "Source control, main".to_owned());
+        assert_eq!(header(edited("/repo/main", None)), unnumbered);
+        // Another branch was checked out since the list was built.
+        let mut moved = edited("/repo/main", Some(4));
+        moved.branch = Some("fix".into());
+        assert_eq!(header(moved), unnumbered);
     }
 
     #[test]

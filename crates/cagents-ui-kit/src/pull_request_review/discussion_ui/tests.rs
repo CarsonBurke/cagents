@@ -632,9 +632,13 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         state.discussion.composer.as_ref().unwrap().content.text(),
         "Unsaved text"
     );
-    assert!(state.restart_blocker().is_some());
+    // Waiting wouldn't save it, so the way out is the button that does.
+    let blocked = state.restart_blocker().unwrap();
+    assert!(blocked.contains("Press Retry saving draft"), "{blocked}");
     assert!(state.cache_save_error);
     drop(state.update_inner(super::super::Action::RetryCacheSave));
+    let blocked = state.restart_blocker().unwrap();
+    assert!(blocked.contains("still being saved"), "{blocked}");
     assert!(state.cache_dirty);
     assert!(!state.cache_save_error);
     assert!(!state.discussion.drafts_saved);
@@ -790,17 +794,31 @@ fn resolve_and_reply_controls_remain_usable_during_background_refresh() {
     assert!(!state.refreshing);
 }
 
-/// A review with a write under way isn't left, and says why.
+/// A review with a write under way isn't left, and names what it is sending.
 #[test]
 fn a_pull_request_that_cannot_open_yet_says_why() {
     let mut state = ready();
     assert_eq!(state.refused(1), None);
-    state.discussion.busy = true;
+    drop(state.update_discussion(Action::Begin(anchor())));
+    state.discussion.composer.as_mut().unwrap().content =
+        text_editor::Content::with_text("Is this still needed?");
+    drop(state.update_discussion(Action::SaveNow));
+    let reason = "Your comment is still being sent. Try again once it's posted.";
     drop(state.update(super::super::Action::Open(target(2))));
-    assert!(
-        state
-            .refused(2)
-            .is_some_and(|reason| reason.contains("Wait for the GitHub write"))
+    assert_eq!(state.refused(2), Some(reason));
+    assert_eq!(state.restart_blocker(), Some(reason));
+    assert_eq!(state.discussion_write_blocker(), Some(reason));
+
+    state.discussion.busy = false;
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Resolve {
+        thread: "thread".into(),
+        resolved: true,
+    }));
+    drop(state.update(super::super::Action::Open(target(2))));
+    assert_eq!(
+        state.refused(2),
+        Some("The thread is still being resolved. Try again once it's done.")
     );
     state.discussion.busy = false;
     drop(state.update(super::super::Action::Open(target(2))));
@@ -961,7 +979,7 @@ fn a_comment_cannot_join_a_review_of_an_older_head_but_can_post_now() {
     assert!(state.discussion.composer.is_some(), "the draft is kept");
     drop(state.update_discussion(Action::SaveNow));
     assert!(state.discussion.busy, "a single comment needs no review");
-    assert_eq!(state.discussion.applied_notice, "Comment posted to GitHub.");
+    assert_eq!(state.discussion.write.applied, "Comment posted to GitHub.");
 }
 
 #[test]
@@ -1152,7 +1170,7 @@ fn a_draft_comments_disabled_actions_say_why() {
     );
     assert_eq!(
         described(&state, "Delete draft comment").as_deref(),
-        Some("Wait for the GitHub write to finish")
+        Some("Your review change is still being sent. Try again once it's done.")
     );
 }
 

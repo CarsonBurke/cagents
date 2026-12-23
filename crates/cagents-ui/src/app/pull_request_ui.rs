@@ -1351,7 +1351,7 @@ mod tests {
     /// As [`conversation_app`], with Projects listing the panel fixture's
     /// `/repo/main` and `/repo/fix-sidebar`, and the conversation's list
     /// holding `rows` and `worktrees`.
-    fn working_app(
+    pub(super) fn working_app(
         rows: &[(u64, Relation)],
         worktrees: Vec<crate::work::ConversationWorktree>,
     ) -> (Cagents, Panes) {
@@ -2458,7 +2458,10 @@ mod tests {
         assert!(builds() > before);
     }
 
-    fn edited(path: &str, pull_request: Option<u64>) -> crate::work::ConversationWorktree {
+    pub(super) fn edited(
+        path: &str,
+        pull_request: Option<u64>,
+    ) -> crate::work::ConversationWorktree {
         crate::work::ConversationWorktree {
             path: PathBuf::from(path),
             branch: Some(path.rsplit('/').next().unwrap().into()),
