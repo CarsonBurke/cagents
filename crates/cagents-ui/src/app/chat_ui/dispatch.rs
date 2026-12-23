@@ -1989,26 +1989,7 @@ impl Cagents {
                 return self.find_whole(target, epoch, ask, found);
             }
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
-            Action::FindAvailable => {
-                let targets: Vec<_> = self
-                    .cards
-                    .values()
-                    .filter_map(|card| match card {
-                        CardRuntime::Chat(runtime)
-                            if runtime.visible.load(Ordering::Relaxed)
-                                && runtime.find.is_some() =>
-                        {
-                            Some(runtime.target)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                return Task::batch(
-                    targets
-                        .into_iter()
-                        .map(|target| self.resume_current_find(target, true)),
-                );
-            }
+            Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
             }
@@ -2037,9 +2018,7 @@ impl Cagents {
                 };
                 return Task::batch([copy, self.resume_current_find(target, true)]);
             }
-            Action::FindResume(target, intent, geometry_changed) => {
-                return self.resume_find_navigation(target, intent, geometry_changed);
-            }
+            Action::FindResume(target, intent) => return self.resume_due(target, intent),
             Action::FindExpired(target, intent) => self.expire_find_navigation(target, intent),
             Action::FindIndexed(target, intent, epoch, attempt, hit) => {
                 return self.find_indexed(target, intent, epoch, attempt, hit);
