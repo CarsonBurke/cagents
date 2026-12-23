@@ -11,9 +11,14 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 TOOL = ROOT / "scripts/bounded"
+bounded = script_loader.load_script("bounded_script", TOOL)
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
 
@@ -109,6 +114,31 @@ class Bounded(unittest.TestCase):
                                 capture_output=True, text=True, timeout=HANG_GUARD)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_all_stopped()
+
+    def test_a_process_in_the_middle_of_an_exec_is_still_a_member(self):
+        process = subprocess.Popen(["sleep", "300"], env=self.env | {bounded.MARK: "probe-1"})
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        read, readings = bounded.read_process, []
+
+        def starting(pid, name):
+            # As the kernel answers until the new program is in place: the
+            # arguments of the old one, then nothing for either.
+            if int(pid) != process.pid or len(readings) >= 5:
+                return read(pid, name)
+            readings.append(name)
+            return b"old\0" if len(readings) == 1 else b""
+        with mock.patch.object(bounded, "read_process", starting):
+            self.assertEqual(bounded.members("probe-1"), [process.pid])
+        self.assertEqual(len(readings), 5)
+
+    def test_a_process_without_an_environment_is_not_waited_for(self):
+        process = subprocess.Popen(["sleep", "300"], env={})
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.assertTrue(wait_for(lambda: bounded.read_process(process.pid, "cmdline") == b"sleep\0300\0"))
+        with mock.patch.object(bounded.time, "sleep", side_effect=AssertionError("waited")):
+            self.assertEqual(bounded.environment(process.pid), b"")
 
     def test_the_time_limit_stops_everything_it_started(self):
         process = self.start("--ttl", "1", "--name", "probe", "--", self.workload("sleep 300\n"))
