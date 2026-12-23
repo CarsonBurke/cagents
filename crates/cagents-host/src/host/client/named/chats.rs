@@ -76,6 +76,24 @@ pub(super) fn latest(
     reply::<ChatLatest>(frame, proof, ChatLatestReply(answer), Vec::new())
 }
 
+pub(super) fn running_commands(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatRunningCommands = payload::<ChatRunningCommands>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // The commands a stopped chat ran are read the same way.
+    admit_shared_request(host, client_id, &ClientRequest::ReadNotifications)?;
+    let running = host
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .running_commands();
+    reply::<ChatRunningCommands>(frame, proof, ChatRunningCommandsReply(running), Vec::new())
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,

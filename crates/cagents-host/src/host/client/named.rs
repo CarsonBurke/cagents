@@ -8,12 +8,12 @@ use crate::terminal_ipc::named::{
     AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatChildren, ChatLatest, ChatLatestReply, ChatOpenHistory,
-    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatUnfinished,
-    ChatUnfinishedReply, LimitWaits, MobileSession, MobileSessions, MobileSessionsV2,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatUnfinished, ChatUnfinishedReply, LimitWaits, MobileSession,
+    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SessionListing, SessionListingV2, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
     UsageReportReply, WorkHolders, WorkHoldersReply, WorkShow, WorkShowReply, WorkspaceSequence,
     WorkspaceSequenceReply,
 };
@@ -182,6 +182,9 @@ fn dispatch(
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),
         Some(ChatLatest::CAPABILITY) => chats::latest(host, client_id, frame, proof),
+        Some(ChatRunningCommands::CAPABILITY) => {
+            chats::running_commands(host, client_id, frame, proof)
+        }
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
