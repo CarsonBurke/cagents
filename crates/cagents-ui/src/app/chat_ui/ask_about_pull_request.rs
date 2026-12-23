@@ -1,0 +1,255 @@
+//! Asking an agent about the pull request a page shows: what the person wrote
+//! goes in the message box of the chat that worked on it, or of a new one,
+//! beneath the pull request's address. They send it from there.
+use super::*;
+use crate::{
+    app::{
+        request_failure::Activity,
+        work_ui::transport::{Context, Purpose},
+    },
+    pull_request_review::{Action as ReviewAction, AgentAsk, discussion_ui},
+    work::show::{Asked, Subject},
+};
+
+impl Cagents {
+    /// Looks up, off the UI thread, whose work the pull request is, for
+    /// [`Self::put_in_agents_chat`].
+    pub(in crate::app) fn ask_agent_about(&self, card: CardId, ask: AgentAsk) -> Task<Message> {
+        let context = Context::capture();
+        cosmic::task::future(async move {
+            let asked = Asked {
+                scope: crate::work::Scope::All,
+                subject: Subject::PullRequest {
+                    repository: Some(ask.target.repository.clone()),
+                    number: ask.target.pull_request.number,
+                },
+            };
+            let workers = tokio::task::spawn_blocking(move || workers(&context, asked))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+                .unwrap_or_else(|error| {
+                    // A new chat can answer just as well.
+                    tracing::debug!(%error, "could not look up who worked on a pull request");
+                    Vec::new()
+                });
+            Message::AgentAsked {
+                card,
+                ask: Box::new(ask),
+                workers,
+            }
+        })
+    }
+
+    /// Puts `ask` in the first chat of `workers` that is open in this window
+    /// and can take a message, or else in a new one, unless the page has gone
+    /// on to something else since. Nothing is sent.
+    pub(in crate::app) fn put_in_agents_chat(
+        &mut self,
+        card: CardId,
+        ask: AgentAsk,
+        workers: &[TerminalId],
+    ) -> Task<Message> {
+        let waits = matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::PullRequests(pane)) if pane.review.is_asking(&ask.target)
+        );
+        if !waits {
+            return Task::none();
+        }
+        let AgentAsk { target, text } = ask;
+        let about = target
+            .repository
+            .pull_request_url(target.pull_request.number);
+        let message = format!("{about}\n\n{text}");
+        let chat = workers.iter().find_map(|worker| {
+            self.durable
+                .cards
+                .iter()
+                .find_map(|state| match &state.kind {
+                    CardKind::Chat(session)
+                        if session.id == *worker
+                            && state.existence.is_open()
+                            && self.takes_messages(state.id) =>
+                    {
+                        Some((state.id, session.clone()))
+                    }
+                    _ => None,
+                })
+        });
+        let (handed, shown) = match chat {
+            Some((chat, session)) => {
+                let (revealed, shown) = self.reveal_conversation_card(chat, &session);
+                if revealed {
+                    self.add_to_draft(chat, &message);
+                } else {
+                    self.report_conversation_scope_refusal();
+                }
+                (revealed, shown)
+            }
+            None => {
+                let (chat, opened) = self.draft_new_chat_at(target.worktree, &message);
+                (chat.is_some(), opened)
+            }
+        };
+        let answered = discussion_ui::Action::HandedOver(handed.then_some(text));
+        let answered = self.apply_pull_request_review(card, ReviewAction::Discussion(answered));
+        Task::batch([answered, shown])
+    }
+
+    /// Writes `text` after whatever is written in the chat `card`.
+    fn add_to_draft(&mut self, card: CardId, text: &str) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        // A sent message shown again isn't what they were writing.
+        runtime.restore_unsent_after_recall();
+        let written = runtime.composer.text();
+        let mut composer = match written.trim_end() {
+            "" => text_editor::Content::with_text(text),
+            written => text_editor::Content::with_text(&format!("{written}\n\n{text}")),
+        };
+        composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        runtime.replace_edited_draft(composer);
+        self.persist();
+    }
+}
+
+/// The sessions that worked on the pull request and still remember it, the
+/// one that has it now first.
+fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
+    // With no daemon running there is no agent to ask either.
+    let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
+    let shown = client
+        .work_show(
+            context.authority(),
+            asked,
+            cagents_work_client::BOARD_TIMEOUT,
+        )
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    Ok(shown
+        .holder
+        .into_iter()
+        .chain(shown.others)
+        .filter(|worker| !worker.moved_on)
+        .map(|worker| worker.session)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{chat_runtime, live_chat_in, write};
+    use super::*;
+    use crate::app::tests::pull_request_test_app;
+    use crate::pull_request_review::test_support as review;
+
+    const ABOUT: &str = "https://github.com/o/r/pull/7";
+
+    /// An app whose page of pull request 7 has just been asked to put `text`
+    /// before an agent, with that page and what it asked.
+    fn asking(text: &str) -> (Cagents, CardId, AgentAsk) {
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let (card, opened) = app.add_pull_requests_card("/repo".into());
+        drop(opened);
+        drop(app.apply_pull_request_review(card, ReviewAction::Select(7)));
+        let mut loaded = review::loaded(Vec::new(), Vec::new());
+        loaded.pull_request = review::pull_request(7);
+        loaded.range.number = 7;
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        review::finish_load(&mut pane.review, loaded);
+        press(
+            &mut app,
+            card,
+            discussion_ui::Action::CommentBox(text_editor::Action::Edit(text_editor::Edit::Paste(
+                Arc::new(text.to_owned()),
+            ))),
+        );
+        press(&mut app, card, discussion_ui::Action::AskAgent);
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane");
+        };
+        let ask = AgentAsk {
+            target: pane.review.target().expect("it is open").clone(),
+            text: text.to_owned(),
+        };
+        (app, card, ask)
+    }
+
+    fn press(app: &mut Cagents, card: CardId, action: discussion_ui::Action) {
+        drop(app.apply_pull_request_review(card, ReviewAction::Discussion(action)));
+    }
+
+    fn session(app: &Cagents, chat: CardId) -> TerminalId {
+        chat_runtime(app, chat).session.id
+    }
+
+    /// How many chats this window has open.
+    fn chats(app: &Cagents) -> usize {
+        app.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && matches!(card.kind, CardKind::Chat(_)))
+            .count()
+    }
+
+    /// It joins what is written in the chat that made the pull request, and
+    /// waits there for the person to send it.
+    #[test]
+    fn a_question_waits_in_the_chat_that_made_the_pull_request() {
+        let (mut app, card, ask) = asking("Why two reads?");
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        write(&mut app, maker, "First this.");
+        let workers = [
+            TerminalId::new(),
+            session(&app, maker),
+            session(&app, other),
+        ];
+        drop(app.put_in_agents_chat(card, ask.clone(), &workers));
+
+        let asked = format!("First this.\n\n{ABOUT}\n\nWhy two reads?");
+        let runtime = chat_runtime(&app, maker);
+        assert_eq!(runtime.composer.text().trim_end(), asked);
+        assert!(runtime.commands.is_idle(), "nothing is sent");
+        assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+
+        // The same press answered again puts nothing more there.
+        drop(app.put_in_agents_chat(card, ask, &workers));
+        let runtime = chat_runtime(&app, maker);
+        assert_eq!(runtime.composer.text().trim_end(), asked);
+    }
+
+    /// Only the person's words and the address go in the chat: the title and
+    /// the description are someone else's.
+    #[test]
+    fn a_question_begins_a_new_chat_when_no_chat_made_the_pull_request() {
+        let (mut app, card, ask) = asking("Why two reads?");
+        let folder = tempfile::tempdir().unwrap();
+        let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
+        drop(app.put_in_agents_chat(card, ask, &[TerminalId::new()]));
+
+        assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
+        let opened = app.workspace.focused().expect("the new chat is shown");
+        assert!(opened != card && opened != other);
+        let runtime = chat_runtime(&app, opened);
+        assert!(runtime.is_draft(), "nothing is started");
+        assert_eq!(
+            runtime.composer.text().trim_end(),
+            format!("{ABOUT}\n\nWhy two reads?")
+        );
+    }
+
+    #[test]
+    fn a_question_is_dropped_once_its_pull_request_is_closed() {
+        let (mut app, card, ask) = asking("Why two reads?");
+        drop(app.apply_pull_request_review(card, ReviewAction::Close));
+        drop(app.put_in_agents_chat(card, ask, &[]));
+        assert_eq!(chats(&app), 0);
+    }
+}

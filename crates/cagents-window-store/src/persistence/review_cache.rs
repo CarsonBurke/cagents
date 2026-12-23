@@ -229,6 +229,7 @@ mod tests {
             summary: "Keep my draft".into(),
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
+            comment: String::new(),
         });
         draft.drafts_changed = true;
         store.save(&draft, &cache::WriteOrder::fixture(1)).unwrap();

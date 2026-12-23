@@ -429,6 +429,16 @@ pub enum Effect {
     DescriptionsOpen(bool),
     /// Ask the person about merging it.
     Merge(crate::github::merging::Asked),
+    /// Put what the person wrote about it in an agent's chat.
+    AskAgent(AgentAsk),
+}
+
+/// What a person has to say to an agent about a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAsk {
+    pub target: ReviewTarget,
+    /// Their own words, which may be none.
+    pub text: String,
 }
 
 /// One row of the rendered tree: a directory or a file.
@@ -1470,6 +1480,8 @@ pub struct AppliedRepositoryEffects {
     pub descriptions_open: Option<bool>,
     /// The pull request the person asked to merge, if any (last wins).
     pub merge: Option<crate::github::merging::Asked>,
+    /// What the person wants to ask an agent, if anything (last wins).
+    pub ask_agent: Option<AgentAsk>,
 }
 
 impl State {
@@ -1495,6 +1507,7 @@ impl State {
             selection_changed: None,
             descriptions_open: None,
             merge: None,
+            ask_agent: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1528,6 +1541,7 @@ impl State {
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
                 Effect::DescriptionsOpen(open) => applied.descriptions_open = Some(open),
                 Effect::Merge(asked) => applied.merge = Some(asked),
+                Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
             }
         }
         applied
@@ -5102,6 +5116,9 @@ pub struct ScriptedApi {
     pub page: std::sync::Mutex<Option<crate::github::PullRequestFilePage>>,
     pub batch_calls: std::sync::atomic::AtomicUsize,
     pub replies: std::sync::Mutex<Vec<crate::github::ReplyToThreadRequest>>,
+    /// Each comment on a pull request itself, with the pull request's ID.
+    pub comments: std::sync::Mutex<Vec<(String, String)>>,
+    pub comment_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
     pub discarded: std::sync::Mutex<Vec<String>>,
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
@@ -5122,6 +5139,8 @@ impl ScriptedApi {
             page: Default::default(),
             batch_calls: Default::default(),
             replies: Default::default(),
+            comments: Default::default(),
+            comment_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
             discarded: Default::default(),
             merge_base: Default::default(),
             search_pages: Default::default(),
@@ -5250,6 +5269,20 @@ impl GitHubReviewApi for ScriptedApi {
         crate::github::GitHubError,
     > {
         unreachable!()
+    }
+
+    fn add_comment(
+        &self,
+        _repository: &GitHubRepoKey,
+        pull_request_id: &str,
+        body: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((pull_request_id.to_owned(), body.to_owned()));
+        Ok(self.comment_outcome.lock().unwrap().clone())
     }
 
     fn reply_to_thread(

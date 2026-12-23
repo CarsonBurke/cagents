@@ -1453,6 +1453,36 @@ fn submitting_picks_the_mutation_the_pending_state_needs() {
 }
 
 #[test]
+fn a_comment_is_posted_on_the_pull_request_itself() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+        br#"{"data":{"addComment":{"clientMutationId":null}}}"#,
+    )]));
+    let service = GitHubService::new("gh", fake.clone());
+    let token = CancellationToken::new();
+    assert!(
+        service
+            .add_comment(&repository(), "PR_1", " \n", &token)
+            .is_err(),
+        "a blank one is never sent"
+    );
+    assert!(matches!(
+        service.add_comment(&repository(), "PR_1", "@file reads well", &token),
+        Ok(ReviewMutationOutcome::Applied(()))
+    ));
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(commands.len(), 1);
+    let arguments = argument_strings(&commands[0]);
+    assert!(arguments.iter().any(|a| a.contains("addComment(input:{")));
+    assert!(arguments.contains(&"pull=PR_1".to_owned()));
+    let body = arguments.iter().position(|a| a == "body=@file reads well");
+    assert_eq!(
+        arguments[body.unwrap() - 1],
+        "-f",
+        "gh reads no file for it"
+    );
+}
+
+#[test]
 fn viewed_and_resolved_toggles_name_the_matching_mutation() {
     let fake = Arc::new(FakeExecutor::with_outputs(vec![
         success(br#"{"data":{"markFileAsViewed":{"clientMutationId":null}}}"#),

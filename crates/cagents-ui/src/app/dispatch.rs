@@ -2905,6 +2905,9 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
+            Message::AgentAsked { card, ask, workers } => {
+                self.put_in_agents_chat(card, *ask, &workers)
+            }
             Message::ReviewFilePanelToggle { card, collapsed } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
                     pane.file_panel_collapsed = Some(collapsed);

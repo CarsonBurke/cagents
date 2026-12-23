@@ -325,6 +325,9 @@ impl Cagents {
         if let Some(asked) = applied.merge {
             tasks.push(self.ask_merge(asked));
         }
+        if let Some(ask) = applied.ask_agent {
+            tasks.push(self.ask_agent_about(card, ask));
+        }
         if !observed_reads.is_empty() {
             self.observe_pull_requests(|seen| {
                 seen.take_listed(observed_reads.iter().map(|(pr, read)| (pr.as_ref(), *read)))

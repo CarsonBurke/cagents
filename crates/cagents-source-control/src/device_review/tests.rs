@@ -183,6 +183,7 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
             review
                 .update_comment(&repository, "PRRC_1", "Edited", &cancellation)
                 .map(|outcome| outcome.map(drop)),
+            review.add_comment(&repository, "PR_1", "A comment", &cancellation),
             review.delete_comment(&repository, "PRRC_1", &cancellation),
             review.discard_review(&repository, "PRR_1", &cancellation),
             review.set_thread_resolved(&repository, "PRRT_1", true, &cancellation),

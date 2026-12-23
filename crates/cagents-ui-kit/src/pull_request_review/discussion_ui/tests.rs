@@ -1634,3 +1634,231 @@ fn the_comment_preview_highlights_its_code_in_the_editor_syntax_theme() {
     assert_eq!(composer.markdown.len(), 1);
     assert_eq!(composer.fences.len(), 1);
 }
+
+/// Has `text` in the comment box of a review whose GitHub is the API it is
+/// returned with.
+fn commented(text: &str) -> (State, Arc<ScriptedApi>) {
+    let mut state = ready_unselected();
+    let api = Arc::new(ScriptedApi::new());
+    *api.context.lock().unwrap() = state.context.clone();
+    state.api = api.clone();
+    write_comment(&mut state, text);
+    (state, api)
+}
+
+fn write_comment(state: &mut State, text: &str) {
+    drop(
+        state.update_discussion(Action::CommentBox(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new(text.to_owned())),
+        ))),
+    );
+}
+
+/// What pressing `name` in the comment box asks for, unfenced.
+fn press_in_box(state: &State, name: &str) -> Option<Action> {
+    let pressed = crate::pull_request_review::tests::press_named(
+        || state.comment_box().expect("a pull request is open"),
+        name,
+    )?;
+    let [super::super::Action::Discussion(Action::Fenced { action, .. })] = &pressed[..] else {
+        panic!("one action: {pressed:?}");
+    };
+    Some((**action).clone())
+}
+
+#[test]
+fn a_comment_goes_out_once_and_leaves_the_box_when_it_is_posted() {
+    let (mut state, api) = commented("Reads well.");
+    assert!(matches!(
+        press_in_box(&state, "Comment on GitHub"),
+        Some(Action::PostComment)
+    ));
+    let sending = state.update_discussion(Action::PostComment);
+    assert!(state.discussion.busy);
+    drop(state.update_discussion(Action::PostComment));
+    write_comment(&mut state, " And more.");
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+    assert!(api.comments.lock().unwrap().is_empty(), "nothing ran yet");
+    assert!(press_in_box(&state, "Ask an agent").is_none());
+
+    // What is asked of GitHub, without the worktree's own remotes.
+    drop(sending);
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+    assert_eq!(state.discussion.comment.text(), "");
+    assert_eq!(state.notice.as_deref(), Some("Comment posted to GitHub."));
+}
+
+#[test]
+fn a_comment_that_was_not_posted_stays_in_the_box() {
+    let (mut state, _) = commented("Reads well.");
+    drop(state.update_discussion(Action::PostComment));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Refused("The conversation is locked.".into()),
+    }));
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+    assert!(state.notice.is_none());
+    let texts = crate::pull_request_review::tests::element_texts(state.comment_box().unwrap());
+    assert!(
+        texts.contains(&"Not posted. The conversation is locked.".to_owned()),
+        "{texts:?}"
+    );
+
+    state.load = LoadState::Ready;
+    drop(state.update_discussion(Action::PostComment));
+    assert!(state.discussion.busy, "it can be sent again");
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Unknown("reply lost".into()),
+    }));
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+    drop(state.update_discussion(Action::PostComment));
+    assert!(!state.discussion.busy, "it may have been posted");
+    drop(state.update_discussion(Action::AcknowledgeUnknown));
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+}
+
+/// A checkout known to be the pull request's repository, and read no further.
+struct RemoteOnly;
+
+impl crate::repository::PullRequestGit for RemoteOnly {
+    fn remotes(
+        &self,
+        _worktree: &Path,
+        _cancellation: &CancellationToken,
+    ) -> Result<Vec<crate::repository::RemoteRecord>, crate::repository::RepositoryError> {
+        unreachable!()
+    }
+
+    fn matching_remote(
+        &self,
+        _worktree: &Path,
+        _repository: &GitHubRepoKey,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<String>, crate::repository::RepositoryError> {
+        Ok(Some("origin".into()))
+    }
+
+    fn fetch_pull_request_range(
+        &self,
+        _worktree: &Path,
+        _fetch: &crate::repository::PullRequestFetch,
+        _cancellation: &CancellationToken,
+    ) -> Result<crate::repository::PullRequestRange, crate::repository::RepositoryError> {
+        unreachable!()
+    }
+
+    fn range_diff_entries(
+        &self,
+        _worktree: &Path,
+        _old: &Oid,
+        _new: &Oid,
+        _cancellation: &CancellationToken,
+    ) -> Result<Vec<crate::repository::DiffEntry>, crate::repository::RepositoryError> {
+        unreachable!()
+    }
+
+    fn diff(
+        &self,
+        _request: &crate::repository::DiffRequest,
+        _cancellation: &CancellationToken,
+    ) -> Result<crate::repository::DiffContent, crate::repository::RepositoryError> {
+        unreachable!()
+    }
+
+    fn prune_pull_request_refs(
+        &self,
+        _worktree: &Path,
+        _retain: &[u64],
+        _cancellation: &CancellationToken,
+    ) -> Result<Vec<u64>, crate::repository::RepositoryError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_comment_does_not_wait_for_the_diff_it_was_written_beside() {
+    let (state, api) = commented("Reads well.");
+    let authority = state.authority().unwrap();
+    api.context.lock().unwrap().as_mut().unwrap().head_oid = "d".repeat(40);
+    let git = RemoteOnly;
+    let post = |authority: &Authority| {
+        discussion::execute(
+            api.as_ref(),
+            &git,
+            authority,
+            &Mutation::OnPullRequest {
+                body: "Reads well.".into(),
+            },
+            &CancellationToken::new(),
+        )
+    };
+    assert_eq!(post(&authority), Outcome::Applied);
+    let id = authority.context.pull_request_id.clone();
+    assert_eq!(
+        *api.comments.lock().unwrap(),
+        [(id, "Reads well.".to_owned())]
+    );
+
+    api.context.lock().unwrap().as_mut().unwrap().viewer = "someone-else".into();
+    assert!(matches!(post(&authority), Outcome::Refused(_)));
+    assert_eq!(api.comments.lock().unwrap().len(), 1, "nor as anyone else");
+}
+
+#[test]
+fn asking_an_agent_hands_over_only_what_the_person_wrote() {
+    let (mut state, api) = commented("Why two reads?");
+    assert!(matches!(
+        press_in_box(&state, "Ask an agent"),
+        Some(Action::AskAgent)
+    ));
+    drop(state.take_effects());
+    drop(state.update_discussion(Action::AskAgent));
+    assert_eq!(
+        state.take_effects(),
+        [Effect::AskAgent(AgentAsk {
+            target: target(1),
+            text: "Why two reads?".into(),
+        })]
+    );
+    assert_eq!(state.discussion.comment.text(), "Why two reads?");
+    assert!(api.comments.lock().unwrap().is_empty());
+
+    assert!(state.is_asking(&target(1)) && !state.is_asking(&target(2)));
+    assert!(press_in_box(&state, "Ask an agent").is_none());
+    drop(state.update_discussion(Action::AskAgent));
+    assert!(state.take_effects().is_empty(), "it is asked once");
+
+    // It stays when it reached no chat, and what was written since does too.
+    for handed in [None, Some("Something else".to_owned())] {
+        drop(state.update_discussion(Action::HandedOver(handed)));
+        assert_eq!(state.discussion.comment.text(), "Why two reads?");
+        assert!(!state.is_asking(&target(1)));
+        drop(state.update_discussion(Action::AskAgent));
+    }
+    drop(state.update_discussion(Action::HandedOver(Some("Why two reads?".into()))));
+    assert_eq!(state.discussion.comment.text(), "");
+}
+
+#[test]
+fn a_comment_being_written_is_kept_with_the_review() {
+    let (mut state, _) = commented("Reads well.");
+    assert!(state.drafts_need_save() && state.discussion.has_local_work());
+    let drafts =
+        serde_json::from_str(&serde_json::to_string(&state.local_drafts()).unwrap()).unwrap();
+    let mut restored = ready();
+    restored.restore_drafts(drafts, None);
+    assert_eq!(restored.discussion.comment.text(), "Reads well.");
+
+    // One kept before there was a box has nothing for it.
+    let mut older = serde_json::to_value(state.local_drafts().unwrap()).unwrap();
+    older.as_object_mut().unwrap().remove("comment");
+    let older: cache::Drafts = serde_json::from_value(older).unwrap();
+    assert_eq!(older.comment, "");
+
+    let parked = std::mem::take(&mut state.discussion).into_draft_state();
+    assert_eq!(parked.comment.text(), "Reads well.");
+}

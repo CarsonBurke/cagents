@@ -115,6 +115,9 @@ pub struct Drafts {
     pub event: crate::github::ReviewEvent,
     #[serde(default)]
     pub unknown: Option<String>,
+    /// What is written in the comment box beneath the description.
+    #[serde(default)]
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -746,6 +749,7 @@ mod draft_durability_tests {
             summary: "Keep my draft".into(),
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
+            comment: String::new(),
         });
         draft.drafts_changed = true;
         store.save(&draft, &cache::WriteOrder::fixture(1)).unwrap();
@@ -781,6 +785,7 @@ pub fn assert_draft_protection(store: &dyn Store) {
             summary: body.into(),
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
+            comment: String::new(),
         });
         snapshot.drafts_changed = true;
         snapshot.drafts_owner = Some(owner.into());

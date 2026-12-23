@@ -86,7 +86,7 @@ impl Cagents {
 
     /// Whether `card` is a chat whose message box can be written in now, and
     /// sent from now or once it is done reconnecting.
-    fn takes_messages(&self, card: CardId) -> bool {
+    pub(super) fn takes_messages(&self, card: CardId) -> bool {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
         };

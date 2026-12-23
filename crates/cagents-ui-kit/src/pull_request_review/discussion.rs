@@ -13,6 +13,10 @@ pub use cagents::review_cache::Anchor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mutation {
+    /// A comment on the pull request itself, outside any review.
+    OnPullRequest {
+        body: String,
+    },
     Comment {
         anchor: Anchor,
         body: String,
@@ -310,6 +314,9 @@ fn execute_current(
         ));
     }
     mutation_authority(expected, current, mutation)?;
+    if let Mutation::OnPullRequest { body } = mutation {
+        return outcome(api.add_comment(repository, &current.pull_request_id, body, cancellation));
+    }
     if let Mutation::Discard { review_id } = mutation {
         if current.pending.as_ref().map(|p| &p.id) != Some(review_id)
             || expected.pending != current.pending
@@ -476,7 +483,8 @@ fn execute_current(
             }
             outcome(api.set_thread_resolved(repository, thread, *resolved, cancellation))
         }
-        Mutation::Comment { .. }
+        Mutation::OnPullRequest { .. }
+        | Mutation::Comment { .. }
         | Mutation::FileComment { .. }
         | Mutation::Submit { .. }
         | Mutation::Discard { .. } => {

@@ -45,6 +45,15 @@ pub enum Action {
     ConfirmDiscard,
     CancelDiscard,
     Summary(text_editor::Action),
+    /// Writes in the comment box beneath the description.
+    CommentBox(text_editor::Action),
+    /// Posts what is in the comment box on the pull request itself.
+    PostComment,
+    /// Hands what is in the comment box to an agent's chat, unsent.
+    AskAgent,
+    /// [`Self::AskAgent`] is answered: this text of the box is in a chat now,
+    /// or none of it is.
+    HandedOver(Option<String>),
     Event(ReviewEvent),
     /// Shows or hides the review submission popover.
     ToggleReview,
@@ -122,6 +131,10 @@ impl From<&Mutation> for Write {
         const POSTED: &str = "Comment posted to GitHub.";
         const ADDED: &str = "Added to your pending review.";
         let (sending, applied) = match mutation {
+            Mutation::OnPullRequest { .. } => (
+                "Your comment is still being sent. Try again once it's posted.",
+                POSTED,
+            ),
             Mutation::Comment { single: true, .. } | Mutation::FileComment { single: true, .. } => {
                 (
                     "Your comment is still being sent. Try again once it's posted.",
@@ -202,6 +215,12 @@ pub(super) struct DiscussionState {
     /// Why GitHub refused the last submission, shown inside the popover.
     submit_error: Option<String>,
     summary: text_editor::Content<cosmic::Renderer>,
+    /// The comment box beneath the description.
+    comment: text_editor::Content<cosmic::Renderer>,
+    /// Why the comment box's last comment wasn't posted.
+    comment_error: Option<String>,
+    /// What is in the comment box is on its way to a chat.
+    asking: bool,
     event: ReviewEvent,
     confirmation: Option<(
         Authority,
@@ -210,6 +229,8 @@ pub(super) struct DiscussionState {
     )>,
     busy: bool,
     submitting: bool,
+    /// The write in flight, or the last one, is the comment box's.
+    commenting: bool,
     saving_composer: bool,
     discarding: bool,
     /// The open discard confirmation was reached from the composer.
@@ -238,10 +259,14 @@ impl Default for DiscussionState {
             discard_confirmation: None,
             submit_error: None,
             summary: text_editor::Content::new(),
+            comment: text_editor::Content::new(),
+            comment_error: None,
+            asking: false,
             event: ReviewEvent::Comment,
             confirmation: None,
             busy: false,
             submitting: false,
+            commenting: false,
             saving_composer: false,
             discarding: false,
             discard_from_composer: false,
@@ -261,6 +286,7 @@ impl DiscussionState {
         Self {
             composer: self.composer.take(),
             summary: std::mem::take(&mut self.summary),
+            comment: std::mem::take(&mut self.comment),
             event: self.event,
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
@@ -288,7 +314,9 @@ impl DiscussionState {
     }
 
     pub(super) fn has_local_work(&self) -> bool {
-        self.composer.is_some() || !self.summary.text().is_empty()
+        self.composer.is_some()
+            || !self.summary.text().is_empty()
+            || !self.comment.text().is_empty()
     }
 }
 
@@ -327,6 +355,7 @@ impl State {
                 summary: self.discussion.summary.text(),
                 event: self.discussion.event,
                 unknown: self.discussion.unknown.clone(),
+                comment: self.discussion.comment.text(),
             }
         })
     }
@@ -343,6 +372,7 @@ impl State {
             return;
         };
         self.discussion.summary = text_editor::Content::with_text(&drafts.summary);
+        self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
         self.discussion.composer = drafts.composer.map(|draft| Composer {
@@ -519,6 +549,7 @@ impl State {
         self.force_conversation = true;
         self.discussion.busy = true;
         self.discussion.submitting = matches!(mutation, Mutation::Submit { .. });
+        self.discussion.commenting = matches!(mutation, Mutation::OnPullRequest { .. });
         self.discussion.saving_composer = matches!(
             mutation,
             Mutation::Comment { .. }
@@ -561,7 +592,7 @@ impl State {
     }
 
     pub(super) fn update_discussion(&mut self, action: Action) -> ActionTask {
-        let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) if action.is_edit());
+        let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) | Action::CommentBox(action) if action.is_edit());
         self.discussion.revision = self.discussion.revision.wrapping_add(1);
         if matches!(
             &action,
@@ -579,6 +610,7 @@ impl State {
             || matches!(
                 &action,
                 Action::Cancel
+                    | Action::HandedOver(_)
                     | Action::Finished { .. }
                     | Action::AcknowledgeUnknown
                     | Action::Event(_)
@@ -670,6 +702,9 @@ impl State {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
+                        if self.discussion.commenting {
+                            self.discussion.comment = text_editor::Content::new();
+                        }
                         self.notice = Some(if self.discussion.submitting {
                             self.discussion.summary = text_editor::Content::new();
                             self.discussion.event = ReviewEvent::Comment;
@@ -684,6 +719,10 @@ impl State {
                     Outcome::Refused(message) if self.discussion.submitting => {
                         self.discussion.submit_error =
                             Some(format!("GitHub didn’t accept the review. {message}"))
+                    }
+                    // Beside what was written, which is still there.
+                    Outcome::Refused(message) if self.discussion.commenting => {
+                        self.discussion.comment_error = Some(format!("Not posted. {message}"))
                     }
                     // Out from under the popover, where its notice shows.
                     Outcome::Refused(message) => {
@@ -713,7 +752,10 @@ impl State {
             }
             Action::AcknowledgeUnknown if !self.discussion.busy => {
                 self.discussion.unknown = None;
-                self.discussion.composer = None;
+                // Only the write that was lost can have posted its draft.
+                if !self.discussion.commenting {
+                    self.discussion.composer = None;
+                }
                 self.discussion.confirmation = None;
                 return self.refresh();
             }
@@ -780,6 +822,28 @@ impl State {
             }
             Action::Summary(action) if !self.discussion.busy => {
                 self.discussion.summary.perform(action)
+            }
+            Action::CommentBox(action) if self.can_write_comment() => {
+                self.discussion.comment.perform(action)
+            }
+            Action::AskAgent => {
+                if !self.discussion.asking
+                    && let Some(target) = &self.target
+                {
+                    self.discussion.asking = true;
+                    self.effects.push(Effect::AskAgent(AgentAsk {
+                        target: target.clone(),
+                        text: self.discussion.comment.text(),
+                    }));
+                }
+            }
+            // What was written since stays.
+            Action::HandedOver(text) => {
+                self.discussion.asking = false;
+                if !self.discussion.busy && text == Some(self.discussion.comment.text()) {
+                    self.discussion.comment = text_editor::Content::new();
+                    self.discussion.comment_error = None;
+                }
             }
             // Discarding a draft sends nothing, so a refresh does not hold it.
             // A write whose outcome was lost does: the draft is what the
@@ -933,7 +997,21 @@ impl State {
                     fences: crate::code_fence::Fences::default(),
                 });
             }
-            Action::Composer(_) | Action::Preview | Action::Summary(_) | Action::Cancel => {}
+            Action::Composer(_)
+            | Action::Preview
+            | Action::Summary(_)
+            | Action::CommentBox(_)
+            | Action::Cancel => {}
+            Action::PostComment => {
+                let body = self.discussion.comment.text();
+                if body.trim().is_empty() {
+                    return ActionTask::none();
+                }
+                if let Some(authority) = self.authority() {
+                    self.discussion.comment_error = None;
+                    return self.send_discussion(authority, Mutation::OnPullRequest { body });
+                }
+            }
             Action::Event(event) => {
                 self.discussion.event = event;
                 self.discussion.confirmation = None;
@@ -1146,6 +1224,76 @@ impl State {
             | Action::CancelSubmit => {}
         }
         ActionTask::none()
+    }
+
+    /// Whether what the person wrote about `target` is still to go to an
+    /// agent: the page shows it, and asked for that since.
+    pub fn is_asking(&self, target: &ReviewTarget) -> bool {
+        self.discussion.asking
+            && self.target.as_ref().is_some_and(|shown| {
+                shown.repository == target.repository
+                    && shown.pull_request.number == target.pull_request.number
+            })
+    }
+
+    /// Whether the comment box takes text: not while what is in it is being
+    /// posted, nor before the text kept from last time is back in it.
+    fn can_write_comment(&self) -> bool {
+        self.load == LoadState::Ready && !self.discussion.busy
+    }
+
+    /// One place to answer the pull request from, whether GitHub or an agent
+    /// is to have what is written.
+    pub(super) fn comment_box(&self) -> Option<Element<'_, super::Action>> {
+        let target = self.target.as_ref()?;
+        let mut editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
+            .placeholder("Write a comment, or what an agent should do")
+            .height(COMMENT_BOX_HEIGHT);
+        if self.can_write_comment() {
+            editor = editor.on_action(Action::CommentBox);
+        }
+        let written = !self.discussion.comment.text().trim().is_empty();
+        let post = crate::ui_controls::button::secondary("Comment on GitHub")
+            .instead(
+                "Posting…",
+                self.discussion.busy && self.discussion.commenting,
+            )
+            .on_press_maybe(
+                (written && self.can_mutate_discussion()).then_some(Action::PostComment),
+            );
+        let post = match &self.context {
+            Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
+                post,
+                format!(
+                    "Posts to {}/{} #{} as {}",
+                    target.repository.owner,
+                    target.repository.name,
+                    target.pull_request.number,
+                    context.viewer
+                ),
+            ),
+            _ => self.read_only_reason(post),
+        };
+        let ask = crate::interaction::tooltip(
+            crate::ui_controls::button::secondary("Ask an agent")
+                .instead("Opening…", self.discussion.asking)
+                .on_press_maybe(
+                    (!self.discussion.busy && !self.discussion.asking).then_some(Action::AskAgent),
+                ),
+            "Puts this in a chat, where you send it",
+        );
+        let mut rows = widget::column::with_capacity(3)
+            .push(editor)
+            .spacing(space::S);
+        if let Some(error) = &self.discussion.comment_error {
+            rows = rows.push(
+                design::caption(error.as_str())
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            );
+        }
+        let element: Element<'_, Action> = rows.push(popup_actions(ask, post)).into();
+        Some(element.map(|action| self.review_action(action)))
     }
 
     /// GitHub accepts no new comment into a pending review of an older head.
@@ -1605,6 +1753,8 @@ const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
 /// Where the submission popover opens, below its anchor button.
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
+/// A few lines, for an answer in a sentence or two.
+const COMMENT_BOX_HEIGHT: f32 = 72.0;
 
 fn comment_count(count: u64) -> String {
     match count {

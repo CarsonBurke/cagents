@@ -167,7 +167,8 @@ impl State {
         }
     }
 
-    /// The review's description on a page `width` wide, beneath `above`.
+    /// The review's description on a page `width` wide, beneath `above`, with
+    /// the box to answer it in at the foot of the page.
     pub fn description_page<'a>(
         &'a self,
         above: Option<Element<'a, Action>>,
@@ -196,7 +197,13 @@ impl State {
         if description.article.leaves_out() {
             text = text.push(self.left_out());
         }
-        widget::scrollable(
+        let answer = self.comment_box().map(|answer| {
+            widget::container(answer)
+                .width(Length::Fill)
+                .max_width(design::READABLE_MEASURE + 2.0 * space::S)
+                .padding([space::S, space::S + space::XS])
+        });
+        let page = widget::scrollable(
             widget::container(
                 widget::column::with_capacity(2)
                     .push_maybe(above)
@@ -208,8 +215,12 @@ impl State {
         .id(description.scroll.clone())
         .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        .height(Length::Fill);
+        widget::column::with_capacity(2)
+            .push(page)
+            .push_maybe(answer)
+            .height(Length::Fill)
+            .into()
     }
 
     /// Says that a description is not all here, and leads to where it is.
