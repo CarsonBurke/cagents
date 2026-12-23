@@ -1142,7 +1142,8 @@ impl Cagents {
 
     /// What the person wrote that only this window's memory has, which would
     /// go with it however it goes: closed, or restarted by an update. What it
-    /// saves ([`Self::unsent_text`]) holds nothing up.
+    /// saves ([`Self::unsent_text`]) holds no update up, which opens the
+    /// window again.
     pub(super) fn draft_blocker(&self) -> Option<&'static str> {
         self.automation_ui
             .draft_close_blocker()
@@ -1157,7 +1158,10 @@ impl Cagents {
             );
         }
 
-        if let Some(blocker) = self.draft_blocker() {
+        if let Some(blocker) = self
+            .draft_blocker()
+            .or_else(|| self.feedback_close_blocker())
+        {
             return Some(blocker);
         }
         if self.device_ui.dirty() {

@@ -334,6 +334,8 @@ pub enum Action {
     Unfold(usize, usize),
     Compose(text_editor::Action),
     FocusComposer,
+    /// Shows what the person wrote and has not sent, where they wrote it.
+    FocusUnsent,
     DestinationMenu(bool),
     Destination(Destination),
     Send,
@@ -882,6 +884,18 @@ impl Page {
                 effects.push(Effect::Focus(widget::Id::new(COMPOSER_ID)));
                 effects
             }
+            Action::FocusUnsent => {
+                if !self.commenting() && self.drafts.is_empty() {
+                    return self.update(Action::FocusComposer, local);
+                }
+                let mut effects = self.update(Action::Tab(PageTab::Files), local);
+                effects.push(Effect::Focus(widget::Id::new(if self.editing.is_some() {
+                    DRAFT_ID
+                } else {
+                    BACK_ID
+                })));
+                effects
+            }
             Action::DestinationMenu(open) => {
                 self.menu = open.then_some(DESTINATION_CONTROL_ID);
                 Vec::new()
@@ -1258,10 +1272,18 @@ impl Page {
     }
 
     fn send(&mut self, feedback: Feedback) -> Vec<Effect> {
+        let destination = self.destination().wire();
+        // The same words to the same place as what failed may have arrived
+        // then: under the same ID, they arrive once.
+        let id = self
+            .failed
+            .as_ref()
+            .filter(|(failed, _)| failed.feedback == feedback && failed.destination == destination)
+            .map_or_else(Uuid::new_v4, |(failed, _)| failed.id);
         self.dispatch(Outgoing {
-            id: Uuid::new_v4(),
+            id,
             feedback,
-            destination: self.destination().wire(),
+            destination,
         })
     }
 
@@ -1505,6 +1527,15 @@ impl Page {
             || unsent.sending.is_some()
             || unsent.failed.is_some())
         .then_some(unsent)
+    }
+
+    /// Drops what the person wrote and has not sent.
+    pub(super) fn discard_unsent(&mut self) {
+        self.composer = text_editor::Content::new();
+        self.drafts.clear();
+        self.editing = None;
+        self.failed = None;
+        self.relines();
     }
 
     /// Takes what the person wrote and has not sent, as the page is left.

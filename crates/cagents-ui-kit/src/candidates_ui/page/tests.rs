@@ -192,6 +192,26 @@ fn a_comment_on_a_line_no_longer_shown_can_still_be_edited() {
     assert_eq!(page.drafts[0].commit, "a".repeat(40));
 }
 
+#[test]
+fn unsent_comments_are_shown_where_they_were_written() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    let focused = |page: &mut Page| {
+        page.update(Action::Tab(PageTab::Conversation), true);
+        let effects = page.update(Action::FocusUnsent, true);
+        effects.into_iter().find_map(|effect| match effect {
+            Effect::Focus(id) => Some(id),
+            _ => None,
+        })
+    };
+    assert_eq!(focused(&mut page), Some(widget::Id::new(DRAFT_ID)));
+    assert_eq!(page.tab, PageTab::Files);
+    page.update(Action::SaveDraft, true);
+    assert_eq!(focused(&mut page), Some(widget::Id::new(BACK_ID)));
+    assert_eq!(page.tab, PageTab::Files);
+}
+
 /// Escape closes the comment being written without losing what it says; only
 /// Cancel drops it.
 #[test]

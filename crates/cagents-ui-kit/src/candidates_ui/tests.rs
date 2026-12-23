@@ -1434,6 +1434,37 @@ fn unsent_feedback_comes_back_with_the_window() {
     assert_eq!(state.unsent_feedback().len(), 2);
 }
 
+/// A window that won't come back asks about every candidate's feedback, and
+/// can't drop what is on its way.
+#[test]
+fn unsent_feedback_can_be_dropped_unless_it_is_on_its_way() {
+    let first = candidate(1, "First", 100);
+    let second = candidate(2, "Second", 100);
+    let mut state = page_on(first.clone(), Vec::new());
+    assert_eq!(state.unsent_blocker(), None);
+    write(&mut state, "Split this function");
+    let one = state.unsent_blocker();
+    assert!(one.is_some());
+    state.open_page(second.id);
+    write(&mut state, "Rename this");
+    assert_ne!(state.unsent_blocker(), one);
+    assert_eq!(
+        state.unsent_candidates().collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
+
+    let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+    assert!(!state.discard_unsent());
+    state.update(Action::Page(page::Action::Sent(
+        outgoing.id,
+        Err("the author stopped".into()),
+    )));
+    assert!(state.discard_unsent());
+    assert_eq!(state.unsent_blocker(), None);
+    state.open_page(first.id);
+    assert_eq!(state.page().unwrap().composer_text().trim(), "");
+}
+
 /// Feedback on its way when the window went may have arrived. It is sent again
 /// only as the same request, and goes once the timeline shows it.
 #[test]
@@ -1444,12 +1475,18 @@ fn feedback_nobody_heard_the_end_of_is_settled_by_the_timeline() {
     let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
     let saved = state.unsent_feedback();
 
+    // The words are in the composer too, and sending them from there is the
+    // same request.
+    for again in [page::Action::Retry, page::Action::Send] {
+        let mut back = State::with_unsent_feedback(saved.clone());
+        back.open_page(first.id);
+        assert_eq!(sent(&back.update(Action::Page(again))), outgoing);
+    }
     let mut back = State::with_unsent_feedback(saved.clone());
     back.open_page(first.id);
-    assert_eq!(
-        sent(&back.update(Action::Page(page::Action::Retry))),
-        outgoing
-    );
+    write(&mut back, "And that one. ");
+    let other = sent(&back.update(Action::Page(page::Action::Send)));
+    assert_ne!(other.id, outgoing.id, "other words are another request");
 
     let mut back = State::with_unsent_feedback(saved);
     back.open_page(first.id);

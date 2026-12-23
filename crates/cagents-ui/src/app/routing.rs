@@ -346,6 +346,8 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardAutomationAndClose(_)
                 | Message::ReturnToCommandBeforeClose
                 | Message::DiscardCommandAndClose(_)
+                | Message::ReturnToFeedbackBeforeClose
+                | Message::DiscardFeedbackAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose

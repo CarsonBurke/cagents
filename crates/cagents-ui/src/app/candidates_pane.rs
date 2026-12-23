@@ -169,6 +169,26 @@ impl Cagents {
         Task::batch([layout, opened, shown, page])
     }
 
+    /// Why closing the window would lose feedback written on a candidate: it
+    /// is saved with the window, and nothing opens this one again by itself.
+    pub(super) fn feedback_close_blocker(&self) -> Option<&'static str> {
+        (!self.window_comes_back)
+            .then(|| self.candidates_ui.unsent_blocker())
+            .flatten()
+    }
+
+    /// Shows the unsent feedback where it was written.
+    pub(super) fn return_to_feedback(&mut self) -> Task<Message> {
+        let Some(candidate) = self.candidates_ui.unsent_candidates().next() else {
+            return self.open_candidates(None);
+        };
+        let open = self.open_candidates(Some(candidate));
+        Task::batch([
+            open,
+            self.update_candidates_ui(Action::Page(PageAction::FocusUnsent)),
+        ])
+    }
+
     /// Reads what the view shows when it comes on screen.
     pub(super) fn candidates_shown(&mut self) -> Task<Message> {
         if !self.candidates_enabled() {
@@ -1046,6 +1066,53 @@ mod tests {
         drop(back.open_candidates(Some(id)));
         let page = back.candidates_ui.page().expect("the page it was on");
         assert_eq!(page.composer_text().trim(), "Split this function");
+    }
+
+    /// Nothing opens this window again by itself, so closing it would lose
+    /// the feedback it saves: it asks. An update opens it again, and doesn't.
+    #[test]
+    fn a_window_that_will_not_come_back_asks_about_feedback_that_is_not_sent() {
+        use cosmic::iced::widget::text_editor;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.window_comes_back = false;
+        app.settings.candidates_enabled = true;
+        drop(app.sync_candidates_enabled());
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        let id = CandidateId::from(uuid::Uuid::from_u128(7));
+        drop(app.open_candidates(Some(id)));
+        assert_eq!(app.window_close_transient_blocker(), None);
+        drop(app.update_candidates_ui(Action::Page(PageAction::Compose(
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+                "Split this function".into(),
+            ))),
+        ))));
+        drop(app.update_candidates_ui(Action::Back));
+        assert_eq!(app.window_update_blocker(), None);
+
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        drop(app.update(Message::ReturnToFeedbackBeforeClose));
+        assert_eq!(app.dialogs.transient_work_close, None);
+        let page = app
+            .candidates_ui
+            .page()
+            .expect("the page it was written on");
+        assert_eq!(page.id(), id);
+        assert_eq!(page.composer_text().trim(), "Split this function");
+
+        drop(app.update(Message::WindowCloseRequested(window)));
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardFeedbackAndClose(asked - 1)));
+        assert_eq!(
+            app.dialogs.transient_work_close,
+            Some(window),
+            "an answer to an earlier question discards nothing"
+        );
+        drop(app.update(Message::DiscardFeedbackAndClose(asked)));
+        assert_eq!(app.dialogs.transient_work_close, None);
+        assert_eq!(app.window_close_transient_blocker(), None);
+        assert!(app.persistent_workspace().unsent_text.feedback.is_empty());
     }
 
     /// Whether feedback on its way arrives is not known yet, so the window

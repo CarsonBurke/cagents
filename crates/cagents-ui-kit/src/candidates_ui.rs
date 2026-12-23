@@ -1104,6 +1104,40 @@ impl State {
         sending.then_some("Wait for your feedback on a candidate to be sent.")
     }
 
+    /// Why a window that won't come back can't go yet: what it saves would
+    /// go with it.
+    pub fn unsent_blocker(&self) -> Option<&'static str> {
+        match self.unsent_feedback().len() {
+            0 => None,
+            1 => Some("Your feedback on a candidate isn’t sent. Send it or discard it."),
+            _ => Some("Your feedback on several candidates isn’t sent. Send it or discard it all."),
+        }
+    }
+
+    /// The candidates with feedback the person wrote and has not sent, the
+    /// one shown first.
+    pub fn unsent_candidates(&self) -> impl Iterator<Item = CandidateId> + '_ {
+        self.page
+            .as_ref()
+            .filter(|page| page.unsent().is_some())
+            .map(Page::id)
+            .into_iter()
+            .chain(self.unsent.keys().copied())
+    }
+
+    /// Drops the feedback written on every candidate and not sent, unless
+    /// some is on its way.
+    pub fn discard_unsent(&mut self) -> bool {
+        if self.close_blocker().is_some() {
+            return false;
+        }
+        self.unsent.clear();
+        if let Some(page) = &mut self.page {
+            page.discard_unsent();
+        }
+        true
+    }
+
     /// What the person wrote on each candidate and has not sent, for the
     /// window to save.
     pub fn unsent_feedback(&self) -> BTreeMap<CandidateId, UnsentFeedback> {
