@@ -377,7 +377,9 @@ fn prepare_directory(directory: &Path) -> Result<(), &'static str> {
         .map_err(|_| "Could not open the settings directory safely")
 }
 
-fn read_private(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// The contents of a private file of this module's, or of what the daemon
+/// keeps of the wakes it sends. `None` where there is none.
+pub fn read_private(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = match crate::secure_file::open_existing_private_file_readonly(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -391,7 +393,8 @@ fn read_private(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Replaces such a file at once, readable by its owner only.
+pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let directory = path
         .parent()

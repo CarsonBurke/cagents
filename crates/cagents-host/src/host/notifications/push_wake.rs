@@ -17,11 +17,14 @@
 //! is woken to withdraw an alert only for notices it was woken for, or that
 //! showed on it from before the daemon started, and not for those read while
 //! it watched, which it withdraws itself.
+//!
+//! What a phone is still to be woken for is kept beside the journal, so that
+//! a new daemon sends what the last one had yet to.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    io,
-    path::PathBuf,
+    fs, io,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -32,6 +35,7 @@ use std::{
 
 use base64::Engine as _;
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, select_biased};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{
@@ -43,7 +47,7 @@ use crate::{
     mobile::{
         notify::Settings,
         pairing::AuthorizedKeys,
-        push::{Enrolment, Enrolments, VapidKey, still_paired},
+        push::{Enrolment, Enrolments, VapidKey, read_private, still_paired, write_private},
     },
     notifications::{Event, Kind, Target},
 };
@@ -76,12 +80,15 @@ const CONTACT: &str = "mailto:push@cagents.invalid";
 const TOKEN_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 /// Notices remembered as woken for at most; the oldest are forgotten.
 const MAX_WOKEN: usize = 1024;
+/// Notices kept for a new daemon to wake one phone for at most, the newest.
+const MAX_OWED: usize = 256;
 
 /// What a wake is for, in increasing urgency. Each class has its own push
 /// service topic, so a push service that collapses pending wakes by topic
 /// replaces one only with another of its class. Services collapse only
 /// partly, so the coalescing here is what bounds the wakes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Wake {
     /// A notice the phone was woken for was read, answered or withdrawn.
     Clear,
@@ -268,6 +275,10 @@ fn run(
     mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
 ) {
     let mut wakes = Wakes::default();
+    let owed_path = paths.journal.with_file_name("phone-wakes.json");
+    // What that file says, as far as this daemon knows.
+    let mut saved = None;
+    let mut save_failed = false;
     let mut journal = None;
     // Journal reads that failed in a row, which lengthen the wait before
     // the next.
@@ -307,10 +318,22 @@ fn run(
             journal = None;
             wakes = Wakes::default();
             failures = 0;
+            saved = None;
+            if !unreadable
+                && let Err(error) = fs::remove_file(&owed_path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, "Could not forget the phone wakes to send");
+            }
         } else {
             if journal.is_none() {
                 match Journal::open_reader(&paths.journal) {
-                    Ok(reader) => journal = Some(reader),
+                    Ok(reader) => {
+                        journal = Some(reader);
+                        if wakes.through.is_none() {
+                            wakes.owed = Owed::load(&owed_path);
+                        }
+                    }
                     Err(error) => {
                         if failures == 0 {
                             tracing::warn!(%error, "Could not read attention to wake phones");
@@ -356,6 +379,21 @@ fn run(
                         journal = None;
                     }
                 }
+                let owed = wakes.owed();
+                if owed.is_some() && owed != saved {
+                    match owed.as_ref().map(|owed| owed.save(&owed_path)) {
+                        Some(Err(error)) => {
+                            if !save_failed {
+                                tracing::warn!(%error, "Could not save the phone wakes to send");
+                            }
+                            save_failed = true;
+                        }
+                        _ => {
+                            save_failed = false;
+                            saved = owed;
+                        }
+                    }
+                }
             }
         }
         let tick = if enrolled {
@@ -383,9 +421,51 @@ fn run(
     }
 }
 
+/// What the phones are still to be woken for, which a new daemon takes over.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Owed {
+    /// The latest notice considered. What came after it is news.
+    through: i64,
+    /// The phones owed a wake, by fingerprint.
+    phones: BTreeMap<String, OwedPhone>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct OwedPhone {
+    /// Notices it was not woken for, with the wake each calls for.
+    notices: BTreeMap<i64, Wake>,
+    /// Whether a notice it was woken for has been read since.
+    clear: bool,
+}
+
+impl Owed {
+    /// What the last daemon left. `None` where it left nothing that can be
+    /// read, which leaves what is unread to count as shown.
+    fn load(path: &Path) -> Option<Self> {
+        let read = read_private(path).and_then(|bytes| {
+            bytes
+                .map(|bytes| serde_json::from_slice(&bytes))
+                .transpose()
+                .map_err(io::Error::from)
+        });
+        read.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read the phone wakes left to send");
+            None
+        })
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        write_private(path, &serde_json::to_vec(self)?)
+    }
+}
+
 /// Which wakes are due, from what the attention journal shows.
 #[derive(Default)]
 pub(super) struct Wakes {
+    /// What the last daemon had yet to send, until the first pass takes it.
+    owed: Option<Owed>,
     /// Notices already considered, starting with those present at startup.
     through: Option<i64>,
     /// When the previous pass read the journal.
@@ -452,6 +532,19 @@ struct Pending {
 }
 
 impl Pending {
+    /// What the last daemon had yet to wake a phone for. A phone whose app was
+    /// showing its notices has the time to connect again, and isn't woken.
+    fn owed(owed: OwedPhone, now: Instant) -> Option<Self> {
+        let pending = Self {
+            since: now,
+            due: now + QUIET_COALESCE,
+            attempts: 0,
+            notices: owed.notices,
+            clear: owed.clear,
+        };
+        pending.wake().is_some().then_some(pending)
+    }
+
     fn wake(&self) -> Option<Wake> {
         self.notices
             .values()
@@ -499,6 +592,29 @@ impl Attention for Journal {
 }
 
 impl Wakes {
+    /// What a daemon started now would have to send. `None` before the first
+    /// pass, when that is still what the last one left.
+    fn owed(&self) -> Option<Owed> {
+        let phones = self.phones.iter().filter_map(|(phone, lane)| {
+            let pending = lane.pending.as_ref();
+            let mut notices: BTreeMap<i64, Wake> = pending
+                .into_iter()
+                .flat_map(|pending| &pending.notices)
+                .chain(&lane.seen_live)
+                .map(|(ordinal, wake)| (*ordinal, *wake))
+                .collect();
+            while notices.len() > MAX_OWED {
+                notices.pop_first();
+            }
+            let clear = pending.is_some_and(|pending| pending.clear);
+            (clear || !notices.is_empty()).then(|| (phone.clone(), OwedPhone { notices, clear }))
+        });
+        Some(Owed {
+            through: self.through?,
+            phones: phones.collect(),
+        })
+    }
+
     /// Queues what changed since the last pass, then sends each phone's wake
     /// once it is due. Returns the registrations to drop.
     pub(super) fn poll(
@@ -514,20 +630,32 @@ impl Wakes {
         let Some(through) = self.through else {
             // Whatever is unread when the wakes start may already show on a
             // phone registered then, so reading it later wakes that phone to
-            // clear it.
+            // clear it. That leaves out what the last daemon had yet to wake
+            // it for, or never saw.
+            let through = self
+                .owed
+                .as_ref()
+                .map_or(latest, |owed| owed.through.min(latest));
             let mut initial: BTreeSet<i64> = journal
-                .unread_notices_since(0, latest)?
+                .unread_notices_since(0, through)?
                 .into_iter()
                 .filter(|(_, event)| classify(event, finished).is_some())
                 .map(|(ordinal, _)| ordinal)
                 .collect();
             cap_set(&mut initial);
+            let mut owed = self.owed.take().unwrap_or_default();
             for enrolment in phones {
                 let lane = self.phones.entry(enrolment.phone.clone()).or_default();
                 lane.registered(&enrolment.endpoint);
-                lane.shown = initial.clone();
+                let owed = owed.phones.remove(&enrolment.phone).unwrap_or_default();
+                lane.shown = initial
+                    .iter()
+                    .filter(|ordinal| !owed.notices.contains_key(*ordinal))
+                    .copied()
+                    .collect();
+                lane.pending = Pending::owed(owed, now);
             }
-            self.through = Some(latest);
+            self.through = Some(through);
             self.polled = Some(now);
             return Ok(Vec::new());
         };

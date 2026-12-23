@@ -957,3 +957,99 @@ fn a_clear_wakes_only_the_phones_that_were_woken_for_the_notice() {
         [(first.phone.clone(), Wake::Clear)]
     );
 }
+
+/// The wakes of a daemon started after the one with `wakes` stopped.
+fn restarted(wakes: &Wakes) -> Wakes {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("phone-wakes.json");
+    wakes.owed().unwrap().save(&path).unwrap();
+    Wakes {
+        owed: Owed::load(&path),
+        ..Wakes::default()
+    }
+}
+
+#[test]
+fn a_new_daemon_sends_the_wakes_the_last_one_had_yet_to() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let delivered = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+
+    // One is waiting to go as the daemon stops, and one came after its last
+    // pass.
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, woke, false, ok);
+    let mut wakes = restarted(&wakes);
+    fixture.record(Kind::Failed);
+
+    let later = woke + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, []);
+    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, []);
+    let due = later + QUIET_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, due, false, ok).0, [Wake::Needs]);
+
+    // Neither goes again after another restart, nor does the first, which
+    // still clears once it is read.
+    let mut wakes = restarted(&wakes);
+    let later = due + MIN_INTERVAL;
+    fixture.poll(&mut wakes, later, false, ok);
+    let quiet = later + QUIET_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, quiet, false, ok).0, []);
+    fixture.journal.acknowledge(delivered.id).unwrap();
+    fixture.poll(&mut wakes, quiet, false, ok);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, quiet + QUIET_COALESCE, false, ok)
+            .0,
+        [Wake::Clear]
+    );
+}
+
+#[test]
+fn a_wake_left_by_the_last_daemon_does_not_go_once_it_is_read() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let mut wakes = restarted(&wakes);
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, start + QUIET_COALESCE, false, ok)
+            .0,
+        []
+    );
+    assert_eq!(wakes.owed().unwrap().phones, BTreeMap::new());
+}
+
+/// Its app showed the notice only on its screen, so it is owed a wake until it
+/// connects again.
+#[test]
+fn a_phone_that_watched_as_the_daemon_stopped_is_woken_unless_it_watches_again() {
+    for returns in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut wakes = Wakes::default();
+        let start = Instant::now();
+        fixture.poll(&mut wakes, start, false, ok);
+        fixture.watching = Watching::of([(PHONE, Seen::Now)]);
+        fixture.record(Kind::Waiting);
+        fixture.poll(&mut wakes, start, false, ok);
+        let mut wakes = restarted(&wakes);
+        fixture.watching = Watching::default();
+        fixture.poll(&mut wakes, start, false, ok);
+        if returns {
+            fixture.watching = Watching::of([(PHONE, Seen::Now)]);
+        }
+        let due = start + QUIET_COALESCE;
+        let sent = fixture.poll(&mut wakes, due, false, ok).0;
+        assert_eq!(sent, if returns { vec![] } else { vec![Wake::Needs] });
+    }
+}
