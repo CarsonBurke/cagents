@@ -645,7 +645,7 @@ impl RetainedEditorBlocker {
         match self {
             Self::Saving => "Wait for the editor's save to finish.",
             Self::Recovery => "Choose Retry file recovery in this window.",
-            Self::Durability => "Resolve the save warning in the editor.",
+            Self::Durability => "Choose Retry save or Reload in the editor first.",
             Self::UnsavedEdits => "Save or discard its unsaved edits here first.",
             Self::PendingWork => "Finish the editor's pending work here first.",
         }

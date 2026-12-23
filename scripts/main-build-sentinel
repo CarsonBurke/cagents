@@ -1,7 +1,9 @@
 #!/usr/bin/python3
-"""Check main's newest commit through the fw16 gate whenever it moves. Run
-every test lane on the newest compiling commit and record its release verdict.
+"""Check, through the fw16 gate, what GitHub's runs on main don't: macOS, CEF,
+dictation, the crates as they ship and the lanes' isolation. Record the release
+verdict of a commit GitHub passed once the other test lanes pass here too.
 Keep native evidence executables and bisect lanes that fail after passing.
+Keep an issue on each GitHub workflow whose newest run on main failed.
 
 With --require-tests SHA it records that commit's verdict, testing it first
 if it has none, and exits 0 only when its tests pass."""
@@ -24,43 +26,25 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
+import github_runs
 import lane_manifest
 
 TITLE = "Main Rust build sentinel: compilation failure"
 WATCHER_TITLE = "Main Rust build sentinel: watcher error"
 PREBUILD_TITLE = "Main Rust build sentinel: no release bundles"
-# Each lane's selection after `clippy --locked --no-default-features --all-targets`.
-# `host` is the shared library with that feature, the daemon's native chat,
-# its terminal worker and the daemon's package, which a commit from before
-# each was split out lacks; there the library
-# alone with `host` is that lane, as it was then. `app` is the application
-# package with the widgets, views, chat rendering leaves and Linux browser
-# profile import it composes, absent from commits before each was split out.
-# Its protocol-fixture opt-in adds only the Wayland registry test server, so
-# one check covers every UI target.
-# `editor` lints the kit as it ships: the application's tests enable the kit's
-# test-support feature, which `app` therefore lints it with.
-# `daemon` does the same for the shared library under `host`, whose
-# production paths `host` lints only with the daemon tests' test-support: it
-# checks the shared library with `host`, the daemon's library and cagentsd,
-# without test targets, as they ship. `transcript` likewise lints the chat
-# pane's rendering leaves as the application links them, without the
-# test-support feature its tests enable.
+# Each lane's selection after `clippy --locked --no-default-features` and its
+# LANE_TARGETS. GitHub's Rust workflow lints and tests the CLI, editor, UI and
+# host lanes with all their targets. Test targets turn on test code's features,
+# such as the shared library's `test-support`, for the whole build, so a warning
+# in code only they use shows nowhere there. These three lint the same code as
+# it ships: `daemon` the shared library with `host`, the daemon's library and
+# cagentsd, `ui` the shared library with that feature, and `transcript` the chat
+# pane's rendering leaves. `dictate` and `cef` need engines only fw16 has.
 LANES = lane_manifest.sentinel_check_lanes(Path(__file__).resolve().parents[1])
-APPLICATION_LANES = {"app"}
 # The targets a lane checks, when not all of them.
-LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
-# Opt-in test code that `--all-targets` leaves out of every ordinary build,
-# which a lane also checks so that it keeps compiling: the Codex continuity
-# qualification and the UI's timing workloads, each behind its package's
-# feature. Each applies once a commit's manifest has the feature.
-OPT_INS = {
-    "host": [("crates/cagents-host/Cargo.toml", "qualification",
-              ["--features", "cagents-host/qualification"])],
-    "app": [("crates/cagents-ui/Cargo.toml", "measurements", ["--features", "cagents-ui/measurements"]),
-            ("crates/cagents-ui/Cargo.toml", "browser-protocol-fixture",
-             ["--features", "cagents-ui/browser-protocol-fixture"])],
-}
+LANE_TARGETS = {"daemon": ["--lib", "--bins"], "ui": ["--lib"], "transcript": ["--lib"]}
+# Checks an earlier sentinel ran, which its saved state and logs may still name.
+MOVED_LANES = ("cli", "host", "app", "editor")
 # Use the same cross-compilation tasks as development, each with the targets
 # it checks. On the sentinel's persistent checkout Cargo keeps Darwin
 # artifacts under the target triple.
@@ -104,12 +88,10 @@ ISSUE_BODY_LIMIT = 60_000
 DIAGNOSTICS_TAIL = 5000
 # Lanes whose package an older commit may not have, and the manifest that
 # says it does.
-LANE_MANIFESTS = {lane: "crates/cagents-ui/Cargo.toml" for lane in APPLICATION_LANES}
-LANE_MANIFESTS["dictate"] = "crates/cagents-dictate/Cargo.toml"
-LANE_MANIFESTS["cef"] = "crates/cagents-browser/Cargo.toml"
-LANE_MANIFESTS["editor"] = "crates/ceditor/Cargo.toml"
-LANE_MANIFESTS["daemon"] = "crates/cagents-host/Cargo.toml"
-LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
+LANE_MANIFESTS = {"dictate": "crates/cagents-dictate/Cargo.toml",
+                  "cef": "crates/cagents-browser/Cargo.toml",
+                  "daemon": "crates/cagents-host/Cargo.toml",
+                  "transcript": "crates/cagents-ui-transcript/Cargo.toml"}
 # Each test lane's selection after `test --locked --all-targets --no-fail-fast`,
 # in the ordinary test profile. Together they run every test a release used to
 # run itself: the shared library without features, with `host` beside the
@@ -122,6 +104,10 @@ TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
                        "dictate": "crates/cagents-dictate/Cargo.toml",
                        "cef": "crates/cagents-browser/Cargo.toml"}
+# The test lanes a commit passes without running here once GitHub's Rust run at
+# exactly that commit passed. A release that asks for a commit GitHub never ran
+# still gets them here.
+GITHUB_LANES = lane_manifest.GITHUB_LANES
 CORE_WORKTREE = "main-build-sentinel-core"
 UI_TEST_TRACK = frozenset({"ui"})
 # Paths verified not read by any Rust source, test, or build script.
@@ -150,6 +136,13 @@ DEFERRED = 124
 # Subsequent attempts join the ordinary queue and keep idle scheduling.
 MAX_BUILD_DEFERRALS = 2
 MAIN_FETCH_INTERVAL = 120
+# How long a commit's checks give way to other builds, tried again each tick,
+# before they join the ordinary queue. While no lane has run, each try takes the
+# newest commit there is to check. A break only these lanes find waits this long.
+CHECK_YIELD_LIMIT = 30 * 60
+# Main is checked at the commits GitHub's Rust runs test, so that both can vouch
+# for the same one. A commit older than this doesn't wait for a run any longer.
+GITHUB_RUN_PATIENCE = 60 * 60
 # Match the diagnostic from src/test_fixture.rs and the enclosing libtest
 # failure output. Cargo summarizes the failing targets after --no-fail-fast.
 FIXTURE_REFUSAL = re.compile(
@@ -192,7 +185,7 @@ BUILD_TRIM_UNITS = "remove"
 EVIDENCE_SWEEP_SECONDS = 24 * 60 * 60
 LOG_RETENTION_SECONDS = 30 * EVIDENCE_SWEEP_SECONDS
 SHA_NAME = r"([0-9a-f]{40}|[0-9a-f]{64})"
-LOG_NAME = re.compile(SHA_NAME + rf"-(?:(?:{'|'.join(CHECKS)})(?:-warnings)?"
+LOG_NAME = re.compile(SHA_NAME + rf"-(?:(?:{'|'.join([*CHECKS, *MOVED_LANES])})(?:-warnings)?"
                       rf"|test-(?:{'|'.join(TEST_LANES)})|evidence)\.log")
 TEMP_VERDICT_NAME = re.compile(SHA_NAME + r"\.(?:new|retry)")
 # Bundles releases of what compiled; see scripts/prebuild-release.
@@ -261,8 +254,8 @@ def prune_evidence(directory, state):
         return
     bisecting = state.get("bisect") or {}
     pending = state.get("pending") or {}
-    protected = {state.get(key) for key in ("checked", "last_good", "compiled", "built",
-                                           "tested", "tests_last_good", "tests_pending")}
+    protected = {*state.get("compiled_commits", []), *(state.get(key) for key in ("checked", "last_good", "compiled", "built",
+                                           "tested", "tests_last_good", "tests_pending"))}
     protected.update([pending.get("sha"), bisecting.get("after"), *bisecting.get("commits", [])])
     protected.update(state.get(key, {}).get("sha") for key in ("background_checks", "background_tests"))
     cutoff = now - LOG_RETENTION_SECONDS
@@ -357,20 +350,6 @@ def present(arguments, packages, *, exclude=()):
         else:
             kept.append(argument)
     return kept
-
-
-def opt_ins(lane, checkout):
-    """The arguments that add a lane's opt-in test code which `checkout` has:
-    each whose feature its manifest declares."""
-    arguments = []
-    for manifest, feature, added in OPT_INS.get(lane, ()):
-        try:
-            present = feature in tomllib.loads((checkout / manifest).read_text()).get("features", {})
-        except (OSError, tomllib.TOMLDecodeError):
-            present = False
-        if present:
-            arguments += added
-    return arguments
 
 
 def check_lane(command, checkout, environment, log_path, warnings_path, packages):
@@ -571,11 +550,12 @@ def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=
                 continue
             command = [str(checkout / "scripts/cargo-gate"), "clippy", "--locked",
                        "--no-default-features", *LANE_TARGETS.get(lane, ["--all-targets"]),
-                       *present(LANES[lane], packages), *opt_ins(lane, checkout)]
+                       *present(LANES[lane], packages)]
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
         statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
         if statuses[lane] == DEFERRED:
             break
+        between_lanes(repository, directory)
     return statuses, warnings
 
 
@@ -664,12 +644,13 @@ def report(repository, directory, state):
             "another lane's dependency graph. Vendored dependencies' warnings do not count.\n\n"
             f"Last passing commit: `{state.get('last_good', 'none recorded')}`.\n\n"
             f"Commit, parents and subject:\n```text\n{details}\n```\n\n"
-            "Checks use `scripts/cargo-gate clippy --locked --no-default-features --all-targets` "
-            "in separate CLI, host, shared UI (`--features ui`), application "
-            "(`-p cagents-ui`), dictation helper "
-            "(`-p cagents-dictate --features engine`) and CEF browser host "
-            "(`-p cagents-browser --features engine`) lanes, as well as `-p ceditor` and "
-            "the daemon as it ships (the host lane with `--lib --bins`). "
+            "GitHub's Rust workflow lints the CLI, editor, UI and host lanes. Checks here use "
+            "`scripts/cargo-gate clippy --locked --no-default-features` in separate lanes for the "
+            "daemon as it ships (the host lane with `--lib --bins`), the shared library as the "
+            "application links it (`-p cagents --features ui --lib`), the chat pane "
+            "(`-p cagents-ui-transcript --lib`), the dictation helper "
+            "(`-p cagents-dictate --features engine`) and the CEF browser host "
+            "(`-p cagents-browser --features engine`). "
             "The Apple Silicon lanes run `mise run check:macos:{cli,host,ui}`, once with "
             "`--lib --bins` as they ship and once with `--all-targets` (the `-tests` lanes), "
             "which type-checks the macOS-only test code no Linux lane compiles. The "
@@ -801,6 +782,11 @@ def keep_main_build(repository, directory, state):
                 print(f"main-build-sentinel: could not keep {sha}'s build: {error}", flush=True)
                 shutil.rmtree(staging, ignore_errors=True)
                 return
+            if built == CODE_FAILURE:
+                # No lane here compiles these executables, so the check passed
+                # without them. scripts/prebuild-release bundles what compiled.
+                state["compiled_commits"] = [kept for kept in state["compiled_commits"] if kept != sha]
+                state["compiled"] = next(reversed(state["compiled_commits"]), None)
     attempts.pop(sha, None)
     state["built"] = sha
     state["built_at"] = time.time()
@@ -847,7 +833,7 @@ def test_environment(lane, background, yielding):
     environment = {name: value for name, value in source.items()
                    if not TEST_ENVIRONMENT_IGNORED.match(name)}
     environment["CAGENTS_BUILD_REMOTE"] = "fw16"
-    # Its checks lint the commit already.
+    # The checks here and on GitHub lint each commit of main.
     environment["CAGENTS_LINT_TESTS"] = "0"
     if not background:
         environment.pop("CAGENTS_BUILD_YIELD", None)
@@ -877,8 +863,21 @@ def main_fetch_due(state):
     return time.time() - state.get("last_fetch", 0) >= MAIN_FETCH_INTERVAL
 
 
+def newest_to_check(repository, directory, commits):
+    """How many of COMMITS, main's unchecked ones from the oldest, to check now:
+    up to the newest GitHub's Rust workflow has started on, or every one of them
+    once the oldest has waited GITHUB_RUN_PATIENCE for that."""
+    runs = github_runs.rust(directory)
+    for index in reversed(range(len(commits))):
+        if commits[index] in runs:
+            return index + 1
+    if commits and time.time() - int(git(repository, "show", "-s", "--format=%ct", commits[0])) >= GITHUB_RUN_PATIENCE:
+        return len(commits)
+    return 0
+
+
 def queue_tip(repository, directory, state):
-    """Fetches main and queues its newest commit unless it is already checked."""
+    """Fetches main and queues its newest commit to check, if there is one."""
     path = directory / "state.json"
     # Saved first: it also bounds restarts, manual runs and failed fetches.
     state["last_fetch"] = time.time()
@@ -894,6 +893,8 @@ def queue_tip(repository, directory, state):
                        f"{previous}..{tip}").splitlines() if ancestor == 0 else [tip])
         if ancestor != 0:
             state.pop("background_tests", None)
+        else:
+            commits = commits[:newest_to_check(repository, directory, commits)]
     else:
         commits = [tip]
     # Only the tip is checked: a commit after it would have to fix
@@ -1026,6 +1027,9 @@ def test_commit(repository, directory, state, sha, background=False):
                      if background and progress.get("sha") == sha else None)
     markers_before = (enclosing_git_markers(os.environ, repository) if saved_markers is None
                       else {marker: tuple(identity) for marker, identity in saved_markers.items()})
+    if github_runs.rust(directory).get(sha, {}).get("result") == "success":
+        for lane in GITHUB_LANES:
+            lanes.setdefault(lane, {"status": 0, "seconds": 0, "github": True})
     remaining = [lane for lane in TEST_LANES if lane not in lanes
                  and (lane not in TEST_LANE_MANIFESTS or (checkout / TEST_LANE_MANIFESTS[lane]).exists())]
 
@@ -1102,6 +1106,7 @@ def test_commit(repository, directory, state, sha, background=False):
                     # must not cost it the lanes that finished. A lane the
                     # restart itself stopped is not one of them.
                     keep_progress(lambda status: status in (0, CODE_FAILURE), deferrals)
+                    between_lanes(repository, directory)
                 # Give the next tick a chance to check main once another fetch
                 # is due, unless the pass has already waited long enough.
                 if (background and index + 1 < len(remaining) and main_fetch_due(state)
@@ -1199,10 +1204,10 @@ def report_tests(directory, state, verdict):
             issue = str(state["test_issue"])
             if state.get("test_recovery") != sha:
                 body_file = directory / "test-issue.md"
-                body_file.write_text(f"Main's tests pass at `{sha}` on fw16 in every lane.\n")
+                body_file.write_text(f"Main's tests pass at `{sha}` in every lane.\n")
                 gh("issue", "edit", issue, "--body-file", str(body_file))
                 gh("issue", "comment", issue, "--body",
-                   f"Recovered at `{sha}`: every test lane passed on fw16.")
+                   f"Recovered at `{sha}`: every test lane passed.")
                 state["test_recovery"] = sha
                 save(directory / "state.json", state)
             gh("issue", "close", issue)
@@ -1221,7 +1226,7 @@ def report_tests(directory, state, verdict):
             f"Last passing commit: `{state.get('tests_last_good', 'none recorded')}`.\n\n"
             "Each lane runs in the ordinary test profile.\n\n")
     for lane, entry in verdict["lanes"].items():
-        body += f"- {lane}: exit {entry['status']} in {entry['seconds']} s\n"
+        body += f"- {lane}: exit {entry['status']} in {entry['seconds']} s{' on GitHub' if entry.get('github') else ''}\n"
         if markers := entry.get("stray_git_markers"):
             paths = ", ".join(f"`{marker}`" for marker in markers)
             body += f"  A stray .git marker may be the cause for this lane ({paths}).\n"
@@ -1255,16 +1260,23 @@ def test_main(repository, directory, state, overdue):
     """Run the automatic test pass, which gives way to a newer tip unless it
     was `overdue` before this tick's evidence build."""
     path = directory / "state.json"
-    sha = state.get("checked")
-    if state.get("tests_pending") or not sha:
+    if state.get("tests_pending") or state.get("compiled") != state.get("checked"):
         return
-    if state.get("compiled") != sha:
-        return
+    # GitHub's run ends well after the checks here, with newer commits checked
+    # meanwhile. A failed run has its own issue, and leaves no verdict here.
+    runs = github_runs.rust(directory)
+    sha = next((sha for sha in reversed(state.get("compiled_commits", []))
+                if not GITHUB_LANES or runs.get(sha, {}).get("result") == "success"), None)
     # Once a lane completed, finish that exact pass even as new tips arrive.
     # A pass deferred before running can still pick up the newest compiled tip.
     progress = state.get("background_tests", {})
     if progress.get("lanes", progress.get("passed")):
         sha = progress["sha"]
+    if sha is None:
+        # What it deferred before says nothing of the pass GitHub's next one starts.
+        if state.pop("background_tests", None) is not None:
+            save(path, state)
+        return
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
     # Never regress from a newer passing exact-commit verdict back to an older
@@ -1571,10 +1583,11 @@ def dispatch_release_qualification(repository, directory, state):
     print(f"main-build-sentinel: dispatched release qualification for {sha[:12]}", flush=True)
 
 
-def report_incident(directory, github_repository, name, title, opening, recovery, detail):
+def report_incident(directory, github_repository, name, title, opening, recovery, detail, *, locked=False):
     """Keeps the issue `title` on what stopped something other than main's
     code, apart from the lane verdicts and even if state.json is unreadable:
-    open with `detail` while there is one, closed with `recovery` after."""
+    open with `detail` while there is one, closed with `recovery` after. The
+    caller may have the state `locked` already."""
     path = directory / name
     try:
         if detail is None and not path.exists():
@@ -1582,7 +1595,8 @@ def report_incident(directory, github_repository, name, title, opening, recovery
         directory.mkdir(parents=True, exist_ok=True)
         with (directory / "lock").open("a") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not locked:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
             incident = json.loads(path.read_text()) if path.exists() else {"github_repository": github_repository}
@@ -1610,11 +1624,11 @@ def report_incident(directory, github_repository, name, title, opening, recovery
             incident["retry_after"] = now + 120
             save(path, incident)
 
+            excerpt = incident["error"][:EXCERPT_CHARACTERS].replace("```", "'''")
+            body = f"{opening}\n\n```text\n{excerpt}\n```"
+            if detail is None:
+                body += f"\n\n{recovery}"
             if not incident["reported"]:
-                excerpt = incident["error"][:EXCERPT_CHARACTERS].replace("```", "'''")
-                body = f"{opening}\n\n```text\n{excerpt}\n```"
-                if detail is None:
-                    body += f"\n\n{recovery}"
                 if not incident.get("issue"):
                     matches = json.loads(github(path, incident, "issue", "list", "--state", "all", "--search",
                                                 f'"{title}" in:title', "--json", "number,title"))
@@ -1640,6 +1654,7 @@ def report_incident(directory, github_repository, name, title, opening, recovery
                 # step is kept so a retry repeats no comment.
                 issue = str(incident["issue"])
                 if not incident.get("recovered"):
+                    github(path, incident, "issue", "edit", issue, "--body", body)
                     github(path, incident, "issue", "comment", issue, "--body", recovery)
                     incident["recovered"] = True
                     save(path, incident)
@@ -1705,6 +1720,33 @@ def report_prebuild(repository, directory, github_repository):
                     "fw16's release bundles need no attention any more.", problem)
 
 
+def report_github_runs(repository, directory, github_repository, *, locked=False):
+    """Keeps an issue on each GitHub workflow whose newest run on main failed."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        # What limited another request of the sentinel's limits these too.
+        retry_after = github_runs.load(directory / "state.json").get("retry_after")
+        said = github_runs.read(repository, directory, github_repository,
+                                retry_after if isinstance(retry_after, (int, float)) else 0)
+    except Exception as error:
+        print(f"main-build-sentinel: GitHub's runs on main could not be read: {error!r}", file=sys.stderr, flush=True)
+        return
+    for path, title in github_runs.TITLES.items():
+        if entry := said.get(path):
+            # scripts/gh-test-sentinel reads the lanes, which only an unrepaired failure lists.
+            red = "".join(f"\n- {lane}: failed" for lane in entry.get("lanes", [])) if entry["detail"] else ""
+            report_incident(directory, github_repository, f"github-run-{Path(path).stem}.json", title,
+                            entry.get("opening", "") + (f"\n{red}" if red else ""), entry.get("recovery", ""), entry["detail"], locked=locked)
+
+
+def between_lanes(repository, directory):
+    """What a tick that checks or tests for hours still does after each lane,
+    holding the state lock."""
+    github_repository = github_runs.load(directory / "state.json").get("github_repository")
+    if github_repository:
+        report_github_runs(repository, directory, github_repository, locked=True)
+
+
 def tick(repository, directory, github_repository):
     # The checkout is shared even when callers select different state directories.
     worktrees = repository / ".worktrees"
@@ -1716,6 +1758,7 @@ def tick(repository, directory, github_repository):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
+            report_github_runs(repository, directory, github_repository)
             completed = tick_locked(repository, directory, github_repository)
             # No sentinel build can start and take the locks of what we trim.
             trim_build(repository, directory)
@@ -1729,6 +1772,18 @@ def tick(repository, directory, github_repository):
             report_prebuild(repository, directory, github_repository)
     # And on every tick, for a prebuild that waited for memory and gave up.
     start_prebuild()
+
+
+def forget_moved_lanes(state):
+    """Takes the lanes GitHub's runs cover now out of what an earlier sentinel
+    left half done, so a check goes on with the rest."""
+    for name in ("pending", "background_checks", "bisect"):
+        for kept in (state.get(name) or {}).values():
+            if isinstance(kept, dict):
+                for lane in MOVED_LANES:
+                    kept.pop(lane, None)
+    if state.get("bisect") and not state["bisect"]["lanes"]:
+        state.pop("bisect")
 
 
 def tick_locked(repository, directory, github_repository):
@@ -1745,14 +1800,17 @@ def tick_locked(repository, directory, github_repository):
         state["github_repository"] = github_repository
         # State saved before the list existed names only the newest.
         state.setdefault("checks_passed", [state["last_good"]] if state.get("last_good") else [])
+        state.setdefault("compiled_commits", [state["compiled"]] if state.get("compiled") else [])
+        forget_moved_lanes(state)
         prune_evidence(directory, state)
         if time.time() < state.get("retry_after", 0):
             return
-        busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending")
-                or state.get("background_checks"))
+        checking = state.get("background_checks", {})
+        busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending") or checking)
         if not main_fetch_due(state) and not busy:
             return
-        if not busy:
+        # A check yet to run a lane moves on to the newest commit.
+        if not busy or (busy is checking and not checking.get("lanes") and main_fetch_due(state)):
             queue_tip(repository, directory, state)
         while state.get("pending") or state.get("queue"):
             if not state.get("pending"):
@@ -1765,9 +1823,10 @@ def tick_locked(repository, directory, github_repository):
                 progress = state.get("background_checks", {})
                 completed = ((progress["lanes"], progress["warnings"])
                              if progress.get("sha") == sha else None)
-                deferrals = progress.get("deferrals", 0) if completed else 0
                 options = {"completed": completed} if completed else {}
-                if deferrals >= MAX_BUILD_DEFERRALS:
+                # Kept as a check that has yet to run a lane moves to a newer commit.
+                since = progress.get("since", time.time())
+                if time.time() - since >= CHECK_YIELD_LIMIT:
                     options["yielding"] = False
                 if not completed and state.get("last_good") \
                         and tree_diff_only_non_rust(repository, state["last_good"], sha):
@@ -1784,8 +1843,7 @@ def tick_locked(repository, directory, github_repository):
                         del statuses[lane]
                         warnings.pop(lane, None)
                     state["background_checks"] = {
-                        "sha": sha, "lanes": statuses, "warnings": warnings,
-                        "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + 1),
+                        "sha": sha, "lanes": statuses, "warnings": warnings, "since": since,
                     }
                     save(path, state)
                     return
@@ -1816,6 +1874,8 @@ def tick_locked(repository, directory, github_repository):
             state["checked"] = pending["sha"]
             if not any(status for lane, status in pending["lanes"].items() if lane not in NOT_COMPILE_GATES):
                 state["compiled"] = pending["sha"]
+                state["compiled_commits"] = [*(sha for sha in state["compiled_commits"] if sha != pending["sha"]),
+                                             pending["sha"]][-CHECKS_PASSED_KEPT:]
             # A passing commit passes every check, isolation too.
             if not failed:
                 state["last_good"] = pending["sha"]

@@ -515,6 +515,12 @@ impl Runtime {
             SearchPicker::Model.search_control()
         } else if self.account_picker && self.account_query.is_some() {
             SearchPicker::Account.search_control()
+        } else if self
+            .scope_picker
+            .as_ref()
+            .is_some_and(|picker| picker.query.is_some())
+        {
+            SearchPicker::Scope.search_control()
         } else {
             "chat-composer"
         }
@@ -527,6 +533,7 @@ impl Runtime {
         self.model_picker.is_some()
             || self.permission_picker
             || self.account_picker
+            || self.scope_picker.is_some()
             || self.composer_actions
             || self.branch_picker
     }
@@ -566,6 +573,8 @@ impl Runtime {
             MODEL_PICKER_CONTROL
         } else if self.permission_picker {
             PERMISSION_PICKER_CONTROL
+        } else if let Some(picker) = &self.scope_picker {
+            picker.kind.control()
         } else {
             return None;
         };

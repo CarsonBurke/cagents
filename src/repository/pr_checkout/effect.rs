@@ -372,17 +372,23 @@ fn transaction<E: ProcessExecutor>(
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
     pinned.check(plan)?;
-    let previous_command = pinned.command(service, true)?.args([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "hooks/reference-transaction",
-    ]);
-    let previous = service
-        .run_checked(&previous_command, cancellation)
-        .map_err(|error| error.reported_detail())?;
-    let previous =
-        parse_path_line(&previous.stdout, "reference_hook").map_err(|error| error.to_string())?;
+    let git_path = |path: &str| -> Result<PathBuf, String> {
+        let command = pinned.command(service, true)?.args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            path,
+        ]);
+        let output = service
+            .run_checked(&command, cancellation)
+            .map_err(|error| error.reported_detail())?;
+        parse_path_line(&output.stdout, "reference_hook").map_err(|error| error.to_string())
+    };
+    // Git won't resolve a path below a `core.hooksPath` that is no directory,
+    // such as the `/dev/null` that turns hooks off. Nor will it name an empty
+    // one, below which it does find the path.
+    let previous = git_path("hooks/reference-transaction")
+        .or_else(|_| git_path("hooks").map(|hooks| hooks.join("reference-transaction")))?;
     let hook = private.join("reference-transaction");
     if !hook.exists() {
         fs::write(&hook, include_bytes!("transaction.sh")).map_err(|error| error.to_string())?;

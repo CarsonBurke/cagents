@@ -21,7 +21,11 @@
 //! ([`HostState::hold_original`]) and startup finishes: the daemon reports
 //! Ready, and refuses only what reaches that terminal, or would carry, close or
 //! remove many sessions at once, until it is closed.
-use super::state::{HostState, SharedHost};
+//!
+//! An agent whose console alone could not reconnect is held the same way
+//! ([`HostState::hold_agent`]): its provider and accepted work go on in their
+//! helper, and attaching its pane or conversation tries the console once more.
+use super::state::{HeldAgent, Hold, HostState, SharedHost};
 use crate::{
     agent::Provider,
     agent_execution::Operation as AgentOperation,
@@ -57,6 +61,9 @@ enum Access<'a> {
     Spawn(&'a TerminalSession),
     /// Acts on one hosted conversation or terminal.
     Target(TerminalId),
+    /// Attaches a conversation, adopting it from its helper when needed. That
+    /// is how a held agent's console is tried again.
+    Attach(TerminalId),
     /// Moves a terminal's conversation into a native chat, or reads it to
     /// offer that.
     HandOff(&'a Session),
@@ -189,7 +196,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
             replacement,
         },
         R::Spawn { session, .. } => Access::Spawn(session),
-        R::ChatAttach { session } => Access::Target(session.id),
+        R::ChatAttach { session } => Access::Attach(session.id),
         R::ChatDetach { chat_id }
         | R::ChatCommand { chat_id, .. }
         | R::ChatDeliver { chat_id, .. }
@@ -281,6 +288,7 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
     match operation {
         O::Status(_)
         | O::Run(_)
+        | O::Submitted(_)
         | O::List
         | O::Directory(_)
         | O::AccountInfo(_)
@@ -504,7 +512,7 @@ fn admit_access(
         // One admitted while this blocks it would never finish, and refuse
         // the Close that could end the hold.
         Access::Shutdown => !state.startup_blocks_shutdown(),
-        Access::Target(id) => {
+        Access::Target(id) | Access::Attach(id) => {
             state
                 .recovery_independence
                 .note_conversation(&state.chats, id);
@@ -569,13 +577,26 @@ fn admit_access(
 /// Refuses what reaches an original held by itself once startup is otherwise
 /// finished. Everything else restored, so nothing beside it waits.
 fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), ProtocolError> {
-    let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
+    let by_id = |id: TerminalId| state.hold_on(id);
+    let terminal = |(id, reason)| Hold::Terminal { id, reason };
     let held = match access {
         Access::Open | Access::Close(_) | Access::Held => None,
-        // A shutdown waits for the Close even of one that has exited, so once
-        // admitted it would never finish and refuse that Close.
-        Access::Everything | Access::Shutdown => state.held_originals().next(),
+        // A held agent's relaunch names this installation's command, so an
+        // update would leave it nothing to reconnect with.
+        Access::Everything => state.held_originals().next().map(terminal).or_else(|| {
+            let (_, held) = state.held_agents().next()?;
+            Some(Hold::Agent(held))
+        }),
+        // A shutdown waits for the Close even of a terminal that has exited,
+        // so once admitted it would never finish and refuse that Close. A held
+        // agent's provider outlives the daemon, and the next one tries its
+        // console again.
+        Access::Shutdown => state.held_originals().next().map(terminal),
         Access::Target(id) | Access::PrepareResume(id) => by_id(*id),
+        // Attaching a held agent is what tries its console again.
+        Access::Attach(id) => state
+            .original_hold(*id)
+            .map(|reason| terminal((*id, reason))),
         Access::RecoverAccount {
             source,
             replacement,
@@ -591,21 +612,47 @@ fn admit_beside_held(state: &HostState, access: &Access<'_>) -> Result<(), Proto
 /// Not `StartupRecoveryHeld`: a window answers that by waiting for Ready,
 /// which this daemon already reports, and trying again. It gives the command
 /// that ends the hold, since an orphan has no pane to close.
-fn refusal_beside_held((id, reason): (TerminalId, &str)) -> ProtocolError {
-    ProtocolError::new(
-        ProtocolErrorCode::TerminalUnavailable,
-        format!(
+fn refusal_beside_held(hold: Hold<'_>) -> ProtocolError {
+    let message = match hold {
+        Hold::Terminal { id, reason } => format!(
             "A terminal could not be fully restored. Close its pane, or run `cagents terminal close {id}`, then try again: {reason}"
         ),
-        false,
-    )
+        Hold::Agent(HeldAgent {
+            agent: Some(agent),
+            reason,
+            ..
+        }) => format!(
+            "An agent's console could not reconnect, and the agent may still be working. Use Retry on its pane to reconnect it, or run `cagents agent close {agent}` in a terminal outside Cagents to end it, then try again: {reason}"
+        ),
+        Hold::Agent(HeldAgent { reason, .. }) => format!(
+            "An agent's console could not reconnect, and the agent may still be working. Use Retry on its pane to reconnect it, or close it, then try again: {reason}"
+        ),
+    };
+    ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, false)
+}
+
+/// Says that reconnecting the console of `held` failed for `reason`, and what
+/// else ends its hold.
+pub(super) fn still_held(held: &HeldAgent, reason: String) -> ProtocolError {
+    refusal_beside_held(Hold::Agent(&HeldAgent {
+        reason,
+        ..held.clone()
+    }))
 }
 
 /// Refuses to start or adopt `id` again while it is held by itself.
 pub(super) fn admit_original(state: &HostState, id: TerminalId) -> Result<(), ProtocolError> {
     state
-        .original_hold(id)
-        .map_or(Ok(()), |reason| Err(refusal_beside_held((id, reason))))
+        .hold_on(id)
+        .map_or(Ok(()), |held| Err(refusal_beside_held(held)))
+}
+
+/// [`admit_original`] for the console a held agent is waiting for, which its
+/// own hold does not refuse: starting it is what ends that hold.
+pub(super) fn admit_console(state: &HostState, id: TerminalId) -> Result<(), ProtocolError> {
+    state.original_hold(id).map_or(Ok(()), |reason| {
+        Err(refusal_beside_held(Hold::Terminal { id, reason }))
+    })
 }
 
 /// Refuses to run `launch` when it would open the conversation of an original
@@ -625,10 +672,10 @@ pub(super) fn admit_chat(state: &HostState, session: &Session) -> Result<(), Pro
 
 /// The original held by itself that `session` is, is paired with, or would
 /// open the conversation of, and why it is held.
-fn held_chat<'a>(state: &'a HostState, session: &Session) -> Option<(TerminalId, &'a str)> {
-    let by_id = |id: TerminalId| Some((id, state.original_hold(id)?));
-    by_id(session.id)
-        .or_else(|| by_id(session.terminal.as_ref()?.id))
+fn held_chat<'a>(state: &'a HostState, session: &Session) -> Option<Hold<'a>> {
+    state
+        .hold_on(session.id)
+        .or_else(|| state.hold_on(session.terminal.as_ref()?.id))
         .or_else(|| {
             let id = session.launch.session_id.as_deref()?;
             held_conversation(state, session.launch.provider, Some(id))
@@ -637,10 +684,7 @@ fn held_chat<'a>(state: &'a HostState, session: &Session) -> Option<(TerminalId,
 
 /// The original held by itself whose conversation `launch` would open, or
 /// could pick, and why it is held.
-fn held_selection<'a>(
-    state: &'a HostState,
-    launch: &LaunchRecipe,
-) -> Option<(TerminalId, &'a str)> {
+fn held_selection<'a>(state: &'a HostState, launch: &LaunchRecipe) -> Option<Hold<'a>> {
     // A picker opens nothing until a person chooses, as they could by hand in
     // any shell, and it is how an update reopens an agent it can't resume.
     if agent_recovery::is_picker_recipe(launch) {
@@ -664,14 +708,28 @@ fn held_conversation<'a>(
     state: &'a HostState,
     provider: Provider,
     id: Option<&str>,
-) -> Option<(TerminalId, &'a str)> {
-    state.held_originals().find_map(|(terminal, reason)| {
+) -> Option<Hold<'a>> {
+    let terminal = state.held_originals().find_map(|(terminal, reason)| {
         let session = &state.terminals.get(&terminal)?.session;
         match id {
             Some(id) => runs_conversation(session, provider, id),
             None => could_run(session, provider),
         }
-        .then_some((terminal, reason))
+        .then_some(Hold::Terminal {
+            id: terminal,
+            reason,
+        })
+    });
+    terminal.or_else(|| {
+        state.held_agents().find_map(|(_, held)| {
+            held.sources
+                .iter()
+                .any(|source| {
+                    source.launch.provider == provider
+                        && id.is_none_or(|id| source.launch.session_id.as_deref() == Some(id))
+                })
+                .then_some(Hold::Agent(held))
+        })
     })
 }
 

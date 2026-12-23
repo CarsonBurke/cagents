@@ -471,7 +471,11 @@ pub(super) fn start_terminal_view_owned_reserved(
     }
     let recovery = {
         let state = shared.lock().unwrap_or_else(|p| p.into_inner());
-        super::super::recovery_admission::admit_original(&state, session.id)?;
+        if transition.is_some_and(|transition| transition.replaces_console(session.id)) {
+            super::super::recovery_admission::admit_console(&state, session.id)?;
+        } else {
+            super::super::recovery_admission::admit_original(&state, session.id)?;
+        }
         // A terminal admitted as independent of recovery's originals starts
         // beside them, as a fresh conversation does.
         state
@@ -554,22 +558,6 @@ pub(super) fn start_terminal_view_owned_reserved(
             &removals,
             execution_environment.is_none(),
         )?;
-    }
-    let launch = execution_recipe.as_ref().unwrap_or(&session.launch);
-    if adoption.is_none()
-        && crate::agent::Provider::from_program(&launch.program)
-            == Some(crate::agent::Provider::Claude)
-    {
-        super::super::claude_trust::record(
-            shared,
-            &launch.working_directory,
-            execution_environment
-                .as_ref()
-                .map(|value| &value.0)
-                .unwrap_or(&launch.environment),
-            &crate::account::launch_credential_overrides(launch),
-            execution_environment.is_none(),
-        );
     }
     let terminal_id = session.id;
     #[cfg(target_os = "macos")]

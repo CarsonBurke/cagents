@@ -2,6 +2,7 @@
 
 mod admission;
 pub(super) mod limits;
+mod saved_conversation;
 
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
@@ -1952,6 +1953,15 @@ impl Registry {
             .optional().map(|value| value.map(|value| value.unwrap_or(false)).unwrap_or(true)).map_err(|error| error.to_string())
     }
 
+    /// The conversation in its provider's history that `agent` was started to
+    /// go on with, if it was.
+    pub(crate) fn agent_saved_conversation(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<crate::agent_execution::Saved>, String> {
+        saved_conversation::of(&self.db, agent)
+    }
+
     /// Private launch intent commits before creating a provider. It is never
     /// part of WorkspaceModel or an adoptable UI descriptor.
     pub(crate) fn reserve_agent_launch(
@@ -1968,6 +1978,14 @@ impl Registry {
             return Err("Agent already has a hosted session".into());
         }
         require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
+        if let Some(saved) = saved_conversation::of(&tx, id)? {
+            saved_conversation::require_unopened(
+                &tx,
+                agent.spec.provider,
+                &saved.conversation,
+                Some(id),
+            )?;
+        }
         tx.execute(
             "INSERT INTO agent_launches(agent, session_id, source) VALUES (?1, ?2, ?3)",
             params![id.to_string(), source.id().to_string(), encode(source)?],
@@ -4433,7 +4451,9 @@ fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
     Ok(match decode::<Submit>(&first)?.destination {
         Destination::New(asked) if asked.account.is_none() => Some(Hold::Preferred),
         Destination::New(_) => Some(Hold::Pinned),
-        Destination::Existing(_) => None,
+        // Its account is where it was kept, which nobody chose for it now.
+        // The launch says as little as one resumed on the computer.
+        Destination::Saved(..) | Destination::Existing(_) => None,
     })
 }
 

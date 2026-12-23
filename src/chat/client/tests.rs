@@ -1841,19 +1841,35 @@ fn selecting_then_leaving_fences_queued_wakes_and_old_wire_observations() {
 
 #[test]
 fn activity_wake_coalesces_until_consumed_and_fences_stale_attach_edges() {
+    use crate::agent::background::{Task, Tasks};
     let mut activity = ActivityObservation {
         generation: 5,
         state: ActivityState::Working,
+        background: None,
         pending: false,
     };
-    assert!(!activity.observe(4, ActivityState::Idle));
-    assert_eq!(activity.take(), ActivityState::Working);
-    assert!(activity.observe(6, ActivityState::Waiting));
-    assert!(!activity.observe(7, ActivityState::Idle));
-    assert_eq!(activity.take(), ActivityState::Idle);
-    assert!(!activity.observe(8, ActivityState::Idle));
-    assert!(activity.observe(9, ActivityState::Working));
-    assert_eq!(activity.take(), ActivityState::Working);
+    assert!(!activity.observe(4, ActivityState::Idle, None));
+    assert_eq!(activity.take(), (ActivityState::Working, None));
+    assert!(activity.observe(6, ActivityState::Waiting, None));
+    assert!(!activity.observe(7, ActivityState::Idle, None));
+    assert_eq!(activity.take(), (ActivityState::Idle, None));
+    assert!(!activity.observe(8, ActivityState::Idle, None));
+    assert!(activity.observe(9, ActivityState::Working, None));
+    assert_eq!(activity.take(), (ActivityState::Working, None));
+    // The same status can come to be about another command.
+    let left = |command: &str| {
+        Some(Background {
+            tasks: Tasks::new([Task::new(None, command, true)]),
+            ..Default::default()
+        })
+    };
+    assert!(activity.observe(10, ActivityState::LeftRunning, left("cargo build")));
+    assert!(!activity.observe(11, ActivityState::LeftRunning, left("cargo test")));
+    assert_eq!(
+        activity.take(),
+        (ActivityState::LeftRunning, left("cargo test"))
+    );
+    assert!(!activity.observe(12, ActivityState::LeftRunning, left("cargo test")));
 }
 
 /// A hidden conversation's row learns its schedule from these edges, which
@@ -5269,6 +5285,7 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
                             crate::agent::ActivityState::Approval
                         },
                         generation: reads,
+                        background: None,
                     },
                 );
             }
@@ -5685,6 +5702,7 @@ fn a_read_refused_because_the_chat_just_hid_leaves_its_kept_body_unmarked() {
                 chat_id,
                 state: ActivityState::Working,
                 generation: 2,
+                background: None,
             },
         );
         // Shown again, it reads after the body it kept.
@@ -6435,6 +6453,7 @@ fn hidden_control_subscribers_advance_metadata_without_rehydration_loops() {
                 chat_id,
                 state: ActivityState::Working,
                 generation: 2,
+                background: None,
             },
         );
         stage_tx.send(()).unwrap();

@@ -4,6 +4,7 @@ use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod background;
 pub mod claude;
 pub mod coauthor;
 // The window reads a conversation's opening to name its channel; the daemon
@@ -159,6 +160,18 @@ pub enum ActivityState {
     /// Waiting for the user to review the plan it made, and approve it or
     /// keep it planning.
     Plan,
+    /// Not finished, though no model is at work for it: its turn is held
+    /// open by a command or other task it started, or a subagent waits for
+    /// one of its own. What that is, is in its
+    /// [`Background`](background::Background).
+    Background,
+    /// Finished, though a command or other task it started still runs, such
+    /// as a server it was asked to bring up. What that is, is in its
+    /// [`Background`](background::Background).
+    LeftRunning,
+    /// Finished, with a turn scheduled to start by itself. When is in its
+    /// [`Background`](background::Background).
+    Scheduled,
 }
 
 impl ActivityState {
@@ -169,6 +182,50 @@ impl ActivityState {
             self,
             Self::Waiting | Self::Approval | Self::Question | Self::Plan
         )
+    }
+
+    /// Whether no model is at work for the agent and nothing is asked of the
+    /// user. Something it left running may still go on, and its turn may
+    /// still be open for that; see [`Self::is_unfinished`].
+    pub const fn at_rest(self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::Background | Self::LeftRunning | Self::Scheduled
+        )
+    }
+
+    /// Whether what the agent was asked goes on without the user, by its
+    /// model or in its background.
+    pub const fn goes_on(self) -> bool {
+        matches!(self, Self::Working | Self::Background)
+    }
+
+    /// Whether what the agent was asked still goes on, or waits on the user.
+    /// One that finished may still have left something running or scheduled.
+    pub const fn is_unfinished(self) -> bool {
+        self.goes_on() || self.waits_on_user()
+    }
+
+    /// Whether something the agent started runs in its background, whether
+    /// or not it waits for that.
+    pub const fn runs_in_background(self) -> bool {
+        matches!(self, Self::Background | Self::LeftRunning)
+    }
+
+    /// What the state is, to someone who sees nothing else of the agent, in
+    /// the words every view says it in. One that is idle, or of which
+    /// nothing is known, has nothing to say.
+    pub const fn words(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown | Self::Idle => None,
+            Self::Working => Some("Working"),
+            Self::Waiting => Some("Waiting for your input"),
+            Self::Approval => Some("Waiting for your permission"),
+            Self::Question => Some("Waiting for your answer"),
+            Self::Plan => Some("Waiting for you to review a plan"),
+            Self::Background | Self::LeftRunning => Some("Running something in the background"),
+            Self::Scheduled => Some("Runs again by itself"),
+        }
     }
 
     /// The state of a terminal or chat as far as anyone can tell, which is
@@ -193,21 +250,29 @@ impl ActivityState {
             // One word for every wait, as listings have always read it; what
             // a wait is for is the request's to say (`cagents agent requests`).
             Self::Waiting | Self::Approval | Self::Question | Self::Plan => "waiting",
+            // Whether it waits for that or only left it running, its
+            // background's words say.
+            Self::Background | Self::LeftRunning => "background",
+            Self::Scheduled => "scheduled",
         }
     }
 }
 
 /// As derived, except that a client from before the kinds of wait were named
 /// is sent `Waiting`, which is what it was told before, and one from before
-/// plan waits is sent one as `Approval`, the permission it was told of.
+/// plan waits is sent one as `Approval`, the permission it was told of. One
+/// from before background work is sent what that agent read as then: working
+/// while its turn is open, and otherwise idle.
 impl Serialize for ActivityState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use crate::terminal_ipc::{PLAN_WAITS, WAIT_KINDS, encoding_before};
+        use crate::terminal_ipc::{BACKGROUND_WORK, PLAN_WAITS, WAIT_KINDS, encoding_before};
         let state = match self {
             Self::Approval | Self::Question | Self::Plan if encoding_before(WAIT_KINDS) => {
                 Self::Waiting
             }
             Self::Plan if encoding_before(PLAN_WAITS) => Self::Approval,
+            Self::Background if encoding_before(BACKGROUND_WORK) => Self::Working,
+            Self::LeftRunning | Self::Scheduled if encoding_before(BACKGROUND_WORK) => Self::Idle,
             state => *state,
         };
         let name = match state {
@@ -218,6 +283,9 @@ impl Serialize for ActivityState {
             Self::Approval => "Approval",
             Self::Question => "Question",
             Self::Plan => "Plan",
+            Self::Background => "Background",
+            Self::LeftRunning => "LeftRunning",
+            Self::Scheduled => "Scheduled",
         };
         serializer.serialize_unit_variant("ActivityState", state as u32, name)
     }
@@ -979,6 +1047,26 @@ pub fn codex_title_without_status(title: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that waits for its own background work has not finished, so
+    /// its account is as loaded and its worktree as busy as one at work. One
+    /// that left something running, or is scheduled to go on, has.
+    #[test]
+    fn only_an_agent_that_waits_for_its_background_work_goes_on() {
+        use ActivityState::{Background, Idle, LeftRunning, Question, Scheduled, Working};
+        for (state, goes_on, unfinished, at_rest) in [
+            (Working, true, true, false),
+            (Question, false, true, false),
+            (Background, true, true, true),
+            (LeftRunning, false, false, true),
+            (Scheduled, false, false, true),
+            (Idle, false, false, true),
+        ] {
+            assert_eq!(state.goes_on(), goes_on, "{state:?}");
+            assert_eq!(state.is_unfinished(), unfinished, "{state:?}");
+            assert_eq!(state.at_rest(), at_rest, "{state:?}");
+        }
+    }
 
     /// What a Claude Code, Codex or Omp session exports to the processes it
     /// starts, including the socket another session messages it through.

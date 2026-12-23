@@ -25,31 +25,48 @@ use super::ipc::{PROTOCOL_VERSION, client_session::connect_until, daemon_socket_
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Why the daemon couldn't be started or reached. Apps show this text to the
+/// person, so a variant they can meet leads with what happened and what to do,
+/// and keeps the technical report in brackets after it.
 #[derive(Debug, Error)]
 pub enum HostedTerminalStartError {
     #[error("the expected cagents daemon proof is incomplete")]
     InvalidProof,
-    #[error("could not locate the cagents daemon socket: {0}")]
+    #[error(
+        "Cagents couldn't find where its background service listens. Restart Cagents. (could not locate the daemon socket: {0})"
+    )]
     SocketPath(#[source] io::Error),
-    #[error("could not start the hosted terminal client: {0}")]
+    #[error(
+        "This computer is too busy to open another terminal. Close some programs, then try again. (could not start the terminal client: {0})"
+    )]
     Worker(#[source] io::Error),
-    #[error("could not locate the running application binary: {0}")]
+    #[error(
+        "Cagents couldn't find its own program. Restart Cagents. (could not locate the running binary: {0})"
+    )]
     CurrentExecutable(#[source] io::Error),
-    #[error("the sibling cagentsd binary does not exist at {0}")]
+    #[error(
+        "Part of Cagents is missing from this computer. Install Cagents again. (cagentsd does not exist at {0})"
+    )]
     HostBinaryMissing(PathBuf),
     #[error(transparent)]
     EditorInstallation(io::Error),
-    #[error("could not start a thread to supervise cagentsd: {0}")]
+    #[error(
+        "This computer is too busy to start Cagents' background service. Close some programs, then try again. (could not start a thread to supervise cagentsd: {0})"
+    )]
     ReaperThread(#[source] io::Error),
-    #[error("could not launch cagentsd at {path}: {source}")]
+    #[error(
+        "Cagents couldn't start its background service. Try again. (could not launch cagentsd at {path}: {source})"
+    )]
     LaunchHost {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("cagents daemon did not become ready at {path} within {timeout:?}")]
+    #[error(
+        "Cagents' background service is taking too long to start. Try again in a moment. (the daemon did not become ready at {path} within {timeout:?})"
+    )]
     HostReadyTimeout { path: PathBuf, timeout: Duration },
-    #[error("could not complete cagents daemon startup: {0}")]
+    #[error("Cagents couldn't start its background service. Try again. ({0})")]
     HostStartup(String),
     #[error("cagents is updating; try again shortly")]
     UpdateInProgress(#[source] crate::instance::UpdateInProgress),
@@ -59,12 +76,16 @@ pub enum HostedTerminalStartError {
         "the running daemon uses protocol {actual}; this executable expects {PROTOCOL_VERSION}. Rebuild the matched executables; for a development session, run scripts/run-development --fresh-daemon (this stops its jobs and background subagents)"
     )]
     HostIncompatible { actual: u16 },
-    #[error("cagents daemon exited before becoming ready at {path}: {status}")]
+    #[error(
+        "Cagents' background service stopped while it was starting. Try again. (the daemon exited before becoming ready at {path}: {status})"
+    )]
     HostExited { path: PathBuf, status: ExitStatus },
     /// A daemon in another runtime directory serves this instance's data.
     #[error("{0}")]
     StateServedElsewhere(crate::instance::state_claim::StateInUse),
-    #[error("could not connect to the cagents daemon socket at {path}: {source}")]
+    #[error(
+        "Cagents can't reach its background service. Try again in a moment. (could not connect to the daemon socket at {path}: {source})"
+    )]
     HostSocket {
         path: PathBuf,
         #[source]
@@ -589,12 +610,11 @@ struct DaemonStartupChild {
 
 impl Drop for DaemonStartupChild {
     fn drop(&mut self) {
-        if let Some(child) = self.child.take()
-            && let Err(mpsc::SendError(mut child)) = self.reaper.send(child)
-        {
-            // The reserved waiter stays in recv until this one handoff. If that
-            // invariant breaks, reap here rather than losing the child during unwinding.
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            // The reserved waiter is in `recv` until this one handoff, so the
+            // send can't fail. Nor is there a fallback to wait here: the child
+            // is a running daemon, and the wait would last as long as it does.
+            let _ = self.reaper.send(child);
         }
     }
 }

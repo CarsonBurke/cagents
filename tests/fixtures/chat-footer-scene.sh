@@ -128,7 +128,9 @@ for provider in claude codex; do
     "$ne" drive key Return
     "$ne" drive wait models --gone --timeout 20
     case $provider in claude) draft_title='Claude chat';; codex) draft_title='Codex chat';; esac
-    "$ne" drive --window "$draft_title" observe --no-text
+    # A chat was named after its agent until it had a title; now it is new.
+    "$ne" drive --window 'New chat' observe --no-text ||
+        "$ne" drive --window "$draft_title" observe --no-text
     shot "$provider-draft"
 
     prompt "Show the $provider footer using the offline provider default."

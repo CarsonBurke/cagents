@@ -103,6 +103,12 @@ pub(in crate::app) fn add_id() -> widget::Id {
     widget::Id::new("accounts.add")
 }
 
+/// Whichever of the pane's menus is open, where the keyboard goes with it:
+/// opening one closes the others.
+pub(in crate::app) fn open_menu_id() -> widget::Id {
+    widget::Id::new("accounts.open-menu")
+}
+
 /// An account row's actions control.
 pub(in crate::app) fn menu_id(account: &AccountId) -> widget::Id {
     use std::hash::{Hash, Hasher};
@@ -828,6 +834,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
     );
     widget::container(widget::column::with_children(items).spacing(space::XXS))
+        .id(open_menu_id())
         .width(300)
         .into()
 }
@@ -1033,6 +1040,7 @@ fn provider_menu<'a>(state: &State, provider: Provider) -> Element<'a, Message> 
             widget::container(crate::ui_controls::pointer_moves_focus(
                 widget::column::with_children(vec![turn_off_item(provider)]),
             ))
+            .id(open_menu_id())
             .width(300)
             .into()
         }),

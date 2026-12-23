@@ -456,3 +456,134 @@ fn an_agent_pane_names_no_channel() {
     workspace.start_titler();
     assert_eq!(workspace.name(id), (String::new(), Manual));
 }
+
+/// Writes the log of Muse conversation `id` under `home`: the name Muse
+/// picked for it and the first thing asked in it.
+fn muse_log(home: &Path, id: &str, picked: &str, asked: &str) {
+    let folder = home.join(".local/share/muse/sessions/2026/11/19").join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut log = std::fs::File::create(folder.join("session.jsonl")).unwrap();
+    for (kind, payload) in [
+        (
+            "session.name.changed",
+            json!({"source": "automatic", "new_name": picked}),
+        ),
+        (
+            "runtime.session",
+            json!({"kind": "run", "event": {"kind": "started", "prompt": asked}}),
+        ),
+    ] {
+        let record = json!({
+            "record_type": "event",
+            "stream": {"kind": "session", "id": id},
+            "payload_type": kind,
+            "payload": payload,
+        });
+        writeln!(log, "{record}").unwrap();
+    }
+}
+
+/// A channel an earlier build named with the two words Muse picks for every
+/// conversation is named by what was asked in it instead. A name the person
+/// gave the conversation in Muse stays.
+#[test]
+fn a_channel_named_with_words_muse_picked_takes_the_first_request() {
+    let workspace = Workspace::new();
+    let muse = |session_id: &str, title: &str| {
+        let mut chat = workspace.chat(title);
+        let CardKind::Chat(session) = &mut chat.kind else {
+            unreachable!()
+        };
+        session.launch.provider = crate::agent::Provider::Muse;
+        session.launch.recipe.program = "muse".into();
+        session.launch.session_id = Some(session_id.into());
+        chat
+    };
+    let picked = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c";
+    let named = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6d";
+    muse_log(&workspace.home, picked, "quiet-heron", "Fix history paging");
+    muse_log(&workspace.home, named, "cyan-wezen", "Add retries");
+    let provider = crate::model::ChannelTitleSource::Provider;
+    let picked = workspace.channel("quiet-heron", provider, vec![muse(picked, "quiet-heron")]);
+    let named = workspace.channel("Sync worker", provider, vec![muse(named, "Sync worker")]);
+
+    workspace.start_titler();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while workspace.name(picked).0 == "quiet-heron" {
+        assert!(Instant::now() < deadline, "the picked name stayed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        workspace.name(picked),
+        ("Fix history paging".into(), Prompt)
+    );
+    assert_eq!(workspace.name(named), ("Sync worker".into(), provider));
+}
+
+/// What the listings, messages and notifications call the chat in `pane`,
+/// given what its conversation is titled.
+fn listed_name(workspace: &Workspace, pane: &Pane, conversation: Option<&str>) -> Option<String> {
+    let CardKind::Chat(session) = &pane.kind else {
+        panic!("not a chat: {pane:?}")
+    };
+    writer(&workspace.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .saved_names(session.id)
+        .unwrap()
+        .name(conversation)
+}
+
+/// The person's name for a channel names its first chat, and no other.
+#[test]
+fn a_channels_given_name_is_its_first_chats() {
+    let workspace = Workspace::new();
+    let [first, second] = ["", ""].map(|title| workspace.chat(title));
+    let mut renamed = workspace.chat("");
+    renamed.user_title = Some("Notes".into());
+    workspace.channel(
+        "Release prep",
+        Manual,
+        vec![first.clone(), second.clone(), renamed.clone()],
+    );
+    let written = Some("Fix history paging");
+    assert_eq!(
+        listed_name(&workspace, &first, written).as_deref(),
+        Some("Release prep")
+    );
+    assert_eq!(
+        listed_name(&workspace, &second, written).as_deref(),
+        written
+    );
+    assert_eq!(listed_name(&workspace, &second, None), None);
+    assert_eq!(
+        listed_name(&workspace, &renamed, written).as_deref(),
+        Some("Notes")
+    );
+}
+
+/// A chat whose title only its channel remembers is called that. A new chat
+/// in a channel an earlier one named is not: nothing was asked in it.
+#[test]
+fn a_new_chat_does_not_take_the_title_an_earlier_one_gave_its_channel() {
+    let workspace = Workspace::new();
+    let begun = workspace.chat("");
+    let mut new = workspace.chat("");
+    let CardKind::Chat(session) = &mut new.kind else {
+        unreachable!()
+    };
+    session.launch.session_id = None;
+    for chat in [&begun, &new] {
+        workspace.channel("Fix history paging", Prompt, vec![chat.clone()]);
+    }
+    assert_eq!(
+        listed_name(&workspace, &begun, None).as_deref(),
+        Some("Fix history paging")
+    );
+    assert_eq!(listed_name(&workspace, &new, None), None);
+    assert_eq!(
+        listed_name(&workspace, &begun, Some("Paging in long histories")).as_deref(),
+        Some("Paging in long histories")
+    );
+}

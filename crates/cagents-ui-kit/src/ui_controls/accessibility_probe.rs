@@ -60,6 +60,12 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Probe {
 }
 
 pub fn headless_renderer() -> cosmic::Renderer {
+    headless_renderer_in(cosmic::iced::Font::DEFAULT)
+}
+
+/// A [`headless_renderer`] that sets text naming no font of its own in
+/// `font`, which in the application is [`cosmic::font::default`].
+pub fn headless_renderer_in(font: cosmic::iced::Font) -> cosmic::Renderer {
     use cosmic::iced::advanced::renderer::Headless;
 
     tokio::runtime::Builder::new_current_thread()
@@ -67,7 +73,7 @@ pub fn headless_renderer() -> cosmic::Renderer {
         .build()
         .unwrap()
         .block_on(<cosmic::Renderer as Headless>::new(
-            cosmic::iced::Font::DEFAULT,
+            font,
             cosmic::iced::Pixels::from(16),
             Some("tiny-skia"),
         ))
@@ -250,4 +256,74 @@ fn names_of(controls: &[NamedControl]) -> Vec<String> {
         .iter()
         .map(|control| control.name.clone())
         .collect()
+}
+
+/// Whether `task` puts the keyboard inside the container `scope` of `view`,
+/// drawn with its overlays as the window draws it, and nowhere else.
+pub fn keyboard_enters<Message: 'static, T: Send + 'static>(
+    view: Element<'_, Message>,
+    task: cosmic::iced::Task<T>,
+    scope: &cosmic::widget::Id,
+) -> bool {
+    use cosmic::iced::advanced::widget::{Id, Operation, operation};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::runtime::{Action, UserInterface, task, user_interface::Cache};
+
+    struct Find<'a> {
+        scope: &'a Id,
+        entering: bool,
+        inside: bool,
+        found: Vec<bool>,
+    }
+    impl Operation for Find<'_> {
+        fn container(&mut self, id: Option<&Id>, _bounds: Rectangle) {
+            self.entering = id == Some(self.scope);
+        }
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            let outer = self.inside;
+            self.inside |= std::mem::take(&mut self.entering);
+            visit(self);
+            self.inside = outer;
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.found.push(self.inside);
+            }
+        }
+    }
+
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        view,
+        Size::new(1_200.0, 1_000.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    if let Some(mut stream) = task::into_stream(task) {
+        while let Some(Some(action)) = stream.next().now_or_never() {
+            let Action::Widget(mut operation) = action else {
+                continue;
+            };
+            loop {
+                ui.operate(&renderer, operation.as_mut());
+                match operation.finish() {
+                    operation::Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+    let mut find = Find {
+        scope,
+        entering: false,
+        inside: false,
+        found: Vec::new(),
+    };
+    ui.operate(&renderer, &mut find);
+    find.found == [true]
 }

@@ -8,6 +8,7 @@ use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
 use super::{MAX_FRAME, deadline_io, final_snapshot, journal};
 use crate::{
+    agent::{ActivityState, background::Background},
     agent_execution::mailbox::{Recognizer, RetainedRecognition, Seal},
     chat::{
         self, Command, Snapshot,
@@ -200,9 +201,13 @@ enum InputPayload {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steer: bool,
     },
+    /// `by_owner` says someone asked for it; a helper that predates it stops
+    /// the turn and leaves the queue as it did.
     Interrupt {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_owner: bool,
     },
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
@@ -249,6 +254,7 @@ pub(super) fn is_installed(value: &bool) -> bool {
 pub struct CloseObservation {
     pub actor_id: uuid::Uuid,
     pub turn_generation: u64,
+    /// As [`Resident::activity`].
     pub activity: crate::agent::ActivityState,
     pub ready: bool,
     pub exited: bool,
@@ -262,13 +268,28 @@ pub struct Resident {
     pub generation: u64,
     pub session_id: Option<String>,
     pub title: Option<String>,
+    /// See [`chat::Snapshot::provider_title_cleared`]. A helper that predates
+    /// it reports false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_title_cleared: bool,
     #[serde(default)]
     pub opening_title: Option<chat::OpeningTitle>,
     pub ready: bool,
     pub busy: bool,
     pub waiting: bool,
     pub working: bool,
+    /// Never `Background` or `Scheduled`, which a daemon from before them
+    /// cannot read, and one can adopt a newer helper: such a conversation is
+    /// idle here, or working while anything it was asked for goes on. See
+    /// [`Resident::status`].
     pub activity: crate::agent::ActivityState,
+    /// What goes on for an agent that does nothing itself, which the state is
+    /// told from. A helper that predates it reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<Background>,
+    /// Whether that is only a turn scheduled to start by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scheduled: bool,
 
     pub usage: chat::Usage,
     pub native_continuity: chat::NativeContinuity,
@@ -334,6 +355,10 @@ pub struct Resident {
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worked_at_exit: Option<bool>,
+    /// See [`chat::Snapshot::latest`]. Worded once, when it changed, not for
+    /// each reply. A helper that predates it knows none.
+    #[serde(default)]
+    pub latest: Arc<chat::latest::Latest>,
     /// Until when what the provider scheduled may still start a turn; see
     /// [`chat::Schedule::pending_until`]. A helper that predates it reports
     /// none, as does one with nothing scheduled.
@@ -396,12 +421,26 @@ pub struct Resident {
     changed: u64,
 }
 impl Resident {
+    /// What the conversation is doing, with what goes on for an agent that
+    /// does nothing itself.
+    pub(crate) fn status(&self) -> (ActivityState, Option<Background>) {
+        let Some(background) = &self.background else {
+            return (self.activity, None);
+        };
+        let state = match self.activity {
+            ActivityState::Working => ActivityState::Background,
+            ActivityState::Idle if self.scheduled => ActivityState::Scheduled,
+            ActivityState::Idle => ActivityState::LeftRunning,
+            activity => return (activity, None),
+        };
+        (state, Some(background.clone()))
+    }
+
     fn completed_without_work(&self) -> bool {
         self.completed && !self.owns_work
     }
 
     fn legacy_activity_is_settled(&self) -> bool {
-        use crate::agent::ActivityState;
         self.waiting_attention.is_none()
             && !self.waiting
             && self.requests.is_empty()
@@ -844,12 +883,15 @@ impl RemoteActor {
             generation: 1,
             session_id: None,
             title: None,
+            provider_title_cleared: false,
             opening_title: None,
             ready: true,
             busy: false,
             waiting: false,
             working: false,
             activity: crate::agent::ActivityState::Idle,
+            background: None,
+            scheduled: false,
 
             usage: Default::default(),
             native_continuity: Default::default(),
@@ -886,6 +928,7 @@ impl RemoteActor {
             background_tasks: Some(0),
             background_commands: Vec::new(),
             worked_at_exit: None,
+            latest: Default::default(),
             schedule_pending_until: None,
             schedule: Default::default(),
             stops_schedule: false,
@@ -1485,12 +1528,20 @@ impl RemoteActor {
             std::sync::TryLockError::WouldBlock => super::super::TitleUnavailable::Busy,
             std::sync::TryLockError::Poisoned(_) => super::super::TitleUnavailable::Poisoned,
         })?;
-        Ok(super::super::ConversationNaming {
+        Ok(Self::naming_of(&state))
+    }
+    /// What the conversation is called, from the helper's latest report.
+    pub fn title(&self) -> Option<String> {
+        let naming = Self::naming_of(&self.state());
+        naming.title().map(|(title, _)| title)
+    }
+    fn naming_of(state: &Resident) -> super::super::ConversationNaming {
+        super::super::ConversationNaming {
             session: state.session_id.clone(),
             provider: state.title.clone(),
-            provider_cleared: false,
+            provider_cleared: state.provider_title_cleared,
             opening: state.opening_title.clone(),
-        })
+        }
     }
     pub fn launch_account_scope(&self) -> Result<&crate::account::scope::LaunchAccountScope, &str> {
         self.0.launch_account_scope.as_ref().map_err(String::as_str)
@@ -2165,6 +2216,7 @@ impl RemoteActor {
             let identity_changed = resident.confirmed_session != state.confirmed_session;
             if resident.session_id != state.session_id
                 || resident.title != state.title
+                || resident.provider_title_cleared != state.provider_title_cleared
                 || resident.opening_title != state.opening_title
             {
                 updates.push(Update::ConversationNameChanged);
@@ -2176,10 +2228,13 @@ impl RemoteActor {
                 updates.push(Update::Observed { generation });
                 updates.push(Update::Presentation);
             }
-            if resident.activity != state.activity {
+            let status = resident.status();
+            if status != state.status() {
+                let (activity, background) = status;
                 updates.push(Update::Activity {
-                    state: resident.activity,
+                    state: activity,
                     generation,
+                    background,
                 });
             }
             if resident.schedule != state.schedule {
@@ -2192,6 +2247,9 @@ impl RemoteActor {
                 updates.push(Update::BackgroundCommands(
                     resident.background_commands.clone(),
                 ));
+            }
+            if resident.latest != state.latest {
+                updates.push(Update::Latest(resident.latest.clone()));
             }
             if resident.failure != state.failure {
                 updates.push(Update::FailureChanged);
@@ -2374,6 +2432,7 @@ impl RemoteActor {
         (self.0.notify)(Update::Activity {
             state: crate::agent::ActivityState::Unknown,
             generation,
+            background: None,
         });
         (self.0.notify)(Update::Observed { generation });
         (self.0.notify)(Update::Presentation);

@@ -135,6 +135,23 @@ impl CardKind {
     pub fn moves_across_projects(&self) -> bool {
         matches!(self, Self::Terminal(_) | Self::Chat(_) | Self::Browser(_))
     }
+
+    /// The provider conversation the card has, by the provider's own ID, once
+    /// that is known: a chat's, or that of the agent in a terminal.
+    pub fn conversation(&self) -> Option<(crate::agent::Provider, String)> {
+        match self {
+            Self::Chat(session) => {
+                Some((session.launch.provider, session.launch.session_id.clone()?))
+            }
+            Self::Terminal(session) => {
+                let recipe = session.agent_resume_recipe()?;
+                let provider = crate::agent::Provider::from_program(&recipe.program)?;
+                let id = provider.resume_id(&recipe.arguments)?.to_owned();
+                Some((provider, id))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// An argv-based launch recipe. `program` is never interpreted by a shell and

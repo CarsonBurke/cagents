@@ -15,6 +15,10 @@ use crate::terminal_ipc::{
 
 use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
 
+/// Longer than the daemon spends asking the accounts' CLIs, so its answer
+/// about the ones that did list their models arrives.
+const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -51,6 +55,26 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Reads the models each of `accounts` can choose from now; see
+    /// [`crate::terminal_ipc::named::AccountModels`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn account_models(
+        &mut self,
+        accounts: Vec<crate::account::AccountId>,
+    ) -> Result<Option<crate::terminal_ipc::named::ListedModels>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::AccountModels { accounts },
+            Instant::now() + ACCOUNT_MODELS_TIMEOUT,
+        )?
+        .map(|listed| {
+            serde_json::from_str(&listed).map_err(|_| ControlError::UnexpectedMessage {
+                expected: "account models",
+                actual: "a list this version cannot read",
+            })
+        })
+        .transpose()
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.
@@ -75,6 +99,20 @@ impl ControlClient {
         Ok(self
             .request_named(crate::terminal_ipc::named::ChatUnfinished(request))?
             .map(|reply| reply.0))
+    }
+
+    /// Reads what each chat was last asked and last said, as far as it changed
+    /// since `since`; see [`crate::chat::latest`]. `Ok(None)` from a daemon
+    /// that keeps no such record.
+    pub fn chat_latest(
+        &mut self,
+        since: Option<crate::chat::latest::Mark>,
+    ) -> Result<Option<crate::chat::latest::Reply>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatLatest(
+                crate::chat::latest::Request { since },
+            ))?
+            .and_then(|reply| reply.0))
     }
 
     /// Arranges a pane, channel or project in every window; see
@@ -178,15 +216,22 @@ impl ControlClient {
         listed: crate::agent_execution::directory::Listed,
         answerers: bool,
     ) -> Result<Option<crate::agent_execution::directory::ListingWithAnswerers>, ControlError> {
-        use crate::terminal_ipc::named::SessionListing;
-        if !self.supports(SessionListing::CAPABILITY) {
+        use crate::terminal_ipc::named::{SessionListing, SessionListingV2};
+        let background = self.supports(SessionListingV2::CAPABILITY);
+        if !background && !self.supports(SessionListing::CAPABILITY) {
             return Ok(None);
         }
         let authority = self.device_authority(authority)?;
-        self.request_named(SessionListing {
+        let request = SessionListing {
             authority,
             listed,
             answerers,
+        };
+        Ok(if background {
+            self.request_named(SessionListingV2(request))?
+                .map(|reply| reply.0)
+        } else {
+            self.request_named(request)?.map(|reply| reply.0)
         })
     }
 
@@ -204,6 +249,22 @@ impl ControlClient {
         }
         let authority = self.device_authority(authority)?;
         let reply = self.request_named(CandidateItems { authority, request })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Reads what every conversation the computer has records of used.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn usage_report(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        query: crate::usage::Query,
+    ) -> Result<Option<crate::usage::Report>, ControlError> {
+        use crate::terminal_ipc::named::UsageReport;
+        if !self.supports(UsageReport::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(UsageReport { authority, query })?;
         Ok(reply.map(|reply| reply.0))
     }
 
@@ -574,6 +635,12 @@ mod tests {
                 })
                 .unwrap()
                 .is_none()
+        );
+        assert_eq!(
+            client
+                .account_models(vec!["codex/system".parse().unwrap()])
+                .unwrap(),
+            None
         );
         drop(client);
         peer.join().unwrap();

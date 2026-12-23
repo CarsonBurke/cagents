@@ -39,12 +39,14 @@ impl Cagents {
             .filter(|agent| !agent.closed && agent.id.to_string().starts_with(prefix));
         let (agent, None) = (agents.next(), agents.next()) else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "More than one open agent matches this link.",
             ));
             return Task::none();
         };
         let Some(agent) = agent else {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "This agent is closed or not open on this device.",
             ));
             return Task::none();
@@ -66,6 +68,7 @@ impl Cagents {
             Some(channel) => self.navigate_to_channel(channel),
             None => {
                 self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
                     "This agent has not started yet; open it once it has.",
                 ));
                 Task::none()
@@ -182,6 +185,7 @@ impl Cagents {
             Ok(Destination::Saved(entry)) => {
                 if self.modal_is_open() {
                     self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
                         "Finish the open dialog, then open the session link again.",
                     ));
                     self.activate_main_window(None)
@@ -211,7 +215,7 @@ impl Cagents {
                 })
             }
             Err(error) => {
-                self.status = Some(TransientNotice::warning(error));
+                self.status = Some(TransientNotice::warning(Raised::Asked, error));
                 Task::none()
             }
         }

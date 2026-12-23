@@ -99,7 +99,8 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    GitHubRead, RepositoryReply, RepositoryRequest, UNREADABLE_REQUEST, predates_request,
+    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, UNREADABLE_REQUEST,
+    predates_request,
 };
 pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -761,6 +762,23 @@ pub struct BranchComparison {
     pub entries: Vec<DiffEntry>,
 }
 
+/// The most commits a [`WorkRange`] lists.
+pub const WORK_RANGE_COMMITS: usize = 100;
+
+/// What one commit adds to another, read by
+/// [`RepositoryService::work_range`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRange {
+    pub head: Oid,
+    /// Where the two parted, which the files are compared with.
+    pub merge_base: Oid,
+    pub entries: Vec<DiffEntry>,
+    /// Newest first, without merges: at most [`WORK_RANGE_COMMITS`].
+    pub commits: Vec<CommitSummary>,
+    /// There are more commits than `commits` lists.
+    pub more_commits: bool,
+}
+
 /// The endpoints of a pull request to fetch from `remote`, as the forge
 /// records them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1262,6 +1280,11 @@ pub struct RepositorySnapshot {
     /// The merge, rebase, cherry-pick or revert this worktree stopped in.
     #[serde(default)]
     pub operation: Option<InProgressOperation>,
+    /// How many of the commits the branch is behind by are ones it had and
+    /// replaced, as amending or rebasing after a push does. Joining the two
+    /// brings them back.
+    #[serde(default)]
+    pub upstream_replaced: u64,
 }
 
 impl RepositorySnapshot {
@@ -1881,6 +1904,19 @@ pub struct PushRequest {
     pub target: PushTarget,
 }
 
+/// How a pull joins a branch with an upstream that has moved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullHow {
+    /// The branch has nothing of its own, so it moves to its upstream. Git
+    /// refuses if that is no longer so.
+    FastForward,
+    /// Replays the branch's own commits on top of its upstream.
+    Rebase,
+    /// Records a merge of the upstream into the branch.
+    Merge,
+}
+
 /// Why a mutation failed or its result could not be confirmed, keeping the raw evidence.
 ///
 /// Tagged `failure`, not `kind`: a process failure carries its own `kind`,
@@ -1973,6 +2009,16 @@ pub enum MutationOutcome {
     OutcomeUnknown {
         failure: MutationFailure,
     },
+}
+
+impl MutationOutcome {
+    /// The paths Git is known to have acted on.
+    pub fn applied_paths(&self) -> &[RepoPath] {
+        match self {
+            Self::Applied { paths } | Self::PartiallyApplied { paths, .. } => paths,
+            Self::NotApplied { .. } | Self::OutcomeUnknown { .. } => &[],
+        }
+    }
 }
 
 /// What a Git command's own non-zero exit says about how much of a multi-path
@@ -2070,6 +2116,14 @@ struct KeyedLock {
     released: Condvar,
 }
 
+impl KeyedLock {
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// A key's lock and how many guards and waiters use it. The count changes
 /// only under the registry's own lock, so exactly the last user to leave
 /// removes the key.
@@ -2103,28 +2157,57 @@ impl MutationLocks {
     /// Blocks until no other holder owns `common_dir`, then returns the guard
     /// that must be held for the whole mutation.
     pub fn lock(&self, common_dir: &Path) -> MutationGuard {
-        let entry = {
-            let mut registry = lock_registry(&self.0);
-            let registered = registry.entry(common_dir.to_path_buf()).or_default();
-            registered.users += 1;
-            Arc::clone(&registered.lock)
-        };
-        let mut held = entry
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let waiter = self.waiter(common_dir);
+        let mut held = waiter.entry.lock();
         while *held {
-            held = entry
+            held = waiter
+                .entry
                 .released
                 .wait(held)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         *held = true;
         drop(held);
-        MutationGuard {
+        MutationGuard(waiter)
+    }
+
+    /// [`Self::lock`], unless `cancellation` comes first.
+    pub fn lock_unless_cancelled(
+        &self,
+        common_dir: &Path,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        /// How soon a waiter notices that it was cancelled.
+        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+        let waiter = self.waiter(common_dir);
+        let mut held = waiter.entry.lock();
+        while *held && !cancellation.is_cancelled() {
+            held = waiter
+                .entry
+                .released
+                .wait_timeout(held, RECHECK)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        if *held {
+            // The release may have woken only this waiter.
+            drop(held);
+            waiter.entry.released.notify_one();
+            return None;
+        }
+        *held = true;
+        drop(held);
+        Some(MutationGuard(waiter))
+    }
+
+    fn waiter(&self, common_dir: &Path) -> LockUser {
+        let mut registry = lock_registry(&self.0);
+        let registered = registry.entry(common_dir.to_path_buf()).or_default();
+        registered.users += 1;
+        LockUser {
             registry: Arc::clone(&self.0),
             key: common_dir.to_path_buf(),
-            entry,
+            entry: Arc::clone(&registered.lock),
         }
     }
 
@@ -2135,24 +2218,16 @@ impl MutationLocks {
     }
 }
 
-/// Held for the duration of one mutation; releasing it wakes one waiter.
+/// One of a key's guards or waiters.
 #[derive(Debug)]
-pub struct MutationGuard {
+struct LockUser {
     registry: Registry,
     key: PathBuf,
     entry: Arc<KeyedLock>,
 }
 
-impl Drop for MutationGuard {
+impl Drop for LockUser {
     fn drop(&mut self) {
-        let mut held = self
-            .entry
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *held = false;
-        drop(held);
-        self.entry.released.notify_one();
         // The registry entry is only worth keeping while somebody is waiting on
         // it; dropping the last one keeps a long session from accumulating a
         // key per repository it ever touched. The count is explicit because
@@ -2166,6 +2241,17 @@ impl Drop for MutationGuard {
                 registry.remove(&self.key);
             }
         }
+    }
+}
+
+/// Held for the duration of one mutation; releasing it wakes one waiter.
+#[derive(Debug)]
+pub struct MutationGuard(LockUser);
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        *self.0.entry.lock() = false;
+        self.0.entry.released.notify_one();
     }
 }
 
@@ -2566,6 +2652,17 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
 const HISTORY_FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%s%x00%b";
+
+/// What every `git log` read with [`parse_history`] starts with.
+fn log_arguments() -> Vec<OsString> {
+    vec![
+        OsString::from("log"),
+        OsString::from("--no-color"),
+        OsString::from("-z"),
+        format!("--format={HISTORY_FORMAT}").into(),
+        OsString::from("--date=raw"),
+    ]
+}
 
 /// Room for one `cat-file --batch` header above the content limit, so an
 /// oversize object still reports its true size before being rejected.
