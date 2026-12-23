@@ -1674,6 +1674,7 @@ impl Runtime {
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
+            self.commands.retarget();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));

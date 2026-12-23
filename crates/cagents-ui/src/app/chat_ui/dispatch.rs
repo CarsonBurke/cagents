@@ -2715,9 +2715,6 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let again = answers
-                    .iter()
-                    .any(|(_, became)| *became == chat::sent::Became::Pending);
                 let changed = answers
                     .iter()
                     .any(|(_, became)| *became != chat::sent::Became::Pending);
@@ -2742,6 +2739,7 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
+                let again = runtime.commands.schedule_delivering();
                 if changed {
                     self.persist();
                 }
