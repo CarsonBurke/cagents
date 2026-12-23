@@ -5,7 +5,8 @@ import dev.cagents.mobile.android.data.ConnectionSettings
 
 /**
  * What Settings' fields for setting a computer up by hand hold, as edited
- * from [from], the connection that was saved when they were filled.
+ * from [from], what they can say of the connection that was saved when they
+ * were filled, and which computer that was.
  */
 internal data class ConnectionForm(
     val from: ConnectionSettings,
@@ -21,7 +22,7 @@ internal data class ConnectionForm(
      * [saved]'s own once another connection is saved, such as by pairing:
      * edits to the old one would otherwise save it back.
      */
-    fun following(saved: ConnectionSettings): ConnectionForm = if (saved == from) this else of(saved)
+    fun following(saved: ConnectionSettings): ConnectionForm = if (fieldsOf(saved) == from) this else of(saved)
 
     /** The connection the fields describe. */
     val draft: ConnectionSettings
@@ -39,11 +40,11 @@ internal data class ConnectionForm(
 
     /** Whether saving would change the connection. */
     val changed: Boolean
-        get() = draft.let { it.copy(command = it.command.trim()) } != from
+        get() = draft.let { it.copy(command = it.command.trim(), key = from.key) } != from
 
     companion object {
         fun of(saved: ConnectionSettings) = ConnectionForm(
-            from = saved,
+            from = fieldsOf(saved),
             host = saved.hosts.joinToString(", "),
             port = saved.port.toString(),
             user = saved.user,
@@ -51,10 +52,13 @@ internal data class ConnectionForm(
             advanced = saved.command != ConnectionSettings.DEFAULT_COMMAND,
         )
 
+        /** [saved] without its host keys, which aren't typed and may be learned while the fields are open. */
+        private fun fieldsOf(saved: ConnectionSettings) = saved.copy(hostKeys = emptyMap(), ownPins = false)
+
         val Saver = listSaver<ConnectionForm, Any>(
             save = {
                 listOf(
-                    it.from.hosts.joinToString("\n"), it.from.port, it.from.user, it.from.command, it.from.name,
+                    it.from.hosts.joinToString("\n"), it.from.port, it.from.user, it.from.command, it.from.name, it.from.key,
                     it.host, it.port, it.user, it.command, it.advanced,
                 )
             },
@@ -66,12 +70,13 @@ internal data class ConnectionForm(
                         user = it[2] as String,
                         command = it[3] as String,
                         name = it[4] as String,
+                        key = it[5] as String,
                     ),
-                    host = it[5] as String,
-                    port = it[6] as String,
-                    user = it[7] as String,
-                    command = it[8] as String,
-                    advanced = it[9] as Boolean,
+                    host = it[6] as String,
+                    port = it[7] as String,
+                    user = it[8] as String,
+                    command = it[9] as String,
+                    advanced = it[10] as Boolean,
                 )
             },
         )

@@ -324,7 +324,9 @@ impl Cagents {
                 let rehydrating = runtime.presentation_evicted;
                 let refresh_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake refresh");
+                let signed_in_before = runtime.signed_in_at;
                 runtime.refresh();
+                let signed_in = runtime.signed_in_at != signed_in_before;
                 let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                 drop(refresh_part);
                 let rest_part = crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake rest");
@@ -436,6 +438,11 @@ impl Cagents {
                     self.persist();
                 }
                 let refresh_limits = self.refresh_chat_limit_accounts();
+                let refresh_login = if signed_in {
+                    self.reread_mended_account(target)
+                } else {
+                    Task::none()
+                };
                 drop(rest_part);
                 let _tasks_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
@@ -443,6 +450,7 @@ impl Cagents {
                     self.observe_update_resume_advance(target.card),
                     settled,
                     refresh_limits,
+                    refresh_login,
                     if reported_limit {
                         self.refresh_alternates_for_limit(target)
                     } else {
@@ -617,6 +625,10 @@ impl Cagents {
         if runtime.update_restore_released() && runtime.composer_has_draft() {
             runtime.release_start_block();
         }
+        if runtime.command_leaves_quotes(mode) {
+            runtime.note_attempt("Take the quoted lines off to use this command.");
+            return Task::none();
+        }
         if runtime.attachment_inserts.count() != 0 {
             match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {
                 Some(SlashInvocation::PermissionsArguments) => {
@@ -663,7 +675,8 @@ impl Cagents {
         if workspace_admitted
             && let Some((current, runtime)) = self.automatic_chat_source(target, mode)
         {
-            let note = self.no_alternate_note(&current, runtime.chosen_model().id);
+            let only = self.chat_account_limited_to(runtime);
+            let note = self.no_alternate_note(&current, only.as_ref(), runtime.chosen_model().id);
             return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         }
         let held_for_update = self.chat_held_for_update(target);

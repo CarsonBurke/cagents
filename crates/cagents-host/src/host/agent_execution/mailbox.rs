@@ -1929,18 +1929,38 @@ impl Handle {
         let limits: BTreeMap<_, _> = chats
             .iter()
             .filter_map(|(id, provider, handle)| {
-                directory::chat_limit(
+                let mut on = None;
+                let limit = directory::chat_limit(
                     *provider,
                     handle,
                     || {
-                        accounts
+                        let account = accounts
                             .get_or_insert_with(|| super::account_info::Accounts::load(now))
                             .as_ref()
-                            .and_then(|accounts| accounts.of(*provider, handle))
+                            .and_then(|accounts| accounts.of(*provider, handle));
+                        on = account.as_ref().map(|account| account.id.clone());
+                        account
                     },
                     now,
-                )
-                .map(|limit| (*id, limit))
+                )?;
+                // Other work must not start there before the account is next
+                // read, also once this conversation has moved on.
+                if let Some((account, at)) = on.zip(handle.finished_at()) {
+                    let resets_at = limit
+                        .resets_at
+                        .and_then(|at| u64::try_from(at).ok())
+                        .map(|at| at.saturating_mul(1000));
+                    host.reported_limits()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .report(*provider, &account, &limit.summary, at, resets_at, || {
+                            handle
+                                .local_model_settings()
+                                .map(|(model, _)| model)
+                                .unwrap_or_else(|| handle.snapshot(None)?.selected_model)
+                        });
+                }
+                Some((*id, limit))
             })
             .collect();
         // Windows are told when the conversation goes on, which another account

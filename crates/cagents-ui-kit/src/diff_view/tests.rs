@@ -639,6 +639,47 @@ fn cancelled_comparison_never_publishes_a_partial_diff() {
     );
 }
 
+/// The rows a reader sees first are the ones that are later coloured, and
+/// nothing goes on colouring rows that nothing shows any more.
+#[test]
+fn a_plain_comparison_gets_its_colors_later() {
+    let side = |text: &str| crate::repository::DiffSide::Text {
+        text: text.into(),
+        bytes: text.len() as u64,
+    };
+    let content = DiffContent::Comparison {
+        old: side("fn kept() {}\nlet old = 1;\n"),
+        new: side("fn kept() {}\nlet new = \"two\";\n"),
+        old_label: "Index".into(),
+        new_label: "Working tree".into(),
+    };
+    let token = CancellationToken::new();
+    let path = Path::new("sample.rs");
+    let plain = RenderedDiff::plain(content.clone(), AUTO, MONO, &token);
+    let RenderedDiff::Text { model, .. } = &plain else {
+        panic!("text rows")
+    };
+    assert!(model.syntax.line(true, Some(1), true).is_empty());
+    assert!(!model.awaits_colors());
+    assert_eq!(
+        plain.colored(path, MONO, &token),
+        Some(RenderedDiff::from_content(
+            content, path, AUTO, MONO, &token
+        ))
+    );
+
+    let shown = plain.awaiting_colors(7, token.clone());
+    let RenderedDiff::Text { model, .. } = &shown else {
+        panic!("text rows")
+    };
+    assert!(model.awaits_colors_of(7) && !model.awaits_colors_of(8));
+    let retained = Arc::clone(model);
+    drop(shown);
+    assert!(!token.is_cancelled());
+    drop(retained);
+    assert!(token.is_cancelled());
+}
+
 #[test]
 fn restoring_exact_document_baseline_preserves_unchanged_context() {
     let before = "/* comment\r\n雪 e\u{301}\n*/\r\n\nlast";

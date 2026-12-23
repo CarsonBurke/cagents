@@ -2160,14 +2160,16 @@ impl Runtime {
             .and(local.presentation.prepared.as_ref());
         let logical =
             selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
+        let open = self.local_prompt_open(local);
         let body: Element<'static, Message> = if let Some(prepared) = prepared {
+            let text = prepared.shown(open);
             let mut settings =
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
             settings.style.font = iced::Font::default();
-            if prepared.full.len() > 2048 {
+            if text.len() > 2048 {
                 let flow = local.presentation.flow.markdown_entry(
                     logical.identity,
-                    prepared.full.clone(),
+                    text.clone(),
                     settings.style,
                 );
                 selectable_prose::flow_source(
@@ -2180,7 +2182,7 @@ impl Runtime {
                 )
             } else {
                 selectable_prose::logical_text(
-                    prepared.full.spans(settings.style),
+                    text.spans(settings.style),
                     settings.text_size,
                     settings.style.font,
                     self.target,
@@ -2194,7 +2196,17 @@ impl Runtime {
                 .into()
         };
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
-        if !local.text().trim().is_empty() {
+        let quotes = prepared.map_or(&[][..], |prepared| prepared.quotes.as_slice());
+        if !quotes.is_empty() {
+            rows.push(sent_quotes(
+                quotes,
+                open,
+                &Action::ToggleLocalQuotes(self.target, local.source.id),
+            ));
+        }
+        if !local.text().trim().is_empty()
+            && !prepared.is_some_and(|prepared| prepared.only_quotes(open))
+        {
             rows.push(user_bubble(body, false, false));
         }
         // Its attachments read as they did in the composer: an image by its
@@ -2315,6 +2327,13 @@ impl Runtime {
             .into()
     }
 
+    /// Whether `local` is shown whole, which it is unless it quotes lines.
+    pub(super) fn local_prompt_open(&self, local: &super::super::prompt::LocalPrompt) -> bool {
+        let quotes = local.presentation.prepared.as_ref();
+        self.open_local_prompt == Some(local.source.id)
+            || quotes.is_none_or(|prepared| prepared.quotes.is_empty())
+    }
+
     /// A user message's shown text, before its prepared form is ready: the
     /// text, whether it is an attachment, and whether it folds.
     pub(super) fn prompt_text(&self, item: &chat::Item) -> (String, bool, bool) {
@@ -2336,7 +2355,8 @@ impl Runtime {
         if attachment {
             (text.into_owned(), true, false)
         } else {
-            let (preview, long) = prompt::preview(&text);
+            // Its quotes show with their chips once it is prepared.
+            let (preview, long) = prompt::preview(quotes::parts(&text).1);
             (preview, false, long)
         }
     }
@@ -2364,6 +2384,11 @@ impl Runtime {
         };
         let long = prepared.map_or(pending_long, |prompt| prompt.long);
         let expanded = self.row_expanded(item);
+        let quotes = prepared.map_or(&[][..], |prompt| prompt.quotes.as_slice());
+        // Opened by a chip, a message of a few words has no other row to
+        // fold it with.
+        let long = long || (expanded && !quotes.is_empty());
+        let wordless = prepared.is_some_and(|prompt| prompt.only_quotes(expanded));
         let logical =
             selectable_prose::Logical::new(selection::logical_identity(&item.id, &[2]), 0);
         let body: Element<'static, Message> = if attachment {
@@ -2469,7 +2494,26 @@ impl Runtime {
                 text
             }
         };
-        let message = user_bubble(body, attachment, long);
+        let message = if wordless {
+            None
+        } else {
+            Some(user_bubble(body, attachment, long))
+        };
+        let toggle = Action::Toggle(self.target, self.row_target(item));
+        let quotes = (!quotes.is_empty()).then(|| {
+            widget::container(sent_quotes(quotes, expanded, &toggle))
+                .max_width(PROMPT_MEASURE)
+                .into()
+        });
+        let message = match (quotes, message) {
+            (None, Some(message)) => message,
+            (quotes, message) => {
+                widget::column::with_children(quotes.into_iter().chain(message).collect::<Vec<_>>())
+                    .spacing(step::GAP_XS)
+                    .align_x(Alignment::End)
+                    .into()
+            }
+        };
         widget::container(message_actions(
             message,
             self.message_copy(item),

@@ -9,8 +9,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.Drafts
-import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.protocol.ErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -71,10 +71,6 @@ internal class ResumeMessage(
 
 /** What a message to go on with a saved conversation is kept as, beside the conversations' own drafts. */
 private fun draftOf(conversation: String) = "saved/$conversation"
-
-/** Whether what was asked for may have been done, its answer lost. */
-internal fun mayHaveStarted(e: Exception): Boolean =
-    (e is ConnectionLost && !e.unsent) || (e is RequestFailed && e.code == ErrorCode.OutcomeUnknown)
 
 /** The messages written to go on with saved conversations and not sent. Call it from one thread, the main one. */
 internal class ResumeMessages(
@@ -140,7 +136,7 @@ internal class ResumeMessages(
             throw e
         } catch (e: Exception) {
             // A refusal says nothing about an earlier try whose answer was lost.
-            val refused = earlier == null && !mayHaveStarted(e)
+            val refused = earlier == null && !mayHaveBeenDone(e)
             if (refused || (e is RequestFailed && e.code == ErrorCode.StartFailed)) {
                 sent -= of
                 drafts.save(computer, draftOf(conversation), Draft(message))

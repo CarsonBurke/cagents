@@ -881,9 +881,10 @@ impl Handle {
 
     /// Starts `due`'s turn in `chat` if the conversation can take it now,
     /// as the courier would start a message's: idle, with nothing the
-    /// person queued or is about to send, and no usage limit. It is handed
-    /// over only while still scheduled, and counts as starting until its
-    /// turn does; see [`Work::firing`].
+    /// person queued or is about to send, no usage limit, and nothing one
+    /// stopped that is about to go on. It is handed over only while still
+    /// scheduled, and counts as starting until its turn does; see
+    /// [`Work::firing`].
     fn fire(&self, host: &SharedHost, chat: &Live, due: &Due, now: u64) -> Fired {
         if !chat.handle.takes_courier() {
             return Fired::Waits;
@@ -896,6 +897,10 @@ impl Handle {
             return Fired::Waits;
         };
         if agent_execution::usage_limited(provider, &chat.handle, now) {
+            return Fired::Waits;
+        }
+        // What the limit stopped comes first, once usage is back.
+        if agent_execution::continuation::goes_on_soon(host, chat.lineage, now) {
             return Fired::Waits;
         }
         // Never wait behind shutdown's writer, which may be joining this

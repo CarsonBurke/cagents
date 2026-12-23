@@ -2738,6 +2738,7 @@ fn a_channel_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() 
         Some(RowDeletion::Failed {
             reason: "the daemon is unreachable".into(),
             can_keep: true,
+            review: false,
         })
     );
     assert_eq!(

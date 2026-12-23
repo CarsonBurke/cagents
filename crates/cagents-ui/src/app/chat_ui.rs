@@ -138,8 +138,8 @@ pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
     edit_card, find, fold, hover, layout, markdown, markdown_source, math, prose_document,
-    pull_request_links, reader_source, reasoning, retained, revised, row_owners, syntax_fences,
-    table_layout, tool_title, unloaded, virtualized,
+    pull_request_links, quotes, reader_source, reasoning, retained, revised, row_owners,
+    syntax_fences, table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
@@ -1240,6 +1240,12 @@ pub(super) struct State {
     /// Prompts a confirmed update held, saved by an earlier window, for each
     /// chat to send once it can: see [`crate::model::UpdateHeldPrompt`].
     held_for_update: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    /// Chats whose storage may still have held follow-ups to send on their
+    /// own, though they are on their way: no save made since is known to have
+    /// landed, and the next window would send them again. With each, the
+    /// command that waits for one. Once the person has been told that it
+    /// couldn't be saved, sending again is their choice, and nothing waits.
+    held_until_saved: HashMap<CardId, (Target, u64)>,
     /// Messages a chat without a runtime may already have, for the one it
     /// opens with next: see [`crate::model::UnconfirmedMessage`].
     unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
@@ -1330,6 +1336,7 @@ impl Default for State {
             deferred_pane_resumes: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
+            held_until_saved: HashMap::new(),
             unconfirmed: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
@@ -1401,6 +1408,7 @@ impl State {
             draft_models,
             held_for_start,
             held_for_update,
+            held_until_saved,
             unconfirmed,
             resuming_on_attach,
             waiting,
@@ -1475,6 +1483,7 @@ impl State {
         draft_models.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
+        held_until_saved.remove(&card);
         unconfirmed.remove(&card);
         resuming_on_attach.remove(&card);
         waiting.remove(&card);
@@ -3395,13 +3404,16 @@ fn commands_due(target: Target) -> Task<Message> {
     })
 }
 
-/// The save that has held follow-ups down as on their way, before they go.
-struct GoingSave(
-    Result<
+/// The save that has held follow-ups down as on their way, or as the draft
+/// they came back to, before they go.
+struct GoingSave {
+    receipt: Result<
         std::sync::mpsc::Receiver<Result<(), crate::session::PaneSaveRefusal>>,
         crate::session::PaneSaveRefusal,
     >,
-);
+    /// Said where it could not be made.
+    refusal: &'static str,
+}
 
 impl GoingSave {
     /// How long a save may take. A Stop waits behind the message meanwhile.
@@ -3410,7 +3422,7 @@ impl GoingSave {
     /// Waits until the save has landed, or says that nothing was sent.
     fn landed(self) -> Result<(), &'static str> {
         let landed = self
-            .0
+            .receipt
             .map_err(|refusal| refusal.to_string())
             .and_then(|receipt| {
                 receipt
@@ -3420,14 +3432,16 @@ impl GoingSave {
             });
         landed.map_err(|error| {
             tracing::warn!(%error, "cannot save held messages before sending them");
-            HELD_NOT_SAVED
+            self.refusal
         })
     }
 }
 
-/// Said where held follow-ups could not be saved as on their way.
-const HELD_NOT_SAVED: &str =
-    "What was waiting couldn't be saved first, so it wasn't sent. It's back in the composer.";
+/// Said where held follow-ups could not be saved as on their way. They come
+/// back to the composer, and go from there without waiting for a save.
+const HELD_NOT_SAVED: &str = "What was waiting couldn't be saved first, so it wasn't sent. It's back in the composer. Send it again to send it anyway.";
+/// Said of a message that waited for the same save without carrying them.
+const MESSAGE_NOT_SAVED: &str = "Your message couldn't be saved first, so it wasn't sent. It's back in the composer. Send it again to send it anyway.";
 
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
@@ -4232,6 +4246,9 @@ pub(super) struct Runtime {
     /// The turn whose refused sign-in was found to work again, after which
     /// nothing says why its message has no answer.
     signed_in_turn: Option<u64>,
+    /// When that was found, in Unix milliseconds. A reading of the account
+    /// from before it that says signed out no longer stands.
+    signed_in_at: Option<u64>,
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
@@ -4466,7 +4483,9 @@ pub(super) struct Runtime {
     /// asked to see all of rather than the first few.
     edits_unfolded: Revised<HashSet<String>>,
     pub(super) tool_groups_expanded: bool,
-    composer: text_editor::Content<cosmic::Renderer>,
+    composer: quotes::Composer,
+    /// The message still on its way whose quotes are shown, by its source.
+    open_local_prompt: Option<u64>,
     revision: u64,
     attachments: Vec<Attachment>,
     /// Images whose `[Image N]` reference an edit took out of the draft,
@@ -4475,7 +4494,7 @@ pub(super) struct Runtime {
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its
-    /// references hold and the tiles taken off the draft.
+    /// references hold and the tiles put on or taken off the draft.
     composer_undo: draft_images::History,
     /// The tile whose image the composer's caret is on, which the tray shows
     /// as it shows a hovered one.

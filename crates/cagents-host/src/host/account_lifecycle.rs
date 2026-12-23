@@ -426,32 +426,35 @@ impl Reservation {
             })
             .collect();
         let token = uuid::Uuid::new_v4();
-        let (previous_basis, mut previous_homes) = {
+        let deadline = std::time::Instant::now() + patience;
+        let (writer, mut entries, previous_homes) = loop {
+            let (previous_basis, mut previous_homes) = {
+                let entries = map.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    entries.clone(),
+                    entries
+                        .values()
+                        .flat_map(|entry| entry.homes.iter().cloned())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            for home in &mut previous_homes {
+                home.refresh_ancestors().map_err(refusal)?;
+            }
+            // Any request inside for a moment, such as a window's poll, would
+            // refuse a try, and the person who asked is waiting. Still holding
+            // nothing, so waiting blocks nobody.
+            let writer = gate
+                .exclusive_when_free_until(deadline)
+                .ok_or_else(super::control_gate::busy)?;
+            super::client::ensure_control_open(host)?;
             let entries = map.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                entries.clone(),
-                entries
-                    .values()
-                    .flat_map(|entry| entry.homes.iter().cloned())
-                    .collect::<Vec<_>>(),
-            )
+            if same_basis(&previous_basis, &entries) {
+                break (writer, entries, previous_homes);
+            }
+            // Another operation waiting for the same gate came first, or one
+            // ended. What is reserved now is looked at again.
         };
-        for home in &mut previous_homes {
-            home.refresh_ancestors().map_err(refusal)?;
-        }
-        // Any request inside for a moment, such as a window's poll, would
-        // refuse a try, and the person who asked is waiting. Still holding
-        // nothing, so waiting blocks nobody.
-        let writer = gate
-            .exclusive_when_free_until(std::time::Instant::now() + patience)
-            .ok_or_else(super::control_gate::busy)?;
-        super::client::ensure_control_open(host)?;
-        let mut entries = map.lock().unwrap_or_else(|p| p.into_inner());
-        if !same_basis(&previous_basis, &entries) {
-            return Err(refusal(
-                "Account operations changed during reservation; retry",
-            ));
-        }
         if entries.len() >= 64 {
             return Err(refusal(
                 "Too many account operations are already pending; wait and retry",
@@ -2226,6 +2229,48 @@ pub(crate) mod tests {
             }
             drop(held);
             assert!(reserving.join().unwrap().is_ok());
+        });
+    }
+
+    #[test]
+    fn reservations_of_different_accounts_waiting_on_one_gate_both_succeed() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("registry"));
+        let host = host();
+        let reserve = |name: &str| {
+            let key = uuid::Uuid::new_v4();
+            let account = Account::linked(Provider::Antigravity, key, root.path().join(name));
+            Reservation::install_with_store(
+                &host,
+                &[account],
+                store.clone(),
+                None,
+                Some((Provider::Antigravity, key)),
+                false,
+                std::time::Duration::from_secs(30),
+            )
+        };
+        let gate = host.lock().unwrap().control_gate.clone();
+        let held = gate.shared();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| reserve("first"));
+            let second = scope.spawn(|| reserve("second"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while gate.unqueued_waiters() < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline
+                        && !first.is_finished()
+                        && !second.is_finished(),
+                    "the reservations never waited"
+                );
+                std::thread::yield_now();
+            }
+            drop(held);
+            let first = first.join().unwrap().map_err(|error| error.message);
+            let second = second.join().unwrap().map_err(|error| error.message);
+            assert_eq!(first.as_ref().err(), None);
+            assert_eq!(second.as_ref().err(), None);
+            assert_eq!(host.account_lifecycle().lock().unwrap().len(), 2);
         });
     }
 

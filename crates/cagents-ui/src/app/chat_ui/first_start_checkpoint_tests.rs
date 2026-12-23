@@ -312,7 +312,7 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
         .unwrap();
     assert!(runtime_ref.is_draft());
     let account = app
-        .available_routing_account(&source_account, None)
+        .available_routing_account(&source_account, None, None)
         .unwrap();
     assert_eq!(account.id(), alternate);
 

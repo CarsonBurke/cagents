@@ -7,7 +7,8 @@
     <!-- Only once the person turns on notifications in Settings. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Android 10 and 11 run a woken check as a brief foreground service;
-         see WakeWorker.getForegroundInfo. -->
+         see WakeWorker.getForegroundInfo. Every version runs one while a
+         message's files go to the computer; see UploadWorker. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- To read a computer's pairing code, while the pairing screen is open,
@@ -111,7 +112,8 @@
         <!-- WorkManager runs expedited work as a foreground service before
              Android 12. A woken check fetches the computer's sessions over
              the network and then stops: dataSync. shortService would fit
-             too, but exists only from Android 14, where none runs. -->
+             too, but exists only from Android 14, where none runs. Sending
+             a message's files is dataSync on every version. -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"

@@ -119,6 +119,14 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
     return LimitNotice(text, if (allowed) offers else emptyList())
 }
 
+/** What a chat's notice says of a [change] whose answer was lost, until the computer says how it stands. */
+fun limitUnsure(change: LimitWaitChange): String = when (change) {
+    LimitWaitChange.Start ->
+        "The answer was lost, so its agent may have been asked to go on. Look at its last messages before you start it again."
+    LimitWaitChange.Stop -> "The answer was lost, so it may still continue by itself. This shows how it stands once the computer answers."
+    LimitWaitChange.Again -> "The answer was lost, so it may not continue by itself. This shows how it stands once the computer answers."
+}
+
 /** What starting [title] now does, said before it is asked for; [unsure] when an earlier start may have been carried out. */
 fun startWarning(wait: LimitWait, title: String, provider: String, unsure: Boolean = false): String {
     val chat = "“$title”"

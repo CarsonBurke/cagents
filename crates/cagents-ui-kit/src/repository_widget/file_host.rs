@@ -20,10 +20,11 @@ use super::{
 };
 use crate::{
     device_folders::DeviceSession,
-    diff_view::{RenderedDiff, load_repository_diff_with},
+    diff_view::read_repository_diff,
     editor::{FileIoError, FileRead, PdfTone},
     repository::{
-        CancellationToken, DiffBasis, FileInventoryDigest, PullRequestGit, ValidatedRefName,
+        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, PullRequestGit,
+        ValidatedRefName,
     },
 };
 
@@ -138,9 +139,8 @@ impl FileHost {
         }
     }
 
-    /// One path's comparison, rendered, read with `git`: the pane's own,
+    /// Both sides of one path's comparison, read with `git`: the pane's own,
     /// which a pull request pane in a device window points at the device.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn diff(
         &self,
         git: &dyn PullRequestGit,
@@ -148,34 +148,15 @@ impl FileHost {
         pathspec: &Path,
         basis: &DiffBasis,
         old_path: Option<&Path>,
-        syntax_theme: crate::settings::SyntaxTheme,
-        font: cosmic::iced::Font,
         cancellation: &CancellationToken,
-    ) -> RenderedDiff {
+    ) -> Result<DiffContent, String> {
         match self {
-            Self::Local => load_repository_diff_with(
-                git,
-                worktree,
-                pathspec,
-                basis,
-                old_path,
-                syntax_theme,
-                font,
-                cancellation,
-            ),
-            Self::Device(device) => match Self::connect(device) {
-                Ok(mut session) => device_host::diff(
-                    session.as_mut(),
-                    worktree,
-                    pathspec,
-                    basis,
-                    old_path,
-                    syntax_theme,
-                    font,
-                    cancellation,
-                ),
-                Err(error) => RenderedDiff::Error(error),
-            },
+            Self::Local => {
+                read_repository_diff(git, worktree, pathspec, basis, old_path, cancellation)
+            }
+            Self::Device(device) => Self::connect(device).and_then(|mut session| {
+                device_host::diff(session.as_mut(), worktree, pathspec, basis, old_path)
+            }),
         }
     }
 

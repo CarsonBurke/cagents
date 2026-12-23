@@ -958,6 +958,9 @@ impl RemoteActor {
             None => self.call("snapshot", json!([after])).ok().flatten(),
         };
         if let Some(snapshot) = snapshot.as_mut() {
+            self.0
+                .presented_generation
+                .fetch_max(snapshot.generation, Ordering::AcqRel);
             if snapshot.exited && !snapshot.provider_parked {
                 let state = self.state();
                 snapshot.provider_parked = state.completed && state.provider_parked;
@@ -970,6 +973,14 @@ impl RemoteActor {
             }
         }
         snapshot
+    }
+    /// The newest generation this daemon has seen, in the published state or
+    /// in a snapshot. Text streamed to a chat nobody watches moves the
+    /// conversation on without publishing its state.
+    pub(in crate::chat::runtime) fn seen_generation(&self) -> u64 {
+        self.state()
+            .generation
+            .max(self.0.presented_generation.load(Ordering::Acquire))
     }
     pub(in crate::chat::runtime) fn open_mailbox_frames(
         &self,

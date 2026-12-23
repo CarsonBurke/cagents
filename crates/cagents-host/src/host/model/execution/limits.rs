@@ -27,9 +27,11 @@ use super::{
 };
 use crate::{
     agent::Provider,
-    agent_execution::{Agent, HostedSession, Origin, ResultSummary, Run, State, Update},
+    agent_execution::{
+        Agent, HostedSession, MAX_RESULT_BYTES, Origin, ResultSummary, Run, State, Update, truncate,
+    },
     chat::{
-        CODEX_REFUSED_PREFIX,
+        CODEX_REFUSED_PREFIX, Usage,
         failure::{Failure, FailureKind},
     },
     host::model::AccountWait,
@@ -228,6 +230,39 @@ pub(super) struct Stopped {
 }
 
 impl Stopped {
+    /// What the whole run says once a later turn of it by `provider` ended
+    /// with `later`: that turn knows only of itself, and its owner is told of
+    /// no other.
+    pub(super) fn followed_by(self, provider: Provider, later: ResultSummary) -> ResultSummary {
+        let earlier = self.result;
+        let mut text = earlier.text;
+        // The provider can have answered with the limit itself, which is over.
+        if let Some(limit) = earlier.diagnostic.as_deref().map(str::trim)
+            && let Some(before) = text.trim_end().strip_suffix(limit)
+        {
+            text = before.to_owned();
+        }
+        text.truncate(text.trim_end().len());
+        let both = !text.is_empty() && !later.text.is_empty();
+        let mut result = later;
+        result.usage = used_by_both(provider, &earlier.usage, result.usage);
+        result.truncated |= earlier.truncated;
+        if both {
+            // The end of the work matters most where not all of it fits.
+            let gap = "\n\n";
+            let room = MAX_RESULT_BYTES.saturating_sub(result.text.len() + gap.len());
+            result.truncated |= truncate(&mut text, room);
+            if !text.is_empty() {
+                text.push_str(gap);
+            }
+            text.push_str(&result.text);
+        }
+        if !text.is_empty() {
+            result.text = text;
+        }
+        result
+    }
+
     /// How a run that waited to go on, or was sent to and never started,
     /// ends once it won't. Its provider had its prompt and may have worked on
     /// it, so what `result` says of a cancelled prompt, that it was never
@@ -260,6 +295,38 @@ impl Stopped {
             });
         }
         (state, ended)
+    }
+}
+
+/// What a turn that left `earlier` and the one that carried it on used
+/// together.
+fn used_by_both(provider: Provider, earlier: &Usage, later: Usage) -> Usage {
+    // Claude counts the tokens of each turn, where Codex counts those of the
+    // conversation so far. One refused before it did anything uses none and
+    // leaves the last counts as they were, with the conversation no longer
+    // than before.
+    let ran = later.context_tokens != earlier.context_tokens
+        || later.input_tokens > earlier.input_tokens
+        || later.output_tokens > earlier.output_tokens;
+    let tokens = |earlier: u64, later: u64| {
+        if provider == Provider::Claude && ran {
+            earlier.saturating_add(later)
+        } else {
+            earlier.max(later)
+        }
+    };
+    // A process counts what all its turns cost, so a lower count is that of
+    // another one, which began at nothing.
+    let cost_microusd = match (earlier.cost_microusd, later.cost_microusd) {
+        (Some(earlier), Some(later)) if later < earlier => Some(earlier.saturating_add(later)),
+        (earlier, later) => later.or(earlier),
+    };
+    Usage {
+        input_tokens: tokens(earlier.input_tokens, later.input_tokens),
+        output_tokens: tokens(earlier.output_tokens, later.output_tokens),
+        cost_microusd,
+        cost_estimate: later.cost_estimate.or(earlier.cost_estimate),
+        ..later
     }
 }
 
@@ -353,7 +420,8 @@ pub(super) fn hold(
         Cause::Capacity => MOST_CAPACITY_STOPS,
         Cause::Usage | Cause::SignIn => MOST_STOPS,
     };
-    let stops = match stopped(tx, run.id)? {
+    let last = stopped(tx, run.id)?;
+    let stops = match &last {
         Some(last)
             if !last.cut
                 && now_ms
@@ -370,6 +438,9 @@ pub(super) fn hold(
         return Ok(None);
     }
     let mut result = result.clone();
+    if let Some(last) = last {
+        result = last.followed_by(agent.spec.provider, result);
+    }
     result.bound();
     let mut run = run.clone();
     if unsent {
@@ -413,7 +484,8 @@ pub(super) fn cut_off(
     if !may_go_on(tx, &agent)? {
         return Ok(None);
     }
-    let cuts = match stopped(tx, run.id)? {
+    let last = stopped(tx, run.id)?;
+    let cuts = match &last {
         Some(last) if last.cut && now_ms < last.stopped_ms.saturating_add(CUT_AGAIN_WITHIN_MS) => {
             last.stops + 1
         }
@@ -433,7 +505,7 @@ pub(super) fn cut_off(
             cuts,
             encode(&ResultSummary {
                 diagnostic: Some(format!("{CUT_OFF}.")),
-                ..Default::default()
+                ..last.map(|last| last.result).unwrap_or_default()
             })?,
             crate::chat::CONTINUE_AFTER_CUT,
         ],

@@ -2397,7 +2397,7 @@ fn an_unadopted_holder_is_not_proof_even_with_no_visible_marker() {
         ..Default::default()
     };
     let server = inventory(&socket, current, served);
-    let refusal = prove_not_hosted_at(
+    let kept = prove_not_hosted_at(
         &saved,
         &socket,
         directory.path(),
@@ -2407,10 +2407,10 @@ fn an_unadopted_holder_is_not_proof_even_with_no_visible_marker() {
         },
         &[],
     )
-    .unwrap_err()
-    .reason;
+    .unwrap_err();
     server.join().unwrap();
-    assert_eq!(refusal, unadopted_refusal(4242));
+    assert!(!crate::close_proof::kept_for_held_agent(&kept));
+    assert_eq!(kept.reason, unadopted_refusal(4242));
 
     // Unreadable holder evidence is unknown, not absent.
     let socket = directory.path().join("unreadable.sock");
@@ -2693,6 +2693,41 @@ fn a_lost_agents_pane_proof_names_the_retained_conversation_without_retiring_it(
         matches!(answer, CloseProofReply::Retained { conversation, .. }
         if conversation.id == saved.id)
     );
+
+    // #8982: its helper still runs without its console. That needs the
+    // person's consent, and names what else ends the agent.
+    for origin in [
+        Origin::User,
+        Origin::Child {
+            parent: crate::agent_execution::Lineage(TerminalId::new()),
+        },
+    ] {
+        let runtime = tempfile::tempdir().unwrap();
+        let socket = runtime.path().join("daemon.sock");
+        let current = proof("current");
+        let _lease = lease(runtime.path(), &current);
+        let held = agent(origin);
+        let server = inventory(
+            &socket,
+            current,
+            Inventory {
+                agents: vec![held.clone()],
+                owner_probes: 1,
+                ..Default::default()
+            },
+        );
+        let kept = prove_not_hosted_at(&saved, &socket, directory.path(), |_| Ok(Some(4242)), &[])
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(crate::close_proof::kept_for_held_agent(&kept), "{kept:?}");
+        assert!(!kept.reason.contains("4242"), "{kept:?}");
+        assert_eq!(
+            kept.reason
+                .contains(&format!("cagents agent close {}", held.id)),
+            matches!(held.origin, Origin::User),
+            "{kept:?}"
+        );
+    }
 
     // A scheduled agent is its automation's to end: nothing is asked.
     let served = Inventory {

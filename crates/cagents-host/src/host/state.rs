@@ -995,6 +995,7 @@ pub(crate) struct HostLock {
     tally_updates: Arc<tokio::sync::Notify>,
     control_gate: Arc<super::control_gate::ControlGate>,
     account_reservations: super::agent_execution::account_selection::SharedReservations,
+    reported_limits: super::agent_execution::account_selection::SharedReportedLimits,
     agent_activity_wake: Arc<super::activity::Wake>,
     agent_observer: Arc<crate::agent::observe::Observer>,
     agent_probes: Arc<super::activity::Probes>,
@@ -1036,6 +1037,7 @@ impl HostLock {
         let tally_updates = Arc::clone(&state.tally_updates);
         let control_gate = Arc::clone(&state.control_gate);
         let account_reservations = Arc::clone(&state.account_reservations);
+        let reported_limits = Arc::clone(&state.reported_limits);
         let agent_activity_wake = Arc::clone(&state.agent_activity_wake);
         let agent_observer = Arc::clone(&state.agent_observer);
         let agent_probes = Arc::clone(&state.agent_probes);
@@ -1075,6 +1077,7 @@ impl HostLock {
             tally_updates,
             control_gate,
             account_reservations,
+            reported_limits,
             agent_activity_wake,
             agent_observer,
             agent_probes,
@@ -1218,6 +1221,12 @@ impl HostLock {
         &self,
     ) -> &super::agent_execution::account_selection::SharedReservations {
         &self.account_reservations
+    }
+
+    pub(in crate::host) fn reported_limits(
+        &self,
+    ) -> &super::agent_execution::account_selection::SharedReportedLimits {
+        &self.reported_limits
     }
 
     pub(in crate::host) fn agent_activity_wake(&self) -> &Arc<super::activity::Wake> {
@@ -1903,6 +1912,9 @@ pub(crate) struct HostState {
     pub(super) native_chat_capacity: usize,
     /// Accounts chosen for launches whose conversations have yet to start.
     pub(super) account_reservations: super::agent_execution::account_selection::SharedReservations,
+    /// Usage limits hosted conversations ran into, ahead of their accounts'
+    /// next readings.
+    pub(super) reported_limits: super::agent_execution::account_selection::SharedReportedLimits,
     pub(super) chat_presentation: super::chat::presentation::SharedChatPresentation,
     pub(super) chats: super::chat::presentation::ChatRecords,
     /// Shared watcher for Claude settings files across attached Claude chats.
@@ -2208,6 +2220,7 @@ impl HostState {
             shutdown_capabilities: VecDeque::new(),
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             account_reservations: Default::default(),
+            reported_limits: Default::default(),
             chat_presentation,
             chats,
             claude_settings: super::chat::settings_watch::Watcher::new(),

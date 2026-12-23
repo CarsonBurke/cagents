@@ -888,17 +888,23 @@ fn limit_action(limit: &str) -> &'static str {
     }
 }
 
-fn model_limit(name: &str) -> bool {
+/// Whether a reached limit's `name` is a model's rather than an account's.
+pub(crate) fn model_limit(name: &str) -> bool {
     name.starts_with(|character: char| character.is_ascii_uppercase())
 }
 
 /// Whether the daemon's classified usage-limit summary describes ordinary
 /// account quota, without naming a model.
 pub fn account_wide_limit(summary: &str) -> bool {
+    reached_limit_name(summary).is_some_and(|name| !model_limit(name))
+}
+
+/// The name of the limit a classified usage-limit `summary` says was reached.
+pub(crate) fn reached_limit_name(summary: &str) -> Option<&str> {
     summary
         .split_once(' ')
         .and_then(|(_, text)| text.strip_suffix(" limit reached"))
-        .is_some_and(|name| !name.is_empty() && !model_limit(name))
+        .filter(|name| !name.is_empty())
 }
 
 /// When a provider at capacity says to try again, in its words: "in 30
@@ -1006,6 +1012,11 @@ macro_rules! delivery_notice {
         false
     };
 }
+
+/// A command other than a message that the conversation took and did not
+/// answer in time: the provider may still carry it out.
+pub const COMMAND_UNACKNOWLEDGED: &str =
+    "Provider command acknowledgement timed out; do not retry blindly";
 
 /// Each outcome names whether the request may have gone through (`unknown`)
 /// or certainly did not (`refused`), and whether it answers one `send` or

@@ -5,7 +5,7 @@ use std::{
 
 pub(super) use crate::close_proof::KeptPane;
 #[cfg(test)]
-use crate::close_proof::{Evidence, UNREACHABLE, prove_not_hosted_with};
+use crate::close_proof::{Evidence, prove_not_hosted_with};
 #[cfg(test)]
 pub(super) use crate::terminal::recovery::admitted;
 use crate::terminal::recovery::{self, RecoveryPlan, refuse_conversation_held_elsewhere};
@@ -19,7 +19,8 @@ mod inventory;
 use crate::upgrade::ensure_no_surviving_process;
 use crate::{
     close_proof::{
-        CloseProofReply, CloseProofRequest, NOTHING_STARTED, STILL_HOSTED, holder_of_kind,
+        CloseProofReply, CloseProofRequest, NOTHING_STARTED, STILL_HOSTED, UNREACHABLE,
+        holder_of_kind,
     },
     control::ControlClient,
     model::{HostSessionProof, TerminalSession},
@@ -447,6 +448,63 @@ pub(super) fn prove_not_hosted_for(
             .is_some(),
         |request| crate::device_service::prove_terminal_gone(request).map_err(KeptPane::from),
     )
+}
+
+/// [`prove_not_hosted_for`], except that a pane kept only for its own agent,
+/// which runs on without its console, closes with that agent once the person
+/// agreed to end what the pane runs (`allow_active`).
+pub(super) fn prove_gone_or_end_held_agent(
+    endpoint: super::device_keys::PaneEndpoint,
+    session: &TerminalSession,
+    leave: &[UnreadableProcess],
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    allow_active: bool,
+) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane> {
+    match prove_not_hosted_for(endpoint, session, leave, authority) {
+        Err(kept)
+            if allow_active
+                && leave.is_empty()
+                && crate::close_proof::kept_for_held_agent(&kept) =>
+        {
+            end_held_agent(session, authority)
+        }
+        proved => proved,
+    }
+}
+
+/// Closes the agent whose own conversation this pane is. The daemon checks
+/// that it is still that conversation, and stops only its helper.
+fn end_held_agent(
+    session: &TerminalSession,
+    authority: &super::shared_views::TerminalCleanupAuthority,
+) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane> {
+    let socket =
+        crate::terminal::existing_daemon_socket_path().map_err(|_| KeptPane::from(UNREACHABLE))?;
+    let mut client = ControlClient::connect(&socket).map_err(|_| KeptPane::from(UNREACHABLE))?;
+    let basis = authority
+        .read_basis(&mut client, session)
+        .map_err(|_| KeptPane::from(STILL_HOSTED))?;
+    let chats = client
+        .list_chats()
+        .map_err(|_| KeptPane::from(UNREACHABLE))?;
+    let (_, agents) = client
+        .read_workspace_agents()
+        .map_err(|_| KeptPane::from(UNREACHABLE))?;
+    let conversation = agents
+        .iter()
+        .filter(|agent| !agent.closed)
+        .find_map(|agent| crate::close_proof::lost_conversation_of_pane(agent, session.id, &chats))
+        .cloned()
+        .ok_or_else(|| KeptPane::from(STILL_HOSTED))?;
+    finish_terminal_close_proof(
+        session,
+        authority,
+        CloseProofReply::Retained {
+            basis,
+            conversation: Box::new(conversation),
+        },
+    )
+    .map(|basis| authority.receipt(basis))
 }
 
 /// Why a pane on another device stays open when its terminal looks gone.

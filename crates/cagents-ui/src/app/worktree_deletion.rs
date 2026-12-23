@@ -206,15 +206,6 @@ impl Failure {
             reconfirm: true,
         }
     }
-
-    /// As the notice and the row beside its Retry delete say it.
-    pub(super) fn described(&self) -> String {
-        if self.reconfirm {
-            format!("{} Retry delete asks you to confirm again.", self.reason)
-        } else {
-            self.reason.clone()
-        }
-    }
 }
 
 /// A finished deletion.

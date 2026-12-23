@@ -16,7 +16,7 @@ use super::{
     with_registry,
 };
 use crate::{
-    account::{Account, AccountId, routing::Hold},
+    account::{Account, AccountId},
     agent::Provider,
     agent_execution::{HostedSession, Spec},
     automations::{AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_SIGN_IN, AWAITING_USAGE},
@@ -26,7 +26,7 @@ use crate::{
     moment::{Calendar, timestamp_ms},
     update::in_flight::ResumePoint,
 };
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 /// How soon the accounts a firing waits for may be read again.
 const READ_AGAIN: Duration = Duration::from_secs(60);
@@ -125,7 +125,7 @@ fn read_aside(
 /// waits. It stays so while nothing newer is known, since no agent may be
 /// running whose usage would tell.
 pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<AccountRoute, String> {
-    let accounts = AccountSelection::installation()?;
+    let accounts = AccountSelection::current(host)?;
     let saved = accounts.select(spec)?;
     let (model, effort) = (spec.model.as_deref(), spec.reasoning_effort.as_deref());
     let Some(cause) = accounts
@@ -142,12 +142,13 @@ pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<AccountRo
     if !refreshes.is_empty() {
         read_aside(host, &saved.id(), refreshes);
     }
-    let movable = accounts.holds(&spec.target.repository, &saved) == Hold::Preferred;
-    if movable {
+    let reach = accounts.reach(&spec.target.repository, &saved);
+    let (others, barred) = accounts.others(spec.provider, &saved.id(), &reach);
+    if !others.is_empty() {
         let reservations = Arc::clone(host.account_reservations());
         let mut routing = account_selection::Routing::lock(&reservations);
-        let accounts = AccountSelection::installation()?.with_load(host, &mut routing);
-        let left = BTreeSet::from([saved.id()]);
+        let accounts = AccountSelection::current(host)?.with_load(host, &mut routing);
+        let left = barred.iter().chain([&saved]).map(Account::id).collect();
         if let Some(selected) = accounts.select_elsewhere(spec.provider, &left, model, effort) {
             return Ok(AccountRoute::Other(selected.account.id()));
         }
@@ -158,27 +159,22 @@ pub(in crate::host) fn route(host: &SharedHost, spec: &Spec) -> Result<AccountRo
             Run::New,
             spec.provider,
             accounts.label(&saved),
-            movable && accounts.count(spec.provider) > 1,
-            first_back(&accounts, &saved, movable, model, effort),
+            !others.is_empty() && barred.is_empty(),
+            first_back(&accounts, others.iter().chain([&saved]), model, effort),
             &Calendar::now(),
         ),
         sign_in: (cause == Cause::SignIn).then(|| saved.id()),
     }))
 }
 
-/// When the first account that may take the work is back: `own`, or where
-/// `movable`, any other.
-fn first_back(
+/// When the first of the accounts that `may` take the work is back.
+fn first_back<'a>(
     accounts: &AccountSelection,
-    own: &Account,
-    movable: bool,
+    may: impl Iterator<Item = &'a Account>,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Option<u64> {
-    let others = movable.then(|| accounts.others(own.provider, &own.id()));
-    std::iter::once(own)
-        .chain(others.iter().flatten())
-        .filter_map(|account| accounts.back(account, model, effort))
+    may.filter_map(|account| accounts.back(account, model, effort))
         .filter(|back| *back > accounts.now())
         .min()
 }
@@ -334,7 +330,7 @@ impl Attempt<'_> {
             return Ok(());
         };
         let provider = self.wait.session.launch.provider;
-        let accounts = AccountSelection::installation()?;
+        let accounts = AccountSelection::current(self.host)?;
         let model = super::super::settings::normalize_recorded_model(
             provider,
             self.wait.kept.model.clone(),

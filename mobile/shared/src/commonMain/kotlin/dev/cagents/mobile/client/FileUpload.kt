@@ -3,12 +3,15 @@ package dev.cagents.mobile.client
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.MAX_FILE_NAME_BYTES
 import dev.cagents.mobile.protocol.MAX_FILE_PART_BYTES
+import dev.cagents.mobile.protocol.ServerLine
 import kotlin.io.encoding.Base64
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /** A file going with a message, which stays on the phone until the computer has it all. */
 interface OutgoingFile {
+    /** A UUID the file keeps for as long as it may be sent, by which the computer knows it again. */
+    val id: String
     val name: String
     val size: Long
 
@@ -25,21 +28,29 @@ private const val FIRST_PART_BYTES = 32 * 1024
  * Sends each of [files] under its name in [uploads], a part at a time, and
  * says after each how much of them all has gone. Parts grow while the link
  * takes them quickly and shrink when it doesn't, so on a slow one an answer
- * to an agent never waits long behind a part.
+ * to an agent never waits long behind a part. With [resumes], each goes on
+ * from what the computer has of it.
  */
 internal suspend fun stageFiles(
     files: List<OutgoingFile>,
     uploads: List<String>,
     clock: TimeSource,
-    send: suspend (Call) -> Unit,
+    resumes: Boolean,
+    send: suspend (Call) -> ServerLine.Ok,
     progress: (Float) -> Unit,
 ) {
     val total = files.sumOf { it.size }
-    var gone = 0L
+    val received = files.zip(uploads) { file, upload ->
+        if (!resumes) return@zip 0L
+        val held = send(Call.ResumeFile(upload, file.name, file.size, file.sha256)).received ?: 0L
+        held.coerceIn(0, file.size)
+    }
+    var gone = received.sum()
     var count = FIRST_PART_BYTES
-    progress(0f)
-    files.zip(uploads).forEach { (file, upload) ->
-        var offset = 0L
+    progress(gone.toFloat() / total)
+    files.forEachIndexed { index, file ->
+        val upload = uploads[index]
+        var offset = received[index]
         while (offset < file.size) {
             val bytes = file.read(offset, minOf(count.toLong(), file.size - offset).toInt())
             check(bytes.isNotEmpty()) { "${file.name} couldn’t be read. Remove it and attach it again." }

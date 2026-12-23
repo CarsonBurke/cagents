@@ -198,7 +198,7 @@ These act only while the experiment they name is on:
 
 | Action | Linux | macOS |
 | --- | --- | --- |
-| Show or hide checkouts in the sidebar (`sidebar_checkouts`) | Unbound | Unbound |
+| Show or hide worktrees in the sidebar (`sidebar_checkouts`) | Unbound | Unbound |
 | Enter or leave the workspace (`workspace_view`; also the workspace button at the top right) | `Alt+Shift+S` | `Cmd+Option+Shift+S` |
 | Put the focused channel or pane row, or else the focused pane, in workspace slot 1–9 (`workspace_view`) | `Alt+Shift+1` through `Alt+Shift+9` | `Cmd+Option+1` through `Cmd+Option+9` |
 | Open a channel or pane row in a new workspace slot (`workspace_view`) | Middle-click, `Ctrl+Enter` on the focused row, or **Open in new slot** in its menu | Middle-click, or **Open in new slot** in its menu |
@@ -1789,8 +1789,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   An entry that can't be used says why beneath its name.
 - **Ask an agent** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
-  diff that work in the same folder, after anything already written there. With
-  no such chat it opens a new one. Nothing is sent until you send it.
+  diff that work in the same folder. With no such chat it opens a new one. They
+  stand folded above what you write, each quote as one chip: press it to see the
+  lines, and its **×** or Delete to take it off. Several can go in one message,
+  and so can lines without a question. Nothing is sent until you send it, and
+  the agent gets the lines in full. The sent message shows the same chips.
 - Comparisons load on demand and cancelled jobs stop. Switching files or modes
   keeps bounded in-memory viewport positions without duplicating buffers or
   writing every scroll to disk.
@@ -1902,7 +1905,7 @@ resumes from its pane in the app.
 ### Resume by itself after a restart
 
 To have this happen by itself, turn on **Reopen chats and agents**
-under **Settings → General → When this computer restarts**
+under **Settings → Closing & restarting → When this computer restarts**
 (`resume_sessions_after_reboot = true` in `settings.toml`). It applies to the
 computer the window runs on. For another computer, such as one no one logs in
 to, run `cagents daemon boot enable --resume-sessions` there, for example over
@@ -2571,7 +2574,7 @@ preserving the original line wrapping and column coordinates.
   does for a running agent, with Close focused; Cancel or Escape keeps the pane. The close button and
   `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
-  asking. **Don't ask again** turns confirmation off; Settings → General →
+  asking. **Don't ask again** turns confirmation off; Settings → Closing & restarting →
   **Closing a terminal that is running something** turns it back on.
 - Every close, confirmed or not, first rechecks the terminal's identity with
   the daemon. A finished pane closes at once even when the daemon can't be
