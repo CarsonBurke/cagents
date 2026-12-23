@@ -261,6 +261,9 @@ enum Verdict {
     Leave,
     /// Look again at this time, or at the next edge.
     Wait(Option<u64>),
+    /// What the person wrote goes first, until then. Their window lets go of
+    /// it with an edge, so each pass looks again.
+    Yield(u64),
     Move,
 }
 
@@ -421,6 +424,10 @@ impl Continuations {
             let next = match self.judge(courier, host, chat, stop, run, now) {
                 Ok(Verdict::Leave) => Next::Settled,
                 Ok(Verdict::Wait(until)) => Next::Look(until),
+                Ok(Verdict::Yield(until)) => {
+                    due = sooner(due, until);
+                    Next::Look(None)
+                }
                 Ok(Verdict::Move) => {
                     if self.start(courier, host, chat, stop, run, limit) {
                         // Its end wakes the courier for the others.
@@ -692,7 +699,7 @@ impl Continuations {
         if host.held_followups().is_held(chat)
             && let Some(until) = courier.yields(chat, now)
         {
-            return Ok(Verdict::Wait(Some(until)));
+            return Ok(Verdict::Yield(until));
         }
         Ok(Verdict::Move)
     }

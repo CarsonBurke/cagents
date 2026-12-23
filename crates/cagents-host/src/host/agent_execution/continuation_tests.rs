@@ -176,8 +176,6 @@ impl Limited {
             handle
                 .failure()
                 .is_some_and(|failure| failure.contains("limit"))
-                // The turn settles after its failure is known.
-                && handle.finished_at().is_some()
         });
     }
 
@@ -1116,6 +1114,30 @@ fn a_turn_finished_since_the_limits_were_read_is_not_carried_on() {
     chat.assert_stays(2);
 }
 
+/// A pass that saw the person's window hold a message looks again once the
+/// window lets go of it, not at the end of the longest wait for one.
+#[test]
+fn a_released_hold_lets_the_conversation_go_on_at_once() {
+    if isolated("host::agent_execution::continuation::tests::a_released_hold_lets_the_conversation_go_on_at_once").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("the turn settling", || handle.finished_at().is_some());
+    chat.scan();
+    let courier = chat.continuations();
+    let next = courier.continuations().state().stops[&id].next;
+    assert!(
+        matches!(next, Next::Look(None)),
+        "a later look outlives the hold"
+    );
+    chat.hold(false);
+    chat.assert_moved();
+}
+
 /// The person's own switch can end the original while a move that was not yet
 /// admitted waits. What runs next is theirs, so that move opens nothing.
 #[test]
@@ -1133,6 +1155,8 @@ fn a_move_never_admitted_reopens_nothing() {
     let original = chat.handle(id);
     let snapshot = original.snapshot(None).unwrap();
     let courier = chat.continuations();
+    // The turn settles after its failure is known.
+    eventually("the turn settling", || original.finished_at().is_some());
     let stop = Stop::new(
         Turn::of(&chat.host, id).unwrap(),
         original.finished_at().unwrap(),
