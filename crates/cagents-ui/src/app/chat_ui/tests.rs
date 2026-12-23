@@ -16033,19 +16033,19 @@ fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
             true,
             true,
             false,
-            "Steer your message into it or queue it for the next turn.",
+            "Send your message while it works, or when it's done.",
         ),
         (
             false,
             false,
             false,
-            "Queue your message for the next turn or send it when this one finishes.",
+            "Queue your message, or send it when it's done.",
         ),
         (
             true,
             false,
             true,
-            "Queue your message for the next turn or send it when this one finishes.",
+            "Queue your message, or send it when it's done.",
         ),
     ] {
         let (mut app, card, target) = live_app(Some("thread"));
@@ -16069,7 +16069,7 @@ fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
         assert!(runtime.followups.is_empty());
         assert_eq!(
             runtime.composer_note().unwrap(),
-            format!("A turn is under way. {guidance}"),
+            format!("The agent is working. {guidance}"),
         );
     }
 }

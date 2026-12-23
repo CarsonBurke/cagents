@@ -1983,8 +1983,8 @@ recent previews.
 
 ### Send messages while an agent works
 
-**Steer** delivers a correction during the current turn; **Queue** schedules a
-later turn. While an agent works, the send key (Enter, or `Ctrl+Enter` when
+**Send while it works** steers: the agent reads the message at its next step.
+**Send when it's done** queues it for a later turn. While an agent works, the send key (Enter, or `Ctrl+Enter` when
 Enter is set to break the line) steers where the provider can and queues
 otherwise, and `Ctrl+Shift+Enter` sends the other way. Claude 2.1.286
 and newer receive these messages immediately through their async protocol:

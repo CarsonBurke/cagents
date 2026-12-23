@@ -640,19 +640,19 @@ impl Runtime {
                                 if wait {
                                     (
                                         Icon::Jump,
-                                        "Steering: after turn".into(),
-                                        "Switch to after tools".into(),
+                                        "Reads messages when it's done".into(),
+                                        "Switch to its next step".into(),
                                         Some(
-                                            "Steering: after turn. Press to steer after tools instead",
+                                            "Reads messages when it's done. Press to read them at its next step instead",
                                         ),
                                     )
                                 } else {
                                     (
                                         Icon::Jump,
-                                        "Steering: after tools".into(),
-                                        "Switch to after the turn".into(),
+                                        "Reads messages at its next step".into(),
+                                        "Switch to when it's done".into(),
                                         Some(
-                                            "Steering: after tools. Press to steer after the turn instead",
+                                            "Reads messages at its next step. Press to read them when it's done instead",
                                         ),
                                     )
                                 }

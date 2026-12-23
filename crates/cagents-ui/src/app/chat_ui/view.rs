@@ -1328,8 +1328,8 @@ fn composer_placeholder(mode: Option<PromptMode>, busy: bool) -> &'static str {
     match mode {
         // Until the turn a message just sent starts shows, there is no turn
         // in view to steer: what is written next joins it.
-        Some(PromptMode::Steer) if busy => "Steer this turn",
-        Some(PromptMode::Queue) => "Queue for the next turn",
+        Some(PromptMode::Steer) if busy => "Send while it works",
+        Some(PromptMode::Queue) => "Send when it's done",
         Some(PromptMode::Send | PromptMode::Steer) | None => "Message",
     }
 }
@@ -1378,16 +1378,16 @@ fn submit_control(
     let alternate_chord = format!("{command}+Shift+Enter");
     let verb = match mode {
         PromptMode::Send => "Send message",
-        PromptMode::Steer => "Steer the active turn",
-        PromptMode::Queue => "Queue for the next turn",
+        PromptMode::Steer => "Send while it works",
+        PromptMode::Queue => "Send when it's done",
     };
     let tip = crate::interaction::RichTip::new(verb);
     let tip = match refusal {
         Some(refusal) => tip.note(refusal),
         None => {
             let instead = match alternate {
-                Some(PromptMode::Queue) => Some("Queue for the next turn"),
-                Some(PromptMode::Steer) => Some("Steer the active turn"),
+                Some(PromptMode::Queue) => Some("Send when it's done"),
+                Some(PromptMode::Steer) => Some("Send while it works"),
                 Some(PromptMode::Send) | None => None,
             };
             let tip = tip.shortcut(primary);

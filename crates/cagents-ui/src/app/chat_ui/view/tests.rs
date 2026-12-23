@@ -7504,11 +7504,11 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     );
     assert_eq!(
         composer_placeholder(Some(PromptMode::Steer), true),
-        "Steer this turn"
+        "Send while it works"
     );
     assert_eq!(
         composer_placeholder(Some(PromptMode::Queue), false),
-        "Queue for the next turn"
+        "Send when it's done"
     );
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     let laid = lay_out(&runtime, 900.0, None, &roles);
@@ -12489,14 +12489,14 @@ fn submit_tooltips_name_the_chord_the_preference_bound() {
             Some(PromptMode::Queue),
             true,
             "Enter".to_owned(),
-            Some("Queue for the next turn"),
+            Some("Send when it's done"),
         ),
         (
             PromptMode::Queue,
             Some(PromptMode::Steer),
             false,
             format!("{primary}+Enter"),
-            Some("Steer the active turn"),
+            Some("Send while it works"),
         ),
         (PromptMode::Queue, None, true, "Enter".to_owned(), None),
     ] {
@@ -14558,8 +14558,8 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                             "Message",
                             "Send message",
                             "Cancel active turn",
-                            "Steer the active turn",
-                            "Queue for the next turn",
+                            "Send while it works",
+                            "Send when it's done",
                         ]
                         .iter()
                         .any(|name| label.starts_with(name))
@@ -14581,8 +14581,8 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                     .map(|(_, bounds)| *bounds)
                     .unwrap_or_else(|| panic!("{state}: the draft: {controls:?}"));
                 let send = find("Send message")
-                    .or_else(|| find("Steer the active turn"))
-                    .or_else(|| find("Queue for the next turn"));
+                    .or_else(|| find("Send while it works"))
+                    .or_else(|| find("Send when it's done"));
                 let stop = find("Cancel active turn");
                 let trailing = match (busy, draft.is_empty()) {
                     (false, true) => {

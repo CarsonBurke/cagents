@@ -332,7 +332,7 @@ impl Runtime {
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
             content.push(
-                widget::container(design::popover_section_label("Permissions"))
+                widget::container(design::popover_section_label("What the agent may do"))
                     .padding(iced::Padding {
                         top: space::XXS,
                         right: design::POPOVER_ROW_INSET_X,

@@ -761,9 +761,9 @@ impl Cagents {
                 // Providers without their own queue can still hold
                 // a follow-up in this window until the turn ends.
                 Some(if runtime.submit_modes().contains(&PromptMode::Steer) {
-                    "A turn is under way. Steer your message into it or queue it for the next turn."
+                    "The agent is working. Send your message while it works, or when it's done."
                 } else {
-                    "A turn is under way. Queue your message for the next turn or send it when this one finishes."
+                    "The agent is working. Queue your message, or send it when it's done."
                 })
             }
             _ => None,
