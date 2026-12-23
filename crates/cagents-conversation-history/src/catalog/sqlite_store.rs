@@ -19,7 +19,7 @@ use std::time::Duration;
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// The version of the tables and of what a saved scan means, stored in SQLite
 /// `PRAGMA user_version`. A catalog of another version is read again.
-pub(super) const SQLITE_FORMAT: i32 = 3;
+pub(super) const SQLITE_FORMAT: i32 = 4;
 
 pub(super) enum LoadOutcome {
     /// Loaded from an up-to-date SQLite catalog.

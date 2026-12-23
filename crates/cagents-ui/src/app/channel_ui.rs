@@ -681,6 +681,9 @@ pub struct State {
     reopening: HashMap<ChannelId, PendingReopen>,
     deferred_writes: HashMap<ChannelId, DeferredChannelWrite>,
     deferred_titles: HashMap<CardId, DeferredChannelTitle>,
+    /// The numbers that tell apart a project's channels that took the same
+    /// title from their conversations.
+    same_names: super::same_names::SameNames<ProjectId, ChannelId>,
     /// Emptied channels waiting for their view publication to settle, by the
     /// incarnation the close saw, with what made each a candidate. The
     /// registry checks that incarnation and the settled view revision before
@@ -1115,11 +1118,16 @@ impl State {
 impl Cagents {
     /// Utility panes and closed chats do not own the channel conversation name.
     pub(super) fn channel_primary_chat(&self, channel: &ProjectChannel) -> Option<CardId> {
-        channel.cards.iter().copied().find(|id| {
-            self.card_state(*id).is_some_and(|card| {
-                card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
-            })
-        })
+        channel
+            .cards
+            .iter()
+            .copied()
+            .find(|id| self.is_open_chat(*id))
+    }
+
+    pub(super) fn is_open_chat(&self, card: CardId) -> bool {
+        self.card_state(card)
+            .is_some_and(|card| card.existence.is_open() && matches!(card.kind, CardKind::Chat(_)))
     }
 
     /// The conversation that opening channel `id` goes to instead of `front`:
@@ -3748,6 +3756,23 @@ impl Cagents {
                 .collect::<HashSet<_>>();
             self.channel_ui.failed.retain(|id, _| live.contains(id));
         }
+        let positions = durable
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(position, channel)| (channel.id, position))
+            .collect::<HashMap<_, _>>();
+        self.channel_ui.same_names.replace(
+            project_channels
+                .values()
+                .flatten()
+                .filter(|channel| !channel.title.is_empty() && !channel.title_source.is_given())
+                .map(|channel| (channel.id, (channel.project_id, channel.title.clone())))
+                .collect(),
+        );
+        self.channel_ui
+            .same_names
+            .renumber(|id| positions.get(id).copied().unwrap_or(usize::MAX));
         // The active channel's strip can run ahead of its saved card list: a
         // pane inserted mid-strip is appended there until the next save. Its
         // panes are read in strip order, so the leftmost agent leads at once.
@@ -3790,7 +3815,7 @@ impl Cagents {
                 let title = if channel.title.is_empty() {
                     Cow::Borrowed(unnamed.as_ref())
                 } else {
-                    Cow::Borrowed(channel.title.as_str())
+                    Cow::Borrowed(channel_ui.same_names.shown(channel.id, &channel.title))
                 };
                 let selected = durable.active_channel == Some(channel.id);
                 let deletion = channel_ui.row_deletion(channel.id);

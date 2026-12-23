@@ -2117,6 +2117,96 @@ fn automatic_channel_names_observe_metadata_without_replaying_old_snapshots() {
     assert!(observation.title.is_none());
 }
 
+/// A chat opened with a greeting is called that until a message names a task,
+/// and then keeps that name through later ones.
+#[test]
+fn a_greeting_names_a_chat_only_until_a_task_does() {
+    let mut observation = ChannelNameObservation::default();
+    let mut snapshot = Snapshot {
+        session_id: Some("session-a".into()),
+        ..Default::default()
+    };
+    let mut titles = Vec::new();
+    for (turn, prompt) in ["Hello", "Fix history paging", "Review the release notes"]
+        .into_iter()
+        .enumerate()
+    {
+        snapshot.items.push(item(
+            &format!("prompt-{turn}"),
+            chat::Role::User,
+            text(prompt),
+        ));
+        observation.observe(&snapshot);
+        titles.push(observation.title.clone().unwrap().0);
+    }
+    assert_eq!(
+        titles,
+        ["Hello", "Fix history paging", "Fix history paging"]
+    );
+    let title = observation.title.clone().unwrap();
+    assert!(observation.retitles("Hello", Provider::Claude, &title));
+    // A title saved for the chat before is as good as the short form.
+    assert!(!observation.retitles("Paging in long histories", Provider::Claude, &title));
+}
+
+/// A title the provider withdraws gives way to the first request's.
+#[test]
+fn a_withdrawn_provider_title_gives_way_to_the_first_request() {
+    let mut observation = ChannelNameObservation::default();
+    let mut snapshot = Snapshot {
+        session_id: Some("session-a".into()),
+        title: Some("Bundle encryption audit".into()),
+        ..Default::default()
+    };
+    snapshot
+        .items
+        .push(item("prompt", chat::Role::User, text("Fix history paging")));
+    observation.observe(&snapshot);
+    snapshot.title = None;
+    let title = observation.observe(&snapshot).unwrap();
+    assert_eq!(title.0, "Fix history paging");
+    assert!(observation.retitles("Bundle encryption audit", Provider::Claude, &title));
+}
+
+/// Chats nothing names yet are new chats, told apart by a number until one
+/// has a title.
+#[test]
+fn chats_titled_alike_are_numbered_in_their_tabs_and_rows() {
+    let (mut app, first, _) = live_app(None);
+    let second = live_chat(&mut app, None);
+    for card in [first, second] {
+        app.card_state_mut(card).unwrap().title = Provider::Codex.chat_title().into();
+    }
+    Arc::make_mut(&mut app.durable).channels = vec![crate::model::ProjectChannel {
+        id: crate::model::ChannelId::new(),
+        project_id: crate::model::ProjectId::new(),
+        title: "Fix history paging".into(),
+        // An earlier chat's title, which neither new one takes.
+        title_source: crate::model::ChannelTitleSource::Provider,
+        ordinal: 0,
+        shared: false,
+        cards: vec![first, second],
+        focused: Some(first),
+        checkout: None,
+    }];
+    let shown = |app: &mut Cagents| {
+        drop(app.sync_chrome());
+        [first, second].map(|card| {
+            let row = app.pane_row_title(app.card_state(card).unwrap()).to_owned();
+            assert_eq!(app.card_chrome[&card].title, row);
+            row
+        })
+    };
+    assert_eq!(shown(&mut app), ["New chat (1)", "New chat (2)"]);
+    app.card_state_mut(second).unwrap().title = "Add retries".into();
+    assert_eq!(shown(&mut app), ["New chat", "Add retries"]);
+    // A given name is shown as it was given.
+    for card in [first, second] {
+        app.chrome_ui.user_titles.insert(card, "Notes".into());
+    }
+    assert_eq!(shown(&mut app), ["Notes", "Notes"]);
+}
+
 /// A streaming answer changes only its conversation's transcript, so its
 /// wakes and the background work they start skip the workspace
 /// projection; a wake that changes what the sidebar shows still takes it.

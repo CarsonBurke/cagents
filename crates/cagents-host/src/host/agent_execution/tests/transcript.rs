@@ -571,14 +571,11 @@ fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
             .collect::<Vec<_>>(),
         vec![session]
     );
-    assert_ne!(
-        named.sessions[0].session.title.as_deref(),
-        Some("Login"),
-        "a member is not named after its channel"
-    );
-    // Nor, in a wider listing, is a session in the caller's own channel.
+    // The name a person gave its channel is its first chat's own, as its tab
+    // shows it, whoever asks and however widely.
+    assert_eq!(named.sessions[0].session.title.as_deref(), Some("Login"));
     let wider = directory(&host, &authority, Scope::All).unwrap();
-    assert_ne!(
+    assert_eq!(
         wider.caller.as_ref().unwrap().title.as_deref(),
         Some("Login")
     );
@@ -589,8 +586,7 @@ fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
             .iter()
             .find(|entry| entry.id == session)
             .and_then(|entry| entry.title.as_deref()),
-        Some("Login"),
-        "outside the channel, its title still hints at its work"
+        Some("Login")
     );
 
     // A provider that exits, as at a usage limit, stays listed and readable
@@ -661,7 +657,8 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
                 id: channel,
                 repository: project.clone(),
                 title: "Login".into(),
-                title_source: Default::default(),
+                // Nobody named the channel, so it names no chat in it.
+                title_source: crate::model::ChannelTitleSource::Prompt,
                 checkout: None,
             })
             .unwrap();
@@ -699,9 +696,10 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
         .find(|member| member.session.id == session.id)
         .expect("a saved pane stays its channel's member");
     assert!(member.exited, "its provider is not running: {member:?}");
+    // An agent's chat is named for its task, over what its pane saved.
     assert_eq!(
         member.session.title.as_deref(),
-        Some("Find the flaky login test")
+        Some("Read the owned fixture")
     );
     assert_eq!(member.session.channel, Some(channel));
     assert!(member.active_at.is_some(), "the saved conversation's time");

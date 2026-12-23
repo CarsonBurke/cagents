@@ -298,7 +298,7 @@ fn cli_spawn_preview_names_the_destination_without_repeating_the_task() {
         let row = runtime.spawn_row(reading.step(), &spawn, ToolStatus::Succeeded, "");
         assert_eq!(row.verb, "Started");
         if name.is_empty() {
-            let task = crate::agent_execution::task_line(task).unwrap();
+            let task = crate::workspace_model::request_title(task).unwrap();
             assert_eq!(row.shown, Runtime::short_description(&task, LABEL_CHARS));
         } else {
             assert_eq!(row.shown, name, "the name stays whole in either layout");

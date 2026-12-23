@@ -1804,7 +1804,7 @@ fn palette_pane_labels_preserve_channel_title_precedence_across_live_renames() {
     card.kind = CardKind::Chat(session);
     durable.cards.push(secondary.clone());
     // The empty first channel owns the place label; the first nonempty
-    // channel supplies the primary manual title and the secondary default.
+    // channel's given name titles its first chat, and no other.
     durable.channels[0].title.clear();
     durable.channels[0].cards.push(secondary.id);
     let mut named = durable.channels[0].clone();
@@ -1837,7 +1837,7 @@ fn palette_pane_labels_preserve_channel_title_precedence_across_live_renames() {
             ),
             (
                 secondary.id,
-                "Focus pane: Investigation ·  · Held workspace".into(),
+                "Focus pane: New chat ·  · Held workspace".into(),
             ),
         ]
     );

@@ -28,7 +28,6 @@ use cagents::{
         tool_title::Title,
         turn_outcome::{self, TurnOutcome},
     },
-    model::AgentId,
     notifications,
     workspace_model::{self, WorkspaceModel},
 };
@@ -94,11 +93,7 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
         .collect()
 }
 
-pub fn session(
-    member: &directory::Member,
-    agent_labels: &HashMap<AgentId, String>,
-    name: &mut NameWorktree<'_>,
-) -> api::Session {
+pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::Session {
     let entry = &member.session;
     api::Session {
         id: entry.id.to_string(),
@@ -109,12 +104,7 @@ pub fn session(
         },
         provider: entry.provider.map(|provider| provider_id(provider).into()),
         provider_label: entry.provider.map(|provider| provider.label().into()),
-        title: entry
-            .delegation
-            .as_ref()
-            .and_then(|delegation| agent_labels.get(&delegation.agent))
-            .or(entry.title.as_ref())
-            .cloned(),
+        title: entry.title.clone(),
         project: entry.project_name.clone(),
         project_id: entry.project.as_deref().map(path_text),
         channel: entry.channel.map(|channel| channel.to_string()),
@@ -234,7 +224,9 @@ fn run_state(state: State) -> api::RunState {
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     let (state, left) = (snapshot.activity(), snapshot.background());
     api::ConversationState {
-        title: snapshot.title.clone(),
+        // The list the phone holds says what the session is called. What its
+        // provider alone calls it could only be a second name.
+        title: None,
         activity: activity(state),
         background: background(state, left.as_ref()),
         busy: snapshot.busy,
