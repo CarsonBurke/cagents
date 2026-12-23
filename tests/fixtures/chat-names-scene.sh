@@ -83,8 +83,9 @@ evidence cli project open "$fixture/home/project" >/dev/null
 evidence drive wait project --timeout 30 >/dev/null
 
 evidence drive key ctrl+shift+g >/dev/null
-evidence drive wait Message --timeout 30 >/dev/null
-press 'Message'
+evidence drive wait 'appears here' --timeout 30 >/dev/null
+# The hint, whose last letter is misread at times.
+press 'Messag'
 evidence drive type 'Work out why the first paint of a long conversation takes so long and then make it quicker' >/dev/null
 evidence drive key Return >/dev/null
 evidence drive wait 'read twice' --timeout 45 >/dev/null
@@ -99,7 +100,7 @@ evidence drive wait models --timeout 20 >/dev/null
 evidence drive type muse >/dev/null
 evidence drive key Return >/dev/null
 evidence drive wait models --gone --timeout 20 >/dev/null
-# Choosing a model returns the keyboard to the composer.
+press 'Messag'
 evidence drive type 'Please tidy the release notes' >/dev/null
 evidence drive key Return >/dev/null
 evidence drive wait 'Fake answer' --timeout 45 >/dev/null
