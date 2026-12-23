@@ -980,18 +980,15 @@ impl Cagents {
         };
         notice_surface(
             severity,
-            widget::column::with_children(vec![
-                notice_body(title),
-                notice_surface_details(severity, detail),
-            ])
-            .spacing(space::XXS)
-            .width(Length::Fill)
-            .into(),
+            widget::column::with_children(vec![notice_body(title), notice_surface_details(detail)])
+                .spacing(space::XXS)
+                .width(Length::Fill)
+                .into(),
             Some(
                 widget::button::text("Review request")
                     .id(widget::Id::new("automation-request.review"))
                     .name(review_name)
-                    .class(notice_surface_button(severity))
+                    .class(notice_surface_button())
                     .on_press_maybe(self.review_message(proposal))
                     .into(),
             ),
@@ -1432,21 +1429,23 @@ impl Cagents {
                             receipt.is_command() && receipt.state().approved().is_some();
                         self.status = Some(match (receipt, receipt.state()) {
                             (Proposal::Automation(automation), ProposalState::Approved { .. }) => {
-                                TransientNotice::success(format!(
-                                    "Enabled automation {}",
-                                    automation.definition.name
-                                ))
+                                TransientNotice::success(
+                                    Raised::Asked,
+                                    format!("Enabled automation {}", automation.definition.name),
+                                )
                             }
                             (Proposal::Automation(_), _) => TransientNotice::warning(
+                                Raised::Asked,
                                 "Automation request declined; no schedule was created",
                             ),
                             (Proposal::Command(command), ProposalState::Approved { .. }) => {
-                                TransientNotice::success(format!(
-                                    "Saved command {}",
-                                    command.definition.name
-                                ))
+                                TransientNotice::success(
+                                    Raised::Asked,
+                                    format!("Saved command {}", command.definition.name),
+                                )
                             }
                             (Proposal::Command(_), _) => TransientNotice::warning(
+                                Raised::Asked,
                                 "Command request declined; no command was saved",
                             ),
                         });

@@ -89,6 +89,7 @@ impl Cagents {
         let generation = pane.review.selection_generation();
         if !pane.review.checkout_target_is_current(&target) {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "The reviewed PR branch or source is unavailable or changed. Check it out again once the review updates.",
             ));
             return Task::none();
@@ -96,6 +97,7 @@ impl Cagents {
         let preparation = crate::model::OperationId::new();
         self.preparing_pr_checkouts.insert(card, preparation);
         self.status = Some(TransientNotice::progress(
+            Raised::Asked,
             NoticeKey::PrCheckout(card),
             "Preparing PR checkout…",
         ));
@@ -309,6 +311,7 @@ mod tests {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = CardId::new();
         app.report_notice(TransientNotice::progress(
+            Raised::Background,
             NoticeKey::PrCheckout(card),
             "Preparing PR checkout…",
         ));

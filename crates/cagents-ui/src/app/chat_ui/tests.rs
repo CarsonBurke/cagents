@@ -18417,6 +18417,8 @@ fn a_fresh_start_reports_a_start_and_restores_as_an_unstarted_draft() {
     answer_start(&mut app, attempt, Err(chat::StartFailure::fresh(gone)));
     let pane = app.notice_pane_name(card).unwrap();
     assert_eq!(errors(&app), [format!("Could not reopen {pane}.")]);
+    // The app put the saved chat back itself.
+    assert_eq!(attach_failure_raised(&app, card), Some(Raised::Background));
     assert!(app.chat_offers_fresh_conversation(card));
 
     let _ = app.update(Message::ChatUi(Action::StartFresh(card)));
@@ -18430,6 +18432,8 @@ fn a_fresh_start_reports_a_start_and_restores_as_an_unstarted_draft() {
         Err(chat::StartFailure::retry(unavailable)),
     );
     assert_eq!(errors(&app), [format!("Could not start {pane}.")]);
+    // The person pressed for this one, so it answers them.
+    assert_eq!(attach_failure_raised(&app, card), Some(Raised::Asked));
     assert_eq!(
         attach_failure_details(&app, card).as_deref(),
         Some(unavailable)
@@ -22387,6 +22391,14 @@ fn attach_failure_details(app: &Cagents, card: CardId) -> Option<String> {
         .recent()
         .find(|entry| entry.notice.key == Some(crate::app::NoticeKey::ChatAttach(card)))
         .and_then(|entry| entry.notice.details.clone())
+}
+
+/// Whether `card`'s failure to open its conversation answers the person.
+fn attach_failure_raised(app: &Cagents, card: CardId) -> Option<Raised> {
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(crate::app::NoticeKey::ChatAttach(card)))
+        .map(|entry| entry.notice.raised)
 }
 
 /// The errors the shell has recorded. `status` is drained into the notice
@@ -31356,7 +31368,7 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     // A report nobody asked for still leaves it to the banner.
     app.notices.clear();
     app.report_notice_under(
-        TransientNotice::error("Could not refresh.").with_details(reason),
+        TransientNotice::error(Raised::Background, "Could not refresh.").with_details(reason),
         &health,
     );
     assert!(app.notices.is_empty());
@@ -37363,7 +37375,7 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
     let _ = app.update(Message::ChatUi(Action::Retired(target, Err(reason.into()))));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(app.has_close_failure_notices());
-    assert_eq!(app.close_failure_notice_views().len(), 1);
+    assert_eq!(app.stop_notices().len(), 1);
     assert_eq!(stopping(&app), vec![(source.id, Some(reason.into()))]);
     assert_eq!(
         app.persistent_workspace().stopping_chats,
@@ -37372,12 +37384,12 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
     );
     assert_eq!(
         background_close::close_failure_message("Plan the release"),
-        "“Plan the release” is still running: its pane closed, but Cagents couldn't stop it."
+        "Couldn't stop “Plan the release”. It may still be running."
     );
 
     let _ = app.update(Message::ChatUi(Action::DismissCloseFailure(source.id)));
     assert!(!app.has_close_failure_notices());
-    assert!(app.close_failure_notice_views().is_empty());
+    assert!(app.stop_notices().is_empty());
     assert_eq!(
         stopping(&app),
         vec![(source.id, Some(reason.into()))],
@@ -37407,7 +37419,7 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
     assert!(!app.has_close_failure_notices());
 }
 
-/// The notice's Reopen puts the conversation back on a pane attached to the
+/// The notice's Open puts the conversation back on a pane attached to the
 /// provider still running it, never a second provider beside it, and the
 /// notice goes.
 #[test]

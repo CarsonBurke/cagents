@@ -2729,11 +2729,9 @@ fn post_persist_failure_uses_submitted_snapshot_as_baseline_and_fences_edit_back
         document
             .durability_warning
             .as_deref()
-            .is_some_and(|warning| {
-                warning.contains("replaced on disk")
-                    && warning.contains("Reload from disk or retry")
-            })
+            .is_some_and(|cause| !cause.is_empty())
     );
+    assert_eq!(runtime.save_error(), Some(UNCONFIRMED_SAVE));
     assert!(runtime.blocks_navigation());
     assert!(runtime.can_save());
     assert!(runtime.inspector_context().can_reload);
@@ -2803,18 +2801,17 @@ fn failed_retry_keeps_post_persist_warning_visible_and_navigation_fenced() {
 
     let message = runtime.save_error().expect("combined warning is visible");
     assert!(message.contains("retry failure before persist"));
-    assert!(message.contains("replaced on disk"));
-    assert!(message.contains("Reload from disk or retry"));
+    assert!(message.ends_with(UNCONFIRMED_SAVE));
     assert!(runtime.blocks_navigation());
     assert!(runtime.can_save());
     let context = runtime.inspector_context();
-    assert_eq!(context.document, "Durability warning");
+    assert_eq!(context.document, "Save not confirmed");
     assert!(
         context
             .document_error
             .as_deref()
             .is_some_and(|message| message.contains("retry failure before persist")
-                && message.contains("replaced on disk"))
+                && message.ends_with(UNCONFIRMED_SAVE))
     );
     assert!(context.can_reload);
     assert!(context.can_save);

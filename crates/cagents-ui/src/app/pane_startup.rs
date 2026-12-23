@@ -493,7 +493,7 @@ impl Cagents {
                 self.resolve_terminal_notices(card);
                 let unsaved = started.save_failure.is_some();
                 if let Some(failure) = started.save_failure {
-                    self.record_terminal_save_failure(card, failure);
+                    self.record_terminal_save_failure(Raised::asked_if(requested), card, failure);
                 }
                 self.startup_terminal_attempt_settled(card);
                 if let Some(proof) = started.session.continuity.live_proof().filter(|_| !unsaved) {
@@ -585,6 +585,7 @@ impl Cagents {
                 ) {
                     let pane = self.terminal_notice_pane(card);
                     self.status = Some(super::settings_persistence::terminal_theme_failure(
+                        Raised::Background,
                         Some((card, &pane)),
                         error,
                     ));
@@ -611,8 +612,12 @@ impl Cagents {
                     Err(error) => {
                         let error =
                             format!("could not apply restored terminal visibility: {error}");
-                        self.status =
-                            Some(self.fail_runtime_notice(card, error, PaneFailure::Open));
+                        self.status = Some(self.fail_runtime_notice(
+                            Raised::asked_if(requested),
+                            card,
+                            error,
+                            PaneFailure::Open,
+                        ));
                         tasks.push(cosmic::task::message(Message::LifecycleSweep));
                     }
                 }
@@ -631,9 +636,13 @@ impl Cagents {
             }
             Err(error) => {
                 self.status = Some(
-                    self.fail_runtime_notice(card, error, PaneFailure::Open)
-                        .with_key(NoticeKey::TerminalStart(card))
-                        .answering_request_if(requested),
+                    self.fail_runtime_notice(
+                        Raised::asked_if(requested),
+                        card,
+                        error,
+                        PaneFailure::Open,
+                    )
+                    .with_key(NoticeKey::TerminalStart(card)),
                 );
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
@@ -821,7 +830,10 @@ impl Cagents {
             return Task::none();
         }
         let Some(key) = self.editor_worktree() else {
-            self.status = Some(TransientNotice::warning(self.editor_unavailable_reason()));
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                self.editor_unavailable_reason(),
+            ));
             return Task::none();
         };
         if self.refuse_project_elsewhere(key.project_id)
@@ -1088,7 +1100,8 @@ impl Cagents {
                     let Some(recipe) = crate::model::agent_recovery::fresh_recipe(&session.launch)
                     else {
                         self.status = Some(TransientNotice::error(
-                            "Cannot clone this agent's launch options safely.",
+                            Raised::Asked,
+                            "Can't duplicate this agent: it was started with options that can't be used twice.",
                         ));
                         return Task::none();
                     };
@@ -1114,7 +1127,8 @@ impl Cagents {
                     crate::model::agent_recovery::fresh_recipe(&session.launch.recipe)
                 else {
                     self.status = Some(TransientNotice::error(
-                        "Cannot clone this conversation's launch options safely.",
+                        Raised::Asked,
+                        "Can't duplicate this conversation: it was started with options that can't be used twice.",
                     ));
                     return Task::none();
                 };
@@ -1442,7 +1456,7 @@ impl Cagents {
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
             && let Some(reason) = pane.review.refused(number)
         {
-            self.status = Some(TransientNotice::warning(reason.to_owned()).answering_gesture());
+            self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
         }
         // One that was open already may be on any of its files.
         let page = if changes {
@@ -1667,7 +1681,8 @@ impl Cagents {
             },
         );
         if let Some(error) = startup_error {
-            self.status = Some(self.fail_runtime_notice(card_id, error, PaneFailure::Open));
+            self.status =
+                Some(self.fail_runtime_notice(Raised::Asked, card_id, error, PaneFailure::Open));
         }
         if !shown {
             if let Some(opener) = opener {
@@ -1724,6 +1739,7 @@ impl Cagents {
 /// read again on every attempt, so changing it is enough.
 fn no_shell_notice(error: crate::model::LoginShellError) -> TransientNotice {
     TransientNotice::failure(
+        Raised::Asked,
         "Couldn't open a terminal: your login shell can't run, and neither can /bin/sh. Install your login shell, or change it with chsh, then try again.",
         error,
     )

@@ -97,6 +97,7 @@ mod lifecycle_reconcile;
 mod live_panes;
 mod lsp_ui;
 mod message;
+mod notice_row;
 mod notices;
 mod projection_state;
 mod pull_request_cards;
@@ -119,6 +120,7 @@ use lsp_ui::lsp_event_stream;
 #[cfg(test)]
 use lsp_ui::{LspInspectorState, PendingLspJump};
 pub use message::{Message, SourceControlRead};
+use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
 use projection_state::*;
 use repository_load::*;
@@ -537,6 +539,8 @@ pub struct Cagents {
     settings_write_blocked: bool,
     /// Bounded notice history, fed from `status` at the end of every `update`.
     notices: NoticeLog,
+    /// What the status bar's row says of them.
+    notice_row: notice_row::State,
     sidebar_model: SidebarModel,
     project_ui: project_ui::State,
     worktree_protections: crate::worktree_cleanup::WindowProtections,
@@ -548,7 +552,7 @@ pub struct Cagents {
     update_ui: update_ui::State,
     update_resume: update_resume::State,
     /// Where a pane another client moved out of this window's channel went.
-    pane_follow: Option<pane_follow::Notice>,
+    pane_follow: Option<pane_follow::Reported>,
     branch_ui: branch_ui::State,
     history_ui: history_ui::State,
     refresh_ui: refresh_ui::State,
@@ -1613,6 +1617,7 @@ impl Application for Cagents {
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
+            notice_row: notice_row::State::default(),
             sidebar_model: SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
                 .on_device(crate::device::selected().map(|device| device.name.clone())),
             sidebar_state: SidebarState::default(),
@@ -1755,7 +1760,8 @@ impl Application for Cagents {
             app.notices.record(notice);
         }
         for warning in settings_warnings {
-            app.notices.record(TransientNotice::warning(warning));
+            app.notices
+                .record(TransientNotice::warning(Raised::Background, warning));
         }
         // Every startup failure is reported: a layout that couldn't be
         // restored mustn't hide why settings changes aren't saved.
@@ -1920,7 +1926,6 @@ impl Application for Cagents {
             part!("chat", self.chat_subscription()),
             part!("notification", self.notification_subscription()),
             part!("notice expiry", self.notice_expiry_subscription()),
-            part!("moved pane notice", self.pane_follow_subscription()),
             Subscription::run(device_health::daemon_health_stream).map(Message::DaemonHealth),
             part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
@@ -2396,14 +2401,15 @@ impl Application for Cagents {
             self.daemon_health_banner(),
             self.device_switch_banner(),
             self.update_resume_banner(),
-            self.pane_follow_banner(),
             self.dictation_banner(),
-            self.gesture_notice_banner(),
             bar,
         ])
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
+        // Over the window rather than in its layout, so nothing moves as it
+        // comes.
+        let surface = crate::interaction::layer(surface, self.notice_card());
         // Where they are surfaces of their own, the window only lays out the
         // palette's or rename's place.
         #[cfg(target_os = "linux")]
@@ -2521,7 +2527,8 @@ impl Application for Cagents {
         self.reconcile_terminal_review_owner();
         self.cancel_stale_pr_creations();
         if let Some(notice) = crate::diagnostics::take_notice() {
-            self.notices.record(TransientNotice::warning(notice));
+            self.notices
+                .record(TransientNotice::warning(Raised::Background, notice));
         }
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
@@ -2763,6 +2770,10 @@ fn spawn_browser(
         .map_err(|error| error.to_string())
 }
 
+/// What someone reads when a page refused what was asked of it.
+#[cfg(target_os = "linux")]
+const BROWSER_ACTION_FAILED: &str = "Couldn't do that on this page. Try again.";
+
 #[cfg(target_os = "linux")]
 fn browser_command(
     cards: &HashMap<CardId, CardRuntime>,
@@ -2774,8 +2785,10 @@ fn browser_command(
         && let Err(error) = command(&browser.handle)
     {
         tracing::warn!(?card, %error, "browser command failed");
-        *status = Some(TransientNotice::error(
-            "A browser operation failed".to_owned(),
+        *status = Some(TransientNotice::failure(
+            Raised::Asked,
+            BROWSER_ACTION_FAILED,
+            error,
         ));
     }
     Task::none()

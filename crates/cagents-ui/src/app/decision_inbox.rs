@@ -479,7 +479,7 @@ pub(super) fn palette_label(summary: crate::sidebar::DecisionSummary) -> String 
 
 /// Answers "Next decision" while nothing waits.
 pub(super) fn none_waiting_notice() -> TransientNotice {
-    TransientNotice::success("Nothing is waiting for you").answering_gesture()
+    TransientNotice::success(Raised::Asked, "Nothing is waiting for you")
 }
 
 /// What the command palette says beside "Next failed chat".

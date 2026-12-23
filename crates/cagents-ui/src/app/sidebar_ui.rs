@@ -655,7 +655,8 @@ impl Cagents {
                 let Some(repository) = self.repository_load.github_availability.get(&project_id).and_then(GitHubAvailability::repository_key).cloned()
                 else {
                     self.status = Some(TransientNotice::warning(
-                        "This repository is not associated with an authenticated GitHub remote",
+                        Raised::Asked,
+                        "This project isn't connected to a GitHub repository you're signed in to.",
                     ));
                     return ControlFlow::Break(Task::none());
                 };

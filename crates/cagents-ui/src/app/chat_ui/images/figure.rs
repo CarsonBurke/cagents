@@ -1310,12 +1310,14 @@ impl Cagents {
                 match path {
                     Some(path) => {
                         text_copy::invalidate();
-                        self.status = Some(TransientNotice::success("Copied image path"));
+                        self.status =
+                            Some(TransientNotice::success(Raised::Asked, "Copied image path"));
                         iced::clipboard::write(path.to_string_lossy().into_owned())
                             .map(cosmic::Action::App)
                     }
                     None => {
                         self.status = Some(TransientNotice::warning(
+                            Raised::Asked,
                             "This image's path is relative to a working directory this conversation doesn't have.",
                         ));
                         Task::none()
@@ -1324,7 +1326,7 @@ impl Cagents {
             }
             Command::CopyLink => {
                 text_copy::invalidate();
-                self.status = Some(TransientNotice::success("Copied image link"));
+                self.status = Some(TransientNotice::success(Raised::Asked, "Copied image link"));
                 iced::clipboard::write(url.to_string()).map(cosmic::Action::App)
             }
         }

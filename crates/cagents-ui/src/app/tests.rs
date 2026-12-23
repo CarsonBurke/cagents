@@ -574,7 +574,8 @@ fn acknowledging_the_last_recovery_notice_releases_workspace_input() {
             Some(1),
         ));
         app.save_health = Some(health);
-        app.status = other_notice.then(|| TransientNotice::error("another failure"));
+        app.status =
+            other_notice.then(|| TransientNotice::error(Raised::Background, "another failure"));
         let _ = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices));
         assert!(app.chrome_ui.is_open());
         let _ = app.update(Message::AcknowledgeSessionRecovery);
@@ -1500,6 +1501,7 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
         let preparation = crate::model::OperationId::new();
         app.preparing_pr_checkouts.insert(card, preparation);
         app.report_notice(TransientNotice::progress(
+            Raised::Background,
             NoticeKey::PrCheckout(card),
             "Preparing PR checkout…",
         ));
@@ -3571,9 +3573,13 @@ fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
     let now = Instant::now();
     let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
     let mut log = NoticeLog::default();
-    log.record_at(TransientNotice::success("Copied."), now);
+    log.record_at(TransientNotice::success(Raised::Background, "Copied."), now);
     log.record_at(
-        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
+        TransientNotice::progress(
+            Raised::Background,
+            key.clone(),
+            "Opening report.pdf from fw16… 10%",
+        ),
         now,
     );
     assert_eq!(log.severity(), Some(NoticeSeverity::Progress));
@@ -3591,7 +3597,11 @@ fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
     assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
 
     log.record_at(
-        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
+        TransientNotice::progress(
+            Raised::Background,
+            key.clone(),
+            "Opening report.pdf from fw16… 10%",
+        ),
         now,
     );
     assert_eq!(
@@ -3602,11 +3612,17 @@ fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
 
     // A flood of failures pushes out older failures before the work.
     for n in 0..NOTICE_LOG_CAPACITY {
-        log.record_at(TransientNotice::error(format!("Failure {n}")), now);
+        log.record_at(
+            TransientNotice::error(Raised::Background, format!("Failure {n}")),
+            now,
+        );
     }
     assert!(log.has(key.clone()), "work under way outlasts a flood");
 
-    log.record_at(TransientNotice::warning("Saving is behind."), now);
+    log.record_at(
+        TransientNotice::warning(Raised::Background, "Saving is behind."),
+        now,
+    );
     assert_eq!(log.severity(), Some(NoticeSeverity::Error));
 
     let before = log.len();
@@ -3627,15 +3643,15 @@ fn keyed_notices_replace_and_resolve_their_own_report() {
     let card = CardId::new();
     let key = NoticeKey::ChatAttach(card);
     let mut log = NoticeLog::default();
-    log.record(TransientNotice::warning("unrelated"));
+    log.record(TransientNotice::warning(Raised::Background, "unrelated"));
     log.record(
-        TransientNotice::error("Could not reopen “Fix parser”.")
+        TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
             .with_details("Exact native chat not found")
             .with_key(key.clone()),
     );
     let first = log.recent().next().unwrap().id;
     log.record(
-        TransientNotice::error("Could not reopen “Fix parser”.")
+        TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
             .with_details("daemon refused")
             .with_key(key.clone()),
     );
@@ -3645,7 +3661,7 @@ fn keyed_notices_replace_and_resolve_their_own_report() {
     assert_ne!(replaced.id, first, "a Dismiss for the old report is stale");
     // An identical report under the same key is a repeat, as unkeyed.
     log.record(
-        TransientNotice::error("Could not reopen “Fix parser”.")
+        TransientNotice::error(Raised::Background, "Could not reopen “Fix parser”.")
             .with_details("daemon refused")
             .with_key(key.clone()),
     );
@@ -3653,10 +3669,13 @@ fn keyed_notices_replace_and_resolve_their_own_report() {
 
     // Another object's report under the same operation is its own.
     let other = NoticeKey::ChatAttach(CardId::new());
-    log.record(TransientNotice::error("Could not reopen “Other”.").with_key(other.clone()));
+    log.record(
+        TransientNotice::error(Raised::Background, "Could not reopen “Other”.")
+            .with_key(other.clone()),
+    );
     assert_eq!(log.len(), 3);
 
-    log.record(TransientNotice::success("Reopened.").with_key(key.clone()));
+    log.record(TransientNotice::success(Raised::Background, "Reopened.").with_key(key.clone()));
     assert_eq!(log.len(), 3, "the success takes the failure's place");
     assert!(
         log.recent()
@@ -3680,12 +3699,24 @@ fn successes_expire_and_failures_remain() {
     let now = Instant::now();
     let mut log = NoticeLog::default();
     assert_eq!(log.next_expiry(), None);
-    log.record_at(TransientNotice::error("Could not reopen"), now);
-    log.record_at(TransientNotice::warning("May be stale"), now);
+    log.record_at(
+        TransientNotice::error(Raised::Background, "Could not reopen"),
+        now,
+    );
+    log.record_at(
+        TransientNotice::warning(Raised::Background, "May be stale"),
+        now,
+    );
     assert_eq!(log.next_expiry(), None, "nothing here retires on a timer");
-    log.record_at(TransientNotice::success("Account added."), now);
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Account added."),
+        now,
+    );
     let later = now + Duration::from_secs(2);
-    log.record_at(TransientNotice::success("Copied."), later);
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Copied."),
+        later,
+    );
     assert_eq!(log.next_expiry(), Some(now + NOTICE_SUCCESS_LIFETIME));
 
     log.expire(now + NOTICE_SUCCESS_LIFETIME - Duration::from_millis(1));
@@ -3696,7 +3727,7 @@ fn successes_expire_and_failures_remain() {
 
     // A repeat of a confirmation is a fresh one, and waits afresh.
     log.record_at(
-        TransientNotice::success("Copied."),
+        TransientNotice::success(Raised::Background, "Copied."),
         later + Duration::from_secs(5),
     );
     log.expire(later + NOTICE_SUCCESS_LIFETIME);
@@ -3713,6 +3744,7 @@ fn successes_expire_and_failures_remain() {
 #[test]
 fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     let notice = TransientNotice::failure(
+        Raised::Background,
         "Couldn't save settings. Try again.",
         "Permission denied (os error 13)",
     );
@@ -3723,7 +3755,11 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
         Some("Permission denied (os error 13)")
     );
 
-    let notice = TransientNotice::failure("Couldn't load Work.", DAEMON_OUTAGE_ERROR);
+    let notice = TransientNotice::failure(
+        Raised::Background,
+        "Couldn't load Work.",
+        DAEMON_OUTAGE_ERROR,
+    );
     assert_eq!(notice.message, "Couldn't load Work.");
     assert_eq!(
         notice.details.as_deref(),
@@ -3732,12 +3768,19 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     // The daemon banner still speaks for a transport failure nobody asked for.
     assert!(notice.replaced_by(&DAEMON_OUTAGE));
     // A message that already asks for a retry doesn't say it twice.
-    let notice = TransientNotice::failure("Couldn't load Work. Try again.", DAEMON_OUTAGE_ERROR);
+    let notice = TransientNotice::failure(
+        Raised::Background,
+        "Couldn't load Work. Try again.",
+        DAEMON_OUTAGE_ERROR,
+    );
     assert_eq!(notice.details.as_deref(), Some(DAEMON_OUTAGE_ERROR));
     assert!(notice.replaced_by(&DAEMON_OUTAGE));
 
-    let notice = TransientNotice::warning("Local Git changes are checked once a minute.")
-        .with_cause("inotify watch limit reached");
+    let notice = TransientNotice::warning(
+        Raised::Background,
+        "Local Git changes are checked once a minute.",
+    )
+    .with_cause("inotify watch limit reached");
     assert_eq!(notice.severity, NoticeSeverity::Warning);
     assert_eq!(
         notice.details.as_deref(),
@@ -3850,10 +3893,19 @@ fn a_worktree_that_cannot_be_held_open_says_why_in_plain_words() {
 fn a_success_flood_preserves_unresolved_failures() {
     let now = Instant::now();
     let mut log = NoticeLog::default();
-    log.record_at(TransientNotice::error("Still disconnected"), now);
-    log.record_at(TransientNotice::warning("May be stale"), now);
+    log.record_at(
+        TransientNotice::error(Raised::Background, "Still disconnected"),
+        now,
+    );
+    log.record_at(
+        TransientNotice::warning(Raised::Background, "May be stale"),
+        now,
+    );
     for index in 0..NOTICE_LOG_CAPACITY * 2 {
-        log.record_at(TransientNotice::success(format!("Copied {index}.")), now);
+        log.record_at(
+            TransientNotice::success(Raised::Background, format!("Copied {index}.")),
+            now,
+        );
         assert!(log.len() <= NOTICE_LOG_CAPACITY);
     }
     log.expire(now + NOTICE_SUCCESS_LIFETIME);
@@ -3870,9 +3922,12 @@ fn a_success_flood_preserves_unresolved_failures() {
 fn the_newest_notice_survives_a_full_log_of_worse_ones() {
     let mut log = NoticeLog::default();
     for index in 0..NOTICE_LOG_CAPACITY {
-        log.record(TransientNotice::error(format!("error {index}")));
+        log.record(TransientNotice::error(
+            Raised::Background,
+            format!("error {index}"),
+        ));
     }
-    log.record(TransientNotice::warning("May be stale"));
+    log.record(TransientNotice::warning(Raised::Background, "May be stale"));
     assert_eq!(log.len(), NOTICE_LOG_CAPACITY);
     let messages = log
         .recent()
@@ -3882,7 +3937,7 @@ fn the_newest_notice_survives_a_full_log_of_worse_ones() {
     assert!(!messages.contains(&"error 0"), "the oldest error made room");
     assert!(messages.contains(&"error 1"));
 
-    log.record(TransientNotice::success("Copied."));
+    log.record(TransientNotice::success(Raised::Background, "Copied."));
     let messages = log
         .recent()
         .map(|entry| entry.notice.message.as_str())
@@ -3901,13 +3956,19 @@ fn a_paused_countdown_resumes_where_it_stopped() {
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
     let mut log = NoticeLog::default();
-    log.record_at(TransientNotice::success("Account added."), start);
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Account added."),
+        start,
+    );
     assert_eq!(log.next_expiry(), Some(at(6)));
 
     log.pause(at(2));
     log.pause(at(3));
     assert_eq!(log.next_expiry(), None, "no timer runs while paused");
-    log.record_at(TransientNotice::success("Copied."), at(4));
+    log.record_at(
+        TransientNotice::success(Raised::Background, "Copied."),
+        at(4),
+    );
     log.expire(at(100));
     assert_eq!(log.len(), 2, "nothing retires while paused");
 
@@ -3928,15 +3989,18 @@ fn a_paused_countdown_resumes_where_it_stopped() {
 fn the_notice_log_collapses_repeats_and_bounds_itself() {
     let mut log = NoticeLog::default();
     for message in ["first failure", "second failure"] {
-        log.record(TransientNotice::error(message.to_owned()));
+        log.record(TransientNotice::error(
+            Raised::Background,
+            message.to_owned(),
+        ));
     }
     // An identical message collapses onto the entry it repeats rather than
     // adding a second one, and it does so wherever that entry already sits:
     // a poll raising two failures in turn alternates them, which is exactly
     // the case a tail-only comparison got wrong.
     for _ in 0..5 {
-        log.record(TransientNotice::error("first failure"));
-        log.record(TransientNotice::error("second failure"));
+        log.record(TransientNotice::error(Raised::Background, "first failure"));
+        log.record(TransientNotice::error(Raised::Background, "second failure"));
     }
     assert_eq!(log.len(), 2);
     let mut recent = log.recent();
@@ -3958,7 +4022,10 @@ fn the_notice_log_collapses_repeats_and_bounds_itself() {
     // Distinct messages past capacity drop the oldest of the lowest
     // severity, never grow, and never push out the unresolved error.
     for index in 0..NOTICE_LOG_CAPACITY * 2 {
-        log.record(TransientNotice::warning(format!("failure {index}")));
+        log.record(TransientNotice::warning(
+            Raised::Background,
+            format!("failure {index}"),
+        ));
     }
     assert_eq!(log.len(), NOTICE_LOG_CAPACITY);
     assert_eq!(log.severity(), Some(NoticeSeverity::Error));
@@ -4361,7 +4428,7 @@ impl CloseSaveFixture {
             if !runtime.is_saving() && runtime.is_dirty() && runtime.blocks_navigation()
                 && runtime.editor_text().as_deref() == Some("A\n")
                 && runtime.save_error().is_some_and(|message|
-                    message.contains(&error) && message.contains("replaced on disk")))
+                    message.contains(&error) && message.contains("might not survive a power cut")))
         );
         let mut target = std::fs::OpenOptions::new()
             .write(true)
@@ -4881,7 +4948,7 @@ fn application_close_advances_only_after_current_durability_fence_resolves() {
     assert!(
         matches!(app.cards.get(&first), Some(CardRuntime::Repository(runtime))
         if runtime.is_dirty() && !runtime.is_saving() && runtime.blocks_navigation()
-            && runtime.save_error().is_some_and(|warning| warning.contains("replaced on disk")))
+            && runtime.save_error().is_some_and(|warning| warning.contains("might not survive a power cut")))
     );
     app.cards.insert(
         second,
@@ -4959,7 +5026,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
         assert!(
             runtime
                 .save_error()
-                .is_some_and(|warning| warning.contains("replaced on disk")),
+                .is_some_and(|warning| warning.contains("might not survive a power cut")),
             "window close: {window_close}"
         );
 
@@ -4976,7 +5043,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
             "window close: {window_close}"
         );
         assert!(
-            message.contains("replaced on disk"),
+            message.contains("might not survive a power cut"),
             "window close: {window_close}"
         );
         assert!(runtime.blocks_navigation(), "window close: {window_close}");
@@ -5785,7 +5852,10 @@ fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
         for result in pull_request_failures() {
             let mut app = context_inspector_test_app(false);
             let dialog = submitted_pull_request(&mut app);
-            app.status = Some(TransientNotice::error("another failure"));
+            app.status = Some(TransientNotice::error(
+                Raised::Background,
+                "another failure",
+            ));
             let mut frames = AppFrames::new();
             let open = app.update(Message::ChromeUi(action.clone()));
             frames.settle(&mut app, open);
@@ -10643,8 +10713,16 @@ mod repository_clone_navigation {
         assert_eq!(app.workspace.focused(), Some(first));
         assert!(!runtime(&app, first).shows_diff());
         assert!(runtime(&app, first).is_dirty());
+        // Told where the person looks for an answer to the click, not in
+        // Notices alone (#9024).
+        let refusal = app.status.take().unwrap();
         assert_eq!(
-            app.status.as_ref().map(|notice| notice.message.as_str()),
+            refusal.message,
+            "Save or discard your changes to current.txt to open this comparison"
+        );
+        app.notices.record(refusal);
+        assert_eq!(
+            app.notice_row_says().map(|(words, ..)| words).as_deref(),
             Some("Save or discard your changes to current.txt to open this comparison")
         );
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);
@@ -11489,7 +11567,10 @@ fn notice(app: &Cagents) -> Option<&str> {
 #[test]
 fn dismissing_open_project_folder_keeps_the_notice_and_opens_nothing() {
     let mut app = context_inspector_test_app(false);
-    app.report_notice(TransientNotice::error("An earlier load failed"));
+    app.report_notice(TransientNotice::error(
+        Raised::Background,
+        "An earlier load failed",
+    ));
     let notices = app.notices.entries.len();
     let projects = app.sidebar_model.projects.clone();
 
@@ -11502,7 +11583,9 @@ fn dismissing_open_project_folder_keeps_the_notice_and_opens_nothing() {
         "open dialog failed".into(),
     ))));
     assert_eq!(app.notices.entries.len(), notices + 1);
-    assert_eq!(latest_notice(&app).message, "open dialog failed");
+    let notice = latest_notice(&app);
+    assert_eq!(notice.message, "Couldn't open that folder as a project.");
+    assert_eq!(notice.details.as_deref(), Some("open dialog failed"));
 }
 
 /// A card is closed far more often than a file is. Leaving its document
@@ -12046,7 +12129,7 @@ fn a_jump_into_stale_diagnostics_is_refused() {
     });
     assert_eq!(
         notice(&app),
-        Some("these diagnostics describe an earlier version of the file")
+        Some("These problems are from an earlier version of the file. They update in a moment.")
     );
 }
 
@@ -12627,7 +12710,7 @@ fn a_completion_whose_label_moved_is_not_applied() {
         choose_completion(&mut app, card, held);
         assert_eq!(
             notice(&app),
-            Some("the completion list changed; nothing was applied")
+            Some("The suggestions changed, so nothing was inserted.")
         );
         assert_eq!(shown_completions(&app, card).len(), 1);
         let runtime = repository_runtime(&app, card);
@@ -13187,7 +13270,7 @@ fn a_jump_outside_the_worktree_opens_nothing() {
 
     assert_eq!(
         notice(&app),
-        Some("that definition is outside this worktree")
+        Some("That definition is outside this worktree.")
     );
     assert!(!app.lsp_ui.pending_jumps.contains_key(&card));
 }
@@ -13233,8 +13316,10 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
     let key = install_panel(&mut app);
     app.active_workspace = Some(key.canonical_path.clone());
     let notice_key = NoticeKey::GitCommit(key.clone());
-    app.notices
-        .record(TransientNotice::warning("Unrelated report"));
+    app.notices.record(TransientNotice::warning(
+        Raised::Background,
+        "Unrelated report",
+    ));
     let first = app
         .begin_mutation(&key, MutationKind::Commit, None)
         .unwrap();
@@ -13687,7 +13772,7 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
     source_control_mutated(&mut app, &key, pull, None, false);
     let notice = &app.notices.recent().next().unwrap().notice;
     assert_eq!(notice.message, "The pull was too far along to cancel");
-    assert!(notice.answers_gesture);
+    assert_eq!(notice.raised, Raised::Asked);
     assert_eq!(notice.severity, NoticeSeverity::Warning);
 
     // So does a fetch, which may have found nothing to show for it.
@@ -13695,7 +13780,7 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
     source_control_mutated(&mut app, &key, fetch, None, false);
     let notice = &app.notices.recent().next().unwrap().notice;
     assert_eq!(notice.message, "Fetched the remote’s commits");
-    assert!(notice.answers_gesture);
+    assert_eq!(notice.raised, Raised::Asked);
 }
 
 /// Cancel reaches the hook that is running, not only the panel's state.
@@ -14379,7 +14464,7 @@ fn a_jump_into_a_file_the_card_cannot_open_says_so() {
 
     assert_eq!(
         notice(&app),
-        Some("target/generated.rs is not in this worktree's file list")
+        Some("target/generated.rs isn't in this worktree's file list.")
     );
     assert!(!app.lsp_ui.pending_jumps.contains_key(&card));
 }
@@ -15050,6 +15135,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_recovery: super::terminal_rejoin::RecoveryState::default(),
         settings_write_blocked: true,
         notices: NoticeLog::default(),
+        notice_row: Default::default(),
         sidebar_model: SidebarModel::ready(SidebarMode::Expanded, Vec::new()),
         sidebar_state: SidebarState::default(),
         project_ui: project_ui::State::default(),

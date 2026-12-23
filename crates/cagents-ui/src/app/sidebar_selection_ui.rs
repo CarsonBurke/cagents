@@ -699,7 +699,7 @@ pub(in crate::app) mod tests {
         );
         assert_eq!(
             app.selected_project_removal_blocker(project).as_deref(),
-            Some("Save or close this project's unsaved editor buffers first.")
+            Some("Save or close the files with unsaved changes in this project first.")
         );
         let review_blocker = app
             .selected_project_removal_blocker(reviewing)
@@ -916,10 +916,10 @@ impl Cagents {
                         })
                     }) =>
             {
-                self.status = Some(
-                    TransientNotice::warning("The main checkout can't be deleted.")
-                        .answering_gesture(),
-                );
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "The main checkout can't be deleted.",
+                ));
                 Task::none()
             }
             SelectionRow::Worktree(project_id, worktree_id) => {
@@ -1062,6 +1062,7 @@ impl Cagents {
             .any(|row| std::mem::discriminant(row) != std::mem::discriminant(&first))
         {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Select only projects, worktrees, or channels to delete together.",
             ));
             return Task::none();
@@ -1093,7 +1094,7 @@ impl Cagents {
                 Task::batch([self.focus_sidebar_selection(), check])
             }
             Err(error) => {
-                self.status = Some(TransientNotice::warning(error));
+                self.status = Some(TransientNotice::warning(Raised::Asked, error));
                 Task::none()
             }
         }

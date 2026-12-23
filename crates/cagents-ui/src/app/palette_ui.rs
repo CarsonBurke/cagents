@@ -1161,6 +1161,7 @@ impl Cagents {
 
     fn unavailable_palette_result(&mut self) -> Task<Message> {
         self.status = Some(TransientNotice::warning(
+            Raised::Asked,
             "That palette result is no longer available. Choose another result.",
         ));
         self.refuse_in_palette();
@@ -1217,7 +1218,7 @@ impl Cagents {
         if matches!(message, Message::Sidebar(SidebarAction::NextFailed))
             && self.sidebar_state.decisions().failed == 0
         {
-            self.status = Some(TransientNotice::warning("No failed chats").answering_gesture());
+            self.status = Some(TransientNotice::warning(Raised::Asked, "No failed chats"));
             self.refuse_in_palette();
             return Task::none();
         }

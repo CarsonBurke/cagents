@@ -1637,11 +1637,14 @@ fn held_palette_pane_action_refuses_deleting_workspaces_and_closing_projects() {
                 ),
                 before
             );
-            let warning = TransientNotice::warning(if closing {
-                "That project is being removed."
-            } else {
-                "That worktree is being deleted."
-            });
+            let warning = TransientNotice::warning(
+                Raised::Asked,
+                if closing {
+                    "That project is being removed."
+                } else {
+                    "That worktree is being deleted."
+                },
+            );
             assert!(app.status.is_none(), "actual update drained the warning");
             assert!(app.notices.recent().any(|entry| entry.notice == warning));
         }

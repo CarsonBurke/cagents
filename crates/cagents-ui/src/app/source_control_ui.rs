@@ -532,12 +532,12 @@ impl Cagents {
             let cause = report.cause.trim();
             let notice = if report.is_error() {
                 if cause.is_empty() {
-                    TransientNotice::error(headline)
+                    TransientNotice::error(Raised::Asked, headline)
                 } else {
-                    TransientNotice::failure(headline, cause)
+                    TransientNotice::failure(Raised::Asked, headline, cause)
                 }
             } else {
-                let warning = TransientNotice::warning(headline);
+                let warning = TransientNotice::warning(Raised::Asked, headline);
                 if cause.is_empty() {
                     warning
                 } else {
@@ -556,10 +556,12 @@ impl Cagents {
         }
         if fetched {
             // It may have found nothing, and then nothing else would change.
-            self.status =
-                Some(TransientNotice::success("Fetched the remote’s commits").answering_gesture());
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                "Fetched the remote’s commits",
+            ));
         } else if let Some(notice) = outran_cancel {
-            self.status = Some(TransientNotice::warning(notice).answering_gesture());
+            self.status = Some(TransientNotice::warning(Raised::Asked, notice));
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.

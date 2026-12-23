@@ -494,12 +494,13 @@ impl Cagents {
                             .unwrap_or_default();
                         let folder = folder_name(&path);
                         document.saved = Some(path);
-                        self.status = Some(TransientNotice::success(format!(
-                            "Saved {name} to {folder}"
-                        )));
+                        self.status = Some(TransientNotice::success(
+                            Raised::Asked,
+                            format!("Saved {name} to {folder}"),
+                        ));
                     }
                     Err(message) => {
-                        self.status = Some(TransientNotice::error(message));
+                        self.status = Some(TransientNotice::error(Raised::Asked, message));
                     }
                 }
                 Task::none()
@@ -540,6 +541,7 @@ impl Cagents {
         }
         let Some(downloads) = downloads_directory() else {
             self.status = Some(TransientNotice::error(
+                Raised::Asked,
                 "There's no Downloads folder to save into.".to_owned(),
             ));
             return Task::none();

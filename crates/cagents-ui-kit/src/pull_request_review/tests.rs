@@ -2329,6 +2329,29 @@ fn github_spelling_the_repository_differently_closes_nothing() {
     assert!(!state.is_open());
 }
 
+/// GitHub's words for a pull request it doesn't have mean nothing to a
+/// person, and what never loaded can't be counted or reviewed.
+#[test]
+fn a_missing_pull_request_says_so_and_offers_no_review() {
+    assert_eq!(
+        read_failure(
+            "gh: gh: Could not resolve to a PullRequest with the number of 143. (repository.pullRequest)"
+        ),
+        PULL_REQUEST_MISSING
+    );
+    assert_eq!(read_failure("Offline."), "Offline.");
+
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(143))));
+    let summary = |state: &State| element_texts(state.summary(false));
+    assert!(summary(&state).iter().any(|text| text == "Review"));
+    state.load = LoadState::Failed(PULL_REQUEST_MISSING.into());
+    assert!(!summary(&state).iter().any(|text| text == "Review"));
+    let notice = element_texts(state.notice(false)).join(" ");
+    assert!(notice.contains(PULL_REQUEST_MISSING), "{notice}");
+    assert!(!notice.contains("Couldn’t load"), "{notice}");
+}
+
 /// With the side panel hidden, the pane's main area is all there is to say
 /// which pull request is opening, and why one didn't.
 #[test]

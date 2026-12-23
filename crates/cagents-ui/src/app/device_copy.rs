@@ -559,14 +559,14 @@ impl Cagents {
             (State::Conflict(device), _)
                 if copy.record.set_aside.is_some() && *device == copy.record.base =>
             {
-                TransientNotice::warning(format!(
+                TransientNotice::warning(Raised::Background, format!(
                     "This computer's app saved {name} again after you discarded your edits for \
                      {device}'s version, so it wasn't sent to {device}. {choose}",
                     device = copy.record.device
                 ))
                 .with_details(location)
             }
-            (State::Conflict(_), _) => TransientNotice::warning(format!(
+            (State::Conflict(_), _) => TransientNotice::warning(Raised::Asked, format!(
                 "{name} changed on {device} since this computer's copy was opened or last \
                  saved, so your edits weren't saved there. {choose}"
             ))
@@ -577,7 +577,7 @@ impl Cagents {
                     failure,
                 },
                 _,
-            ) => TransientNotice::warning(match failure {
+            ) => TransientNotice::warning(Raised::Asked, match failure {
                 Failure::Gone(_) => format!(
                     "Discard your edits to {name}? They're only in this computer's copy, which \
                      will be deleted."
@@ -594,7 +594,7 @@ impl Cagents {
                     ..
                 },
                 Change::NotText { .. },
-            ) => TransientNotice::error(format!(
+            ) => TransientNotice::error(Raised::Asked, format!(
                 "Couldn't save {name} to {device}: only UTF-8 text up to {} KiB saves back to \
                  {device}. {kept}",
                 crate::device_service::MAX_TEXT_BYTES / 1024
@@ -606,7 +606,7 @@ impl Cagents {
                     ..
                 },
                 _,
-            ) => TransientNotice::error(format!(
+            ) => TransientNotice::error(Raised::Asked, format!(
                 "Couldn't save {name} to {device}: it was deleted or renamed there. {kept}"
             ))
             .with_details(location),
@@ -616,7 +616,7 @@ impl Cagents {
                     ..
                 },
                 _,
-            ) => TransientNotice::error(format!(
+            ) => TransientNotice::error(Raised::Asked, format!(
                 "Couldn't save {name} to {device}: the folder {} that held it was deleted or \
                  renamed there. {kept}",
                 folder.display()
@@ -628,7 +628,7 @@ impl Cagents {
                     ..
                 },
                 _,
-            ) => TransientNotice::error(format!("Couldn't save {name} to {device}. {kept}"))
+            ) => TransientNotice::error(Raised::Asked, format!("Couldn't save {name} to {device}. {kept}"))
                 .with_details(format!("{reason}\n{location}")),
             _ => return None,
         })
@@ -760,17 +760,21 @@ impl Cagents {
                      close it there without saving."
                 );
                 let notice = match removed {
-                    Ok(false) => TransientNotice::success(discarded),
-                    Ok(true) => TransientNotice::success(format!(
-                        "{discarded} Other files in its folder were kept."
-                    ))
+                    Ok(false) => TransientNotice::success(Raised::Asked, discarded),
+                    Ok(true) => TransientNotice::success(
+                        Raised::Asked,
+                        format!("{discarded} Other files in its folder were kept."),
+                    )
                     .with_details(format!("Folder: {}", folder.display())),
                     // Its folder keeps its record, so the next window on
                     // this device asks again.
-                    Err(error) => TransientNotice::error(format!(
-                        "Couldn't delete this computer's copy of {name}, so your edits to it \
+                    Err(error) => TransientNotice::error(
+                        Raised::Asked,
+                        format!(
+                            "Couldn't delete this computer's copy of {name}, so your edits to it \
                          may come back."
-                    ))
+                        ),
+                    )
                     .with_details(error),
                 };
                 // Discarded from the device dialog's banner: it answers there.
@@ -871,7 +875,7 @@ impl Cagents {
                 copy.record.device,
             );
             self.report_notice(
-                TransientNotice::error(message)
+                TransientNotice::error(Raised::Background, message)
                     .with_key(NoticeKey::DeviceCopyWatch(id))
                     .with_details(error),
             );
@@ -1022,10 +1026,11 @@ impl Cagents {
                 let destination = root.join(&path);
                 let saved = format!("Saved {} to {device}", destination.display());
                 let notice = match durability {
-                    None => TransientNotice::success(saved),
-                    Some(error) => TransientNotice::warning(format!(
-                        "{saved}, but {device} couldn't confirm it's on disk."
-                    ))
+                    None => TransientNotice::success(Raised::Asked, saved),
+                    Some(error) => TransientNotice::warning(
+                        Raised::Asked,
+                        format!("{saved}, but it might not survive a power cut there, because its disk didn't confirm it."),
+                    )
                     .with_details(error),
                 };
                 // Files shows the saved file, then says it was saved.
@@ -1124,6 +1129,7 @@ impl Cagents {
             Task::none()
         } else {
             self.status = Some(TransientNotice::progress(
+                Raised::Asked,
                 NoticeKey::DeviceCopy(id),
                 format!("Discarding your edits to {name}…"),
             ));
@@ -1212,11 +1218,14 @@ impl Cagents {
                 // An editor holding the edit in memory saves it again unless
                 // it reloads; the system's opener doesn't say which app that
                 // is. Such a save asks again. A warning stays until read.
-                let warning = TransientNotice::warning(format!(
-                    "Kept {device_name}'s version of {name} and discarded your edits. If this \
+                let warning = TransientNotice::warning(
+                    Raised::Asked,
+                    format!(
+                        "Kept {device_name}'s version of {name} and discarded your edits. If this \
                      computer's app still shows them, reload it there; saving them again asks \
                      you again before they go to {device_name}."
-                ));
+                    ),
+                );
                 // Said in the dialog too, if the choice was made there, and
                 // kept in the window's notices for once it closes.
                 let in_dialog = copy.in_dialog && self.device_ui.open;
@@ -1237,7 +1246,7 @@ impl Cagents {
                 let location = copy_location(&copy.copy);
                 self.report_device_copy(
                     id,
-                    TransientNotice::warning(format!(
+                    TransientNotice::warning(Raised::Asked, format!(
                         "Couldn't put {device_name}'s version of {name} in this computer's copy. \
                          Choose again which version to keep."
                     ))
@@ -1783,7 +1792,7 @@ pub(super) mod tests {
         assert_eq!(notice.severity, NoticeSeverity::Warning);
         assert_eq!(
             notice.message,
-            "Saved /remote/personal/notes.md to the device, but the device couldn't confirm it's on disk."
+            "Saved /remote/personal/notes.md to the device, but it might not survive a power cut there, because its disk didn't confirm it."
         );
         assert_eq!(notice.details.as_deref(), Some("sync failed"));
     }

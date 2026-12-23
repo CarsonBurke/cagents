@@ -1313,9 +1313,7 @@ impl RepositoryRuntime {
                             }
                             document.durability_warning = match durability {
                                 SaveDurability::Durable => None,
-                                SaveDurability::Unconfirmed { error } => Some(format!(
-                                    "The file was replaced on disk, but its durability could not be confirmed: {error}. Reload from disk or retry the save before leaving."
-                                )),
+                                SaveDurability::Unconfirmed { error } => Some(error),
                             };
                             saved = true;
                         }
@@ -1336,12 +1334,12 @@ impl RepositoryRuntime {
                         }
                         Err(error) => {
                             let error = error.to_string();
-                            document.error = Some(
-                                document
-                                    .durability_warning
-                                    .as_ref()
-                                    .map_or(error.clone(), |warning| format!("{error} {warning}")),
-                            );
+                            document.error = Some(if document.durability_warning.is_some() {
+                                let stop = if error.ends_with('.') { "" } else { "." };
+                                format!("{error}{stop} {UNCONFIRMED_SAVE}")
+                            } else {
+                                error
+                            });
                         }
                     }
                 }

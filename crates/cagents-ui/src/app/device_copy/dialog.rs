@@ -482,7 +482,6 @@ impl Cagents {
                     .into_iter()
                     .map(|(label, name, message, choice)| {
                         crate::app::notice_surface_action(
-                            severity,
                             label,
                             name,
                             widget::Id::new(banner_choice_id(id, choice)),
@@ -492,7 +491,7 @@ impl Cagents {
                     .collect();
                 let mut footer = vec![widget::flex_row(choices).spacing(space::XS as u16).into()];
                 if let Some(details) = notice.details {
-                    footer.push(crate::app::notice_surface_details(severity, details));
+                    footer.push(crate::app::notice_surface_details(details));
                 }
                 Some(crate::app::notice_surface_with_footer(
                     severity,

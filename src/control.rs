@@ -205,12 +205,12 @@ pub enum ControlError {
         expected: TerminalId,
         actual: TerminalId,
     },
-    #[error("timed out {phase} within the {} total budget for a terminal snapshot. Retrying may help.", reply_budget(*budget))]
+    #[error("This terminal couldn't be read within {}. Try again. (timed out {phase})", reply_budget(*budget))]
     SnapshotTimeout {
         phase: &'static str,
         budget: Duration,
     },
-    #[error("timed out listing the terminal inventory")]
+    #[error("The list of terminals took too long to arrive. Try again.")]
     TerminalListTimeout,
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,

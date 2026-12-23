@@ -293,11 +293,12 @@ impl Cagents {
         }
         // The dismissal's summary leads, with any worktree kept after it.
         let notice = match kept.first() {
-            None if warning => TransientNotice::warning(text),
-            None => TransientNotice::success(text),
-            Some(first) => {
-                TransientNotice::warning(format!("{text}. Kept {}. {first}", worktrees(kept.len())))
-            }
+            None if warning => TransientNotice::warning(Raised::Asked, text),
+            None => TransientNotice::success(Raised::Asked, text),
+            Some(first) => TransientNotice::warning(
+                Raised::Asked,
+                format!("{text}. Kept {}. {first}", worktrees(kept.len())),
+            ),
         };
         self.status = Some(match details {
             Some(details) => notice.with_details(details),

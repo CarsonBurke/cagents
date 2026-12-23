@@ -167,6 +167,7 @@ impl DeviceFileOpen {
     fn notice(&self, id: uuid::Uuid, percent: Option<u64>) -> TransientNotice {
         let progress = percent.map_or_else(String::new, |percent| format!(" {percent}%"));
         TransientNotice::progress(
+            Raised::Asked,
             NoticeKey::DeviceFileOpen(id),
             format!("Opening {} from {}…{progress}", self.name, self.device),
         )
@@ -272,7 +273,7 @@ impl Cagents {
                 .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
         {
             Err(format!(
-                "Cannot open {target:?}: this source has no verified working directory. Ask for an absolute file link."
+                "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
             ))
         } else {
             document_link::resolve(document.unwrap_or(Path::new("/")), target)
@@ -293,7 +294,7 @@ impl Cagents {
             }
             Ok(DocumentLink::External(url)) => self.open_clicked_link_from(source, url),
             Err(error) => {
-                self.status = Some(TransientNotice::error(error));
+                self.status = Some(TransientNotice::error(Raised::Asked, error));
                 Task::none()
             }
         }
@@ -312,6 +313,7 @@ impl Cagents {
         if crate::device::is_remote() {
             if !crate::artifact::is_page_path(&shown.path, shown.id) {
                 self.status = Some(TransientNotice::error(
+                    Raised::Asked,
                     "This page's saved copy isn't where cagents keeps pages, so it wasn't opened.",
                 ));
                 return Task::none();
@@ -323,15 +325,19 @@ impl Cagents {
             .map(|directory| directory.join(crate::artifact::page_name(shown.id)))
         else {
             self.status = Some(TransientNotice::error(
+                Raised::Asked,
                 "Pages can't be opened: this account has no data directory.",
             ));
             return Task::none();
         };
         if !path.is_file() {
-            self.status = Some(TransientNotice::error(format!(
-                "The saved copy of “{}” is no longer on this computer.",
-                shown.title
-            )));
+            self.status = Some(TransientNotice::error(
+                Raised::Asked,
+                format!(
+                    "The saved copy of “{}” is no longer on this computer.",
+                    shown.title
+                ),
+            ));
             return Task::none();
         }
         #[cfg(target_os = "linux")]
@@ -378,7 +384,8 @@ impl Cagents {
     ) -> Task<Message> {
         let Ok(url) = Url::from_file_path(path) else {
             self.status = Some(TransientNotice::error(
-                "The link does not name a local file",
+                Raised::Asked,
+                "That link doesn't lead to a file on this computer.",
             ));
             return Task::none();
         };
@@ -547,11 +554,14 @@ impl Cagents {
                 {
                     // A text file someone may expect to edit: say why its
                     // copy is read-only.
-                    self.status = Some(TransientNotice::warning(format!(
-                        "Opened a read-only copy of {}: {}.",
-                        open.name,
-                        read_only_reason(reason, &open.device)
-                    )));
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "Opened a read-only copy of {}: {}.",
+                            open.name,
+                            read_only_reason(reason, &open.device)
+                        ),
+                    ));
                 }
                 if let Ok(writable) = writable {
                     self.watch_device_copy(copy.clone(), writable, in_dialog);
@@ -564,7 +574,8 @@ impl Cagents {
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
                 self.report_file_open(
                     in_dialog,
-                    TransientNotice::error(error).with_key(NoticeKey::DeviceFileOpen(id)),
+                    TransientNotice::error(Raised::Asked, error)
+                        .with_key(NoticeKey::DeviceFileOpen(id)),
                 );
                 Task::none()
             }
@@ -585,7 +596,10 @@ impl Cagents {
             return Task::none();
         }
         if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
-            self.status = Some(TransientNotice::error("The reported file path is invalid."));
+            self.status = Some(TransientNotice::error(
+                Raised::Asked,
+                "That isn't a file's full path, so it can't be opened.",
+            ));
             return Task::none();
         }
         if self.refuse_in_deleting_worktree(&path) {
@@ -606,7 +620,10 @@ impl Cagents {
             return Task::none();
         }
         let Some((directory, name)) = path.parent().zip(path.file_name()) else {
-            self.status = Some(TransientNotice::error("The link does not name a file"));
+            self.status = Some(TransientNotice::error(
+                Raised::Asked,
+                "That link doesn't lead to a file.",
+            ));
             return Task::none();
         };
         let source = source.or_else(|| self.placement_anchor());
@@ -816,6 +833,7 @@ impl Cagents {
         }
         if runtime.blocks_navigation() {
             self.status = Some(TransientNotice::warning(
+                Raised::Asked,
                 "Save the file before previewing it",
             ));
             return Task::none();
@@ -1226,7 +1244,7 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(source));
         assert!(app.status.as_ref().is_some_and(|notice| {
             notice.message.contains("image.png")
-                && notice.message.contains("verified working directory")
+                && notice.message.contains("doesn't say which folder it's in")
         }));
         let absolute = directory.path().join("absolute.txt");
         std::fs::write(&absolute, "explicit child artifact").unwrap();

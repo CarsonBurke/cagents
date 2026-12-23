@@ -861,7 +861,10 @@ mod tests {
         // Unrelated window updates (e.g. sidebar notice or repeated view frames)
         // must cause ZERO terminal pane rebuilds.
         for _ in 0..4 {
-            app.status = Some(TransientNotice::success("unrelated window activity"));
+            app.status = Some(TransientNotice::success(
+                Raised::Background,
+                "unrelated window activity",
+            ));
             step(&app, &mut tree);
         }
         assert_eq!(
