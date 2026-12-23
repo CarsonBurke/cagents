@@ -1,0 +1,450 @@
+//! Searching the text of a worktree's files from its inspector: what runs
+//! the search, and what shows its matches in the editor.
+//!
+//! See [`project_search_ui`] for the view and what it keeps.
+use super::*;
+use crate::project_search::{self, Buffers, Match};
+use crate::project_search_ui::{self, Action, Effect, State, View};
+use crate::repository::CancellationToken;
+use context_sections::WorkspaceView;
+use repository_widget::{MatchMiss, MatchTarget};
+use std::ops::ControlFlow;
+
+/// How long typing pauses before it is searched for.
+const PAUSE: Duration = Duration::from_millis(150);
+/// How long a match stays chosen before the editor shows it, so holding an
+/// arrow key passes over files rather than opening each.
+const SETTLE: Duration = Duration::from_millis(90);
+/// How often matches are listed while more are looked for.
+const BATCH: Duration = Duration::from_millis(80);
+/// The matches in the first screenful, listed as soon as they are found.
+const FIRST_BATCH: usize = 40;
+/// The inspector's height beside the list: the sections above it, and the
+/// search's own field and controls.
+const LIST_ROOM: f32 = 300.0;
+const MIN_LIST: f32 = 200.0;
+
+/// One pane's search, of the worktree its inspector is on. Two panes on one
+/// worktree search apart: each has its own place in its own list.
+pub(super) struct Search {
+    key: ActiveWorktreeKey,
+    state: State,
+    running: Option<CancellationToken>,
+}
+
+impl Search {
+    fn stop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.cancel();
+        }
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Searches {
+    panes: HashMap<CardId, Search>,
+    /// What a pane that hasn't searched shows.
+    blank: State,
+}
+
+/// Tells the search's controls in `card` from another pane's.
+fn scope(card: CardId) -> Arc<str> {
+    card.to_string().into()
+}
+
+fn after(wait: Duration, card: CardId, action: Action) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(wait).await;
+        Message::FileSearch(card, action)
+    })
+}
+
+/// Puts the keyboard in the search field, with what is in it selected when
+/// the search is opened, so typing starts over.
+fn focus_field(card: CardId, select: bool) -> Task<Message> {
+    let id = project_search_ui::field_id(&scope(card));
+    let focus = iced::widget::operation::focus(id.clone());
+    if select {
+        focus.chain(iced::widget::operation::select_all(id))
+    } else {
+        focus
+    }
+    .map(cosmic::Action::App)
+}
+
+impl Cagents {
+    /// Whether this window reads its worktrees' files itself. Another
+    /// device's are read through it, a file at a time.
+    pub(super) fn offers_file_search() -> bool {
+        !crate::device::is_remote()
+    }
+
+    /// The worktree a search from `card`'s inspector looks in.
+    fn file_search_key(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        if !Self::offers_file_search() || !self.pane_has_inspector(card) {
+            return None;
+        }
+        let scope = self.work_summary(card).scope;
+        self.pane_worktree_key(card, &scope)
+    }
+
+    /// The pane whose inspector a search is made in: one already showing
+    /// the search of the worktree in front, so the list a match was opened
+    /// from is what comes back, or else the pane in front.
+    pub(super) fn file_search_pane(&self) -> Option<CardId> {
+        let focused = self.workspace.focused()?;
+        let key = self.file_search_key(focused)?;
+        let shows = |card: CardId| {
+            self.pane_inspectors.is_visible(card)
+                && self.workspace_open(card)
+                && self.workspace_view_for(card) == WorkspaceView::Search
+                && self
+                    .file_searches
+                    .panes
+                    .get(&card)
+                    .is_some_and(|search| search.key == key && !search.state.query().is_empty())
+        };
+        if shows(focused) {
+            return Some(focused);
+        }
+        self.workspace
+            .mounted_visibility()
+            .map(|(card, _)| card)
+            .find(|card| shows(*card))
+            .or(Some(focused))
+    }
+
+    /// Opens the search of files with the keyboard in its field, looking for
+    /// `words`, or for what is selected in the editor in front.
+    pub(super) fn search_files(&mut self, words: Option<String>) -> Task<Message> {
+        let Some(card) = self.file_search_pane() else {
+            return Task::none();
+        };
+        let words = words.or_else(|| {
+            let CardRuntime::Repository(runtime) = self.cards.get(&self.workspace.focused()?)?
+            else {
+                return None;
+            };
+            runtime
+                .selected_text()
+                .filter(|text| !text.trim().is_empty() && !text.contains('\n'))
+        });
+        let focus = if self.workspace.focused() == Some(card) {
+            Task::none()
+        } else {
+            self.focus_pane(card)
+        };
+        let show = self.handle_context_section(context_sections::Action::ShowIn {
+            card,
+            view: WorkspaceView::Search,
+        });
+        let reveal = self.reveal_context_section(card, context_sections::Section::Workspace);
+        let search = match words {
+            Some(words) => {
+                let effects = self
+                    .file_search_mut(card)
+                    .map(|search| search.state.search_for(words))
+                    .unwrap_or_default();
+                self.file_search_effects(card, effects)
+            }
+            None => Task::none(),
+        };
+        Task::batch([
+            focus,
+            show,
+            reveal,
+            search,
+            // Asked for apart, so it follows what gives the pane the keyboard
+            // as the palette closes.
+            cosmic::task::message(Message::FileSearch(card, Action::Field { select: true })),
+        ])
+    }
+
+    /// `card`'s search, begun afresh when its inspector is on another
+    /// worktree than it was.
+    fn file_search_mut(&mut self, card: CardId) -> Option<&mut Search> {
+        let key = self.file_search_key(card)?;
+        let cards = &self.cards;
+        let searches = &mut self.file_searches.panes;
+        searches.retain(|card, _| cards.contains_key(card));
+        let search = searches.entry(card).or_insert_with(|| Search {
+            key: key.clone(),
+            state: State::default(),
+            running: None,
+        });
+        if search.key != key {
+            *search = Search {
+                key,
+                state: State::default(),
+                running: None,
+            };
+        }
+        Some(search)
+    }
+
+    pub(super) fn handle_file_search(&mut self, card: CardId, action: Action) -> Task<Message> {
+        if let Action::Field { select } = action {
+            return if self.workspace_view_for(card) == WorkspaceView::Search {
+                focus_field(card, select)
+            } else {
+                Task::none()
+            };
+        }
+        let Some(search) = self.file_search_mut(card) else {
+            return Task::none();
+        };
+        let effects = search.state.update(action);
+        self.file_search_effects(card, effects)
+    }
+
+    fn file_search_effects(&mut self, card: CardId, effects: Vec<Effect>) -> Task<Message> {
+        Task::batch(
+            effects
+                .into_iter()
+                .map(|effect| self.file_search_effect(card, effect))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn file_search_effect(&mut self, card: CardId, effect: Effect) -> Task<Message> {
+        match effect {
+            Effect::Pause(ticket) => after(PAUSE, card, Action::Due(ticket)),
+            Effect::Stop => {
+                if let Some(search) = self.file_searches.panes.get_mut(&card) {
+                    search.stop();
+                }
+                Task::none()
+            }
+            Effect::Search(ticket) => self.run_file_search(card, ticket),
+            Effect::Reveal { offset, settle } => Task::batch([
+                iced::widget::scrollable::scroll_to(
+                    project_search_ui::list_id(&scope(card)),
+                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: offset },
+                )
+                .map(cosmic::Action::App),
+                after(SETTLE, card, Action::Settled(settle)),
+            ]),
+            Effect::Show { index, focus } => self.show_file_match(card, index, focus),
+        }
+    }
+
+    fn run_file_search(&mut self, card: CardId, ticket: u64) -> Task<Message> {
+        let Some(key) = self
+            .file_searches
+            .panes
+            .get(&card)
+            .map(|search| search.key.clone())
+        else {
+            return Task::none();
+        };
+        let root = key.canonical_path;
+        // The reader sees a file's unsaved text, so that is what is searched.
+        let buffers: Buffers = self
+            .cards
+            .values()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::Repository(runtime) => {
+                    let path = runtime.descriptor.worktree.join(runtime.selected_path()?);
+                    let path = path.strip_prefix(&root).ok()?.to_path_buf();
+                    Some((path, runtime.unsaved_text()?))
+                }
+                _ => None,
+            })
+            .collect();
+        let Some(search) = self.file_searches.panes.get_mut(&card) else {
+            return Task::none();
+        };
+        search.stop();
+        let cancellation = CancellationToken::default();
+        search.running = Some(cancellation.clone());
+        let (query, options) = search.state.request();
+        let (query, options) = (query.to_owned(), options.clone());
+        use cosmic::iced::futures::SinkExt;
+        cosmic::task::stream(cosmic::iced::stream::channel(
+            4,
+            async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
+                let (sender, receiver) = async_channel::bounded::<Vec<Match>>(4);
+                let work = async {
+                    tokio::task::spawn_blocking(move || {
+                        let mut found = Vec::new();
+                        let mut listed = false;
+                        let mut since = Instant::now();
+                        let outcome = project_search::search(
+                            &root,
+                            &query,
+                            &options,
+                            &buffers,
+                            &cancellation,
+                            |matched| {
+                                found.push(matched);
+                                if since.elapsed() < BATCH && (listed || found.len() < FIRST_BATCH)
+                                {
+                                    return ControlFlow::Continue(());
+                                }
+                                listed = true;
+                                since = Instant::now();
+                                // Nobody is left to list them once the
+                                // window has gone.
+                                match sender.send_blocking(std::mem::take(&mut found)) {
+                                    Ok(()) => ControlFlow::Continue(()),
+                                    Err(_) => ControlFlow::Break(()),
+                                }
+                            },
+                        );
+                        if !found.is_empty() {
+                            let _ = sender.send_blocking(found);
+                        }
+                        outcome
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("The search stopped: {error}")))
+                };
+                let mut lists = output.clone();
+                let forward = async {
+                    while let Ok(found) = receiver.recv().await {
+                        let action = Action::Found(ticket, found);
+                        let _ = lists.send(Message::FileSearch(card, action)).await;
+                    }
+                };
+                let (outcome, ()) = cosmic::iced::futures::future::join(work, forward).await;
+                let action = Action::Finished(ticket, outcome);
+                let _ = output.send(Message::FileSearch(card, action)).await;
+            },
+        ))
+    }
+
+    /// Shows a match in the editor: the pane that has its file open, or the
+    /// browser beside, which the next match then takes, so moving through
+    /// them opens one pane and not one for each.
+    fn show_file_match(&mut self, from: CardId, index: usize, focus: bool) -> Task<Message> {
+        let Some(search) = self.file_searches.panes.get(&from) else {
+            return Task::none();
+        };
+        let Some(found) = search.state.found(index).cloned() else {
+            return Task::none();
+        };
+        let key = search.key.clone();
+        let target = Box::new(MatchTarget {
+            line: found.line,
+            range: found.range,
+            text: found.snippet,
+            text_start: found.snippet_start,
+        });
+        let mut path = found.path;
+        let editing = self.repository_editing(&key.canonical_path, &path);
+        let editing_path = editing.and_then(|card| match self.cards.get(&card) {
+            // Its own name for the file, which may be through a link.
+            Some(CardRuntime::Repository(runtime)) => runtime.selected_path().map(Path::to_owned),
+            _ => None,
+        });
+        if let Some(open) = editing_path {
+            path = open;
+        }
+        let destination = editing
+            .or_else(|| self.repository_panel_destination(&key.canonical_path, &path, Some(from)));
+        let Some(card) = destination else {
+            let (card, opened) = self.add_repository_card(
+                key.project_id,
+                key.canonical_path.clone(),
+                key.canonical_path,
+                Some(from),
+            );
+            self.pending_panel_open = Some(PendingPanelOpen {
+                card,
+                path,
+                ignored: false,
+                found: Some((target, focus)),
+            });
+            if focus {
+                return opened;
+            }
+            // The pane opens beside the search, which keeps the keyboard.
+            let back = self.focus_pane(from);
+            return Task::batch([
+                opened,
+                back,
+                cosmic::task::message(Message::FileSearch(from, Action::Field { select: false })),
+            ]);
+        };
+        let waiting = self
+            .pending_panel_open
+            .as_ref()
+            .is_some_and(|open| open.card == card);
+        let open = if waiting {
+            self.pending_panel_open = Some(PendingPanelOpen {
+                card,
+                path,
+                ignored: false,
+                found: Some((target, focus)),
+            });
+            Task::none()
+        } else {
+            self.dispatch(Message::Repository(RepositoryAction::OpenMatch {
+                card,
+                path,
+                target,
+                focus,
+            }))
+        };
+        if !focus {
+            return open;
+        }
+        let reveal = self.reveal_repository_pane(card);
+        Task::batch([reveal, open])
+    }
+
+    /// Says why the editor doesn't show the match that was asked for.
+    pub(super) fn file_match_missed(&mut self, card: CardId, miss: MatchMiss) {
+        let name = match self.cards.get(&card) {
+            Some(CardRuntime::Repository(runtime)) => runtime
+                .selected_path()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
+            _ => None,
+        }
+        .unwrap_or_else(|| "The file".into());
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            match miss {
+                MatchMiss::Changed => {
+                    format!("{name} changed since the search, and this match is gone.")
+                }
+                MatchMiss::Busy => {
+                    format!("{name} is being saved or compared. Try again in a moment.")
+                }
+            },
+        ));
+    }
+
+    /// `card`'s search of its worktree's files.
+    pub(super) fn file_search_view(&self, card: CardId) -> Element<'_, Message> {
+        let Some(key) = self.file_search_key(card) else {
+            return iced::widget::Space::new().into();
+        };
+        let state = self
+            .file_searches
+            .panes
+            .get(&card)
+            .filter(|search| search.key == key)
+            .map_or(&self.file_searches.blank, |search| &search.state);
+        let worktree = key
+            .canonical_path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        state
+            .view_in(View {
+                scope: scope(card),
+                worktree,
+                modal_open: self.modal_is_open(),
+                room: (self.body_height() - LIST_ROOM).max(MIN_LIST),
+                font: cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
+            })
+            .map(move |action| Message::FileSearch(card, action))
+    }
+}

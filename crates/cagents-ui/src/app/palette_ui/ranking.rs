@@ -239,6 +239,7 @@ fn command_names(command: Command) -> &'static [&'static str] {
         Command::ClonePane => &["clone", "duplicate", "copy pane"],
         Command::CloseFocusedCard => &["close", "close pane", "close tab"],
         Command::FocusProjectSearch => &["search", "find project"],
+        Command::SearchFiles => &["search in files", "find in files", "grep"],
         Command::FindInPane => &["find", "search in pane"],
         Command::CyclePaneWidth => &["width", "resize pane"],
         Command::FitPanes => &["fit", "resize panes"],

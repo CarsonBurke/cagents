@@ -440,6 +440,9 @@ pub(super) struct PendingPanelOpen {
     /// Worktree-relative, exactly as the card's own file list names paths.
     pub(super) path: PathBuf,
     pub(super) ignored: bool,
+    /// The match of a search to show in it, and whether to give the editor
+    /// the keyboard.
+    pub(super) found: Option<(Box<repository_widget::MatchTarget>, bool)>,
 }
 
 pub(super) struct DirtyRepositoryClose {

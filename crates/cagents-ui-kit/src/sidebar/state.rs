@@ -2716,6 +2716,7 @@ impl SidebarState {
             | SidebarAction::SelectRows { .. }
             | SidebarAction::NavigateRow { .. }
             | SidebarAction::OpenFirstSearchResult
+            | SidebarAction::SearchFiles(_)
             | SidebarAction::FocusFirstSearchResult
             | SidebarAction::ScrollProjects(_)
             | SidebarAction::ToggleProjects

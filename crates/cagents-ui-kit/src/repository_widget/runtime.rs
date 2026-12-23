@@ -4404,6 +4404,17 @@ impl RepositoryRuntime {
                 if document.dirty)
     }
 
+    /// The text of a buffer with unsaved changes, which the disk lacks.
+    pub fn unsaved_text(&self) -> Option<String> {
+        match &self.document {
+            DocumentState::Editable(document)
+            | DocumentState::Loading {
+                predecessor: Some(document),
+            } if document.dirty => Some(document.content.text()),
+            _ => None,
+        }
+    }
+
     pub fn can_save(&self) -> bool {
         matches!(&self.document, DocumentState::Editable(document)
             if (document.dirty || document.durability_warning().is_some() || !document.device_unconfirmed.is_empty())

@@ -289,6 +289,9 @@ pub struct SidebarModel {
     /// Whether the workspace shows the start page, which has the button that
     /// opens a first folder, so an empty list offers none of its own.
     pub beside_start_page: bool,
+    /// Whether the text of the files in front can be searched, which a
+    /// search of the projects then offers for the same words.
+    pub searches_files: bool,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -472,6 +475,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            searches_files: false,
         }
     }
 
@@ -500,6 +504,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            searches_files: false,
         }
     }
 
@@ -4091,6 +4096,8 @@ pub enum SidebarAction {
         channel_id: ChannelId,
     },
     SearchChanged(String),
+    /// Search the text of the files in front for these words.
+    SearchFiles(String),
     SetFilter(SidebarFilter),
     /// Drops the rows the Attention list keeps only because they were dealt
     /// with there.

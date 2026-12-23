@@ -175,6 +175,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::RetryUnavailableProject(_)
         | A::RemoveUnavailableProject(_)
         | A::SearchChanged(_)
+        | A::SearchFiles(_)
         | A::SetFilter(_)
         | A::HideReadAttention
         | A::ListHover(_)

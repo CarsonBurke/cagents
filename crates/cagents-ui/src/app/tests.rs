@@ -6555,6 +6555,7 @@ fn pending_browser_navigation_waits_for_the_queued_file_list_refresh() {
             card,
             path: PathBuf::from("tracked.rs"),
             ignored,
+            found: None,
         };
         app.pending_panel_open = Some(pending.clone());
         let completion = |generation| {
@@ -15446,6 +15447,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         preparing_pr_checkouts: HashMap::new(),
         tab_moves_focus: false,
         pending_panel_open: None,
+        file_searches: file_search::Searches::default(),
         deferred_navigation: VecDeque::new(),
         owed_projection: None,
         attention_scope_changed: false,

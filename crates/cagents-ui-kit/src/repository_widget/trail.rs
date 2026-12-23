@@ -132,11 +132,7 @@ impl RepositoryRuntime {
 
     /// Runs `open`, a jump to a match, leaving the trail alone if the last
     /// one was only shown.
-    pub(super) fn jump_to_match<T>(
-        &mut self,
-        focus: bool,
-        open: impl FnOnce(&mut Self) -> T,
-    ) -> T {
+    pub(super) fn jump_to_match<T>(&mut self, focus: bool, open: impl FnOnce(&mut Self) -> T) -> T {
         self.trail.travelling = self.trail.showing_match;
         let opened = open(self);
         self.trail.travelling = false;

@@ -98,10 +98,7 @@ impl RepositoryRuntime {
 
     /// Shows the match asked for with the file that has just loaded, if it is
     /// that file.
-    pub(super) fn land_pending_match(
-        &mut self,
-        card: CardId,
-    ) -> Option<Task<RepositoryAction>> {
+    pub(super) fn land_pending_match(&mut self, card: CardId) -> Option<Task<RepositoryAction>> {
         let (path, target, focus) = self.pending_match.take()?;
         if !self.has_open_file(&path) {
             return None;

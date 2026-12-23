@@ -572,6 +572,7 @@ impl Cagents {
                 ))
                 .map(cosmic::Action::App),
             ]),
+            SidebarAction::SearchFiles(words) => self.search_files(Some(words)),
             SidebarAction::OpenRepositoryPicker => {
                 cosmic::task::message(Message::OpenRepository)
             }

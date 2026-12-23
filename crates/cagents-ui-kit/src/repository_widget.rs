@@ -22,16 +22,16 @@ mod document;
 mod document_watch;
 mod file_history;
 mod file_host;
+mod match_target;
 mod runtime;
 mod save_and_reload;
 mod trail;
-mod match_target;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
-pub use trail::Travel;
 pub use match_target::{MatchMiss, MatchTarget};
+pub use trail::Travel;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,

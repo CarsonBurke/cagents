@@ -380,28 +380,50 @@ fn path_patterns_choose_the_files_and_unsaved_text_is_what_is_searched() {
             .collect::<Vec<_>>()
     };
     assert_eq!(paths("*.md", ""), ["README.md"]);
-    assert_eq!(paths("src/**, *.md", ""), ["README.md", "src/app.rs", "src/tests/app.rs"]);
+    assert_eq!(
+        paths("src/**, *.md", ""),
+        ["README.md", "src/app.rs", "src/tests/app.rs"]
+    );
     assert_eq!(paths("src", "tests"), ["src/app.rs"]);
-    assert_eq!(paths("./lib/**/*.{rs,txt}", ""), ["lib/deep/mod.rs", "lib/deep/notes.txt"]);
+    assert_eq!(
+        paths("./lib/**/*.{rs,txt}", ""),
+        ["lib/deep/mod.rs", "lib/deep/notes.txt"]
+    );
     assert_eq!(paths("", "*.rs, lib"), ["README.md"]);
 
     let search_buffers = |query: &str| {
         let buffers = Buffers::from([(PathBuf::from("src/app.rs"), "one\nedited\n".into())]);
-        let options = Options { only: "src/app.rs".into(), ..Options::default() };
+        let options = Options {
+            only: "src/app.rs".into(),
+            ..Options::default()
+        };
         let mut lines = Vec::new();
-        search(root, query, &options, &buffers, &CancellationToken::new(), |found| {
-            lines.push(found.line);
-            ControlFlow::Continue(())
-        })
+        search(
+            root,
+            query,
+            &options,
+            &buffers,
+            &CancellationToken::new(),
+            |found| {
+                lines.push(found.line);
+                ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         lines
     };
     assert_eq!(search_buffers("edited"), [1]);
-    assert!(search_buffers("needle").is_empty(), "the reader has replaced it");
+    assert!(
+        search_buffers("needle").is_empty(),
+        "the reader has replaced it"
+    );
     let broken = search(
         root,
         "needle",
-        &Options { only: "src/[".into(), ..Options::default() },
+        &Options {
+            only: "src/[".into(),
+            ..Options::default()
+        },
         &Buffers::new(),
         &CancellationToken::new(),
         |_| panic!("a broken pattern published a match"),

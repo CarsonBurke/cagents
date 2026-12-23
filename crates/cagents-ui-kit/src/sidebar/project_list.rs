@@ -152,6 +152,7 @@ pub(super) struct SidebarProjectsProps {
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
     beside_start_page: bool,
+    searches_files: bool,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
@@ -176,6 +177,7 @@ impl SidebarProjectsProps {
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
             beside_start_page: model.beside_start_page,
+            searches_files: model.searches_files,
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
@@ -1163,33 +1165,44 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         )
     });
     let sticky_viewport = row_interaction::StickyViewport::default();
+    // Last, whatever the projects have: the words may be in a file instead.
+    let search_files = (props.searches_files && !compact && !nav.query.trim().is_empty())
+        .then(|| search_files_row(nav.query.trim(), modal_open));
     if projects.is_empty() && unavailable.is_empty() {
         let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
-        return project_scroll(
-            match in_progress {
-                Some(in_progress) => {
-                    let in_progress = widget::container(in_progress)
-                        .padding(RowGrid::list_padding(compact))
-                        .width(Length::Fill)
-                        .into();
-                    if searching {
-                        // The search matched, just nothing that needs the user:
-                        // "No matches" above the matches would contradict them.
-                        in_progress
-                    } else {
-                        // Nothing needs the user, though agents are still at work.
-                        widget::column::with_children(vec![
-                            empty(nav, compact, modal_open, props.beside_start_page),
-                            in_progress,
-                        ])
-                        .into()
-                    }
+        let shown = match in_progress {
+            Some(in_progress) => {
+                let in_progress = widget::container(in_progress)
+                    .padding(RowGrid::list_padding(compact))
+                    .width(Length::Fill)
+                    .into();
+                if searching {
+                    // The search matched, just nothing that needs the user:
+                    // "No matches" above the matches would contradict them.
+                    in_progress
+                } else {
+                    // Nothing needs the user, though agents are still at work.
+                    widget::column::with_children(vec![
+                        empty(nav, compact, modal_open, props.beside_start_page),
+                        in_progress,
+                    ])
+                    .into()
                 }
-                None => empty(nav, compact, modal_open, props.beside_start_page),
-            },
-            nav.filter,
-            sticky_viewport,
-        );
+            }
+            None => empty(nav, compact, modal_open, props.beside_start_page),
+        };
+        let shown = match search_files {
+            Some(row) => widget::column::with_children(vec![
+                shown,
+                widget::container(row)
+                    .padding(RowGrid::list_padding(compact))
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .into(),
+            None => shown,
+        };
+        return project_scroll(shown, nav.filter, sticky_viewport);
     }
 
     // Search results are revealed while their input is available, including
@@ -1265,6 +1278,11 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             .spacing(if compact { space::XS } else { space::S })
             .into();
     }
+    if let Some(row) = search_files {
+        column = widget::column::with_children(vec![column, row])
+            .spacing(space::S)
+            .into();
+    }
     project_scroll(
         widget::container(column)
             .padding(RowGrid::list_padding(compact))
@@ -1273,6 +1291,31 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         nav.filter,
         sticky_viewport,
     )
+}
+
+/// Looks for the words of a projects search in the files in front instead.
+fn search_files_row(words: &str, modal_open: bool) -> Element<'static, SidebarAction> {
+    let label = format!("Search the text of files for “{words}”");
+    widget::button::custom(
+        widget::row::with_children(vec![
+            crate::ui_controls::passive_icon(Icon::Search.handle(), design::ROW_ICON_SIZE),
+            crate::ui_controls::FadeText::body(label.clone()).into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
+    )
+    .name(label)
+    .id(stable_id("search-files"))
+    .class(navigation_row_style(false))
+    .padding([0.0, ROW_GUTTER])
+    .height(design::DENSE_ROW_HEIGHT)
+    .width(Length::Fill)
+    .on_press_maybe(gated(
+        SidebarAction::SearchFiles(words.to_owned()),
+        modal_open,
+    ))
+    .into()
 }
 
 /// Whether the Attention list holds a row only because it was dealt with

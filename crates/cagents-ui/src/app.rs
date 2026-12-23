@@ -84,6 +84,7 @@ mod card_runtime;
 mod card_views;
 mod chat_activity;
 mod file_navigation;
+mod file_search;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -642,6 +643,8 @@ pub struct Cagents {
     /// list and performed when the list arrives. One slot: the last press is
     /// the one the user is waiting on.
     pending_panel_open: Option<PendingPanelOpen>,
+    /// Each pane's search of its worktree's files.
+    file_searches: file_search::Searches,
     deferred_navigation: VecDeque<Message>,
     /// What the messages dispatched since the last projection owe it; see
     /// [`Cagents::dispatch`].
@@ -1736,6 +1739,7 @@ impl Application for Cagents {
             preparing_pr_checkouts: HashMap::new(),
             tab_moves_focus: false,
             pending_panel_open: None,
+            file_searches: file_search::Searches::default(),
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
             attention_scope_changed: false,
