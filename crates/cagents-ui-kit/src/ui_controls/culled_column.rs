@@ -1010,6 +1010,16 @@ mod tests {
         height: fn(usize) -> f32,
         kept: impl IntoIterator<Item = u64>,
     ) -> cosmic::Element<'a, ()> {
+        keyed_column(keys, built, height, kept).into()
+    }
+
+    /// [`keyed`], to set up further.
+    fn keyed_column<'a>(
+        keys: Vec<u64>,
+        built: Rc<RefCell<Vec<usize>>>,
+        height: fn(usize) -> f32,
+        kept: impl IntoIterator<Item = u64>,
+    ) -> CulledColumn<'a, ()> {
         let names = keys.clone();
         culled_column(keys, move |index| {
             built.borrow_mut().push(index);
@@ -1027,7 +1037,6 @@ mod tests {
         .spacing(SPACING)
         .estimate(ROW)
         .keep_built(kept)
-        .into()
     }
 
     struct Harness<'a> {
@@ -1610,7 +1619,8 @@ mod tests {
         let restarted = |keys, restart| {
             keep_in_place(
                 cosmic_widget::scrollable(
-                    keyed(keys, Rc::default(), uneven, std::iter::empty()).restart_on(restart),
+                    keyed_column(keys, Rc::default(), uneven, std::iter::empty())
+                        .restart_on(restart),
                 )
                 .id(Id::new("lane"))
                 .height(Length::Fill),
