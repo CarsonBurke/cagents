@@ -352,18 +352,20 @@ private const val USER_FOLD_LINES = 12
 @Composable
 private fun AssistantText(item: Item, body: ItemBody.Text, context: TimelineContext) {
     val quiet = body.commentary
-    MarkdownText(
-        body.text,
-        finished = item.id != context.streaming,
-        pictures = context.picturesOf(item),
-        appendOrigin = body.appendOrigin,
-        style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
-        color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-    )
-    context.noPictures?.let { hint ->
-        if (remember(body.text) { namesPicture(body.text) }) {
-            Box(Modifier.padding(horizontal = 16.dp)) { UpdateHint(hint) }
+    Column {
+        MarkdownText(
+            body.text,
+            finished = item.id != context.streaming,
+            pictures = context.picturesOf(item),
+            appendOrigin = body.appendOrigin,
+            style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+            color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        )
+        context.noPictures?.let { hint ->
+            if (remember(body.text) { namesPicture(body.text) }) {
+                Box(Modifier.padding(horizontal = 16.dp)) { UpdateHint(hint) }
+            }
         }
     }
 }

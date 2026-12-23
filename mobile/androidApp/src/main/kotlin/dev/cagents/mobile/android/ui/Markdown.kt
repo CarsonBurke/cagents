@@ -732,7 +732,8 @@ private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, star
 }
 
 private const val CODE_OR_EMPHASIS = """`([^`]+)`|\*\*(?=\S)(.+?)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])"""
-private const val LINK = """\[((?:[^\[\]`]|`[^`]*`)+)\]\((<[^>]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)"""
+// A picture that isn't drawn is its name, leading where the picture is; its mark goes.
+private const val LINK = """(?:(?<![\w!])!)?\[((?:[^\[\]`]|`[^`]*`)+)\]\((<[^>]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)"""
 private const val WEB_ADDRESS = """\bhttps?://[^\s<>"'`\[\]()|*]+(?:\([^\s()]*\)[^\s<>"'`\[\]()|*]*)*"""
 private val inlinePattern = Regex("$CODE_OR_EMPHASIS|$LINK|$WEB_ADDRESS")
 private val inlineWithoutLinks = Regex(CODE_OR_EMPHASIS)
