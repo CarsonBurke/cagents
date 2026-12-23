@@ -62,7 +62,7 @@ pub(super) enum EmptyPage {
     Unbegun,
     /// Its agent is coming up.
     Starting,
-    /// The saved conversation of a chat that isn't connected is opening.
+    /// Its saved conversation is opening.
     OpeningSaved,
     /// It has a saved conversation that only connecting can show.
     NeedsConnection,
@@ -179,6 +179,14 @@ impl Runtime {
 
     /// What the page says while it has nothing to show.
     pub(super) fn empty_page(&self) -> EmptyPage {
+        // What was said before is on its way, so the page isn't one where
+        // nothing has been said.
+        if !self.disconnected
+            && self.session.launch.opens_saved_history()
+            && (self.snapshot.history_loading || matches!(self.connection, Connection::Connecting))
+        {
+            return EmptyPage::OpeningSaved;
+        }
         if self.provider_coming_up() {
             return EmptyPage::Starting;
         }
@@ -488,6 +496,34 @@ mod tests {
                 .expect("the opened reason");
             assert!(preview.contains(REASON), "{preview}");
         }
+    }
+
+    /// One line says that a saved conversation is opening, and none invites
+    /// its first message.
+    #[test]
+    fn a_saved_chat_that_is_connecting_says_so_once() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(THREAD));
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert!(runtime.session.launch.opens_saved_history());
+        assert_eq!(runtime.empty_page(), EmptyPage::Unbegun);
+
+        // It is connected, and what was said is still being read.
+        Arc::make_mut(&mut runtime.snapshot).history_loading = true;
+        assert_eq!(runtime.empty_page(), EmptyPage::OpeningSaved);
+
+        Arc::make_mut(&mut runtime.snapshot).history_loading = false;
+        let session = runtime.session.clone();
+        drop(app.start_chat(card, session, chat::Intent::Restore, None, false));
+        chat_runtime_mut(&mut app, card).connection = Connection::Connecting;
+        let said = shown(&app, card);
+        assert!(!said.contains("Send a message to begin"), "{said}");
+        assert!(!said.contains("Connecting to this conversation"), "{said}");
+        let opening = said.matches("Opening the saved conversation").count();
+        assert_eq!(opening, 1, "{said}");
     }
 
     /// A provider that keeps its own conversations can't show one until it

@@ -2193,6 +2193,12 @@ impl Runtime {
             .and_then(|id| snapshot.subagents.iter().find(|agent| &agent.id == id));
         // Overscan can still build a pane after its transcript was hidden.
         let show_transcript = self.is_visible();
+        // Whether the transcript's own place says that the conversation is
+        // opening.
+        let mut says_opening = show_transcript
+            && selected.is_none()
+            && self.nothing_said()
+            && self.empty_page() == super::super::saved_view::EmptyPage::OpeningSaved;
         let transcript_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "transcript");
         let unloaded = if selected.is_none() {
             self.unloaded_history()
@@ -2625,6 +2631,9 @@ impl Runtime {
                         },
                     )
                 };
+            says_opening |= restoration_pending
+                && (self.presentation_evicted
+                    || self.scroll_memory.unread(self.selected_subagent.as_deref()));
             let request_context = Some(selection::RequestContext {
                 document: self.find_navigation.document_epoch(),
                 building: self.selection_document.borrow().building.is_some(),
@@ -2883,6 +2892,7 @@ impl Runtime {
         if transitioning
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
+            && !(matches!(transition, ViewTransition::Connecting) && says_opening)
         {
             content.push(transition_status(transition, target.card));
         }
