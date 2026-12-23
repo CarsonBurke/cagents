@@ -32,6 +32,8 @@ impl Cagents {
         crate::model::UnsentText {
             feedback: self.candidates_ui.unsent_feedback(),
             runs: self.palette.unsent_runs(),
+            commits: self.sidebar_state.unsent_commits(),
+            device_commit: self.device_ui.unsent_commit().to_owned(),
         }
     }
 
@@ -39,6 +41,8 @@ impl Cagents {
     pub(super) fn restore_unsent_text(&mut self, unsent: crate::model::UnsentText) {
         self.candidates_ui = crate::candidates_ui::State::with_unsent_feedback(unsent.feedback);
         self.palette.restore_unsent_runs(unsent.runs);
+        self.sidebar_state.restore_unsent_commits(unsent.commits);
+        self.device_ui.restore_unsent_commit(unsent.device_commit);
     }
 
     /// Saves what was typed outside the chats, when it changed.

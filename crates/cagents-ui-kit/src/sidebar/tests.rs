@@ -7517,6 +7517,64 @@ fn amending_offers_the_last_message_and_never_replaces_a_typed_one() {
     assert_eq!(state.commit_message(), "mine");
 }
 
+/// A window saves each checkout's message as it was written, and the one that
+/// comes back has it there. What Git wrote is read again instead.
+#[test]
+fn commit_messages_come_back_for_the_checkout_they_were_written_for() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    assert!(state.unsent_commits().is_empty());
+    let mut merging = SourceControlModel::ready(main_key(), &snapshot());
+    merging.operation = Some(merge_in_progress(Some("Merge branch 'side'")));
+    state.adopt_operation_message(&merging);
+    assert_eq!(state.commit_message(), "Merge branch 'side'");
+    assert!(state.unsent_commits().is_empty(), "still Git's own");
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: "Merge side\n\nKeeps both.".into(),
+    });
+    state.sync_active_worktree(&model, &focus_on(&fix_key()));
+    let mut last = SourceControlModel::ready(fix_key(), &snapshot());
+    last.head_oid = Some("1".repeat(40));
+    state.apply(&SidebarAction::AmendChanged {
+        key: fix_key(),
+        amend: true,
+    });
+    assert!(state.wants_amended_message(&last).is_some());
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: fix_key(),
+        message: "Reworded".into(),
+    });
+    let saved = state.unsent_commits();
+    assert_eq!(saved.len(), 2);
+
+    let mut back = SidebarState::default();
+    back.restore_unsent_commits(saved.clone());
+    back.sync_active_worktree(&model, &focus_on(&main_key()));
+    assert_eq!(back.commit_message(), "Merge side\n\nKeeps both.");
+    assert_eq!(back.commit_draft_for(&main_key()).subject, "Merge side");
+    back.adopt_operation_message(&merging);
+    assert_eq!(back.commit_message(), "Merge side\n\nKeeps both.");
+    assert_eq!(back.unsent_commits(), saved);
+
+    back.sync_active_worktree(&model, &focus_on(&fix_key()));
+    assert_eq!(back.commit_message(), "Reworded");
+    assert_eq!(
+        back.amended_commit(&fix_key()),
+        last.head_oid.as_deref(),
+        "it still amends the commit it was written for"
+    );
+    assert_eq!(back.wants_amended_message(&last), None);
+    let revision = back
+        .submitted_commit_revision(&fix_key(), "Reworded", true)
+        .unwrap();
+    back.clear_submitted_commit(&fix_key(), revision);
+    assert_eq!(
+        back.unsent_commits().into_keys().collect::<Vec<_>>(),
+        [main_key().canonical_path]
+    );
+}
+
 #[test]
 fn a_message_read_to_amend_never_reaches_another_commit() {
     let key = main_key();

@@ -28,7 +28,7 @@ use url::Url;
 use crate::{
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
     github::{PullRequest, PullRequestCheck},
-    model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, WorktreeId},
+    model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
@@ -3208,6 +3208,22 @@ struct CommitDraft {
     adopted: Option<(String, u64)>,
     /// What this draft amends, while Amend is ticked.
     amended: Option<AmendedCommit>,
+}
+
+impl CommitDraft {
+    /// Whether it holds the person's own words, rather than nothing or a
+    /// message still as it was read from Git.
+    fn is_written(&self) -> bool {
+        let read_from_git = self
+            .adopted
+            .as_ref()
+            .is_some_and(|(_, revision)| *revision == self.revision)
+            || self
+                .amended
+                .as_ref()
+                .is_some_and(|amended| amended.revision == Some(self.revision));
+        !self.message.is_empty() && !read_from_git
+    }
 }
 
 /// The commit an amending draft replaces.
