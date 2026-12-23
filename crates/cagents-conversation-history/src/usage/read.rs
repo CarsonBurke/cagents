@@ -203,7 +203,7 @@ enum Parser {
         /// Whether the file is one of a helper's.
         helper: bool,
     },
-    Codex([memmem::Finder<'static>; 4]),
+    Codex(Box<[memmem::Finder<'static>; 4]>),
     Omp {
         usage: memmem::Finder<'static>,
         session: memmem::Finder<'static>,
@@ -221,12 +221,12 @@ impl Parser {
                     .components()
                     .any(|part| part.as_os_str() == "subagents"),
             },
-            Provider::Codex => Self::Codex([
+            Provider::Codex => Self::Codex(Box::new([
                 finder("\"token_count\""),
                 finder("\"turn_context\""),
                 finder("\"thread_settings_applied\""),
                 finder("\"session_meta\""),
-            ]),
+            ])),
             Provider::Omp => Self::Omp {
                 usage: finder("\"totalTokens\""),
                 session: finder("\"session\""),
