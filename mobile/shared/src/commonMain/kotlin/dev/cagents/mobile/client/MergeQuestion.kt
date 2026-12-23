@@ -30,6 +30,8 @@ data class MergeQuestion(
     val anyway: Boolean = false,
     /** Why the last attempt, or the last look, came to nothing. */
     val problem: String? = null,
+    /** The answer to a merge was lost, and nothing since has said that it merged. */
+    val lost: Boolean = false,
 ) {
     enum class Doing {
         /** The computer is asking GitHub. */
@@ -44,23 +46,24 @@ data class MergeQuestion(
     /** Whether it is the person's turn to confirm, with nothing holding the merge back. */
     val mergeable: Boolean get() = offer?.seen != null && doing != Doing.Unanswered
 
-    /** Whether it can be changed: not while the computer has it. */
+    /** Whether the message can be changed: not while the computer has it. */
     val editable: Boolean get() = doing == Doing.Waiting || doing == Doing.Unanswered
 
     /** Whether asking again may bring another answer. */
     val mayAskAgain: Boolean get() = doing == Doing.Unanswered || doing == Doing.Waiting && offer?.again == true
 
     /** Asked anew, as on opening it again from a page at [commit]: an edited message stays. */
-    fun reopened(commit: String?) = copy(shown = commit, doing = Doing.Asking, anyway = false, problem = null)
+    fun reopened(commit: String?) = copy(shown = commit, doing = Doing.Asking, anyway = false, problem = problem.takeIf { lost })
 
     /**
-     * Takes what the computer says now. An edited message stays while the
-     * merge still makes a commit of the same kind, and so does the choice to
-     * merge anyway, unless something else stands against it by now.
+     * Takes what the computer says now. An edited message stays while it is
+     * the same pull request, merged into a commit of the same kind. The choice
+     * to merge anyway doesn't: what reads the same may be of a later commit,
+     * or of other checks.
      */
     fun taking(offer: MergeOffer): MergeQuestion {
         val earlier = this.offer
-        val message = offer.message?.takeUnless { edited && (earlier == null || earlier.verb == offer.verb) }
+        val message = offer.message?.takeUnless { edited && (earlier == null || earlier.verb == offer.verb && earlier.number == offer.number) }
         return copy(
             shown = shown ?: offer.commit,
             doing = Doing.Waiting,
@@ -69,9 +72,10 @@ data class MergeQuestion(
             body = message?.body ?: body,
             edited = edited && message == null,
             leftOut = if (message != null) offer.leftOut else leftOut,
-            anyway = anyway && earlier != null && earlier.against.containsAll(offer.against),
+            anyway = false,
             // However an attempt seemed to end.
             problem = problem.takeUnless { offer.merged },
+            lost = lost && !offer.merged,
         )
     }
 
@@ -134,16 +138,19 @@ suspend fun mergeConfirmed(
     explain: (Exception) -> String,
     show: (MergeQuestion) -> Unit,
 ): WorkDone? {
-    val merging = held.copy(doing = MergeQuestion.Doing.Merging, problem = null)
+    val merging = held.copy(doing = MergeQuestion.Doing.Merging, problem = null, lost = false)
     show(merging)
-    val problem = try {
+    val refused = try {
         return take(call)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        if (mayHaveBeenDone(e) && e is ConnectionLost) "The answer was lost, so it may have merged all the same." else explain(e)
+        val lost = mayHaveBeenDone(e)
+        merging.copy(
+            problem = if (lost && e is ConnectionLost) "The answer was lost, so it may have merged all the same." else explain(e),
+            lost = lost,
+        )
     }
-    // Something may stand against it that didn't when this was chosen.
-    askAboutMerge(merging.copy(anyway = false, problem = problem), ask, explain, show)
+    askAboutMerge(refused, ask, explain, show)
     return null
 }

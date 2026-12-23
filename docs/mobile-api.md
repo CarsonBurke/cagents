@@ -1235,7 +1235,8 @@ it that wasn't in `against`: `unavailable` says what. A merge without `anyway`
 despite something in `against`, or without a title for the commit it makes, is
 a `bad_request`. After either, read the question again. `outcome_unknown`, or a
 connection lost before the answer, means it may have merged: read the question
-again, which says whether it did, before another merge can be sent.
+again before another merge can be sent. `merged` says that it did. A merge still
+under way can finish after an answer without it, so keep saying it may have.
 
 ### Starting work
 

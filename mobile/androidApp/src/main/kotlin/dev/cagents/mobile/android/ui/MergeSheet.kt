@@ -53,6 +53,7 @@ internal fun mergeHeading(question: MergeQuestion, number: Long): String {
     val offer = question.offer
     return when {
         offer?.merged == true -> "#$number is merged"
+        question.lost && (question.doing == Doing.Unanswered || offer == null) -> "#$number may have merged"
         question.doing == Doing.Unanswered || offer?.held != null -> "#$number can't be merged now"
         offer == null -> "Merge #$number?"
         else -> "${offer.verb} into ${offer.base}?"
@@ -66,7 +67,7 @@ internal fun mergeHeading(question: MergeQuestion, number: Long): String {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: Long, live: Boolean) {
+internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: Long, unpushed: Boolean, live: Boolean) {
     val busy = question.doing == Doing.Merging
     val latestBusy by rememberUpdatedState(busy)
     // Back after a lost answer, whether it merged is known again.
@@ -88,6 +89,7 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
             val offer = question.offer
             Heading(mergeHeading(question, number))
             offer?.let { Subject(it) }
+            if (unpushed && offer?.merged != true) SheetNote("The computer has commits this pull request lacks. They won't be merged.")
             question.problem?.let { SheetProblem(it) }
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                 when {
@@ -102,7 +104,7 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
                     }
                     else -> {
                         // Before the message, so that none of it is out of sight below.
-                        if (offer.against.isNotEmpty()) Against(offer.against, question.anyway, enabled = question.editable) { model.editMerge { copy(anyway = it) } }
+                        if (offer.against.isNotEmpty()) Against(offer.against, question.anyway, enabled = question.doing == Doing.Waiting) { model.editMerge { copy(anyway = it) } }
                         if (offer.message != null) {
                             MergeMessage(question, model::editMerge)
                         } else {
@@ -120,7 +122,8 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
                     enabled = live && question.confirmed("") != null,
                     onClick = model::confirmMerge,
                 )
-                question.mayAskAgain -> GoOnButton("Try again", "", busy = false, enabled = live, onClick = model::askMerge)
+                question.mayAskAgain || offer != null && question.doing == Doing.Asking ->
+                    GoOnButton("Try again", "Checking…", busy = question.doing == Doing.Asking, enabled = live, onClick = model::askMerge)
                 question.doing != Doing.Asking -> GoOnButton("Close", "", busy = false, enabled = true) { model.merging = false }
             }
         }

@@ -52,9 +52,8 @@ class MergeQuestionTest {
         assertNull(question.confirmed("i"))
         val anyway = question.copy(anyway = true)
         assertEquals(true, anyway.confirmed("i")?.anyway)
-        assertTrue(anyway.taking(offer.copy(against = listOf(running))).anyway)
-        assertFalse(anyway.taking(offer.copy(against = listOf(running, "1 check didn't pass: lint"))).anyway)
-        assertFalse(MergeQuestion(anyway = true).taking(offer).anyway, "nothing was shown before")
+        val later = anyway.taking(offer.copy(seen = "two", commit = "b".repeat(40), against = listOf(running)))
+        assertNull(later.confirmed("i"), "it reads the same, of another commit")
     }
 
     @Test
@@ -76,6 +75,8 @@ class MergeQuestionTest {
         assertEquals("Say it", again.reopened("b").taking(offer).title)
         val merges = edited.taking(offer.copy(verb = "Merge", message = MergeWords("Merge pull request #7")))
         assertEquals("Merge pull request #7", merges.title)
+        // The branch may have another pull request by now.
+        assertEquals("Another (#8)", edited.taking(offer.copy(number = 8, message = MergeWords("Another (#8)"))).title)
         assertFalse(merges.edited)
     }
 
@@ -110,6 +111,7 @@ class MergeQuestionTest {
         val last = shown.last()
         assertEquals("A check failed since.", last.problem)
         assertEquals("two", last.offer?.seen)
+        assertFalse(last.lost)
         assertNull(last.confirmed("i"), "the choice to merge anyway was of something else")
     }
 
@@ -121,11 +123,15 @@ class MergeQuestionTest {
         assertEquals("The answer was lost, so it may have merged all the same.", unknown.problem)
         assertEquals(Doing.Unanswered, unknown.doing)
         assertNull(unknown.confirmed("i"))
-        assertTrue(unknown.mayAskAgain)
+        assertTrue(unknown.mayAskAgain && unknown.lost)
+        // Closed and opened again, or found still open, it may merge yet.
+        val open = unknown.reopened(null).taking(offer)
+        assertTrue(open.lost)
+        assertEquals(unknown.problem, open.problem)
         // Back, it had merged, whatever the attempt seemed to come to.
         askAboutMerge(unknown, { offer.copy(seen = null, held = "It's already merged.", merged = true) }, { it.message.orEmpty() }) { shown += it }
         assertNull(shown.last().problem)
-        assertTrue(shown.last().offer?.merged == true)
+        assertTrue(shown.last().offer?.merged == true && !shown.last().lost)
         assertFalse(shown.any { it.doing == Doing.Waiting && it.confirmed("i") != null })
     }
 }

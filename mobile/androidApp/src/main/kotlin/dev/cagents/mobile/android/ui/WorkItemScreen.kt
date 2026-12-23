@@ -227,6 +227,10 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
 
     /** Asks the person about merging it, the one press before the one that merges it. */
     fun openMerge() {
+        if (_merge.value?.doing == MergeQuestion.Doing.Merging) {
+            merging = true
+            return
+        }
         // The commit the page shows.
         val shown = _reading.value.pullRequest?.range?.substringAfter("..", "")?.ifEmpty { null }
         _merge.value = (_merge.value ?: MergeQuestion()).reopened(shown)
@@ -244,6 +248,7 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
         }
     }
 
+    /** The one lookup or merge under way: a later lookup takes the place of an earlier one, whatever that was for. */
     private var asking: Job? = null
 
     /** Changes what the person answers, except while the computer has it. */
@@ -254,7 +259,8 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
         val held = _merge.value ?: return
         val call = held.confirmed(item.id) ?: return
         _merge.value = held.copy(doing = MergeQuestion.Doing.Merging)
-        viewModelScope.launch {
+        asking?.cancel()
+        asking = viewModelScope.launch {
             val done = mergeConfirmed(call, held, vm::takeStep, { vm.mergeQuestion(item.id, it) }, vm::mergeFailure, ::showMerge) ?: return@launch
             _merge.value = null
             merging = false
@@ -331,7 +337,7 @@ fun WorkItemScreen(
         )
     }
     question?.takeIf { model.merging }?.let {
-        MergeSheet(model, it, it.offer?.number ?: item?.pullRequest?.number ?: 0, link.live)
+        MergeSheet(model, it, it.offer?.number ?: item?.pullRequest?.number ?: 0, unpushed = item?.unpushed == true, live = link.live)
     }
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
