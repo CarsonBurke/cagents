@@ -116,7 +116,8 @@ class Bounded(unittest.TestCase):
         self.assert_all_stopped()
 
     def test_a_process_in_the_middle_of_an_exec_is_still_a_member(self):
-        process = subprocess.Popen(["sleep", "300"], env=self.env | {bounded.MARK: "probe-1"})
+        identity = self.directory.name
+        process = subprocess.Popen(["sleep", "300"], env=self.env | {bounded.MARK: identity})
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
         read, readings = bounded.read_process, []
@@ -129,14 +130,14 @@ class Bounded(unittest.TestCase):
             readings.append(name)
             return b"old\0" if len(readings) == 1 else b""
         with mock.patch.object(bounded, "read_process", starting):
-            self.assertEqual(bounded.members("probe-1"), [process.pid])
+            self.assertEqual(bounded.members(identity), [process.pid])
         self.assertEqual(len(readings), 5)
 
     def test_a_process_without_an_environment_is_not_waited_for(self):
         process = subprocess.Popen(["sleep", "300"], env={})
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
-        self.assertTrue(wait_for(lambda: bounded.read_process(process.pid, "cmdline") == b"sleep\0300\0"))
+        self.assertTrue(wait_for(lambda: bounded.read_process(process.pid, "cmdline") == b"sleep\x00300\x00"))
         with mock.patch.object(bounded.time, "sleep", side_effect=AssertionError("waited")):
             self.assertEqual(bounded.environment(process.pid), b"")
 
