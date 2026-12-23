@@ -1151,9 +1151,11 @@ pub struct EndedTurn {
 #[cfg(feature = "host")]
 impl EndedTurn {
     /// Whether a Stop given at the publication `seen` was for a turn that is
-    /// over, while `current`, a later one, has started since.
-    pub fn stop_came_late(self, seen: u64, current: u64) -> bool {
-        seen <= self.generation && current > self.turn
+    /// over, while something later would be stopped by it: `current`, a turn
+    /// that has started since, or a prompt that waits to be given, where
+    /// `next_waiting` says that there is one.
+    pub fn stop_came_late(self, seen: u64, current: u64, next_waiting: bool) -> bool {
+        seen <= self.generation && (current > self.turn || (next_waiting && current == self.turn))
     }
 }
 

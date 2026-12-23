@@ -3105,7 +3105,7 @@ impl Cagents {
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
         if command == Command::Interrupt {
-            pending.saw = runtime.stops_only_seen();
+            pending.saw = runtime.name_seen_turn();
         }
         if runtime.session.launch.provider == Provider::Omp
             && matches!(command, Command::Prompt { .. })

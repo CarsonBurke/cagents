@@ -2638,15 +2638,20 @@ fn a_stop_is_late_only_once_a_confirmed_turn_ended_and_another_started() {
         apply_event(state, &mut indices, event);
         state.generation += 1;
     };
-    let late = |state: &Snapshot, seen| {
+    let late_before = |state: &Snapshot, seen, next_waiting| {
         state
             .ended_turn
-            .is_some_and(|ended| ended.stop_came_late(seen, state.turn_generation))
+            .is_some_and(|ended| ended.stop_came_late(seen, state.turn_generation, next_waiting))
     };
+    let late = |state: &Snapshot, seen| late_before(state, seen, false);
     apply(&mut state, Event::TurnStarted);
     apply(&mut state, Event::TurnStartConfirmed);
     let first = state.generation;
     assert!(!late(&state, first), "the turn still runs");
+    assert!(
+        !late_before(&state, first, true),
+        "whatever waits behind it"
+    );
     // An outcome can be an earlier turn's, told late.
     apply(
         &mut state,
@@ -2658,7 +2663,15 @@ fn a_stop_is_late_only_once_a_confirmed_turn_ended_and_another_started() {
     assert_eq!(state.ended_turn, None);
     apply(&mut state, Event::TurnSettled);
     assert!(!late(&state, first), "nothing runs that it could stop");
+    assert!(
+        late_before(&state, first, true),
+        "it would withdraw the next"
+    );
     let between = state.generation;
+    assert!(
+        !late_before(&state, between, true),
+        "given for the next one"
+    );
     apply(&mut state, Event::TurnStarted);
     assert!(late(&state, first));
     assert!(!late(&state, between), "given once the turn had ended");

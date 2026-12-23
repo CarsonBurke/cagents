@@ -5979,7 +5979,7 @@ fn a_stop_for_a_turn_that_ended_leaves_the_next_one_running() {
         std::fs::write(dir.path().join("next"), "").unwrap();
         let second = turn(2);
 
-        match seen {
+        let late = match seen {
             Seen::First => stop_seen(&host, CLIENT, chat, first),
             Seen::Second => stop_seen(&host, CLIENT, chat, second),
             Seen::Unsaid => process(
@@ -5989,10 +5989,12 @@ fn a_stop_for_a_turn_that_ended_leaves_the_next_one_running() {
                     chat_id: chat,
                     command: Command::Interrupt,
                 },
-            ),
+            )
+            .map(|_| false),
         }
         .unwrap();
         let case = format!("{provider:?}, {seen:?}");
+        assert_eq!(late, stopped == 0, "{case}");
         assert_eq!(interrupts.load(Ordering::SeqCst), stopped, "{case}");
         assert_eq!(handle.turn_generation(), 2, "{case}");
         handle.close().unwrap();

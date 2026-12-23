@@ -105,6 +105,7 @@ impl Cagents {
         };
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
+            | Action::StopCameLate(target, _)
             | Action::ProviderParkedBeforeSend(target, _)
             | Action::UnconfirmedBecame(target, _)
             | Action::AskDeliveringAgain(target) => Some(*target),
@@ -2201,6 +2202,7 @@ impl Cagents {
                     });
                 }
                 runtime.interrupt_armed = None;
+                runtime.forget_late_stop();
                 // Before the turn has begun, Stop also takes back what was
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
@@ -2736,6 +2738,23 @@ impl Cagents {
                     Task::none()
                 };
                 return Task::batch([restored, submit]);
+            }
+            Action::StopCameLate(target, id) => {
+                let pending = self
+                    .chat_runtime_mut(target)
+                    .is_some_and(|runtime| runtime.commands.iter().any(|pending| pending.id == id));
+                if !pending {
+                    return Task::none();
+                }
+                let finished =
+                    self.handle_chat_ui_inner(Action::CommandFinished(target, id, Ok(())));
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    // The reader stopped no turn: one stopped elsewhere holds
+                    // back what is written next, as it would have.
+                    runtime.followups_go = None;
+                    runtime.note_stop_came_late();
+                }
+                return finished;
             }
             Action::UnconfirmedBecame(target, answers) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

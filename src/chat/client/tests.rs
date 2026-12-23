@@ -8072,17 +8072,19 @@ fn a_stop_says_what_was_on_screen() {
                 frame.decode_payload::<ChatStop>().unwrap().seen,
             )
         };
-        let (taken, seen) = ask(server, codec);
-        assert_eq!(seen, 7);
-        let reply = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            taken,
-            handoff_proof(),
-            ChatStop::CAPABILITY,
-            ChatStopReply,
-        )
-        .unwrap();
-        ipc::write_frame(server, &reply.wire()).unwrap();
+        for (shown, late) in [(6, false), (7, true)] {
+            let (taken, seen) = ask(server, codec);
+            assert_eq!(seen, shown);
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                taken,
+                handoff_proof(),
+                ChatStop::CAPABILITY,
+                ChatStopReply { late },
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
         let (refused, seen) = ask(server, codec);
         assert_eq!(seen, 8);
         handoff_reply(
@@ -8097,7 +8099,8 @@ fn a_stop_says_what_was_on_screen() {
             )),
         );
     });
-    client.stop_from(client.place(), 7).unwrap();
+    assert_eq!(client.stop_from(client.place(), 6), Ok(false));
+    assert_eq!(client.stop_from(client.place(), 7), Ok(true));
     let refused = client.stop_from(client.place(), 8).unwrap_err();
     assert_eq!(refused.message, "The agent can't be stopped");
     assert!(client.inner.pending.lock().unwrap().is_empty());
@@ -8125,7 +8128,7 @@ fn an_older_daemon_is_sent_the_plain_stop() {
             },
         );
     });
-    client.stop_from(client.place(), 7).unwrap();
+    assert_eq!(client.stop_from(client.place(), 7), Ok(false));
     peer.join().unwrap();
 }
 

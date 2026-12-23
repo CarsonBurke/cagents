@@ -184,8 +184,8 @@ pub(super) fn stop(
     let gate = control_gate(host);
     let _shared = gate.shared();
     admit_shared_request(host, client_id, &request)?;
-    crate::host::chat::stop_seen(host, client_id, chat, seen)?;
-    reply::<ChatStop>(frame, proof, ChatStopReply, Vec::new())
+    let late = crate::host::chat::stop_seen(host, client_id, chat, seen)?;
+    reply::<ChatStop>(frame, proof, ChatStopReply { late }, Vec::new())
 }
 
 pub(super) fn open_history(

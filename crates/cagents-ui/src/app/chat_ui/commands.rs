@@ -105,7 +105,7 @@ pub(super) struct PendingCommand {
     /// turn has begun, and it is how the reader gets out of one slow to.
     at_once: bool,
     /// The publication on screen as the reader pressed Stop, where the turn
-    /// it showed is all there was to stop; see [`Runtime::stops_only_seen`].
+    /// it showed is all there was to stop; see [`Runtime::name_seen_turn`].
     pub(super) saw: Option<u64>,
 }
 
@@ -1767,6 +1767,18 @@ impl Runtime {
             && self.followups.is_empty()
             && self.commands.all_shown())
         .then_some(snapshot.generation)
+    }
+
+    /// What a Stop given now says was on screen, as [`Self::stops_only_seen`]
+    /// has it. Only one Stop says so of a publication: with the screen still
+    /// the same, another is for whatever runs, however far behind the screen
+    /// has fallen.
+    pub(super) fn name_seen_turn(&mut self) -> Option<u64> {
+        let seen = self
+            .stops_only_seen()
+            .filter(|seen| self.stop_named != Some(*seen))?;
+        self.stop_named = Some(seen);
+        Some(seen)
     }
 
     /// Takes back into the composer what was lined up behind a turn the
@@ -4477,6 +4489,42 @@ mod tests {
             publish(&mut app, card, change);
             assert_eq!(saw(&mut app, card, target), None);
         }
+    }
+
+    /// A window whose screen has fallen behind can still stop the agent: its
+    /// first Stop comes late and says so, and the next is for whatever runs.
+    #[test]
+    fn a_stop_that_came_late_says_so_and_the_next_stops_whatever_runs() {
+        let press = |app: &mut Cagents, card, target| {
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            let commands = &chat_runtime(app, card).commands;
+            let stop = commands.iter().find(|pending| pending.stops_turn());
+            stop.map(|pending| (pending.id, pending.saw))
+                .expect("the provider is told")
+        };
+        let (mut app, card, target) = holding_for_the_next_turn(&[]);
+        let shown = chat_runtime(&app, card).snapshot.generation;
+        let (late, saw) = press(&mut app, card, target);
+        assert_eq!(saw, Some(shown));
+
+        drop(app.update(Message::ChatUi(Action::StopCameLate(target, late))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), Some(composer_note::STOP_CAME_LATE));
+        assert!(!runtime.commands.stopping());
+        assert_eq!(runtime.followups_go, None, "the reader stopped no turn");
+
+        let (again, saw) = press(&mut app, card, target);
+        assert_eq!(saw, None, "the screen still shows what ended");
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        drop(app.update(Message::ChatUi(Action::CommandFinished(
+            target,
+            again,
+            Ok(()),
+        ))));
+
+        publish(&mut app, card, |snapshot| snapshot.turn_generation += 1);
+        let (_, saw) = press(&mut app, card, target);
+        assert_eq!(saw, Some(shown + 1), "the screen has caught up");
     }
 
     /// Stop moves the keyboard to the composer when it puts text there, and

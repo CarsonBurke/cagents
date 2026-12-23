@@ -3156,57 +3156,69 @@ pub(super) fn begin_admitted(
         }
         request => request,
     };
-    begin_claimed(host, client, request, |request| {
-        begin_inner(host, client, request)
-    })
+    begin_claimed(
+        host,
+        client,
+        request,
+        |_| Ok(false),
+        |request| begin_inner(host, client, request),
+    )
 }
 
-/// Stops `chat_id` for a person who saw its publication `seen`. A Stop for a
-/// turn that has ended leaves the later one that started since alone, and
-/// leaves no mark: that turn was not stopped, and what follows it still does.
-/// Between here and the provider a turn can still end; one the provider then
-/// starts is stopped, as by any Stop.
+/// Stops `chat_id` for a person who saw its publication `seen`, and says
+/// whether that came late. A Stop for a turn that has ended leaves the later
+/// one alone that has started since or is about to, and leaves no mark: that
+/// turn was not stopped, its agent keeps its owner, and what follows it still
+/// does. Between here and the provider a turn can still end; one the provider
+/// then starts is stopped, as by any Stop.
 pub(super) fn stop_seen(
     host: &SharedHost,
     client: ClientId,
     chat_id: TerminalId,
     seen: u64,
-) -> Result<ServerResponse, ProtocolError> {
-    let came_late = || {
+) -> Result<bool, ProtocolError> {
+    let came_late = |next_waiting| {
         let (handle, provider) = host
             .chat_presentation()
             .command_target(client, chat_id, false)?;
         // OMP can report one prompt as several turns, and older versions
         // don't say that they belong together.
-        Ok::<_, ProtocolError>(provider != Provider::Omp && handle.stop_came_late(seen))
+        Ok::<_, ProtocolError>(
+            provider != Provider::Omp && handle.stop_came_late(seen, next_waiting),
+        )
     };
-    if came_late()? {
-        return Ok(ServerResponse::Accepted);
+    if came_late(false)? {
+        return Ok(true);
     }
     let request = ClientRequest::ChatCommand {
         chat_id,
         command: crate::chat::Command::Interrupt,
     };
-    begin_claimed(host, client, request, |request| {
-        // The agent's gate can be held while its next turn is given.
-        if came_late()? {
-            Ok(Begun::Done(ServerResponse::Accepted))
-        } else {
-            begin_inner(host, client, request)
-        }
-    })
-    .and_then(|begun| match begun {
-        Begun::Done(response) => Ok(response),
-        Begun::Unanswered(unanswered) => unanswered.settle(),
-    })
+    let mut late = false;
+    let begun = begin_claimed(
+        host,
+        client,
+        request,
+        |next_waiting| {
+            late = came_late(next_waiting)?;
+            Ok(late)
+        },
+        |request| begin_inner(host, client, request),
+    )?;
+    if let Begun::Unanswered(unanswered) = begun {
+        unanswered.settle()?;
+    }
+    Ok(late)
 }
 
 /// Runs `apply` once `request` holds what a person's request to an agent
-/// takes.
+/// takes, unless `came_late`; see
+/// [`interactive_unless`](super::agent_execution::interactive_unless).
 fn begin_claimed(
     host: &SharedHost,
     client: ClientId,
     request: ClientRequest,
+    came_late: impl FnOnce(bool) -> Result<bool, ProtocolError>,
     apply: impl FnOnce(ClientRequest) -> Result<Begun, ProtocolError>,
 ) -> Result<Begun, ProtocolError> {
     #[cfg(target_os = "linux")]
@@ -3218,7 +3230,7 @@ fn begin_claimed(
     {
         return apply(request);
     }
-    super::agent_execution::interactive(host, client, request, apply)
+    super::agent_execution::interactive_unless(host, client, request, came_late, apply)
 }
 
 fn begin_inner(

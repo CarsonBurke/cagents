@@ -1523,9 +1523,10 @@ impl Handle {
         }
     }
     /// Whether a Stop given at the publication `seen` came late: the turn it
-    /// was for has ended, and a later one has started. False wherever that
-    /// isn't certain, such as from a helper that predates reporting it.
-    pub fn stop_came_late(&self, seen: u64) -> bool {
+    /// was for has ended, and a later one has started or, as `next_waiting`
+    /// says, waits to be given its prompt. False wherever that isn't certain,
+    /// such as from a helper that predates reporting it.
+    pub fn stop_came_late(&self, seen: u64, next_waiting: bool) -> bool {
         let (ended, current) = match &self.0 {
             Owner::Local(local) => {
                 let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1542,7 +1543,7 @@ impl Handle {
                 )
             }
         };
-        ended.is_some_and(|ended| ended.stop_came_late(seen, current))
+        ended.is_some_and(|ended| ended.stop_came_late(seen, current, next_waiting))
     }
     pub fn interrupt_subagents(&self) -> Vec<String> {
         match &self.0 {

@@ -505,9 +505,13 @@ pub struct ChatStop {
     pub seen: u64,
 }
 
-/// The Stop was taken, or came too late to be for the turn that runs now.
+/// The Stop was dealt with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatStopReply;
+pub struct ChatStopReply {
+    /// Whether it came late: the turn on screen had ended, so nothing was
+    /// stopped and the one after it runs on.
+    pub late: bool,
+}
 
 impl Operation for ChatStop {
     const CAPABILITY: Capability = Capability::ChatStop;
@@ -1704,7 +1708,7 @@ mod tests {
                 chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
                 seen: 300,
             },
-            &ChatStopReply,
+            &ChatStopReply { late: true },
         );
     }
 
