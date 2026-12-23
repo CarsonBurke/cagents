@@ -116,7 +116,7 @@
   /* Once the light captures exist, light mode shows them on light surfaces,
      as it does the phone, which is drawn in both. */
   :root:has(.shot picture[data-themes~="light"], .phone-frame) {
-    --app: #d7d7d7;
+    --app: #ffffff;
     --app-line: rgb(0 0 0 / 0.12);
     --app-focus: #1f6f62;
     --stage: linear-gradient(180deg, #ebe8e2, #e3dfd8);
