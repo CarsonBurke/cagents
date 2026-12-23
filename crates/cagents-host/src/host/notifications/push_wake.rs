@@ -347,6 +347,7 @@ fn run(
                 let now = Instant::now();
                 let outcome = wakes.poll(
                     now,
+                    now_seconds(),
                     reader,
                     &enrolments.phones,
                     finished,
@@ -434,10 +435,31 @@ struct Owed {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct OwedPhone {
-    /// Notices it was not woken for, with the wake each calls for.
-    notices: BTreeMap<i64, Wake>,
+    /// Notices it was not woken for.
+    notices: BTreeMap<i64, Unwoken>,
     /// Whether a notice it was woken for has been read since.
     clear: bool,
+}
+
+/// A notice a phone was not woken for yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Unwoken {
+    /// The wake it calls for.
+    wake: Wake,
+    /// When it was found, in seconds since the Unix epoch, which a later
+    /// daemon can tell its age from.
+    at: u64,
+}
+
+impl Unwoken {
+    /// How long a daemon that finds it at `now` may still wake a phone for it.
+    /// `None` once the push service would have dropped its wake.
+    fn remaining(self, now: u64) -> Option<Duration> {
+        self.wake
+            .ttl()
+            .checked_sub(Duration::from_secs(now.saturating_sub(self.at)))
+            .filter(|remaining| !remaining.is_zero())
+    }
 }
 
 impl Owed {
@@ -486,10 +508,10 @@ struct Lane {
     /// woken for, and for a phone registered at startup, those unread then.
     /// Reading one wakes the phone to withdraw it.
     shown: BTreeSet<i64>,
-    /// Notices that would have woken this phone while it watched, with the
-    /// wake each calls for. The app showed them only on its screen, so they
-    /// wake it once its watch ends, if still unread.
-    seen_live: BTreeMap<i64, Wake>,
+    /// Notices that would have woken this phone while it watched. The app
+    /// showed them only on its screen, so they wake it once its watch ends, if
+    /// still unread.
+    seen_live: BTreeMap<i64, Unwoken>,
     /// Whether the phone watched at the previous pass.
     watching: bool,
 }
@@ -522,24 +544,34 @@ fn cap_set(notices: &mut BTreeSet<i64>) {
 }
 
 struct Pending {
-    since: Instant,
+    /// How long a `Needs` wake is tried.
+    until: Instant,
     due: Instant,
     attempts: u32,
-    /// The notices this wake is for, with the wake each calls for.
-    notices: BTreeMap<i64, Wake>,
+    /// The notices this wake is for.
+    notices: BTreeMap<i64, Unwoken>,
     /// Whether a notice the phone was woken for has been read since.
     clear: bool,
 }
 
 impl Pending {
-    /// What the last daemon had yet to wake a phone for. A phone whose app was
-    /// showing its notices has the time to connect again, and isn't woken.
-    fn owed(owed: OwedPhone, now: Instant) -> Option<Self> {
+    /// What the last daemon had yet to wake a phone for, as long as it would
+    /// have tried: the daemon may have been away for days. A phone whose app
+    /// was showing its notices has the time to connect again, and isn't woken.
+    fn owed(owed: OwedPhone, now: Instant, wall: u64) -> Option<Self> {
+        let mut notices = owed.notices;
+        notices.retain(|_, notice| notice.remaining(wall).is_some());
+        let remaining = notices
+            .values()
+            .filter(|notice| notice.wake == Wake::Needs)
+            .filter_map(|notice| notice.remaining(wall))
+            .max()
+            .unwrap_or_default();
         let pending = Self {
-            since: now,
+            until: now + remaining,
             due: now + QUIET_COALESCE,
             attempts: 0,
-            notices: owed.notices,
+            notices,
             clear: owed.clear,
         };
         pending.wake().is_some().then_some(pending)
@@ -548,7 +580,7 @@ impl Pending {
     fn wake(&self) -> Option<Wake> {
         self.notices
             .values()
-            .copied()
+            .map(|notice| notice.wake)
             .max()
             .or(self.clear.then_some(Wake::Clear))
     }
@@ -556,7 +588,7 @@ impl Pending {
     /// Whether to stop trying `wake` after an attempt that failed.
     fn exhausted(&self, wake: Wake, now: Instant) -> bool {
         match wake {
-            Wake::Needs => now >= self.since + wake.ttl(),
+            Wake::Needs => now >= self.until,
             Wake::Done | Wake::Clear => self.attempts >= QUIET_ATTEMPTS,
         }
     }
@@ -597,11 +629,11 @@ impl Wakes {
     fn owed(&self) -> Option<Owed> {
         let phones = self.phones.iter().filter_map(|(phone, lane)| {
             let pending = lane.pending.as_ref();
-            let mut notices: BTreeMap<i64, Wake> = pending
+            let mut notices: BTreeMap<i64, Unwoken> = pending
                 .into_iter()
                 .flat_map(|pending| &pending.notices)
                 .chain(&lane.seen_live)
-                .map(|(ordinal, wake)| (*ordinal, *wake))
+                .map(|(ordinal, notice)| (*ordinal, *notice))
                 .collect();
             while notices.len() > MAX_OWED {
                 notices.pop_first();
@@ -616,10 +648,12 @@ impl Wakes {
     }
 
     /// Queues what changed since the last pass, then sends each phone's wake
-    /// once it is due. Returns the registrations to drop.
+    /// once it is due. `wall` is `now` in seconds since the Unix epoch.
+    /// Returns the registrations to drop.
     pub(super) fn poll(
         &mut self,
         now: Instant,
+        wall: u64,
         journal: &mut impl Attention,
         phones: &[Enrolment],
         finished: bool,
@@ -653,7 +687,7 @@ impl Wakes {
                     .filter(|ordinal| !owed.notices.contains_key(*ordinal))
                     .copied()
                     .collect();
-                lane.pending = Pending::owed(owed, now);
+                lane.pending = Pending::owed(owed, now, wall);
             }
             self.through = Some(through);
             self.polled = Some(now);
@@ -665,7 +699,7 @@ impl Wakes {
         if latest > through {
             for (ordinal, event) in journal.unread_notices_since(through, latest)? {
                 if let Some(wake) = classify(&event, finished) {
-                    news.insert(ordinal, wake);
+                    news.insert(ordinal, Unwoken { wake, at: wall });
                 }
             }
         }
@@ -708,7 +742,7 @@ impl Wakes {
             let fresh = news
                 .iter()
                 .filter(|(ordinal, _)| unread.contains(ordinal))
-                .map(|(ordinal, wake)| (*ordinal, *wake));
+                .map(|(ordinal, notice)| (*ordinal, *notice));
             if watching.is_watching(&enrolment.phone) {
                 // It sees these live, and withdraws what is read meanwhile.
                 if let Some(pending) = lane.pending.take() {
@@ -724,7 +758,7 @@ impl Wakes {
                 lane.watching = true;
                 continue;
             }
-            let mut notices: BTreeMap<i64, Wake> = fresh.collect();
+            let mut notices: BTreeMap<i64, Unwoken> = fresh.collect();
             if std::mem::take(&mut lane.watching) {
                 notices.append(&mut lane.seen_live);
             }
@@ -732,13 +766,13 @@ impl Wakes {
             let cleared = read && !watching.watched_since(&enrolment.phone, since);
             let incoming = notices
                 .values()
-                .copied()
+                .map(|notice| notice.wake)
                 .max()
                 .or(cleared.then_some(Wake::Clear));
             if let Some(incoming) = incoming {
                 let due = now + incoming.coalesce();
                 let pending = lane.pending.get_or_insert_with(|| Pending {
-                    since: now,
+                    until: now + Wake::Needs.ttl(),
                     due,
                     attempts: 0,
                     notices: BTreeMap::new(),
@@ -747,7 +781,7 @@ impl Wakes {
                 if incoming == Wake::Needs && pending.wake() != Some(Wake::Needs) {
                     // An urgent wake gets its own retry window, not the
                     // remainder of a quieter one it joins.
-                    pending.since = now;
+                    pending.until = now + Wake::Needs.ttl();
                     pending.attempts = 0;
                 }
                 pending.due = pending.due.min(due);

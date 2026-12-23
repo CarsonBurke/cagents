@@ -134,7 +134,11 @@ struct Fixture {
     urgencies: Vec<Urgency>,
     /// The phones watching their notices at each pass.
     watching: Watching,
+    began: Instant,
 }
+
+/// The time of day a [`Fixture`] began at.
+const BEGAN: u64 = 1_800_000_000;
 
 impl Fixture {
     fn new() -> Self {
@@ -146,6 +150,7 @@ impl Fixture {
             phone: enrolment("https://fcm.googleapis.com/fcm/send/phone"),
             urgencies: Vec::new(),
             watching: Watching::default(),
+            began: Instant::now(),
         }
     }
 
@@ -163,10 +168,12 @@ impl Fixture {
         mut answer: impl FnMut(Wake) -> Result<(), Failure>,
     ) -> (Vec<Wake>, Vec<Enrolment>) {
         let mut sent = Vec::new();
+        let wall = BEGAN + now.saturating_duration_since(self.began).as_secs();
         let urgencies = &mut self.urgencies;
         let gone = wakes
             .poll(
                 now,
+                wall,
                 &mut self.journal,
                 std::slice::from_ref(&self.phone),
                 finished,
@@ -517,6 +524,7 @@ fn a_pass_that_fails_partway_loses_no_wake() {
         wakes
             .poll(
                 later,
+                BEGAN,
                 &mut UnreadChecksFail(&mut fixture.journal),
                 std::slice::from_ref(&fixture.phone),
                 false,
@@ -916,6 +924,7 @@ fn a_clear_wakes_only_the_phones_that_were_woken_for_the_notice() {
         wakes
             .poll(
                 now,
+                BEGAN,
                 journal,
                 &phones,
                 false,
@@ -1051,5 +1060,50 @@ fn a_phone_that_watched_as_the_daemon_stopped_is_woken_unless_it_watches_again()
         let due = start + QUIET_COALESCE;
         let sent = fixture.poll(&mut wakes, due, false, ok).0;
         assert_eq!(sent, if returns { vec![] } else { vec![Wake::Needs] });
+    }
+}
+
+/// A daemon that was away for longer than a wake is worth sends none, and one
+/// that was away for less tries only for the time that was left.
+#[test]
+fn a_wake_left_by_the_last_daemon_keeps_its_age() {
+    for (kind, ttl) in [
+        (Kind::Waiting, Wake::Needs.ttl()),
+        (Kind::Succeeded, Wake::Done.ttl()),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut wakes = Wakes::default();
+        let start = Instant::now();
+        fixture.poll(&mut wakes, start, true, ok);
+        let notice = fixture.record(kind);
+        fixture.poll(&mut wakes, start, true, ok);
+
+        let days = start + 48 * HOUR;
+        let mut late = restarted(&wakes);
+        fixture.poll(&mut late, days, true, ok);
+        let due = days + QUIET_COALESCE;
+        assert_eq!(fixture.poll(&mut late, due, true, ok).0, []);
+        assert_eq!(late.owed().unwrap().phones, BTreeMap::new());
+        // It never showed, so reading it has nothing to clear.
+        fixture.journal.acknowledge(notice.id).unwrap();
+        fixture.poll(&mut late, due, true, ok);
+        let cleared = due + QUIET_COALESCE;
+        assert_eq!(fixture.poll(&mut late, cleared, true, ok).0, []);
+
+        let mut fixture = Fixture::new();
+        let mut wakes = Wakes::default();
+        fixture.poll(&mut wakes, start, true, ok);
+        fixture.record(kind);
+        fixture.poll(&mut wakes, start, true, ok);
+        let soon = start + ttl - Duration::from_secs(10 * 60);
+        let mut soon_after = restarted(&wakes);
+        fixture.poll(&mut soon_after, soon, true, ok);
+        let attempts =
+            fail_for_two_hours(&mut fixture, &mut soon_after, soon + QUIET_COALESCE, true);
+        assert!(!attempts.is_empty());
+        assert!(
+            attempts.iter().all(|at| *at < Duration::from_secs(10 * 60)),
+            "{attempts:?}"
+        );
     }
 }
