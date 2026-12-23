@@ -1,6 +1,7 @@
 //! Selecting and copying a comparison's text, driven through the pane's own
 //! view as the pointer and keyboard would drive it.
 use super::*;
+use crate::diff_view::build_diff;
 use crate::text_selection::document::Document as _;
 use cosmic::iced::advanced::clipboard::Kind;
 use cosmic::iced::advanced::mouse;

@@ -1808,6 +1808,7 @@ fn disk_comparison_view<'a>(
                 DiffMode::Inline => inline_diff_row_with_review(
                     model,
                     &model.inline_rows[row],
+                    None,
                     &palette,
                     gutter,
                     code_width,
@@ -1818,6 +1819,7 @@ fn disk_comparison_view<'a>(
                 DiffMode::Split => split_diff_row_with_review(
                     model,
                     &model.split_rows[row],
+                    None,
                     &palette,
                     gutter,
                     code_width,
