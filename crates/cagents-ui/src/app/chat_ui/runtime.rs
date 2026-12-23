@@ -3502,6 +3502,7 @@ impl Runtime {
             self.dismiss_image_viewer();
             self.deferred_hold = false;
             self.restore_find_disclosures();
+            self.find_navigation.whole.clear();
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());

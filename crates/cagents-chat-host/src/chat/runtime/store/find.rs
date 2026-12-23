@@ -141,6 +141,8 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         start,
         end: start,
         next: from,
+        newest: None,
+        since: None,
         done: false,
         earlier: Earlier::None,
     };
@@ -166,6 +168,9 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         // An item this version can't read is passed over: the window can't
         // show it either.
         if let Ok(item) = postcard::from_bytes::<Item>(metadata) {
+            if let Some(at) = item.started_at.or(item.at) {
+                found.since = Some(found.since.map_or(at, |since| since.min(at)));
+            }
             let id = row
                 .get_ref(0)?
                 .as_str()
@@ -209,6 +214,9 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
             item: ordinal,
             inside: None,
         };
+        if newer || found.newest.is_none() {
+            found.newest = Some(found.next);
+        }
     }
 }
 
@@ -447,6 +455,9 @@ mod tests {
             ]
         );
         assert_eq!((whole.start, whole.end), (40, 0));
+        let newest = whole.newest.unwrap();
+        let after = within(&store, "bold word", Start::After(newest), 1);
+        assert!(after.done && after.matches.is_empty());
 
         let (mut from, mut matches, mut answers) = (Start::Newest, Vec::new(), 0);
         loop {

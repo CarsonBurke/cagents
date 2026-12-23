@@ -143,6 +143,8 @@ pub struct PlaceholderPolicy {
     pub visit: bool,
     /// An explicit navigation request needs only its own alias.
     pub wanted: Option<Id>,
+    /// The alias it settles for where no row has that one.
+    pub otherwise: Option<Id>,
 }
 
 /// The identity of the rendered block at `path` within item `item`: the key
@@ -1873,7 +1875,13 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
         // anchoring without constructing their text or widget trees.
         let mut placeholders = PlaceholderPolicy::default();
         operation.custom(None, layout.bounds(), &mut placeholders);
-        let (indexes, wanted) = match (placeholders.visit, placeholders.wanted.as_ref()) {
+        let wanted = placeholders
+            .wanted
+            .as_ref()
+            .filter(|id| state.aliases.contains_key(*id))
+            .or(placeholders.otherwise.as_ref())
+            .or(placeholders.wanted.as_ref());
+        let (indexes, wanted) = match (placeholders.visit, wanted) {
             (true, _) => (state.aliased.as_slice(), None),
             (false, Some(id)) => (
                 state.aliases.get(id).map(Vec::as_slice).unwrap_or_default(),

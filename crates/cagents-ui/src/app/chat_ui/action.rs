@@ -558,6 +558,16 @@ pub enum Action {
     FindAvailable,
     FindRetry(Target),
     FindGroups(Target, u64, u64, u64, Option<find_navigation::RawResult>),
+    /// What the daemon found beyond the loaded window, by the search's epoch.
+    FindWhole(
+        Target,
+        u64,
+        find_navigation::whole::Ask,
+        Option<Result<Option<chat::find::Found>, String>>,
+    ),
+    /// The first and last item on screen, where a search starts from.
+    FindFrom(Target, Option<(String, String)>),
+    FindTryAgain(Target),
     FindHighlight(Target, u64),
     FindHighlighted(
         Target,
@@ -765,6 +775,8 @@ impl Action {
             | Self::DraftPermissionResolved(target, ..)
             | Self::ThumbnailLoaded(target, ..)
             | Self::FindGroups(target, ..)
+            | Self::FindWhole(target, ..)
+            | Self::FindFrom(target, ..)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1042,6 +1054,9 @@ impl Action {
             Self::FindAvailable => "FindAvailable",
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
+            Self::FindWhole(..) => "FindWhole",
+            Self::FindFrom(..) => "FindFrom",
+            Self::FindTryAgain(..) => "FindTryAgain",
             Self::FindHighlight(..) => "FindHighlight",
             Self::FindHighlighted(..) => "FindHighlighted",
             Self::SelectionRequested(..) => "SelectionRequested",
@@ -1128,6 +1143,8 @@ impl Action {
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
                 | Self::FindGroups(..)
+                | Self::FindWhole(..)
+                | Self::FindFrom(..)
                 | Self::FindHighlight(..)
                 | Self::FindHighlighted(..)
                 | Self::FindResume(..)

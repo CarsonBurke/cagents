@@ -3260,6 +3260,10 @@ impl ClientHandle {
             .remove(&id);
         result
     }
+    /// Whether this chat's daemon finds text in a conversation.
+    pub fn finds(&self) -> bool {
+        self.inner.can_find
+    }
     /// Finds text in the whole cached conversation. `None` where the daemon,
     /// or the process that holds the conversation, predates the search. Call
     /// off the UI thread.

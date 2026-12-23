@@ -722,6 +722,7 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
                 offset: 800.0,
                 exact: true,
                 stage: 3,
+                in_view: false,
                 shape_pending: None,
                 horizontal: vec![],
             },
@@ -2083,6 +2084,7 @@ fn pending_child_switch_and_current_find_preserve_their_own_native_reader_contex
             offset: 200.0,
             exact: true,
             stage: 0,
+            in_view: false,
             shape_pending: None,
             horizontal: vec![],
         },
@@ -2167,6 +2169,7 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
             offset: 200.0,
             exact: true,
             stage: 0,
+            in_view: false,
             shape_pending: None,
             horizontal: vec![],
         },
@@ -2821,7 +2824,7 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
     use iced::futures::StreamExt;
     let mut task = iced::runtime::task::into_stream(find_anchor(
         stale_target,
-        item_id("opaque-item"),
+        [item_id("opaque-item"), item_id("opaque-item")],
         wanted_state.guard(),
     ))
     .unwrap();
@@ -2863,6 +2866,7 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
                     offset,
                     exact: false,
                     stage: 0,
+                    in_view: false,
                     shape_pending: None,
                     horizontal: horizontal
                         .map(|x| vec![(owned_horizontal_id.clone(), x)])
@@ -3020,6 +3024,7 @@ fn queued_find_operations_check_live_intent_and_document_before_native_scroll() 
         offset: 600.0,
         exact: true,
         stage: 3,
+        in_view: false,
         shape_pending: None,
         horizontal: Vec::new(),
     };
@@ -3162,6 +3167,7 @@ fn find_corrections_preserve_their_intent_but_native_nested_wheels_cancel_it() {
                     offset: 600.0,
                     exact: true,
                     stage: 3,
+                    in_view: false,
                     shape_pending: None,
                     horizontal: Vec::new(),
                 },

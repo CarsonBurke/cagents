@@ -111,6 +111,17 @@ impl Calendar {
         day(date, self.today())
     }
 
+    /// The date of `at` within a sentence: `Dec 4`, and `Dec 4, 2025` once it
+    /// is not this year's.
+    pub fn date(&self, at: Timestamp) -> String {
+        let date = at.to_zoned(self.zone.clone()).date();
+        if date.year() == self.today().year() {
+            date.strftime("%b %-d").to_string()
+        } else {
+            date.strftime("%b %-d, %Y").to_string()
+        }
+    }
+
     /// When `at` happened, as a reader glancing back at it wants it: how long
     /// ago while that is minutes or hours, then the day by name and the time,
     /// then the date. `Just now`, `5 min ago`, `3 hours ago`, `Yesterday at
@@ -402,6 +413,13 @@ mod tests {
             Calendar::new(at(now), TimeZone::UTC).moment(next),
             "Tomorrow at 00:30"
         );
+    }
+
+    #[test]
+    fn a_date_names_its_year_only_when_it_is_another() {
+        let calendar = calendar("2026-03-20T12:00:00Z", "UTC");
+        assert_eq!(calendar.date(at("2026-03-14T08:00:00Z")), "Mar 14");
+        assert_eq!(calendar.date(at("2025-12-04T08:00:00Z")), "Dec 4, 2025");
     }
 
     #[test]

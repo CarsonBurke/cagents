@@ -1431,6 +1431,8 @@ mod tests {
             start: 5,
             end: 3,
             next: place,
+            newest: Some(place),
+            since: Some(1_700_000_000_000),
             done: false,
             earlier: Earlier::Loading,
         }));

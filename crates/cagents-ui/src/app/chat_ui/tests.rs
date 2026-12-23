@@ -6340,17 +6340,17 @@ fn find_actions_restore_automatic_disclosures_and_keep_explicit_choices() {
         runtime.find_matches.iter().collect::<Vec<_>>(),
         vec!["prompt"]
     );
-    assert!(
-        ["automatic", "manual", "changed"]
-            .iter()
-            .all(|id| runtime.expanded.contains(*id))
+    // The reader is at the end, so the last match opens, and only that one.
+    assert_eq!(
+        runtime.expanded,
+        HashSet::from(["manual".into(), "changed".into()])
     );
     assert_eq!(runtime.opened.get("prompt"), Some(&true));
     assert!(
         runtime.commands.is_idle(),
         "Find must not send provider commands"
     );
-    assert_eq!(output_count(runtime, &renderer, &mut rendered_tree), 3);
+    assert_eq!(output_count(runtime, &renderer, &mut rendered_tree), 2);
     // Explicitly close and reopen one automatic row: its final open choice
     // belongs to the user and survives a new query and search closure.
     drop(app.handle_chat_ui(Action::Toggle(target, "changed".into())));
@@ -10136,11 +10136,10 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
         "Find ownership must follow the pruned child choice budget"
     );
     assert!(runtime.child_expanded["same-child"].contains(&last_item));
-    // A step drawn as one row opens its tool call for the match.
-    assert!(runtime.child_expanded["same-child"].contains(&last_part));
+    // Only the match the reader is at is open.
+    assert!(!runtime.child_expanded["same-child"].contains(&last_part));
     drop(app.handle_chat_ui(Action::Toggle(target, last_item.clone().into())));
     drop(app.handle_chat_ui(Action::Toggle(target, last_item.clone().into())));
-    drop(app.handle_chat_ui(Action::Toggle(target, last_part.clone().into())));
     drop(app.handle_chat_ui(Action::Toggle(target, last_part.clone().into())));
     drop(app.handle_chat_ui(Action::CloseFind(target)));
     let runtime = chat_runtime(&app, card);
@@ -10201,7 +10200,7 @@ fn selected_child_find_searches_visible_scope_and_preserves_explicit_disclosures
             .collect::<Vec<_>>(),
         vec!["same#opaque-id"]
     );
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(find_navigation::step_for_test(&mut app, target, true));
     assert!(chat_runtime(&app, card).child_expanded["two"].contains("same#opaque-id"));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("one".into()))));
     let runtime = chat_runtime(&app, card);

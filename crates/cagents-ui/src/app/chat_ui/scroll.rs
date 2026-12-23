@@ -665,6 +665,8 @@ pub struct LogicalLocation {
     pub offset: f32,
     pub exact: bool,
     pub stage: u8,
+    /// Whether all of it is on screen already, so nothing has to move.
+    in_view: bool,
     pub(super) shape_pending: Option<flow_layout::PendingGeometry>,
     horizontal: Vec<(Id, f32)>,
 }
@@ -678,6 +680,13 @@ fn finite_bounds(bounds: Rectangle) -> bool {
     [bounds.x, bounds.y, bounds.width, bounds.height]
         .into_iter()
         .all(f32::is_finite)
+}
+
+/// The part of the content a transcript shows, less what fades at its edges.
+fn in_sight(viewport: Rectangle, translation: Vector) -> std::ops::Range<f32> {
+    let top = viewport.y + translation.y;
+    top + crate::interaction::OVERFLOW_FADE
+        ..top + viewport.height - crate::interaction::OVERFLOW_FADE
 }
 
 /// Widget operations visit every mounted card. Only descendants of the
@@ -720,6 +729,7 @@ struct LocateLogical {
     byte: usize,
     content: Option<Rectangle>,
     viewport: Option<Rectangle>,
+    sight: std::ops::Range<f32>,
     found: Option<(Rectangle, u8)>,
     frames: Vec<(Id, Rectangle, Rectangle)>,
     pending: Option<(Id, Rectangle, Rectangle)>,
@@ -777,12 +787,13 @@ impl Operation<Option<LogicalLocation>> for LocateLogical {
         id: Option<&Id>,
         viewport: Rectangle,
         content: Rectangle,
-        _: Vector,
+        translation: Vector,
         _: &mut dyn operation::Scrollable,
     ) {
         if id == Some(&self.scroll) && self.scope.enter_root() {
             self.content = Some(content);
             self.viewport = Some(viewport);
+            self.sight = in_sight(viewport, translation);
         } else if self.scope.active
             && let Some(id) = id
         {
@@ -840,6 +851,8 @@ impl Operation<Option<LogicalLocation>> for LocateLogical {
                     offset: travel - from_top,
                     exact: stage == 3 && self.shape_pending.is_none(),
                     stage,
+                    in_view: found.y >= self.sight.start
+                        && found.y + found.height <= self.sight.end,
                     shape_pending: self.shape_pending,
                     horizontal: self.horizontal.clone(),
                 };
@@ -863,6 +876,7 @@ pub(super) fn locate_logical(
         byte,
         content: None,
         viewport: None,
+        sight: 0.0..0.0,
         found: None,
         frames: Vec::new(),
         pending: None,
@@ -986,10 +1000,12 @@ impl<T: 'static> Operation<T> for ApplyFind {
             return;
         }
         if id == Some(&self.scroll) && self.scope.enter_root() {
-            state.scroll_to(iced::widget::scrollable::AbsoluteOffset {
-                x: None,
-                y: Some(self.location.offset),
-            });
+            if !self.location.in_view {
+                state.scroll_to(iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(self.location.offset),
+                });
+            }
         } else if self.scope.active
             && let Some((_, x)) = self
                 .location
@@ -1019,9 +1035,11 @@ pub(super) fn apply_find_location(
         document,
     })
 }
+/// Brings the row `anchor` names on screen, or the one `otherwise` names
+/// where no row is `anchor`'s own.
 pub(super) fn find_anchor(
     target: Target,
-    anchor: Id,
+    [anchor, otherwise]: [Id; 2],
     intent: find_navigation::Intent,
 ) -> iced::Task<Message> {
     struct Anchor {
@@ -1029,10 +1047,13 @@ pub(super) fn find_anchor(
         scope: TranscriptScope,
         scroll: Id,
         anchor: Id,
+        otherwise: Id,
         intent: find_navigation::Intent,
         content: Option<Rectangle>,
         found: Option<Rectangle>,
+        settled_for: Option<Rectangle>,
         viewport: Option<Rectangle>,
+        sight: std::ops::Range<f32>,
     }
     impl<T: 'static> Operation<T> for Anchor {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
@@ -1047,12 +1068,13 @@ pub(super) fn find_anchor(
             id: Option<&Id>,
             viewport: Rectangle,
             content: Rectangle,
-            _: Vector,
+            translation: Vector,
             _: &mut dyn operation::Scrollable,
         ) {
             if id == Some(&self.scroll) && self.scope.enter_root() {
                 self.content = Some(content);
                 self.viewport = Some(viewport);
+                self.sight = in_sight(viewport, translation);
             }
         }
         fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
@@ -1062,23 +1084,39 @@ pub(super) fn find_anchor(
                 && let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>()
             {
                 policy.wanted = Some(self.anchor.clone());
+                policy.otherwise = Some(self.otherwise.clone());
             }
         }
         fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-            if self.scope.active && id == Some(&self.anchor) {
+            if !self.scope.active {
+                return;
+            }
+            if id == Some(&self.anchor) {
                 self.found = Some(bounds);
+            } else if id == Some(&self.otherwise) {
+                self.settled_for = Some(bounds);
             }
         }
         fn finish(&self) -> operation::Outcome<T> {
             if !self.intent.current() {
                 return operation::Outcome::None;
             }
-            let Some(((content, viewport), found)) =
-                self.content.zip(self.viewport).zip(self.found)
+            let Some(((content, viewport), found)) = self
+                .content
+                .zip(self.viewport)
+                .zip(self.found.or(self.settled_for))
             else {
                 return operation::Outcome::None;
             };
             if !finite_bounds(content) || !finite_bounds(viewport) || !finite_bounds(found) {
+                return operation::Outcome::None;
+            }
+            // A row on screen is where the reader is looking: only its text
+            // is brought in, where that is not.
+            if self.found.is_some()
+                && found.y < self.sight.end
+                && found.y + found.height > self.sight.start
+            {
                 return operation::Outcome::None;
             }
             let travel = (content.height - viewport.height).max(0.0);
@@ -1096,6 +1134,7 @@ pub(super) fn find_anchor(
                             .clamp(0.0, travel),
                     exact: false,
                     stage: 0,
+                    in_view: false,
                     shape_pending: None,
                     horizontal: Vec::new(),
                 },
@@ -1107,10 +1146,86 @@ pub(super) fn find_anchor(
         scope: TranscriptScope::default(),
         scroll: card_control_id(target.card, "chat-transcript"),
         anchor,
+        otherwise,
         intent,
         content: None,
         found: None,
+        settled_for: None,
         viewport: None,
+        sight: 0.0..0.0,
+    })
+}
+
+/// The first and last of `rows` on screen, which are in the transcript's order.
+pub(super) fn items_on_screen(
+    target: Target,
+    rows: Vec<(Id, String)>,
+) -> iced::Task<Option<(String, String)>> {
+    struct Shown {
+        target: Target,
+        scope: TranscriptScope,
+        scroll: Id,
+        rows: HashMap<Id, usize>,
+        items: Vec<String>,
+        sight: std::ops::Range<f32>,
+        shown: Option<(usize, usize)>,
+    }
+    impl Operation<Option<(String, String)>> for Shown {
+        fn traverse(
+            &mut self,
+            visit: &mut dyn FnMut(&mut dyn Operation<Option<(String, String)>>),
+        ) {
+            let before = self.scope.begin();
+            visit(self);
+            self.scope.restore(before);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            viewport: Rectangle,
+            _: Rectangle,
+            translation: Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&self.scroll) && self.scope.enter_root() {
+                self.sight = in_sight(viewport, translation);
+            }
+        }
+        fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+            if let Some(marker) = state.downcast_ref::<FindCorrection>() {
+                self.scope.authorize(marker.target, self.target);
+            } else if self.scope.active
+                && let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>()
+            {
+                policy.visit = true;
+            }
+        }
+        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+            if self.scope.active
+                && bounds.y < self.sight.end
+                && bounds.y + bounds.height > self.sight.start
+                && let Some(&row) = id.and_then(|id| self.rows.get(id))
+            {
+                let (first, last) = self.shown.unwrap_or((row, row));
+                self.shown = Some((first.min(row), last.max(row)));
+            }
+        }
+        fn finish(&self) -> operation::Outcome<Option<(String, String)>> {
+            operation::Outcome::Some(
+                self.shown
+                    .map(|(first, last)| (self.items[first].clone(), self.items[last].clone())),
+            )
+        }
+    }
+    let (ids, items): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    iced::advanced::widget::operate(Shown {
+        target,
+        scope: TranscriptScope::default(),
+        scroll: card_control_id(target.card, "chat-transcript"),
+        rows: ids.into_iter().zip(0..).collect(),
+        items,
+        sight: 0.0..0.0,
+        shown: None,
     })
 }
 
