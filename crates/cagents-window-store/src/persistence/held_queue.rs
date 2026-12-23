@@ -15,7 +15,7 @@ use std::borrow::Cow;
 
 /// What of a chat's stored draft waits in its queue, and the draft without it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct ReaderHeld {
+pub(crate) struct ReaderHeld {
     /// Each with its place in the queue.
     held: Vec<(usize, UpdateHeldPrompt)>,
     #[serde(default)]
