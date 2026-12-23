@@ -218,6 +218,10 @@ with open({str(self.prunes)!r}, 'a') as out:
     out.write(json.dumps([sys.argv[1:], os.environ.get('CAGENTS_BUILD_PRUNE_ROOTS')]) + '\\n')
 ''')
         pruner.chmod(0o755)
+        # Never the host's own bundles.
+        prebuilt = patch.object(sentinel, "PREBUILD_STORE", self.root / "no-bundles")
+        prebuilt.start()
+        self.addCleanup(prebuilt.stop)
         self.pruner = patch.object(sentinel, "PRUNER", pruner)
         self.pruner.start()
         self.addCleanup(self.pruner.stop)
@@ -1945,6 +1949,50 @@ if Path('warning-' + lane).exists():
         self.assertEqual(calls, ["comment", "close", "close"])
         self.assertEqual(json.loads((self.state / "watcher-issue.json").read_text()),
                          {"github_repository": "fixture/repository", "issue": 42})
+
+    def test_release_bundles_that_stopped_coming_are_reported_until_they_resume(self):
+        prebuilder = self.root / "prebuild-release"
+        answer = self.root / "answer"
+        prebuilder.write_text(f"""#!/bin/sh
+echo "$CAGENTS_PREBUILD_HANDED_OVER $*" >> {self.root}/asked
+cat {answer}
+""")
+        prebuilder.chmod(0o755)
+        store = self.root / "prebuilt"
+        self.tick()
+
+        def issues(problem=None, after=sentinel.PREBUILD_CHECK_SECONDS, text=None):
+            answer.write_text(text if text is not None else json.dumps({"problem": problem}))
+            before = len(self.recorded())
+            self.now += after
+            with patch.object(sentinel, "PREBUILDER", prebuilder), patch.object(sentinel, "PREBUILD_STORE", store):
+                self.tick()
+            return [entry for entry in self.recorded()[before:] if entry[0] == "issue"]
+
+        # A host that makes no bundles is not asked for any.
+        self.assertEqual(issues("nothing is built"), [])
+        self.assertFalse((self.root / "asked").exists())
+        store.mkdir()
+        self.assertEqual(issues(), [])
+        self.assertEqual((self.root / "asked").read_text(),
+                         f"1 --repository {self.repo} --store {store} --sentinel-state {self.state} status --json\n")
+        # Asked hourly, however often it ticks.
+        self.assertEqual(issues("the cache is refused", after=120), [])
+        opened = issues("the cache is refused")
+        self.assertEqual([entry[1] for entry in opened], ["list", "create"])
+        self.assertIn(sentinel.PREBUILD_TITLE, opened[1])
+        self.assertIn("the cache is refused", opened[1][opened[1].index("--body") + 1])
+        self.assertEqual(issues("the cache is refused"), [])
+        self.assertEqual([entry[1] for entry in issues("another reason")], ["edit", "reopen"])
+        self.assertEqual([entry[1] for entry in issues()], ["comment", "close"])
+        self.assertEqual(issues(), [])
+        # A prebuilder that can't answer is a problem of its own.
+        broken = issues(text="Traceback")
+        self.assertEqual([entry[1] for entry in broken], ["edit", "reopen"])
+        self.assertIn("status exited 0", broken[0][broken[0].index("--body") + 1])
+        # One that can't start stops no tick.
+        prebuilder.chmod(0o644)
+        self.assertEqual(issues(), [])
 
     def test_checkout_cannot_overwrite_an_ignored_file_that_the_new_tip_tracks(self):
         filename = "ignored-build-output"
