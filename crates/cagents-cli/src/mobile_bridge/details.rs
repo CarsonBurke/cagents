@@ -82,11 +82,20 @@ impl Request {
 /// between pages, even when it follows several conversations.
 #[derive(Default)]
 pub struct Shared {
+    /// Whether the phone may see the files an agent shows, see [`pictures`].
+    pub files: bool,
     slot: Arc<()>,
     image: Mutex<Option<ImageTransfer>>,
 }
 
 impl Shared {
+    pub fn new(files: bool) -> Self {
+        Self {
+            files,
+            ..Self::default()
+        }
+    }
+
     // Only the bridge's input thread admits requests. The worker keeps the
     // returned lease until it can answer, including while the daemon reads.
     pub fn reserve(&self) -> Option<Arc<()>> {
@@ -417,8 +426,13 @@ pub fn read(
             }))
         }
         (Request::Image { picture, .. }, _) => {
-            let source =
-                pictures::find(item, picture.as_deref(), &scope.directory).ok_or_else(no_detail)?;
+            let source = pictures::find(
+                item,
+                picture.as_deref(),
+                &scope.directory,
+                scope.shared.files,
+            )
+            .ok_or_else(no_detail)?;
             scope.image_page(source, binding, cursor)
         }
         _ => Err(no_detail()),
@@ -1211,7 +1225,7 @@ mod tests {
 
     #[test]
     fn an_image_without_a_receipt_is_read_only_where_a_tool_named_its_file() {
-        let nowhere = Scope::new(Arc::default(), PathBuf::new());
+        let nowhere = Scope::new(Arc::new(Shared::new(true)), PathBuf::new());
         let refused = |page: Result<Page, api::Error>| {
             matches!(
                 page,
@@ -1249,7 +1263,7 @@ mod tests {
 
     #[test]
     fn a_picture_goes_on_from_its_page_and_only_a_picture_is_sent() {
-        let scope = Scope::new(Arc::default(), PathBuf::from("/project"));
+        let scope = Scope::new(Arc::new(Shared::new(true)), PathBuf::from("/project"));
         let snapshot = image(chat::Role::Assistant, "/shots/a.png");
         let open = || match read_image(&snapshot, &scope, None, None) {
             Ok(Page::Daemon(read)) => read,

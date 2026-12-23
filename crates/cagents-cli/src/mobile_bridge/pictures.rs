@@ -4,7 +4,10 @@
 //! The phone names a picture by its item and an ID made here, never by a
 //! path. Only an agent's own text and the image items its tools returned name
 //! files; what the person wrote could name any file through a phone that may
-//! only read. A picture on the web is never fetched, here or by the phone:
+//! only read. An agent can be led to name a file too, by a page it read, so
+//! only a phone that may start work, which could have an agent read any file
+//! out, is shown the files; another opens the images the computer stored, as
+//! before. A picture on the web is never fetched, here or by the phone:
 //! that would tell its host about the conversation.
 
 use std::{
@@ -44,12 +47,19 @@ pub enum Source<'a> {
     File(PathBuf),
 }
 
-/// The picture of `item` that a phone names, or the one an image item is.
+/// The picture of `item` that a phone names, or the one an image item is; a
+/// file only for a phone that may see `files`.
 pub fn find<'a>(
     item: &'a chat::Item,
     picture: Option<&str>,
     directory: &Path,
+    files: bool,
 ) -> Option<Source<'a>> {
+    let source = named(item, picture, directory)?;
+    (files || matches!(source, Source::Stored(_))).then_some(source)
+}
+
+fn named<'a>(item: &'a chat::Item, picture: Option<&str>, directory: &Path) -> Option<Source<'a>> {
     match &item.content {
         chat::ItemContent::Image {
             path, reference, ..
@@ -129,12 +139,27 @@ fn located(address: &str, directory: &Path) -> Option<PathBuf> {
 
 /// What is known of the files a conversation shows, so that text still
 /// arriving doesn't read them again.
-#[derive(Debug, Default)]
-pub struct Known(HashMap<PathBuf, (FileStamp, Header)>);
+#[derive(Debug)]
+pub struct Known {
+    /// Whether the phone may see the files.
+    files: bool,
+    headers: HashMap<PathBuf, (FileStamp, Header)>,
+}
 
 impl Known {
-    /// The pictures `item` shows, as the phone is told of them.
+    pub fn new(files: bool) -> Self {
+        Self {
+            files,
+            headers: HashMap::new(),
+        }
+    }
+
+    /// The pictures `item` shows, as the phone is told of them: none, nor
+    /// whether a file exists, to one that may not see the files.
     pub fn of(&mut self, item: &chat::Item, directory: &Path) -> Vec<api::Picture> {
+        if !self.files {
+            return Vec::new();
+        }
         if let chat::ItemContent::Image {
             path, reference, ..
         } = &item.content
@@ -189,7 +214,7 @@ impl Known {
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                self.0.remove(path);
+                self.headers.remove(path);
                 return (
                     unavailable(if error.kind() == std::io::ErrorKind::NotFound {
                         "This picture isn’t on the computer."
@@ -204,13 +229,13 @@ impl Known {
             return (unavailable(NOT_A_PICTURE), None);
         }
         let stamp = FileStamp::of(&metadata);
-        let header = match self.0.get(path) {
+        let header = match self.headers.get(path) {
             Some((held, header)) if *held == stamp => *header,
             _ => {
                 let Ok(header) = read_header(path) else {
                     return (unavailable("The computer can’t open this picture."), None);
                 };
-                self.0.insert(path.to_path_buf(), (stamp, header));
+                self.headers.insert(path.to_path_buf(), (stamp, header));
                 header
             }
         };

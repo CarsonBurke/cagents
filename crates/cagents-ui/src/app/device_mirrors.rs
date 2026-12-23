@@ -332,6 +332,7 @@ fn apply_device_update(copy: &mut RegistryCopy, update: ModelUpdate) -> bool {
         ModelUpdate::ViewRefused { .. }
         | ModelUpdate::RetitleRefused { .. }
         | ModelUpdate::ChannelCreationRefused { .. }
+        | ModelUpdate::StripChannelAnswered { .. }
         | ModelUpdate::RestoreCanonicalTitle
         | ModelUpdate::AgentLabels(_)
         | ModelUpdate::ReopenFailed { .. }

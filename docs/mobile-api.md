@@ -52,8 +52,10 @@ running.
 
 That line lets the key run the bridge; it doesn't allow the phone anything.
 The daemon keeps which phones the person allowed, by key fingerprint, and how
-much: to follow and answer agents, or also to [start work](#starting-work)
-and to [commit, push and open pull requests](#committing-pushing-and-pull-requests). It changes that only for the person: when
+much: to follow and answer agents, or also to [start work](#starting-work),
+to [commit, push and open pull requests](#committing-pushing-and-pull-requests)
+and to [merge them](#merging). A phone gets no more than the person was asked
+about: one allowed before phones could merge can't until they allow it again. It changes that only for the person: when
 they pair a phone, answer for one in the desktop's phone menu, or run one of
 these in their own terminal:
 
@@ -66,7 +68,7 @@ cagents mobile remove PHONE
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
 `authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
-`start_work` and `publish` in `withheld` (see [Features](#features)). When the person allows
+`start_work`, `publish`, `merge` and `pictures` in `withheld` (see [Features](#features)); one allowed all but merging has only `merge` there. When the person allows
 a phone more or less, or removes it, the bridges it has open say goodbye and
 exit; the next connection is served what the person allows by then.
 
@@ -256,6 +258,7 @@ clock, so count how long until one from it: the phone's own may be off.
 | `terminal_history` | `terminal.history`, and a `terminal_screen`'s `earlier`: reading what a watched terminal agent printed above its screen. See [What is above the screen](#what-is-above-the-screen). |
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
 | `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to allow it. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
+| `merge` | `work.merge_question` and `work.merge`: merging a pull request, with all that stands against it shown first. Only for a phone allowed to, and only while the computer's background service can merge. See [Merging](#merging). |
 | `attach_files` | `file.stage`, `file.discard` and `conversation.send_files`: up to 5 files that aren't images, such as a log or a PDF, with one message. See [Files](#files). |
 | `resume_uploads` | `file.resume`: a file whose connection dropped goes on from what the computer has. See [Files](#files). |
 | `message_keys` | The welcome's `service`, a message's `key`, and `message.outcome`: finding out what became of a message whose answer was lost. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
@@ -263,7 +266,7 @@ clock, so count how long until one from it: the phone's own may be off.
 | `history` | `history.search`, and, for a phone paired to start work, `history.reopen` and `history.resume`: finding the conversations the computer's providers keep and going on with one. See [Saved conversations](#saved-conversations). |
 | `usage` | `accounts.read`, for a phone paired to start work, and each session's `limit`: what the computer's accounts have left and when it resets, and which agents ran out. See [Accounts and usage limits](#accounts-and-usage-limits). |
 | `account_default` | `accounts.set_default`, for a phone paired to start work, with the accounts' `revision` and `id` and a provider's `shells`: choosing the account new agents start on. See [Accounts and usage limits](#accounts-and-usage-limits). |
-| `pictures` | An item's `pictures`, and `conversation.image`'s `picture`: the pictures an answer shows and those an agent's tools returned, with their sizes. See [Pictures in an answer](#pictures-in-an-answer). |
+| `pictures` | For a phone paired to start work, an item's `pictures`, and `conversation.image`'s `picture`: the pictures an answer shows and those an agent's tools returned, with their sizes. See [Pictures in an answer](#pictures-in-an-answer). |
 | `limit_waits` | `limit.read`, and, for a phone paired to start work, `limit.change`: how a conversation that ran out of usage goes on. See [Accounts and usage limits](#accounts-and-usage-limits). |
 
 - An absent `features` means the computer predates the list and has no
@@ -284,9 +287,10 @@ clock, so count how long until one from it: the phone's own may be off.
   before `features`. It is true exactly when `features` lists
   `conversation_details`. Later features are only in `features`.
 - `withheld` lists features this computer serves but this phone's pairing
-  doesn't allow, so they aren't in `features`: today `start_work` and
-  `publish`, each for a phone paired before the person was asked about it. Their ops
-  are refused with `not_allowed`. Where the person would look for the
+  doesn't allow, so they aren't in `features`: today `start_work`,
+  `publish` and `merge`, each for a phone paired before the person was asked
+  about it, and `pictures`, which comes with `start_work`. The ops of the first
+  three are refused with `not_allowed`. Where the person would look for the
   control, say that the computer's phone menu allows it, as does pairing the
   phone again. An absent `withheld` withholds nothing.
 
@@ -384,6 +388,8 @@ Detail requests return one page in the request's `ok` reply.
 | `work.commit` | `item`, `seen`, `message`, `staged_only` | Commits what `next.commit` listed, and answers with `done`. |
 | `work.push` | `item`, `seen` | Pushes what `next.push` listed, and answers with `done`. |
 | `work.open_pull_request` | `item`, `seen`, `title`, `body`, `draft` | Opens the pull request `next.pull_request` described, and answers with `done`. |
+| `work.merge_question` | `item`, `shown` | Asks GitHub what merging the item's pull request would do and what stands against it, and answers with that in `merge`. See [Merging](#merging). |
+| `work.merge` | `item`, `seen`, `message`, `anyway` | Merges what `merge` described, and answers with `done`. |
 | `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
 | `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
@@ -904,6 +910,10 @@ the person's own text have no `pictures`, and neither have those on the web:
 nobody fetches them, since that would tell their host about the conversation.
 Files are looked at again when a watch begins and when a turn ends.
 
+An agent can be led to name a file, by a page it read for one, so a phone that
+may only read is shown none: `pictures` is in its welcome's `withheld`, and it
+opens the images the computer stored, as before.
+
 #### Sending images
 
 For `conversation.send_image`, encode a non-animated PNG up to 512 KiB and
@@ -1224,6 +1234,47 @@ staged, and what was staged before and isn't any more. `outcome_unknown` means
 it may have been done: read `work.next` again.
 `done` has a `text` for the person and the `url` of a new pull request. The
 `work` event follows by itself. One step runs at a time on a connection.
+
+### Merging
+
+On a computer with the `merge` feature, the person can merge a listed pull
+request, with the same question and by the same rules as in the desktop's
+window. `work.merge_question` reads it from GitHub as it is now. `shown` is the
+commit of it the person was looking at, the end of `pull_request`'s `range`:
+commits since then stand against the merge.
+
+```json
+{"type":"ok","id":85,"merge":{
+  "seen":"…","number":12,"title":"Total invoices by currency",
+  "repository":"acme/shop","head":"invoice-totals","base":"main",
+  "commit":"bbbb…","verb":"Squash and merge",
+  "message":{"title":"Total invoices by currency (#12)",
+    "body":"Adding them as one was wrong."},
+  "left_out":["Assisted-by: GPT-5"],
+  "against":["1 check is still running: test"]}}
+```
+
+- `verb` names the way of merging the repository offers first, and `commit` is
+  the only commit of the pull request that will be merged.
+- `message` is what the commit it makes would say, for the person to edit.
+  Without one, the pull request's own commits go in as they are. `left_out` are
+  the lines crediting an AI it goes without, for them to put back.
+- `against` is all that stands against it: reviews that ask for changes, checks
+  that failed, are still running or weren't read, and commits newer than
+  `shown`. Show every line, and send `anyway` only once the person chose to
+  merge despite them.
+- `held` says why it can't be merged at all, and then there is no `seen`. With
+  `again`, asking again may change that; with `merged`, it was merged already.
+
+Show the person all of it before sending `work.merge` with its `seen`. The
+computer asks GitHub once more and merges nothing if the commit, the base
+branch or the way of merging is another by then, or if anything stands against
+it that wasn't in `against`: `unavailable` says what. A merge without `anyway`
+despite something in `against`, or without a title for the commit it makes, is
+a `bad_request`. After either, read the question again. `outcome_unknown`, or a
+connection lost before the answer, means it may have merged: read the question
+again before another merge can be sent. `merged` says that it did. A merge still
+under way can finish after an answer without it, so keep saying it may have.
 
 ### Starting work
 

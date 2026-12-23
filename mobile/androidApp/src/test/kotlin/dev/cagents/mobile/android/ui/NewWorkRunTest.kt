@@ -67,7 +67,12 @@ class NewWorkRunTest {
             CompletableDeferred<StartedAgent>().also { asked += request to it }.await()
         override suspend fun startAttached(request: Call.StartAttached) =
             CompletableDeferred<StartedAgent>().also { askedAttached += request to it }.await()
-        override suspend fun <T> staged(files: List<OutgoingFile>, progress: (Float?) -> Unit, then: suspend (uploads: List<String>) -> T): T {
+        override suspend fun <T> staged(
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+        lost: (Exception) -> Boolean,
+        then: suspend (uploads: List<String>) -> T,
+    ): T {
             progress(0f)
             uploaded.await()
             progress(null)

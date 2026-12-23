@@ -2894,6 +2894,123 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }),
         ),
         (
+            "welcome merge withheld",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![Feature::ConversationDetails, Feature::Work],
+                push: None,
+                withheld: vec![Feature::Merge],
+            })),
+        ),
+        (
+            "welcome merge",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::Work,
+                    Feature::Merge,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "work.merge_question",
+            request(
+                85,
+                Call::AskMerge {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    shown: Some("a".repeat(40)),
+                },
+            ),
+        ),
+        (
+            "work.merge",
+            request(
+                86,
+                Call::MergePullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: Some(MergeWords {
+                        title: "Total invoices by currency (#12)".into(),
+                        body: "Adding them as one was wrong.".into(),
+                    }),
+                    anyway: true,
+                },
+            ),
+        ),
+        (
+            "work.merge without a commit of its own",
+            request(
+                86,
+                Call::MergePullRequest {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                    seen: "9d2a1f0c6b7e5a10".into(),
+                    message: None,
+                    anyway: false,
+                },
+            ),
+        ),
+        (
+            "ok work merge question",
+            server(ServerLine::Ok {
+                id: 85,
+                reply: Reply {
+                    merge: Some(Box::new(MergeOffer {
+                        seen: Some("9d2a1f0c6b7e5a10".into()),
+                        number: 12,
+                        title: "Total invoices by currency".into(),
+                        repository: "acme/shop".into(),
+                        head: "invoice-totals".into(),
+                        base: "main".into(),
+                        commit: "b".repeat(40),
+                        verb: "Squash and merge".into(),
+                        message: Some(MergeWords {
+                            title: "Total invoices by currency (#12)".into(),
+                            body: "Adding them as one was wrong.".into(),
+                        }),
+                        left_out: vec!["Assisted-by: GPT-5".into()],
+                        against: vec!["1 check is still running: test".into()],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work merge question held",
+            server(ServerLine::Ok {
+                id: 85,
+                reply: Reply {
+                    merge: Some(Box::new(MergeOffer {
+                        number: 12,
+                        title: "Total invoices by currency".into(),
+                        repository: "acme/shop".into(),
+                        head: "invoice-totals".into(),
+                        base: "main".into(),
+                        commit: "b".repeat(40),
+                        verb: "Merge".into(),
+                        held: Some("It's already merged.".into()),
+                        again: true,
+                        merged: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
             "welcome history",
             server(ServerLine::Welcome(Welcome {
                 api: 1,

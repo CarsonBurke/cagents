@@ -1278,7 +1278,7 @@ internal fun StartPicker(
     val provider = shown.provider
     when (picking) {
         // Listed by the sheet itself, before the computer has said what can start there.
-        Picking.Computer, Picking.Project -> Unit
+        Picking.Attach, Picking.Computer, Picking.Project -> Unit
         Picking.Checkout -> {
             val checkouts = listOf(CheckoutChoice.Main) + listOfNotNull(CheckoutChoice.New.takeIf { options.canCreateWorktrees }) +
                 options.worktrees.distinct().map(CheckoutChoice::Worktree)

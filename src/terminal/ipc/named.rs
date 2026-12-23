@@ -492,6 +492,32 @@ impl Operation for ChatFind {
     type Reply = ChatFindReply;
 }
 
+/// Stops a conversation the client has attached, as
+/// [`Command::Interrupt`](crate::chat::Command::Interrupt) does, for the turn
+/// that was on screen. Where that turn has ended and a later one has started,
+/// the later one runs on. A daemon without this capability is sent the plain
+/// command, which stops whatever runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStop {
+    pub chat: TerminalId,
+    /// The [`Snapshot::generation`](crate::chat::Snapshot::generation) on
+    /// screen as the person pressed Stop.
+    pub seen: u64,
+}
+
+/// The Stop was dealt with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStopReply {
+    /// Whether it came late: the turn on screen had ended, so nothing was
+    /// stopped and the one after it runs on.
+    pub late: bool,
+}
+
+impl Operation for ChatStop {
+    const CAPABILITY: Capability = Capability::ChatStop;
+    type Reply = ChatStopReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -895,6 +921,35 @@ impl ReopenObservedProjectReply {
             },
         }
     }
+}
+
+/// Asks which channel takes the panes a window holds outside any channel.
+///
+/// Every window that reopens after an update holds the same such panes and
+/// asks at about the same time. The daemon answers all of them with one
+/// channel: the one its startup repair would choose for the checkout, or else
+/// a new one, which it makes for whichever window asked first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutChannel {
+    /// The identity a new channel takes.
+    pub id: crate::model::ChannelId,
+    pub repository: std::path::PathBuf,
+    /// The linked worktree, or `None` for the main checkout.
+    pub checkout: Option<std::path::PathBuf>,
+    /// The name a new channel starts with, empty for none.
+    pub title: String,
+}
+
+impl Operation for CheckoutChannel {
+    const CAPABILITY: Capability = Capability::CheckoutChannel;
+    type Reply = CheckoutChannelReply;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutChannelReply {
+    pub channel: crate::model::ChannelId,
+    /// Whether it was made for this request.
+    pub created: bool,
 }
 
 /// Inspection can return a retained worker. Only an explicit open can replay
@@ -1717,6 +1772,18 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_stop_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            326,
+            &ChatStop {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                seen: 300,
+            },
+            &ChatStopReply { late: true },
+        );
     }
 
     #[test]
@@ -3836,6 +3903,48 @@ mod tests {
         assert_eq!(
             reply_frame
                 .decode_payload::<ReopenObservedProjectReply>()
+                .unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn checkout_channel_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/workspace.checkout_channel.v1.json"
+        ))
+        .unwrap();
+        let feature = CheckoutChannel::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let request = CheckoutChannel {
+            id: crate::model::ChannelId::from_uuid(uuid::Uuid::from_u128(1)),
+            repository: "/project/.git".into(),
+            checkout: Some("/feature".into()),
+            title: "feature".into(),
+        };
+        let response = CheckoutChannelReply {
+            channel: crate::model::ChannelId::from_uuid(uuid::Uuid::from_u128(2)),
+            created: false,
+        };
+        let request_frame = NamedEnvelope::new(326, 45, proof.clone(), feature, &request).unwrap();
+        let reply_frame = NamedEnvelope::new(326, 45, proof, feature, response).unwrap();
+        for (name, envelope) in [("request", &request_frame), ("response", &reply_frame)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(
+            request_frame.decode_payload::<CheckoutChannel>().unwrap(),
+            request
+        );
+        assert_eq!(
+            reply_frame
+                .decode_payload::<CheckoutChannelReply>()
                 .unwrap(),
             response
         );

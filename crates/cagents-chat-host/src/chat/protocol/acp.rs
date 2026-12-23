@@ -18,8 +18,10 @@
 //! that turn's settlement, the actor stages the queued inputs as the next
 //! prompt without admitting other work in between. A turn the reader stopped,
 //! or one the agent refused to work on at all, leaves the queue for the reader
-//! to start: their next message goes after it. An agent
-//! whose profile [steers](Profile::steers) also takes a message mid-turn:
+//! to start: their next message goes after it. One written while the stop is
+//! under way is such a message, and the queue goes once the turn has stopped.
+//! An agent whose profile [steers](Profile::steers) also takes a message
+//! mid-turn:
 //! Antigravity 1.5.17 answers the running `session/prompt` at once, as
 //! `end_turn`, and carries on with its work, background commands included,
 //! under the new one, whose reply then ends the turn. The model reads such a
@@ -462,10 +464,21 @@ struct Turn {
     queue_blocked_at: Option<u64>,
     key: String,
     phase: TurnPhase,
+    /// The reader wrote another message since they stopped the turn, so the
+    /// queue goes once it has stopped rather than wait for them.
+    goes_after_stop: bool,
     run: Option<crate::model::RunId>,
     /// The turn runs a slash command, such as `/compact`, rather than a
     /// conversation the agent can be told more in.
     command: bool,
+}
+
+impl Turn {
+    /// Whether the queue goes by itself once this turn, being stopped, has.
+    /// It doesn't when the agent has refused to work since the reader wrote.
+    fn queue_goes_after_stop(&self) -> bool {
+        self.goes_after_stop && self.queue_blocked_at.is_none()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -531,6 +544,9 @@ struct Steered {
     /// The courier's message from another session, not the reader's: it
     /// never joins the reader's queue, and the courier hears whether it ran.
     courier: bool,
+    /// The reader took it back while the turn was being stopped. Unread, it is
+    /// forgotten; should the agent read it after all, it is still shown.
+    withdrawn: bool,
 }
 
 /// A text stream being written into one item.
@@ -727,6 +743,9 @@ struct Acp {
     /// let it go; see [`Adapter::take_courier_steer`].
     courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     queued_turn_reserved: bool,
+    /// The last turn left the queue for the reader to start, which a new
+    /// process for another permission mode does not change.
+    queue_held: bool,
     /// A reply can arrive before its request is fully written. Keep transport
     /// custody separate from settlement, ordered by ACP request ID.
     staged_queue: BTreeMap<u64, StagedQueue>,
@@ -800,6 +819,7 @@ impl Acp {
             generating: false,
             courier_steer: None,
             queued_turn_reserved: false,
+            queue_held: false,
             staged_queue: BTreeMap::new(),
             next_queued: 0,
             queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
@@ -945,7 +965,7 @@ impl Acp {
             // One queued message can go ahead of the rest, or, held between
             // turns by a stop or a refusal, start the next turn.
             queue_start: true,
-            queue_holds: true,
+            queue_holds: !self.turn.as_ref().is_some_and(Turn::queue_goes_after_stop),
             // Sending what is queued now steers it into the running turn.
             send_queued_now: steers,
             interrupt_stops_background: self.profile.cancel_stops_background,
@@ -1125,6 +1145,7 @@ impl Acp {
         fresh.commands = self.commands.clone();
         fresh.next_queued = self.next_queued;
         fresh.queue_tag = self.queue_tag.clone();
+        fresh.queue_held = self.queue_held;
         let mut initial = fresh.initialize()?;
         // Nothing fallible follows: what moves cannot be lost to a failure.
         fresh.segment_ids = std::mem::take(&mut self.segment_ids);
@@ -1591,8 +1612,9 @@ impl Acp {
             .map(|policy| policy.mode().to_owned());
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
-        // What was queued behind the turn the restart waited on goes now.
-        if self.resumed_in_place && !self.queued.is_empty() {
+        // What was queued behind the turn the restart waited on goes now,
+        // unless that turn left it to the reader.
+        if self.resumed_in_place && !self.queued.is_empty() && !self.queue_held {
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;
         }
@@ -1677,6 +1699,7 @@ impl Acp {
         let reserved = self.activity.reserve_turn();
         debug_assert!(reserved);
         self.activity.set_reserved(false);
+        self.queue_held = false;
         self.turn = Some(Turn {
             requests: vec![id],
             first_request: id,
@@ -1685,6 +1708,7 @@ impl Acp {
             queue_blocked_at: None,
             key: format!("acp-prompt:{}:{}:{id}", self.session_id(), self.process_tag),
             phase: TurnPhase::Working,
+            goes_after_stop: false,
             run: None,
             command: false,
         });
@@ -1736,6 +1760,7 @@ impl Acp {
                 written: false,
                 after_response,
                 courier,
+                withdrawn: false,
             }
         }));
         if !courier {
@@ -1785,7 +1810,8 @@ impl Acp {
 
     /// Returns the reader's steered messages `which` selects to the front of
     /// the queue, unread, to go as the next turn, and says whether there were
-    /// any. The courier's goes back to the courier, answered with `courier`.
+    /// any. One they took back meanwhile is forgotten. The courier's goes back
+    /// to the courier, answered with `courier`.
     fn unread_steered(
         &mut self,
         which: impl Fn(&Steered) -> bool,
@@ -1802,6 +1828,10 @@ impl Acp {
         if !couriers.is_empty() {
             self.courier_steer = Some(Err(courier()));
         }
+        let unread: Vec<_> = unread
+            .into_iter()
+            .filter(|steered| !steered.withdrawn)
+            .collect();
         if unread.is_empty() {
             return false;
         }
@@ -1876,6 +1906,28 @@ impl Acp {
         }
     }
 
+    /// Whether the queue goes by itself once the turn being stopped has:
+    /// it does once the reader writes another message, until they stop the
+    /// turn again. Their message follows any refusal to work there was, as one
+    /// sent between turns does. Nothing changes while no turn is being stopped.
+    fn send_after_stop(&mut self, goes: bool, step: &mut Step) {
+        let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.phase == TurnPhase::Cancelling)
+        else {
+            return;
+        };
+        let went = turn.queue_goes_after_stop();
+        turn.goes_after_stop = goes;
+        if goes {
+            turn.queue_blocked_at = None;
+        }
+        if went != goes {
+            step.events.push(self.capabilities());
+        }
+    }
+
     /// Joins `blocks` to the queue for the next turn.
     fn queue(
         &mut self,
@@ -1887,6 +1939,7 @@ impl Acp {
         let message = self.waiting_message(text, attachments, blocks, items)?;
         self.queued.push(message);
         let mut step = Step::default();
+        self.send_after_stop(true, &mut step);
         self.queue_changed(&mut step);
         Ok(step)
     }
@@ -1926,7 +1979,9 @@ impl Acp {
     /// The reader's messages steered into the turn that the agent has yet
     /// to read, which wait in their queue.
     fn listed_steers(&self) -> impl Iterator<Item = &Steered> + Clone {
-        self.steered.iter().filter(|steered| !steered.courier)
+        self.steered
+            .iter()
+            .filter(|steered| !steered.courier && !steered.withdrawn)
     }
 
     /// A message to send, or to hold until it can be.
@@ -2080,9 +2135,16 @@ impl Acp {
             );
         let turn = self.turn.as_mut().expect("active prompt");
         turn.requests.retain(|pending| *pending != request);
-        if blocks_queue || returned {
+        // A steer refused while the turn is being stopped says nothing of what
+        // the agent would take next.
+        if blocks_queue || (returned && !cancelling) {
+            let went = turn.queue_goes_after_stop();
             turn.queue_blocked_at = Some(turn.queue_blocked_at.unwrap_or(request).max(request));
+            if went {
+                step.events.push(self.capabilities());
+            }
         }
+        let turn = self.turn.as_mut().expect("active prompt");
         // Antigravity may answer only one of several prompts after
         // session/cancel. The first exact cancellation confirms the Stop.
         if cancelling && outcome == Kind::Cancelled {
@@ -2161,6 +2223,17 @@ impl Acp {
         };
         self.activity.end_turn();
         let cancelling = turn.phase == TurnPhase::Cancelling;
+        let goes_after_stop = turn.queue_goes_after_stop();
+        if kind == Kind::Succeeded && goes_after_stop {
+            // The agent answered these as finished in spite of the stop. The
+            // queue goes by itself, and must not give it them a second time.
+            for steered in &mut self.steered {
+                let answered = !steered.courier && steered.request <= request;
+                steered.written |= answered;
+                steered.after_response = !answered;
+            }
+            self.read_steered(&mut step.events);
+        }
         // A turn the agent finished took what it had yet to read to its end.
         // A stop forgets it, and one that failed may never have reached
         // it: it waits for the next turn, held for the reader.
@@ -2243,18 +2316,22 @@ impl Acp {
         TurnBoundary::Settled.publish(&mut step.events);
         // Keep the busy projection while a queued turn waits behind this
         // settlement. The actor cannot admit other work in that gap.
-        // A refusal to work or a cancelled turn leaves the queue for the
-        // reader's next message or an explicit queue action.
-        let queue_blocked = returned
-            || turn
-                .queue_blocked_at
-                .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded);
+        // A refusal to work or a stop, however the turn then ended, leaves the
+        // queue for the reader's next message or an explicit queue action. A
+        // message they wrote since the Stop is that next message.
+        let held = if cancelling {
+            !goes_after_stop
+        } else {
+            returned
+                || kind == Kind::Cancelled
+                || turn
+                    .queue_blocked_at
+                    .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded)
+        };
+        self.queue_held = held;
         // A mode change waiting on this turn goes first: the new process
         // takes the queue and starts it once it is ready.
-        let follows = !queue_blocked
-            && kind != Kind::Cancelled
-            && !self.queued.is_empty()
-            && self.restart_to.is_none();
+        let follows = !held && !self.queued.is_empty() && self.restart_to.is_none();
         if follows {
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;
@@ -2269,7 +2346,10 @@ impl Acp {
         if let Some(run) = turn.run {
             RunActivity::Settled.publish(run, &mut step.events);
             RunActivity::Finished { outcome: kind }.publish(run, &mut step.events);
-            // The run answered, the conversation takes steering again.
+        }
+        // Once a run has answered, the conversation takes steering again; once
+        // a stop is over, what waits does so for the reader.
+        if turn.run.is_some() || turn.goes_after_stop {
             step.events.push(self.capabilities());
         }
         TurnBoundary::Finished {

@@ -216,9 +216,15 @@ interface StartRemote {
      * Has the computer hold [files] while [then] starts what takes them, by
      * the names it is given. [progress] follows them from 0 to 1, and is null
      * once they are all there: until then nothing has been started, and
-     * cancelling leaves nothing on the computer.
+     * cancelling leaves nothing on the computer. Where [then] fails and the
+     * computer had [lost] them by then, they go once more, and so does it.
      */
-    suspend fun <T> staged(files: List<OutgoingFile>, progress: (Float?) -> Unit, then: suspend (uploads: List<String>) -> T): T
+    suspend fun <T> staged(
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+        lost: (Exception) -> Boolean,
+        then: suspend (uploads: List<String>) -> T,
+    ): T
 }
 
 private val MemoryJson = Json { ignoreUnknownKeys = true }
@@ -366,13 +372,8 @@ class WorkStarter(
             }
         }
         return try {
-            try {
-                remote.staged(files, onFiles, start)
-            } catch (e: StartFailed) {
-                // Connected anew while the channel was made, the computer no longer holds them: they go once more.
-                if (!e.lacksFiles) throw e
-                remote.staged(files, onFiles, start)
-            }
+            // Connected anew while the channel was made, the computer may no longer hold them.
+            remote.staged(files, onFiles, lost = { it is StartFailed && it.lacksFiles }, start)
         } catch (e: RequestFailed) {
             throw StartFailed(StartStep.Files, e)
         } catch (e: ConnectionLost) {
@@ -445,6 +446,10 @@ fun pairAgainToStartWork(computer: String): String =
 /** What a phone whose pairing doesn't allow it is told where it would commit or push. */
 fun pairAgainToPublish(computer: String): String =
     "To commit and push from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
+
+/** What a phone that isn't allowed to merge is told, where it would. */
+fun allowToMerge(computer: String): String =
+    "To merge from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
 
 /**
  * What went wrong with a start, for the person, on [computer]. [withheld]

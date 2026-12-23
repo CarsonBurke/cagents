@@ -548,13 +548,17 @@ class StartWorkTest {
         connection.makesTheChannel()
         val first = connection.expect("session.start_attached")
         connection.error(first, "not_found", "The files are no longer there")
-        connection.ok(connection.expect("file.discard"))
-        connection.takesTheLog()
+        // Not dropped in between, which could take away what goes now.
+        val resume = connection.nextRequest()
+        assertEquals("file.resume", resume.op)
+        connection.send("""{"type":"ok","id":${resume.id},"received":0}""")
+        connection.ok(connection.expect("file.stage"))
         // The channel is there already, and the agent is the same one.
         val again = connection.expect("session.start_attached")
         assertEquals(first["params"], again["params"])
         // Not again and again: this may be about something else.
         connection.error(again, "not_found", "The channel is no longer there")
+        connection.ok(connection.expect("file.discard"))
         val failed = start.await().exceptionOrNull() as StartFailed
         assertEquals(StartStep.Agent, failed.step)
         assertFalse(failed.uncertain)

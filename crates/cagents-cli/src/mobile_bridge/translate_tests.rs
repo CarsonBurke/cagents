@@ -95,7 +95,7 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 
 #[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -146,7 +146,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
     let shown = |provider, error: &str| {
         let mut failed = snapshot(Vec::new());
         failed.error = Some(error.into());
-        Mirror::new(provider, place())
+        Mirror::new(provider, place(), true)
             .update("s", &failed, true)
             .unwrap()
             .state
@@ -169,7 +169,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         cagents::agent::Provider::Claude,
         &mut said
     ));
-    let update = Mirror::new(cagents::agent::Provider::Claude, place())
+    let update = Mirror::new(cagents::agent::Provider::Claude, place(), true)
         .update("s", &snapshot(vec![said]), true)
         .unwrap();
     let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
@@ -180,7 +180,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
 
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let held = snapshot(vec![text("a", "Hello")]);
     mirror.update("s", &held, true).unwrap();
     let mut republished = held.clone();
@@ -190,7 +190,7 @@ fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
 
 #[test]
 fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let mut streaming = snapshot(vec![text("a", "The answer")]);
     streaming.busy = true;
     mirror.update("s", &streaming, true).unwrap();
@@ -207,7 +207,7 @@ fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
 
 #[test]
 fn new_items_and_rewritten_ones_are_sent_whole_with_the_new_order() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -966,7 +966,7 @@ fn the_catalog_names_permission_modes_as_the_desktop_does_and_omits_what_cant_be
 
 #[test]
 fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let mut held = snapshot(vec![text("a", "Hello")]);
     held.capabilities.permission_modes = vec!["default".into()];
     let first = mirror.update("s", &held, true).unwrap();
@@ -1374,7 +1374,7 @@ fn a_settled_conversation_says_how_its_last_turn_ended() {
 
     // The outcome is kept from when the turn ended: only the provider's own
     // later account of it moves an ordinary finish.
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror.update("s", &ended("", None), true).unwrap();
     assert_eq!(
         first.state.finished.map(|finished| finished.outcome),
@@ -1401,7 +1401,7 @@ fn a_settled_conversation_says_how_its_last_turn_ended() {
 /// translated again, and a reset still sends it.
 #[test]
 fn an_unchanged_item_is_sent_again_only_on_a_reset() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = snapshot(vec![command("c", "out")]);
     mirror.update("s", &first, true).unwrap();
     let mut next = first.clone();
@@ -1440,6 +1440,7 @@ fn an_answers_picture_is_looked_at_again_when_the_phone_follows_it_anew() {
             directory: folder.path().into(),
             home: None,
         },
+        true,
     );
     let shows = snapshot(vec![text("answer", "Done. ![After](shot.gif)")]);
     let first = mirror.update("session", &shows, true).unwrap();
@@ -1466,6 +1467,7 @@ fn a_picture_arriving_in_text_is_sent_with_its_item_rather_than_as_an_append() {
             directory: folder.path().into(),
             home: None,
         },
+        true,
     );
     let mut update = |body: &str| {
         mirror
@@ -1491,6 +1493,7 @@ fn an_image_a_tool_returned_can_be_read() {
             directory: folder.path().into(),
             home: None,
         },
+        true,
     );
     let mut image = text("image", "");
     image.content = chat::ItemContent::Image {

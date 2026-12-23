@@ -36,7 +36,7 @@ fn an_answer_shows_the_files_its_images_name() {
         ),
         None,
     );
-    let pictures = Known::default().of(&answer, root);
+    let pictures = Known::new(true).of(&answer, root);
     let said: Vec<_> = pictures
         .iter()
         .map(|picture| {
@@ -58,12 +58,12 @@ fn an_answer_shows_the_files_its_images_name() {
         ]
     );
     assert_eq!(
-        find(&answer, Some(&pictures[0].id), root),
+        find(&answer, Some(&pictures[0].id), root, true),
         Some(Source::File(root.join("before.gif")))
     );
     // By its ID alone: an address or path the phone sends names nothing.
-    assert_eq!(find(&answer, Some("before.gif"), root), None);
-    assert_eq!(find(&answer, None, root), None);
+    assert_eq!(find(&answer, Some("before.gif"), root, true), None);
+    assert_eq!(find(&answer, None, root, true), None);
 }
 
 #[test]
@@ -71,13 +71,13 @@ fn what_the_person_wrote_or_the_model_thought_names_no_file() {
     let written = "![a](/etc/passwd)";
     let root = Path::new("/project");
     let person = text(chat::Role::User, written, None);
-    assert!(Known::default().of(&person, root).is_empty());
-    assert_eq!(find(&person, Some(&id("/etc/passwd")), root), None);
+    assert!(Known::new(true).of(&person, root).is_empty());
+    assert_eq!(find(&person, Some(&id("/etc/passwd")), root, true), None);
     let mut thought = text(chat::Role::Assistant, written, None);
     if let chat::ItemContent::Text { thinking, .. } = &mut thought.content {
         *thinking = true;
     }
-    assert!(Known::default().of(&thought, root).is_empty());
+    assert!(Known::new(true).of(&thought, root).is_empty());
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn a_picture_written_again_after_its_answer_says_so() {
             .as_millis(),
     )
     .unwrap();
-    let mut known = Known::default();
+    let mut known = Known::new(true);
     let shown = known.of(
         &text(chat::Role::Assistant, "![a](shot.gif)", Some(written + 1)),
         folder.path(),
@@ -130,7 +130,7 @@ fn an_attached_file_that_is_no_picture_stays_a_row() {
             reference: None,
             steered: false,
         };
-        Known::default().of(&item, folder.path())
+        Known::new(true).of(&item, folder.path())
     };
     assert!(shown("server.log").is_empty());
     assert_eq!(shown("shot.gif")[0].width, 4);
@@ -184,4 +184,29 @@ fn sizes_are_read_from_each_format() {
 
     assert_eq!(header(b"<svg xmlns=\"\">"), Header::Other);
     assert_eq!(header(b""), Header::Other);
+}
+
+/// Only a phone that could have an agent read a file out is shown those an
+/// agent names, or told whether they exist.
+#[test]
+fn a_phone_that_may_only_read_is_shown_no_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    std::fs::write(root.join("shot.gif"), gif(4, 3)).unwrap();
+    let answer = text(chat::Role::Assistant, "![a](shot.gif) ![b](gone.gif)", None);
+    let shown = Known::new(true).of(&answer, root);
+    assert_eq!(shown.len(), 2);
+    assert!(Known::new(false).of(&answer, root).is_empty());
+    assert!(find(&answer, Some(&shown[0].id), root, true).is_some());
+    assert_eq!(find(&answer, Some(&shown[0].id), root, false), None);
+    let mut image = answer;
+    image.content = chat::ItemContent::Image {
+        path: "shot.gif".into(),
+        description: String::new(),
+        reference: None,
+        steered: false,
+    };
+    assert!(Known::new(false).of(&image, root).is_empty());
+    assert!(find(&image, None, root, true).is_some());
+    assert_eq!(find(&image, None, root, false), None);
 }

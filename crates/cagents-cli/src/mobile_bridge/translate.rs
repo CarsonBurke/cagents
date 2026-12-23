@@ -948,11 +948,12 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    pub fn new(provider: Provider, place: Place) -> Self {
+    /// `files` is whether the phone may see the files its pictures are.
+    pub fn new(provider: Provider, place: Place, files: bool) -> Self {
         Self {
             provider,
             place,
-            pictures: Known::default(),
+            pictures: Known::new(files),
             ended: None,
             state: None,
             catalog: None,

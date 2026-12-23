@@ -426,7 +426,7 @@ impl Connection {
             provider,
             snapshot,
             detail: details::Scope::new(self.detail.clone(), place.directory.clone()),
-            mirror: Mirror::new(provider, place),
+            mirror: Mirror::new(provider, place, self.detail.files),
             // Attaching dropped the change notices that arrived during it,
             // so read once to begin with.
             changed: true,

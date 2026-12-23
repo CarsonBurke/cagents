@@ -347,7 +347,8 @@ internal data class Capabilities(
     companion object {
         fun of(remote: RemoteState, computer: String): Capabilities = Capabilities(
             served = Feature.entries.filterTo(mutableSetOf(), remote::supports),
-            missing = Feature.entries.filterTo(mutableSetOf(), remote::lacks),
+            // An update wouldn't add what this phone isn't allowed.
+            missing = Feature.entries.filterTo(mutableSetOf()) { remote.lacks(it) && !remote.withholds(it) },
             computer = computer,
         )
     }

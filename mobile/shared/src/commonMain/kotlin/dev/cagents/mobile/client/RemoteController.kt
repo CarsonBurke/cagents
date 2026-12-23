@@ -17,6 +17,7 @@ import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.MessageOutcome
+import dev.cagents.mobile.protocol.MergeOffer
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
@@ -614,6 +615,8 @@ class RemoteController(
         files: List<OutgoingFile>,
         session: String?,
         progress: (Float?) -> Unit,
+        /** Whether [then] failed because the computer no longer holds them: they go once more, and so does it. */
+        lost: (Exception) -> Boolean = { false },
         then: suspend (BridgeSession, uploads: List<String>) -> T,
     ): T {
         val first = current
@@ -627,18 +630,26 @@ class RemoteController(
         var bridge: BridgeSession = first
         uploading.update { it + 1 }
         try {
+            var again = false
             while (true) {
                 val over = bridge
                 try {
                     stageFiles(files, uploads, timeSource, resumes, over::call, progress)
-                    break
                 } catch (e: ConnectionLost) {
                     if (!resumes) throw ConnectionLost(e.message.orEmpty(), unsent = true)
                     bridge = reconnected(over, session, computer) ?: throw ConnectionLost(e.message.orEmpty(), unsent = true)
+                    continue
+                }
+                progress(null)
+                try {
+                    return then(bridge, uploads)
+                } catch (e: Exception) {
+                    if (again || !lost(e) || _state.value.computerChanges != computer) throw e
+                    again = true
+                    // Perhaps they were lost with the connection they went over.
+                    bridge = current ?: throw e
                 }
             }
-            progress(null)
-            return then(bridge, uploads)
         } catch (e: Exception) {
             val last = bridge
             // Those the message took are no longer the computer's to drop,
@@ -772,11 +783,16 @@ class RemoteController(
 
     override suspend fun startAttached(request: Call.StartAttached): StartedAgent = startedBy(request)
 
-    override suspend fun <T> staged(files: List<OutgoingFile>, progress: (Float?) -> Unit, then: suspend (uploads: List<String>) -> T): T {
+    override suspend fun <T> staged(
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+        lost: (Exception) -> Boolean,
+        then: suspend (uploads: List<String>) -> T,
+    ): T {
         if (current != null && _state.value.lacks(Feature.StartAttachments)) {
             throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents starts no chat with files. Update it to do so."))
         }
-        return withStaged(files, session = null, progress) { _, uploads -> then(uploads) }
+        return withStaged(files, session = null, progress, lost) { _, uploads -> then(uploads) }
     }
 
     private suspend fun startedBy(request: Call): StartedAgent {
@@ -804,7 +820,11 @@ class RemoteController(
     suspend fun workNext(item: String): WorkNext =
         answer(Call.ReadWorkNext(item)).next ?: throw unexpected("what can be done next")
 
-    /** Commits, pushes or opens a pull request, as [step] asks, and says what came of it. */
+    /** What merging the pull request of the work [item] would do; see docs/mobile-api.md#merging. */
+    suspend fun mergeQuestion(item: String, shown: String?): MergeOffer =
+        answer(Call.AskMerge(item, shown)).merge ?: throw unexpected("what merging it would do")
+
+    /** Commits, pushes, opens a pull request or merges one, as [step] asks, and says what came of it. */
     suspend fun takeStep(step: Call): WorkDone =
         answer(step).done ?: throw unexpected("what came of it", ErrorCode.OutcomeUnknown)
 
