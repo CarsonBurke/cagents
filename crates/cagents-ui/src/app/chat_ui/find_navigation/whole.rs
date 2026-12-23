@@ -96,6 +96,16 @@ struct Again {
     want: Option<Want>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Adrift {
+    #[default]
+    No,
+    /// The window waits for the next answer.
+    Waiting,
+    /// An answer has brought every known place up to date since.
+    Placed,
+}
+
 /// Which match the reader is at, from one, and of how many.
 pub(in crate::app::chat_ui) type Count = (Option<usize>, usize);
 
@@ -119,6 +129,11 @@ pub(in crate::app::chat_ui) struct Whole {
     /// Where the window is brought for a match outside it, and how often it
     /// has been asked for.
     arriving: Option<(u64, u8)>,
+    /// Whether the current match could not be brought on screen.
+    unreached: bool,
+    /// Set while the window shares no item with what is known, so that only
+    /// the daemon can tell whether earlier messages moved every place.
+    adrift: Adrift,
     window: Window,
     /// An item of the window and its place, by which places given before
     /// earlier messages arrived and after are told apart.
@@ -233,6 +248,7 @@ impl Whole {
     pub(super) fn stay(&mut self) {
         self.want = None;
         self.arriving = None;
+        self.unreached = false;
         self.origin = None;
         if let Some(again) = &mut self.again {
             again.want = None;
@@ -246,6 +262,7 @@ impl Whole {
     }
     pub(super) fn step(&mut self, forward: bool) {
         self.arriving = None;
+        self.unreached = false;
         let next = if forward { Want::Next } else { Want::Previous };
         if let Some(again) = self.again.as_mut().filter(|again| again.current.is_some()) {
             again.want = Some(next);
@@ -261,13 +278,17 @@ impl Whole {
     /// messages have arrived since. How far the window's are behind instead,
     /// where the daemon told of those messages first.
     pub(super) fn align(&mut self, places: &HashMap<String, u64>) -> u64 {
-        let mut known = (self.known.iter().map(|(item, at)| (item, *at)))
-            .chain(self.hits.iter().map(|(at, hit)| (&hit.item, *at)));
-        let Some((known, now)) = known.find_map(|(item, at)| Some((at, *places.get(item)?))) else {
+        let Some((known, now)) = self.shared(places) else {
             return 0;
         };
         self.shift(now.saturating_sub(known));
         known.saturating_sub(now)
+    }
+    /// Where an item both known and among `places` was, and where it is there.
+    fn shared(&self, places: &HashMap<String, u64>) -> Option<(u64, u64)> {
+        (self.known.iter().map(|(item, at)| (item, *at)))
+            .chain(self.hits.iter().map(|(at, hit)| (&hit.item, *at)))
+            .find_map(|(item, at)| Some((at, *places.get(item)?)))
     }
 
     /// Takes the window's own matches, each with its item's place in the
@@ -278,6 +299,19 @@ impl Whole {
         mut places: HashMap<String, u64>,
         mut found: Vec<(u64, String)>,
     ) {
+        // Earlier messages may have moved what is known without a word here.
+        // The next answer says by how much; until then this window would
+        // take matches for gone that are only somewhere else.
+        let told = matches!(
+            self.progress,
+            Progress::Searching(_) | Progress::Waiting(..)
+        );
+        if told && self.adrift != Adrift::Placed && self.shared(&places).is_none() {
+            self.adrift = Adrift::Waiting;
+            self.window_searched = false;
+            return;
+        }
+        self.adrift = Adrift::No;
         let reading = self.current().map(|hit| hit.item.clone());
         let behind = if self.progress == Progress::Unasked {
             // The first answer gives the place of the item it was asked with.
@@ -345,7 +379,8 @@ impl Whole {
             .map(|(at, hit)| (move_(at), hit))
             .collect();
         self.current = self.current.map(move_);
-        self.arriving = self.arriving.map(|(at, tries)| (move_(at), tries));
+        // What was asked for before is not where the match is now.
+        self.arriving = self.arriving.map(|(at, _)| (move_(at), 0));
         self.searched = self.searched.map(move_);
         if let Some(Some((first, last))) = &mut self.origin {
             (*first, *last) = (move_(*first), move_(*last));
@@ -476,6 +511,9 @@ impl Whole {
                 return;
             }
             self.shift(now - was);
+            if self.adrift == Adrift::Waiting {
+                self.adrift = Adrift::Placed;
+            }
         }
         if ask.from == Start::Newest && self.again.is_some() {
             // A window that had not heard of the lost items found these where
@@ -527,8 +565,13 @@ impl Whole {
         self.keep_reading(reading);
     }
 
-    /// Asks again for what could not be read or searched.
+    /// Goes again to a match that was not reached, or asks again for what
+    /// could not be read or searched.
     pub(super) fn try_again(&mut self) {
+        if std::mem::take(&mut self.unreached) {
+            self.return_to_match();
+            return;
+        }
         match self.progress {
             Progress::Loaded(_) => self.progress = Progress::Unasked,
             _ => self.retry = true,
@@ -613,6 +656,7 @@ impl Whole {
         }
         self.want = None;
         self.last = None;
+        self.unreached = false;
         self.current = to;
         to
     }
@@ -625,7 +669,20 @@ impl Whole {
             .filter(|(known, _)| *known == at)
             .map_or(0, |(_, tries)| tries);
         self.arriving = (tries < 3).then_some((at, tries + 1));
-        self.arriving.is_some()
+        self.unreached = self.arriving.is_none();
+        !self.unreached
+    }
+    /// Has the reader brought to the current match once more.
+    pub(super) fn return_to_match(&mut self) {
+        self.arriving = self.current.map(|at| (at, 0));
+    }
+    /// The way to the current match ended short of it.
+    pub(super) fn fell_short(&mut self) {
+        self.unreached = true;
+    }
+    /// Whether the reader is told of a match they were not brought to.
+    pub(in crate::app::chat_ui) fn unreached(&self) -> bool {
+        self.unreached && self.current().is_some()
     }
     /// Waits without the window having been asked for.
     pub(super) fn await_window(&mut self, at: u64) {

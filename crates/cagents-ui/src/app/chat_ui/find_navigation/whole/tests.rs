@@ -224,6 +224,60 @@ fn earlier_messages_that_arrive_move_every_match() {
 }
 
 #[test]
+fn a_jump_that_earlier_messages_overtake_keeps_its_attempts_and_says_when_it_fails() {
+    let mut whole = typed(&[97]);
+    whole.go();
+    reply(&mut whole, answer(100, 20, &[97, 30], false));
+    whole.step(false);
+    assert_eq!(whole.go(), Some(30));
+    let mut at = 30;
+    for _ in 0..5 {
+        assert!(whole.arrive(at), "it has moved, so it is asked for anew");
+        // Ten more came before all of these.
+        reply(&mut whole, answer(30, 20, &[], false));
+        at = whole.arriving().expect("still on the way");
+    }
+    assert_eq!(at, 80);
+    for _ in 0..3 {
+        assert!(whole.arrive(at));
+    }
+    assert!(!whole.unreached());
+    assert!(!whole.arrive(at), "the window never came");
+    assert!(whole.unreached());
+    whole.try_again();
+    assert!(!whole.unreached());
+    assert_eq!(whole.arriving(), Some(at));
+    assert!(whole.arrive(at));
+}
+
+#[test]
+fn a_window_that_shares_nothing_known_waits_for_the_next_answer() {
+    let mut whole = typed(&[97]);
+    whole.go();
+    reply(&mut whole, answer(100, 20, &[97, 30], false));
+    whole.step(false);
+    assert_eq!(whole.go(), Some(30));
+    whole.await_window(30);
+    // Forty more came before the window was brought to where the match was.
+    let window = |whole: &mut Whole| {
+        show_named(whole, 20..40, 140, &[], |at| format!("earlier-{at}"));
+    };
+    window(&mut whole);
+    assert!(!whole.window_searched());
+    assert_eq!(
+        whole.hit(30).map(|hit| hit.item.as_str()),
+        Some("item-30"),
+        "a match is not gone because the window is not where it was thought"
+    );
+    reply(&mut whole, answer(60, 50, &[], false));
+    assert_eq!(whole.arriving(), Some(70));
+    window(&mut whole);
+    assert!(whole.window_searched());
+    assert_eq!(whole.current().unwrap().item, "item-30");
+    assert_eq!(whole.go(), None, "they still go to the same match");
+}
+
+#[test]
 fn a_window_that_has_not_heard_of_earlier_messages_counts_each_match_once() {
     let window = |whole: &mut Whole| show(whole, 80..100, 100, &[85, 97]);
     // The search of the window can end on either side of the answer.

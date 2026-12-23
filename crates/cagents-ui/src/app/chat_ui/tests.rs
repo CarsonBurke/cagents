@@ -4734,6 +4734,93 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
 }
 
 #[test]
+fn a_match_that_earlier_messages_keep_moving_is_still_reached() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    let settle_find = |app: &mut Cagents| {
+        drop(find_navigation::settle_current_find_for_test(app, target));
+    };
+    drop(found_before_the_window(&mut app, target));
+    // A window searched since the answer is what later ones are placed by.
+    publish_live_history(&mut app, target, &handle);
+    settle_find(&mut app);
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    for arrived in 1..=5 {
+        // Ten more messages arrive before the window comes to the match.
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history.before += 10;
+        });
+        settle_find(&mut app);
+        settle(&mut app, card, Ok(()));
+        settle_find(&mut app);
+        let index = 100 + 10 * arrived;
+        assert!(
+            chat_runtime(&app, card)
+                .commands
+                .repeats(&Command::Seek { index }),
+            "it is asked for where it is now, {index}"
+        );
+    }
+    settle(&mut app, card, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 86;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| {
+                presentation_text(
+                    &format!("old-{index}"),
+                    if index == 100 { "a needle" } else { "hay" },
+                )
+            })
+            .collect();
+    });
+    settle_find(&mut app);
+    let runtime = chat_runtime(&app, card);
+    assert!(find_navigation::lands_on_for_test(runtime, "old-100"));
+    assert_eq!(runtime.sought, None);
+}
+
+#[test]
+fn a_match_that_is_not_reached_says_so_until_it_is_tried_again() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    let note = |app: &Cagents| chat_runtime(app, card).find_note().map(|(says, _)| says);
+    let again = |app: &mut Cagents| {
+        settle(app, card, Err("busy".into()));
+        drop(find_navigation::settle_current_find_for_test(app, target));
+    };
+    again(&mut app);
+    again(&mut app);
+    assert!(!chat_runtime(&app, card).commands.is_idle());
+    assert_eq!(note(&app), None);
+    again(&mut app);
+    assert!(chat_runtime(&app, card).commands.is_idle());
+    assert_eq!(
+        note(&app).as_deref(),
+        Some("This match couldn't be brought into view.")
+    );
+    drop(app.handle_chat_ui(Action::FindTryAgain(target)));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .repeats(&Command::Seek { index: 100 })
+    );
+    assert_eq!(note(&app), None);
+}
+
+#[test]
 fn closing_find_on_the_way_to_a_match_leaves_the_reader_where_they_are() {
     for close in [Action::CloseFind as fn(Target) -> Action, |target| {
         Action::Find(target, String::new())
