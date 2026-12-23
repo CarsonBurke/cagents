@@ -29,6 +29,9 @@ struct RegionFlags {
     /// an unhovered row from firing a hidden action in the same event batch.
     actions_live: Cell<bool>,
     pressable: Cell<bool>,
+    /// Whether one of the controls inside has keyboard focus, for a
+    /// [`lit_region`].
+    focused: Cell<bool>,
 }
 
 /// Whether the pointer is over a row, shared by the row's [`region`] and
@@ -43,6 +46,7 @@ impl Default for Region {
             hovered: Cell::new(false),
             actions_live: Cell::new(false),
             pressable: Cell::new(true),
+            focused: Cell::new(false),
         }))
     }
 }
@@ -55,6 +59,12 @@ impl Region {
     /// Whether the pointer was over the region at its last event or draw.
     pub(super) fn hovered(&self) -> bool {
         self.0.hovered.get()
+    }
+
+    /// Whether the person is on the row, with the pointer or, in a
+    /// [`lit_region`], the keyboard.
+    pub(super) fn lit(&self) -> bool {
+        self.0.hovered.get() || self.0.focused.get()
     }
 
     /// Whether hover-revealed controls have been shown for at least a frame
@@ -81,6 +91,24 @@ pub fn region<'a, Message: 'a>(
         content: content.into(),
         hovered: region.clone(),
         fill: None,
+        follows_focus: false,
+    })
+}
+
+/// [`region`] that also knows when the row or a control in it has keyboard
+/// focus, for a control that stands out while the person is on its row, such
+/// as a [`Button`](super::button::Button) that is
+/// [`primary_while_lit`](super::button::Button::primary_while_lit).
+pub fn lit_region<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    region: &Region,
+) -> Element<'a, Message> {
+    region.0.pressable.set(true);
+    Element::new(HoverRegion {
+        content: content.into(),
+        hovered: region.clone(),
+        fill: None,
+        follows_focus: true,
     })
 }
 
@@ -100,6 +128,7 @@ pub fn filled_region<'a, Message: 'a>(
         content: content.into(),
         hovered: region.clone(),
         fill: Some((fill, radius)),
+        follows_focus: false,
     })
 }
 
@@ -107,11 +136,15 @@ struct HoverRegion<'a, Message> {
     content: Element<'a, Message>,
     hovered: Region,
     fill: Option<(super::RowFill, f32)>,
+    /// Whether it asks at each redraw if the keyboard is inside.
+    follows_focus: bool,
 }
 
 #[derive(Default)]
 struct RegionState {
     hovered: bool,
+    /// Whether a control inside had keyboard focus at the last redraw.
+    focused: bool,
     /// Whether the hovered state has been painted for at least one frame.
     /// Persists in widget tree state across `view()` rebuilds and resets as
     /// soon as the pointer leaves the region.
@@ -119,8 +152,9 @@ struct RegionState {
 }
 
 impl<Message> HoverRegion<'_, Message> {
-    fn sync(&self, hovered: bool, actions_live: bool) {
+    fn sync(&self, hovered: bool, actions_live: bool, focused: bool) {
         self.hovered.0.hovered.set(hovered);
+        self.hovered.0.focused.set(focused);
         self.hovered.0.actions_live.set(actions_live);
         self.hovered.0.pressable.set(self.fill.is_none());
     }
@@ -196,6 +230,20 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
         viewport: &Rectangle,
     ) {
         let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
+        if self.follows_focus
+            && matches!(
+                event,
+                Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+            )
+        {
+            let focused = holds_focus(
+                &mut self.content,
+                &mut tree.children[0],
+                child(layout),
+                renderer,
+            );
+            tree.state.downcast_mut::<RegionState>().focused = focused;
+        }
         let state = tree.state.downcast_mut::<RegionState>();
         if !hovered {
             state.shown_frame.set(false);
@@ -210,7 +258,7 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
             state.hovered = hovered;
             shell.request_redraw();
         }
-        self.sync(hovered, hovered && state.shown_frame.get());
+        self.sync(hovered, hovered && state.shown_frame.get(), state.focused);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -253,7 +301,7 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
         let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
         let state = tree.state.downcast_ref::<RegionState>();
         state.shown_frame.set(hovered);
-        self.sync(hovered, hovered);
+        self.sync(hovered, hovered, state.focused);
         if let Some((fill, radius)) = self.fill.filter(|_| hovered) {
             use cosmic::iced::advanced::Renderer as _;
             renderer.fill_quad(
@@ -321,6 +369,23 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
             destinations,
         );
     }
+}
+
+/// Whether a control in `content` has keyboard focus.
+fn holds_focus<Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+) -> bool {
+    let mut count = operation::focusable::count();
+    content.as_widget_mut().operate(
+        tree,
+        layout,
+        renderer,
+        &mut operation::black_box(&mut count),
+    );
+    matches!(count.finish(), operation::Outcome::Some(count) if count.focused.is_some())
 }
 
 /// `content`, drawn only while the pointer is over `region` or one of its
@@ -422,17 +487,13 @@ impl<Message> Widget<Message, Theme, Renderer> for Reveal<'_, Message> {
             event,
             Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
         ) {
-            let mut count = operation::focusable::count();
-            self.content.as_widget_mut().operate(
+            let focused = holds_focus(
+                &mut self.content,
                 &mut tree.children[0],
                 child(layout),
                 renderer,
-                &mut operation::black_box(&mut count),
             );
-            tree.state.downcast_mut::<RevealState>().focused = match count.finish() {
-                operation::Outcome::Some(count) => count.focused.is_some(),
-                _ => false,
-            };
+            tree.state.downcast_mut::<RevealState>().focused = focused;
         }
         // Hidden, it answers the keyboard, which reaches it only through
         // focus, but not the pointer. Revealed by hover, it does not take a

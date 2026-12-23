@@ -14,6 +14,7 @@ use cosmic::{
     widget,
 };
 
+use super::hover_reveal::Region;
 use crate::{
     design::{self, space},
     interaction::DisabledReason,
@@ -54,6 +55,7 @@ pub struct Button<'a, Message> {
     focus_stop: bool,
     width: Length,
     id: Option<widget::Id>,
+    lit: Option<Region>,
 }
 
 /// The one action a surface exists to offer. At most one per surface.
@@ -115,6 +117,7 @@ impl<'a, Message> Button<'a, Message> {
             focus_stop: false,
             width: Length::Shrink,
             id: None,
+            lit: None,
         }
     }
 
@@ -220,6 +223,14 @@ impl<'a, Message> Button<'a, Message> {
         self.id = Some(id);
         self
     }
+
+    /// Draws the button as the [`primary`] one while the person is on `row`,
+    /// a [`lit_region`](super::hover_reveal::lit_region): where every row of a
+    /// list offers the same action, only theirs stands out.
+    pub fn primary_while_lit(mut self, row: &Region) -> Self {
+        self.lit = Some(row.clone());
+        self
+    }
 }
 
 impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message> {
@@ -238,6 +249,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             focus_stop,
             width,
             id,
+            lit,
         } = button;
         // A button given a reason keeps the reason's tooltip wrapper while
         // it can be pressed too, so turning disabled doesn't rebuild it and
@@ -288,7 +300,10 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 .center_x(width)
                 .center_y(Length::Fill),
         )
-        .class(style(weight))
+        .class(style_of(move || match &lit {
+            Some(row) if row.lit() => Weight::Primary,
+            _ => weight,
+        }))
         .padding([0.0, padding])
         .width(width)
         .height(design::DENSE_ROW_HEIGHT)
@@ -501,7 +516,13 @@ pub fn soft_class() -> cosmic::theme::Button {
 }
 
 fn style(weight: Weight) -> cosmic::theme::Button {
+    style_of(move || weight)
+}
+
+/// The look of the weight `weight` gives each time the button is drawn.
+fn style_of(weight: impl Fn() -> Weight + 'static) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
+        let weight = weight();
         let Paint { fill, edge, ink } = paint(weight, status, theme);
         widget::button::Style {
             background: fill.map(iced::Background::Color),
@@ -532,11 +553,17 @@ fn style(weight: Weight) -> cosmic::theme::Button {
             ..design::button_style()
         }
     };
+    let appearance = std::rc::Rc::new(appearance);
+    let in_status = |status| {
+        let appearance = appearance.clone();
+        Box::new(move |focused: bool, theme: &cosmic::Theme| appearance(status, focused, theme))
+    };
+    let disabled = appearance.clone();
     cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, theme| appearance(Status::Active, focused, theme)),
-        disabled: Box::new(move |theme| appearance(Status::Disabled, false, theme)),
-        hovered: Box::new(move |focused, theme| appearance(Status::Hovered, focused, theme)),
-        pressed: Box::new(move |focused, theme| appearance(Status::Pressed, focused, theme)),
+        active: in_status(Status::Active),
+        disabled: Box::new(move |theme| disabled(Status::Disabled, false, theme)),
+        hovered: in_status(Status::Hovered),
+        pressed: in_status(Status::Pressed),
     }
 }
 

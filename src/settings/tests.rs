@@ -4663,6 +4663,23 @@ fn candidates_are_on_by_default_and_their_choice_round_trips() {
     assert!(load(&path).unwrap().candidates_enabled);
 }
 
+/// Work opens on what comes next, for a file from before the setting too, and
+/// afterwards on the view last chosen.
+#[test]
+fn work_opens_on_what_comes_next_and_remembers_another_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    assert!(document.remove("work_view").is_some());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let mut settings = load(&path).unwrap();
+    assert_eq!(settings.work_view, WorkView::NextStep);
+
+    settings.work_view = WorkView::List;
+    save(&path, &settings).unwrap();
+    assert_eq!(load(&path).unwrap().work_view, WorkView::List);
+}
+
 /// Candidates opens on pull requests, for a file from before the setting too,
 /// and remembers another choice without touching the Worktrees view's.
 #[test]

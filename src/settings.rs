@@ -662,6 +662,42 @@ impl PullRequestFilter {
     }
 }
 
+/// The views the Work pane switches between.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkView {
+    /// What needs the person, what is ready to merge and what goes on
+    /// without them, as [`crate::work::next_step`] tells it.
+    #[default]
+    NextStep,
+    /// Columns of cards, one per [`crate::work::Column`].
+    Board,
+    /// Every card in one list, newest activity first.
+    List,
+    /// Every checkout of every open project, to open, create and delete,
+    /// drawn from the window's own project model rather than from the
+    /// daemon's board.
+    Worktrees,
+    /// The board's work to read, change or land, as one list across projects.
+    Candidates,
+    /// Every agent and whether it needs the person, from the daemon's session
+    /// directory.
+    Agents,
+}
+
+impl WorkView {
+    /// Whether this is one of the daemon board's own views.
+    pub const fn is_board(self) -> bool {
+        !matches!(self, Self::Worktrees | Self::Candidates | Self::Agents)
+    }
+
+    /// Whether this view shows what is on the board, whoever draws it, so the
+    /// board is watched while it is on screen.
+    pub const fn reads_board(self) -> bool {
+        self.is_board() || matches!(self, Self::Candidates)
+    }
+}
+
 /// How a project's checkouts appear beside its channels: the repository's
 /// root checkout and its linked worktrees. Hidden draws none of them; each
 /// pane open in one gets a row of its own instead.
@@ -1206,6 +1242,9 @@ pub struct AppSettings {
     /// daemon reads it from this file too; see `crate::work::stale_after_days`.
     #[serde(default = "default_work_stale_after_days")]
     pub work_stale_after_days: u16,
+    /// The view the Work pane opens on: the one last chosen in its switch.
+    #[serde(default)]
+    pub work_view: WorkView,
     /// Which work the Worktrees view lists by its pull request.
     #[serde(default)]
     pub work_pull_request_filter: PullRequestFilter,
@@ -1512,6 +1551,7 @@ impl Default for AppSettings {
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
+            work_view: WorkView::NextStep,
             work_pull_request_filter: PullRequestFilter::Any,
             candidates_pull_request_filter: default_candidates_pull_request_filter(),
             candidates_enabled: default_candidates_enabled(),

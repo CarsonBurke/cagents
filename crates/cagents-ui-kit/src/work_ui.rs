@@ -1,6 +1,6 @@
 //! The Work pane: the daemon's board of every worktree and branch in
-//! progress, as columns of cards or as one list newest first, for every
-//! project or for one.
+//! progress, as what comes next for each, as columns of cards or as one list
+//! newest first, for every project or for one.
 //!
 //! The daemon owns the board and pushes each changed one; this state only
 //! filters and presents it. A pin is shown at once and confirmed by the next
@@ -29,9 +29,11 @@ use crate::{
     },
     work::{
         ActivitySource, Board, Column, Forge, Item, ItemKey, PullRequestState,
-        holders::{SendBack, SentBack},
+        holders::{Contributor, Holders, SendBack, SentBack},
     },
 };
+
+pub mod next_step;
 
 /// The width of the column of card ages, which fits the longest, `Yesterday`.
 const AGE_WIDTH: f32 = 56.0;
@@ -126,37 +128,8 @@ const FILTER: SearchIds = SearchIds {
     field: FILTER_ID,
 };
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Layout {
-    /// Columns of cards, one per [`Column`].
-    #[default]
-    Board,
-    /// Every card in one list, newest activity first.
-    List,
-    /// Every checkout of every open project, to open, create and delete,
-    /// which [`crate::worktrees_ui`] draws from the window's own project
-    /// model rather than from the daemon's board.
-    Worktrees,
-    /// The board's work to read, change or land, which
-    /// [`crate::candidates_ui`] draws as one list across projects.
-    Candidates,
-    /// Every agent and whether it needs the person, which
-    /// [`crate::agents_ui`] draws from the daemon's session directory.
-    Agents,
-}
-
-impl Layout {
-    /// Whether this is one of the daemon board's own layouts.
-    pub fn is_board(self) -> bool {
-        !matches!(self, Self::Worktrees | Self::Candidates | Self::Agents)
-    }
-
-    /// Whether this layout shows what is on the board, whoever draws it, so
-    /// the board is watched while it is on screen.
-    pub fn reads_board(self) -> bool {
-        self.is_board() || self == Self::Candidates
-    }
-}
+/// The pane's views; the window remembers the one last chosen.
+pub use crate::settings::WorkView as Layout;
 
 /// A revision belongs to one daemon incarnation.
 #[derive(Debug, Clone)]
@@ -183,6 +156,10 @@ pub enum Watch {
     },
     /// What became of the problems of the board's pull requests, all of them.
     SentBack(Vec<SentBack>),
+    /// Which session holds each of the board's cards, with what became of the
+    /// problems of its pull requests: what [`Layout::NextStep`] reads in place
+    /// of [`Watch::SentBack`].
+    Holders(Holders),
     /// The subscription failed and is being retried.
     Lost(String),
 }
@@ -249,7 +226,13 @@ pub enum Action {
     Scope(Option<PathBuf>),
     /// The card filter; [`SearchEvent::Open`] is also Find in pane.
     Filter(SearchEvent),
+    /// Shows the view chosen in the switch, which Work opens on from then on.
     Layout(Layout),
+    /// Shows a view that something else in the window leads to, such as its
+    /// own command. Work still opens on the one last chosen.
+    Visit(Layout),
+    /// What a row of [`Layout::NextStep`] does.
+    Next(next_step::Action),
     /// The card's main action: its worktree, else its pull request.
     Open(CardRef, Option<Destination>),
     /// Opens a card's actions from its actions control, or closes them.
@@ -312,6 +295,14 @@ pub enum Effect {
         worktree: Option<PathBuf>,
     },
     Copy(String),
+    /// Ask the person about merging the pull request at `url`, shown to them
+    /// at the commit `head`.
+    Merge {
+        url: String,
+        head: String,
+    },
+    /// Open Work on this view from now on.
+    Remember(Layout),
 }
 
 #[derive(Debug, Default)]
@@ -333,6 +324,10 @@ pub struct State {
     /// What became of the problems of each project's pull requests, by
     /// number.
     sent_back: HashMap<PathBuf, HashMap<u64, SendBack>>,
+    /// Which session holds each card, while [`Layout::NextStep`] shows and
+    /// the daemon has said.
+    holders: Option<HashMap<CardRef, Contributor>>,
+    next: next_step::Prepared,
     /// The daemon's last board, which a refused pin reverts to.
     confirmed: Option<Arc<Board>>,
     /// Each card's searchable text, lowercase, in board order.
@@ -368,9 +363,6 @@ pub struct State {
     problems_open: bool,
     filter: SearchToggle,
     layout: Layout,
-    /// The board layout last shown, which the board returns to from
-    /// [`Layout::Worktrees`].
-    board_layout: Layout,
     menu: Option<CardRef>,
     /// Whether the card's menu opened from a right click on the card,
     /// rather than from its actions control.
@@ -420,8 +412,7 @@ impl State {
     /// shows a board from before it was closed.
     pub fn reset(&mut self) {
         let scope = self.scope.take();
-        let (layout, board_layout, hides_candidates) =
-            (self.layout, self.board_layout, self.hides_candidates);
+        let (layout, hides_candidates) = (self.layout, self.hides_candidates);
         let mut pins = std::mem::take(&mut self.pins);
         // Closing the pane retires its presentation. A sent write still
         // owns its card's transport lane until its reply arrives.
@@ -434,7 +425,6 @@ impl State {
             watch_generation: self.watch_generation.wrapping_add(1),
             scope,
             layout,
-            board_layout,
             hides_candidates,
             ..Self::default()
         };
@@ -520,17 +510,28 @@ impl State {
         self.layout == Layout::Agents
     }
 
-    /// Shows the checkouts, or the board in the layout it last had.
-    pub fn show(&mut self, worktrees: bool) {
-        self.layout = if worktrees {
-            Layout::Worktrees
-        } else {
-            self.board_layout
+    /// Whether the pane shows what comes next for each piece of work.
+    pub fn shows_next_step(&self) -> bool {
+        self.layout == Layout::NextStep
+    }
+
+    /// Shows `layout`, or what comes next in place of candidates the window
+    /// no longer offers.
+    pub fn show(&mut self, layout: Layout) {
+        self.layout = match layout {
+            Layout::Candidates if self.hides_candidates => Layout::default(),
+            layout => layout,
         };
         self.menu = None;
         self.scope_menu = false;
         self.problems_open = false;
+        if self.layout != Layout::NextStep {
+            // Who holds what is asked for only while it shows, so what was
+            // said before goes out of date.
+            self.holders = None;
+        }
         self.left_board();
+        self.prepare_next();
     }
 
     /// An empty filter left open loses its field when another view replaces
@@ -623,13 +624,28 @@ impl State {
             Action::Watched(generation, Watch::SentBack(sent))
                 if generation == self.watch_generation =>
             {
-                self.sent_back.clear();
-                for sent in sent {
-                    self.sent_back
-                        .entry(sent.project)
-                        .or_default()
-                        .insert(sent.number, sent.state);
-                }
+                self.take_sent_back(sent);
+                self.prepare_next();
+                None
+            }
+            Action::Watched(generation, Watch::Holders(holders))
+                if generation == self.watch_generation && self.shows_next_step() =>
+            {
+                self.take_sent_back(holders.sent_back);
+                self.holders = Some(
+                    holders
+                        .cards
+                        .into_iter()
+                        .map(|held| {
+                            let card = CardRef {
+                                project: held.project,
+                                key: held.key,
+                            };
+                            (card, held.holder)
+                        })
+                        .collect(),
+                );
+                self.prepare_next();
                 None
             }
             Action::Watched(generation, Watch::Lost(error))
@@ -658,6 +674,7 @@ impl State {
             Action::Tick => {
                 self.now_unix_ms = now_unix_ms();
                 self.local_now_ms = crate::live_read::now_ms();
+                self.prepare_next();
                 None
             }
             // One popover at a time, however it was opened.
@@ -707,6 +724,7 @@ impl State {
                 self.scope = scope;
                 self.scope_menu = false;
                 self.problems_open = false;
+                self.prepare_next();
                 None
             }
             Action::Filter(event) => {
@@ -718,20 +736,24 @@ impl State {
                     self.scope_menu = false;
                     self.problems_open = false;
                 }
-                self.filter.update(event, FILTER).map(Effect::Focus)
+                let effect = self.filter.update(event, FILTER).map(Effect::Focus);
+                self.prepare_next();
+                effect
             }
-            Action::Layout(Layout::Candidates) if self.hides_candidates => None,
-            Action::Layout(layout) => {
-                self.layout = layout;
-                if layout.is_board() {
-                    self.board_layout = layout;
-                }
-                self.menu = None;
-                self.scope_menu = false;
-                self.problems_open = false;
-                self.left_board();
+            Action::Layout(Layout::Candidates) | Action::Visit(Layout::Candidates)
+                if self.hides_candidates =>
+            {
                 None
             }
+            Action::Layout(layout) => {
+                self.show(layout);
+                Some(Effect::Remember(layout))
+            }
+            Action::Visit(layout) => {
+                self.show(layout);
+                None
+            }
+            Action::Next(action) => self.update_next(action),
             Action::Open(card, destination) => {
                 if primary_destination(self.item(&card)?) != destination {
                     return None;
@@ -891,6 +913,16 @@ impl State {
         }
     }
 
+    fn take_sent_back(&mut self, sent: Vec<SentBack>) {
+        self.sent_back.clear();
+        for sent in sent {
+            self.sent_back
+                .entry(sent.project)
+                .or_default()
+                .insert(sent.number, sent.state);
+        }
+    }
+
     fn close_card_menu(&mut self, card: &CardRef) {
         if self.menu.as_ref() == Some(card) {
             self.menu = None;
@@ -925,7 +957,10 @@ impl State {
     /// Records where this window shows each session, so an untitled agent is
     /// named by its channel rather than only by its provider.
     pub fn place_sessions(&mut self, places: HashMap<TerminalId, SessionPlace>) {
-        self.places = places;
+        if self.places != places {
+            self.places = places;
+            self.prepare_next();
+        }
     }
 
     /// Where this window shows `session`, as last recorded.
@@ -1080,7 +1115,14 @@ impl State {
         self.card_holds(&CardRef::of(item), item).0
     }
 
+    /// Works out the board shown: the daemon's, as the window last saw its
+    /// pull requests, with the pins not yet confirmed.
     fn apply_pins(&mut self) {
+        self.overlay_pins();
+        self.prepare_next();
+    }
+
+    fn overlay_pins(&mut self) {
         self.project_synced.clear();
         self.card_evidence_at.clear();
         if let Some(confirmed) = &self.confirmed {
@@ -1138,21 +1180,28 @@ impl State {
     /// The cards in scope that match the query, newest activity first as of
     /// the last sort.
     fn visible(&self) -> impl Iterator<Item = &Item> {
+        self.visible_at().map(|(_, item)| item)
+    }
+
+    /// [`Self::visible`], each with its place on the board.
+    fn visible_at(&self) -> impl Iterator<Item = (usize, &Item)> {
         let query = self.filter.query().trim().to_lowercase();
         self.board
             .iter()
             .flat_map(|board| {
                 self.order
                     .iter()
-                    .filter_map(|index| Some((board.items.get(*index)?, self.search.get(*index)?)))
+                    .filter_map(|&index| {
+                        Some((index, board.items.get(index)?, self.search.get(index)?))
+                    })
             })
-            .filter(move |(item, _)| {
+            .filter(move |(_, item, _)| {
                 self.scope
                     .as_ref()
                     .is_none_or(|scope| item.project == *scope)
             })
-            .filter(move |(_, text)| text.contains(query.as_str()))
-            .map(|(item, _)| item)
+            .filter(move |(_, _, text)| text.contains(query.as_str()))
+            .map(|(index, item, _)| (index, item))
     }
 
     /// Whether the card filter shows as a field rather than its button:
@@ -1209,7 +1258,13 @@ impl State {
                     (!modal_open).then_some(Action::OpenFolder),
                 ))
                 .into(),
+            // Who holds what comes just after the first board. Until then
+            // something could look ready that an agent is still on.
+            Some(_) if self.shows_next_step() && self.holders.is_none() => {
+                self.waiting(modal_open, daemon_health)
+            }
             Some(_) => match self.layout {
+                Layout::NextStep => self.next_view(width, modal_open),
                 Layout::Board => self.board_view(width),
                 // The application draws the checkouts in this pane's place.
                 Layout::List | Layout::Worktrees | Layout::Candidates | Layout::Agents => {
@@ -1397,12 +1452,16 @@ impl State {
         self.board.as_ref()?;
         // The daemon sends a board only when it changes, so its age says
         // nothing about how current it is; a live subscription is current.
-        let mut parts: Vec<Element<'_, Action>> = vec![
-            design::caption(cards(self.visible().count()))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        ];
+        let mut parts: Vec<Element<'_, Action>> = if self.shows_next_step() {
+            self.next_counts().into_iter().collect()
+        } else {
+            vec![
+                design::caption(cards(self.visible().count()))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            ]
+        };
         if let Some(error) = &self.error {
             // A pin the user asked for, which they may make again.
             parts.push(
@@ -1418,12 +1477,12 @@ impl State {
                     .into(),
             );
         }
-        Some(
+        (!parts.is_empty()).then(|| {
             widget::row::with_children(parts)
                 .spacing(space::M)
                 .align_y(Alignment::Center)
-                .into(),
-        )
+                .into()
+        })
     }
 
     /// The first of the board's problems, opening all of them with the
@@ -2300,10 +2359,14 @@ enum MenuTarget {
     Pin(Option<Column>),
 }
 
-/// The pane's views: the board's two layouts, the project checkouts and,
-/// while the window offers them, the candidates.
+/// The pane's views: what comes next, the board's two layouts, the project
+/// checkouts, the candidates while the window offers them, and the agents.
 pub fn layout_switch<'a>(current: Layout, candidates: bool) -> Element<'a, Action> {
     let mut views = vec![
+        icon_button(Icon::Inbox, "Next step")
+            .selected(current == Layout::NextStep)
+            .on_press(Action::Layout(Layout::NextStep))
+            .into(),
         icon_button(Icon::Board, "Board")
             .selected(current == Layout::Board)
             .on_press(Action::Layout(Layout::Board))
