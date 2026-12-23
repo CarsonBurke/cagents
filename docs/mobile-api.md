@@ -631,10 +631,12 @@ down:
   one that also stops the agent's turn. An approval without both offers
   neither. Only an approval the daemon reads from the call itself can show
   whole: a command Codex asks to run as written in the session's own
-  directory, a command Claude Code asks to run as written in its shell,
-  whose directory a previous `cd` may have changed, or a Claude Code tool
-  call whose single argument is text. What the agent wrote around it,
-  such as its reason, never makes a summary whole.
+  directory, a command Claude Code asks to run as written in its shell, or
+  a Claude Code tool call whose single argument is text. A subagent's
+  command, or one asked after a call that may have changed the shell's
+  directory, shows whole only when it starts by going to a directory it
+  names in full. What the agent wrote around it, such as its reason, never
+  makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.

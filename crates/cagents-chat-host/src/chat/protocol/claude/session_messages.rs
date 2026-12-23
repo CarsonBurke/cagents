@@ -803,6 +803,10 @@ impl Claude {
                         } = call;
                         // The call is whole now, however its stream ends.
                         self.streams.carried(child.unwrap_or(""), &tool_id);
+                        // A replayed call ran in an earlier process's shell.
+                        if !history && child.is_none_or(str::is_empty) {
+                            self.shell_place.saw(&tool_id, name, input, &self.cwd);
+                        }
                         let item = Item {
                             id: tool_id.clone(),
                             role: Role::Assistant,
