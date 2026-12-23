@@ -419,8 +419,8 @@ fn event_human(event: &Event) -> String {
         })
         .into(),
         EventKind::StewardingFinished { detail, .. } => match detail {
-            Some(detail) => format!("Stewarding finished\n{}", multiline(detail)),
-            None => "Stewarding finished".into(),
+            Some(detail) => format!("Stewarding ended\n{}", multiline(detail)),
+            None => "Stewarding ended".into(),
         },
         EventKind::PullRequestOpened { url } => {
             format!("Pull request opened  {}", format::plain(url))
