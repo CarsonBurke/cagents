@@ -69,6 +69,15 @@ fn checking(app: &Cagents, card: CardId) -> bool {
     chat_runtime(app, card).commands.repeats(&check)
 }
 
+/// Answers the question [`checking`] says is on its way.
+fn check_answered(app: &mut Cagents, card: CardId, target: Target, result: Result<(), String>) {
+    assert!(checking(app, card));
+    let command = chat_runtime(app, card).next_command_for_test();
+    drop(app.update(Message::ChatUi(Action::CommandFinished(
+        target, command, result,
+    ))));
+}
+
 /// Whether the notice of an unanswered message offers to send it again. The
 /// transcript it stands in exposes nothing until it has been revealed.
 fn offers_to_send_again(app: &Cagents, card: CardId) -> bool {
@@ -115,12 +124,7 @@ fn a_confirmed_sign_in_is_checked_once_and_never_sends_the_message() {
     assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
 
     // The check fails, and reading the same sign-in again asks nothing.
-    let command = chat_runtime(&app, card).next_command_for_test();
-    drop(app.update(Message::ChatUi(Action::CommandFinished(
-        target,
-        command,
-        Ok(()),
-    ))));
+    check_answered(&mut app, card, target, Ok(()));
     read(&mut app, &id, UsageStatus::Ok);
     assert!(!checking(&app, card));
     // A new sign-in is another reason to.
@@ -134,13 +138,9 @@ fn a_confirmed_sign_in_is_checked_once_and_never_sends_the_message() {
 fn a_refused_automatic_check_says_nothing_and_leaves_the_reader_a_way_on() {
     let (mut app, card, target, _, id) = expired();
     read(&mut app, &id, UsageStatus::Ok);
-    let command = chat_runtime(&app, card).next_command_for_test();
     let notes = chat_runtime(&app, card).failures.len();
-    drop(app.update(Message::ChatUi(Action::CommandFinished(
-        target,
-        command,
-        Err("The sign-in failure changed or the conversation is no longer idle".into()),
-    ))));
+    let refusal = "The sign-in failure changed or the conversation is no longer idle";
+    check_answered(&mut app, card, target, Err(refusal.into()));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.failures.len(), notes);
     assert_eq!(runtime.error, None);
@@ -153,9 +153,12 @@ fn a_refused_automatic_check_says_nothing_and_leaves_the_reader_a_way_on() {
 
 #[test]
 fn the_message_is_sent_again_with_one_press_after_signing_in() {
-    let (mut app, card, target, handle, _) = expired();
+    let (mut app, card, target, handle, id) = expired();
     drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+    // An account read as signed out would have the message go elsewhere.
+    read(&mut app, &id, UsageStatus::Ok);
+    check_answered(&mut app, card, target, Ok(()));
     publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
 
     let said = visible_text(&app, card).join("\n");
@@ -188,7 +191,7 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
         .outgoing()
         .map(|outgoing| outgoing.prompt.text().to_owned())
         .collect();
-    assert_eq!(sent, ["Tidy the notes"]);
+    assert_eq!(sent, ["Tidy the notes"], "{:?}", runtime.composer_note());
     assert!(runtime.composer_is_untouched());
     assert_eq!(runtime.unanswered(), None);
 }
