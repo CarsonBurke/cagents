@@ -33,7 +33,6 @@ pub enum Capability {
     TerminalHookActivity,
     CandidateRevision,
     CandidateList,
-    CandidateSteward,
     DeviceAccountsHistory,
     AutomationRunDetail,
     AutomationOpenPane,
@@ -64,6 +63,8 @@ pub enum Capability {
     ChatLatest,
     DeviceAccountModels,
     UsageReport,
+    WorkHolders,
+    WorkShow,
     StartAgent,
 }
 
@@ -89,7 +90,6 @@ impl Capability {
         Self::TerminalHookActivity,
         Self::CandidateRevision,
         Self::CandidateList,
-        Self::CandidateSteward,
         Self::DeviceAccountsHistory,
         Self::AutomationRunDetail,
         Self::AutomationOpenPane,
@@ -120,6 +120,8 @@ impl Capability {
         Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::UsageReport,
+        Self::WorkHolders,
+        Self::WorkShow,
         Self::StartAgent,
     ];
 
@@ -145,7 +147,6 @@ impl Capability {
             Self::TerminalHookActivity => "terminal.hook_activity.v1",
             Self::CandidateRevision => "candidate.revision.v1",
             Self::CandidateList => "candidate.list.v1",
-            Self::CandidateSteward => "candidate.steward.v1",
             Self::DeviceAccountsHistory => "device.accounts.history.v1",
             Self::AutomationRunDetail => "automation.run_detail.v1",
             Self::AutomationOpenPane => "automation.open_pane.v1",
@@ -176,6 +177,8 @@ impl Capability {
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::UsageReport => "usage.report.v1",
+            Self::WorkHolders => "work.holders.v1",
+            Self::WorkShow => "work.show.v1",
             Self::StartAgent => "agent.start.v1",
         }
     }

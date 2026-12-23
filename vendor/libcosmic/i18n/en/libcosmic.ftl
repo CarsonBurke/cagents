@@ -1,6 +1,12 @@
 # Context Drawer
 close = Close
 
+# Window controls, named for assistive technology
+window-minimize = Minimize
+window-maximize = Maximize
+window-restore = Restore
+window-close = Close
+
 # About
 license = License
 links = Links

@@ -1716,6 +1716,8 @@ impl Runtime {
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
+            send_refused: false,
+            send_waits: false,
             update_holds: false,
             followups_stopped: false,
             followups_go: None,
@@ -3026,6 +3028,15 @@ impl Runtime {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
         }
+    }
+
+    /// What to say of the agent while its account has no usage left.
+    pub(in crate::app) fn out_of_usage(&self) -> Option<String> {
+        crate::agents_ui::out_of_usage(
+            self.usage_limit.as_ref()?,
+            self.session.launch.provider,
+            self.source_now_ms().unwrap_or_default(),
+        )
     }
 
     pub(in crate::app) fn reported_account_limit(&self) -> bool {

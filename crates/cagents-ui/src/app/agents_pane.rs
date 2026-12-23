@@ -12,6 +12,7 @@ use crate::agent_execution::{
 use crate::{
     agents_ui::{Action, Chat, Effect, Pane, PullRequest, Read, Window},
     chat::latest::Mark,
+    workspace_model::is_unnamed_chat,
 };
 
 impl Cagents {
@@ -106,15 +107,15 @@ impl Cagents {
                     || self.managed_agent_title(card).is_some();
                 let titled = match &card.kind {
                     CardKind::Chat(chat) => {
-                        Some(named || card.title != chat.launch.provider.chat_title())
+                        Some(named || !is_unnamed_chat(&card.title, chat.launch.provider))
                     }
                     _ => None,
                 };
                 let untitled = titled == Some(false);
                 let pane = Pane {
                     name: titled.unwrap_or(named).then(|| {
-                        self.card_display_title_with_chat_title(card, || {
-                            self.chat_channel_title(card, titled_channels.get(&card.id).copied())
+                        self.card_display_title_in_channel(card, || {
+                            self.leading_channel(card, titled_channels.get(&card.id).copied())
                         })
                         .to_owned()
                     }),
@@ -155,7 +156,7 @@ impl Cagents {
         Some(Chat {
             provider: session.launch.provider,
             title: self
-                .card_own_title_with_chat_title(card, || self.chat_channel_title(card, titled))
+                .card_own_title_in_channel(card, || self.leading_channel(card, titled))
                 .to_owned(),
             project: channel
                 .and_then(|channel| self.sidebar_model.project(channel.project_id))

@@ -1363,17 +1363,13 @@ pub fn recognize_internal_prompts(snapshot: &mut crate::chat::Snapshot) {
 pub fn present_internal_prompts(
     response: crate::terminal_ipc::PreparedResponse,
 ) -> crate::terminal_ipc::PreparedResponse {
-    recognize_presented(
-        response,
-        Some(crate::chat::CONTINUE_AFTER_UPDATE.as_bytes()),
-        |items| {
-            items
-                .filter_map(|(index, item)| {
-                    crate::chat::internal_prompt(item).map(|content| (index, content))
-                })
-                .collect()
-        },
-    )
+    recognize_presented(response, Some(crate::chat::CARRY_ON.as_bytes()), |items| {
+        items
+            .filter_map(|(index, item)| {
+                crate::chat::internal_prompt(item).map(|content| (index, content))
+            })
+            .collect()
+    })
 }
 
 /// Whether `item` is shaped as a frame the daemon seals: a user prompt that

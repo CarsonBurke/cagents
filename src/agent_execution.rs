@@ -458,6 +458,19 @@ pub struct Submit {
     pub idempotency_key: String,
 }
 
+impl Submit {
+    /// What names the agent this starts: its first task, or for a
+    /// conversation it goes on with, that conversation's title.
+    pub fn subject(&self) -> &str {
+        match &self.destination {
+            Destination::Saved(_, saved) => saved.title.as_deref(),
+            Destination::New(_) | Destination::Existing(_) => None,
+        }
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&self.prompt)
+    }
+}
+
 /// Prefixes the idempotency key of the run an agent takes a message as, so
 /// each message becomes at most one run. Only the daemon's courier makes such
 /// keys: [`Submit::validate_client`] refuses them from clients, so no client

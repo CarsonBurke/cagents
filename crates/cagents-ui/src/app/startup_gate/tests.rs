@@ -778,7 +778,7 @@ fn a_late_retained_restore_settles_the_previously_waiting_pane() {
     assert!(app.notice_stands(NoticeKey::StartupRecovery));
     assert_eq!(
         app.startup_terminal_tab_status(card),
-        Some(Some(("Reconnect unavailable", false)))
+        Some(Some(("Couldn't reconnect. Open it to see why.", false)))
     );
     assert!(
         app.startup_gave_up_caption(card)
@@ -830,7 +830,7 @@ fn a_changed_pane_inventory_at_the_deadline_keeps_the_confirmed_restore() {
         if settled == 1 {
             assert_eq!(
                 app.startup_terminal_tab_status(cards[1]),
-                Some(Some(("Reconnect unavailable", false)))
+                Some(Some(("Couldn't reconnect. Open it to see why.", false)))
             );
         }
     }

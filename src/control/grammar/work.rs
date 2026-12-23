@@ -10,6 +10,21 @@ pub enum WorkCommand {
         after_help = "Newest activity first. `cagents work` alone does this."
     )]
     List(WorkListArgs),
+    /// Show one pull request or card: how it stands, who holds it and who else worked on it.
+    #[command(
+        after_help = "The holder is the session that last opened the pull request, pushed to its branch or edited files there, itself or through a subagent."
+    )]
+    Show {
+        /// A pull request's number in this project, its URL or OWNER/REPO#N;
+        /// a card's branch, or its worktree's path. A shell reads `#123` as a
+        /// comment unless quoted, so give `123`.
+        #[arg(value_name = "NUMBER|URL|BRANCH|PATH")]
+        subject: String,
+        /// The open project it is in, by name or path. The default is the
+        /// project containing the current directory.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     /// Pin a card to a column, overriding the column its state implies.
     Pin {
         /// The card's branch, or its worktree's path.
@@ -245,6 +260,7 @@ pub const FIELDS: &[&str] = &[
     "conflicted_paths",
     "pull_request",
     "ticket",
+    "holder",
     "sessions",
     "active_at",
     "error",

@@ -1237,6 +1237,7 @@ impl Cagents {
         let receipt = waiting.receipt.clone();
         let deadline = waiting.deadline;
         self.chat_ui.routing_sends.insert(target, waiting);
+        self.note_send_waits(target.card, true);
         Some(Task::batch([
             refresh,
             cosmic::task::future(async move {
@@ -1329,13 +1330,25 @@ impl Cagents {
             .routing_sends
             .remove(&target)
             .expect("matching send");
+        self.note_send_waits(target.card, false);
         // Only this generation of the visible chat surface can send. A
         // device switch opens another window process with its own target.
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
         };
-        if runtime.target != target
-            || runtime.revision != send.revision
+        if runtime.target != target {
+            // Such as one the daemon moved to another account meanwhile.
+            let target = runtime.target;
+            if !runtime.composer_has_draft() {
+                return Task::none();
+            }
+            return self.decline_send(
+                target,
+                SendRefusal::StaleComposer,
+                "The conversation changed while checking usage. Your message is kept. Press Send again.",
+            );
+        }
+        if runtime.revision != send.revision
             || runtime.snapshot.turn_generation != send.turn_generation
         {
             return Task::none();
@@ -1898,12 +1911,7 @@ impl Cagents {
             return Task::none();
         };
         let source = source.clone();
-        let mut replacement = source.clone();
-        replacement.native_continuity = chat::NativeContinuity::ReconnectOnly;
-        replacement.reset_owned_codex_listener();
-        replacement.id = TerminalId::new();
-        replacement.proof = None;
-        replacement.terminal = None;
+        let mut replacement = source.account_successor();
         if let Err(error) = bind_chat_account(&mut replacement.launch.recipe, &account) {
             self.say_in_chat(
                 card,
@@ -2079,6 +2087,7 @@ impl Cagents {
                 ),
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
             });
+            runtime.keep_refused_send();
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
@@ -2157,7 +2166,22 @@ impl Cagents {
         Task::none()
     }
 
+    /// Tells the daemon whether `card`'s message waits for an account, so it
+    /// asks the conversation nothing ahead of it.
+    fn note_send_waits(&mut self, card: CardId, waits: bool) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && runtime.send_waits != waits
+        {
+            runtime.send_waits = waits;
+            if waits {
+                runtime.note_written();
+            }
+            let _ = runtime.present();
+        }
+    }
+
     pub(super) fn forget_routing_send(&mut self, card: CardId) {
+        self.note_send_waits(card, false);
         self.chat_ui
             .routing_sends
             .retain(|target, _| target.card != card);
@@ -2319,7 +2343,13 @@ impl Cagents {
     /// the composer says why, where Enter or Send was pressed; an empty one
     /// has nothing to explain, so the refusal is only recorded.
     pub(super) fn refuse_send(&mut self, target: Target) -> bool {
-        let Some((reason, note)) = self.chat_send_refusal(target) else {
+        let refusal = self.chat_send_refusal(target);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            // One with something to keep is marked below.
+            runtime.send_refused = false;
+            let _ = runtime.present();
+        }
+        let Some((reason, note)) = refusal else {
             return false;
         };
         if self

@@ -61,9 +61,8 @@ pub use trailing::{trailing, trailing_keeping};
 mod usage_chart;
 pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
+pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 pub use yielding::yielding;
-mod moment;
-pub use moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,

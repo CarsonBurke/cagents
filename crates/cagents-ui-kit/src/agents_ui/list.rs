@@ -15,12 +15,12 @@ use crate::{
     agent::{ActivityState, Provider},
     agent_execution::{
         Lineage,
-        directory::{Member, Owner, Sessions, Surface},
+        directory::{Member, Owner, Sessions, Surface, UsageLimit},
     },
     chat::{latest::Latest, unfinished::Fact},
     model::{ChannelId, TerminalId},
-    sidebar::{AttentionState, Failure, fold_query},
-    ui_controls::WorktreePullRequestState,
+    sidebar::{AttentionState, fold_query},
+    ui_controls::{Calendar, WorktreePullRequestState},
 };
 
 /// The rows Done shows before it folds the rest. Unread rows always show.
@@ -434,7 +434,7 @@ fn title(member: &Member, provider: Provider, window: &Window) -> String {
         .filter(|title| !title.is_empty() && Some(*title) != channel)
         .cloned()
         .unwrap_or_else(|| match session.surface {
-            Surface::Chat => provider.chat_title().to_owned(),
+            Surface::Chat => crate::workspace_model::NEW_CHAT.to_owned(),
             Surface::Terminal => format!("{} in a terminal", provider.label()),
         })
 }
@@ -525,7 +525,7 @@ fn unlisted(id: TerminalId, pane: &Pane, chat: &Chat, known: &Known) -> Row {
         text,
         project: chat.project.clone(),
         pull_request,
-        mark: cut_off.map(left_mark),
+        mark: cut_off.map(AttentionState::of_left),
         goes_on: None,
         unread: pane.unread,
         helps: None,
@@ -561,14 +561,6 @@ fn left(fact: &Fact) -> String {
     crate::sidebar::Unfinished::of([fact])
         .map(|left| left.described.to_string())
         .unwrap_or_default()
-}
-
-/// The mark of what a stopped chat left unfinished, as the sidebar draws it.
-fn left_mark(fact: &Fact) -> AttentionState {
-    match Failure::of(fact) {
-        Some(_) => AttentionState::Failed,
-        None => AttentionState::Unconfirmed,
-    }
 }
 
 /// What goes on for an agent that does nothing itself, in the words every
@@ -612,6 +604,11 @@ fn standing(
             .unwrap_or_else(|| waits.look().label.to_owned());
         return (Group::NeedsYou, Some(waits), Some(asks));
     }
+    // Helpers still at work keep a refused chat reading as busy; the daemon
+    // drops the limit once a turn of its own is taken.
+    if let Some(why) = limited(member, provider, now_ms) {
+        return (Group::NotFinished, Some(AttentionState::Limited), Some(why));
+    }
     if member.session.state == ActivityState::Working && !member.exited {
         return (Group::Working, Some(AttentionState::Working), None);
     }
@@ -623,11 +620,15 @@ fn standing(
             going_on(member, now_ms),
         );
     }
-    if let Some((mark, why)) = stopped(member, provider, now_ms) {
-        return (Group::NotFinished, Some(mark), Some(why));
+    if let Some(why) = failed(member, provider) {
+        return (Group::NotFinished, Some(AttentionState::Failed), Some(why));
     }
     if let Some(fact) = left_off.filter(|fact| fact.unfinished) {
-        return (Group::NotFinished, Some(left_mark(fact)), Some(left(fact)));
+        return (
+            Group::NotFinished,
+            Some(AttentionState::of_left(fact)),
+            Some(left(fact)),
+        );
     }
     // An agent in a terminal that hasn't said what it is doing is running, so
     // it isn't done; nor is it known to be at work, which its mark would say.
@@ -639,40 +640,46 @@ fn standing(
     (group, mark, None)
 }
 
+/// What every view says of an agent whose account has no usage left, or
+/// `None` once `limit` has reset. Neither at work nor waiting for the person,
+/// it goes on when there is usage again.
+pub fn out_of_usage(limit: &UsageLimit, provider: Provider, now_ms: u64) -> Option<String> {
+    if limit.has_reset(now_ms) {
+        return None;
+    }
+    let until = limit
+        .resets_at
+        .and_then(|at| jiff::Timestamp::from_second(at).ok())
+        .and_then(|at| Calendar::at_unix_ms(now_ms).until(at));
+    // The daemon lifts a limit whose reset it can date. One dated only in
+    // the provider's words may have passed.
+    Some(match (until, &limit.reset) {
+        (Some(at), _) => format!("Out of usage until {at}"),
+        (None, Some(reset)) => said_to_reset(provider, reset),
+        (None, None) => "Out of usage".to_owned(),
+    })
+}
+
+fn said_to_reset(provider: Provider, reset: &str) -> String {
+    format!(
+        "Ran out of usage. {} said it resets {reset}.",
+        provider.label()
+    )
+}
+
+/// What to say of an agent whose account has no usage left.
+fn limited(member: &Member, provider: Provider, now_ms: u64) -> Option<String> {
+    out_of_usage(member.limit.as_ref()?, provider, now_ms)
+}
+
 /// Why an agent stopped before finishing, in words that stay true while the
 /// row does: it can be on screen long after the limit it names has reset.
-fn stopped(member: &Member, provider: Provider, now_ms: u64) -> Option<(AttentionState, String)> {
-    let said = |reset: &str| {
-        format!(
-            "Ran out of usage. {} said it resets {reset}.",
-            provider.label()
-        )
-    };
-    if let Some(limit) = member
-        .limit
-        .as_ref()
-        .filter(|limit| !limit.has_reset(now_ms))
-    {
-        let now = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
-        let until = limit
-            .resets_at
-            .map(|at| crate::account::format_local_moment(at, now))
-            .filter(|at| !at.is_empty());
-        // The daemon lifts a limit whose reset it can date. One dated only in
-        // the provider's words may have passed.
-        let why = match (until, &limit.reset) {
-            (Some(at), _) => format!("Out of usage until {at}"),
-            (None, Some(reset)) => said(reset),
-            (None, None) => "Ran out of usage".to_owned(),
-        };
-        return Some((AttentionState::Limited, why));
-    }
+fn failed(member: &Member, provider: Provider) -> Option<String> {
     let failure = member.failure.as_ref()?;
     // The failure stays until the next turn, naming a reset that has passed.
-    let why = match failure.split_once(" · resets ") {
-        Some((_, reset)) if member.exited => said(reset),
+    Some(match failure.split_once(" · resets ") {
+        Some((_, reset)) if member.exited => said_to_reset(provider, reset),
         Some((limit, _)) => format!("{limit}, since lifted"),
         None => failure.clone(),
-    };
-    Some((AttentionState::Failed, why))
+    })
 }

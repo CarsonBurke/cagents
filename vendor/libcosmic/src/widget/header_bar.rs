@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use crate::cosmic_theme::{Density, Spacing};
-use crate::{Element, theme, widget};
+use crate::{Element, fl, theme, widget};
 use apply::Apply;
 use derive_setters::Setters;
 use iced_core::widget::tree;
@@ -453,9 +453,11 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
     /// Creates the widget for window controls.
     fn window_controls(&mut self, spacing: u16) -> Element<'a, Message> {
         macro_rules! icon {
-            ($name:expr, $size:expr, $on_press:expr) => {{
-                widget::icon::from_name($name)
-                    .apply(widget::button::icon)
+            ($name:expr, $label:expr, $size:expr, $on_press:expr) => {{
+                let button = widget::icon::from_name($name).apply(widget::button::icon);
+                #[cfg(feature = "a11y")]
+                let button = button.name($label);
+                button
                     .padding(8)
                     .class(theme::Button::HeaderBar)
                     .selected(self.focused)
@@ -468,19 +470,19 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
             .push_maybe(
                 self.on_minimize
                     .take()
-                    .map(|m| icon!("window-minimize-symbolic", 16, m)),
+                    .map(|m| icon!("window-minimize-symbolic", fl!("window-minimize"), 16, m)),
             )
             .push_maybe(self.on_maximize.take().map(|m| {
                 if self.maximized {
-                    icon!("window-restore-symbolic", 16, m)
+                    icon!("window-restore-symbolic", fl!("window-restore"), 16, m)
                 } else {
-                    icon!("window-maximize-symbolic", 16, m)
+                    icon!("window-maximize-symbolic", fl!("window-maximize"), 16, m)
                 }
             }))
             .push_maybe(
                 self.on_close
                     .take()
-                    .map(|m| icon!("window-close-symbolic", 16, m)),
+                    .map(|m| icon!("window-close-symbolic", fl!("window-close"), 16, m)),
             )
             .spacing(spacing)
             .align_y(iced::Alignment::Center)
