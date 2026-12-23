@@ -657,7 +657,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
                 id: channel,
                 repository: project.clone(),
                 title: "Login".into(),
-                // Nobody named the channel, so the pane keeps its own title.
+                // Nobody named the channel, so it names no chat in it.
                 title_source: crate::model::ChannelTitleSource::Prompt,
                 checkout: None,
             })
@@ -696,9 +696,10 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
         .find(|member| member.session.id == session.id)
         .expect("a saved pane stays its channel's member");
     assert!(member.exited, "its provider is not running: {member:?}");
+    // An agent's chat is named for its task, over what its pane saved.
     assert_eq!(
         member.session.title.as_deref(),
-        Some("Find the flaky login test")
+        Some("Read the owned fixture")
     );
     assert_eq!(member.session.channel, Some(channel));
     assert!(member.active_at.is_some(), "the saved conversation's time");
