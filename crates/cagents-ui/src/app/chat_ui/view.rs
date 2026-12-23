@@ -1471,6 +1471,8 @@ enum QueueTiming {
     NextTurn,
     /// Held here while an update waits to be installed.
     AfterUpdate,
+    /// Held here until the conversation is on an account with usage.
+    WithUsage,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
     /// On its way to the agent.
@@ -1529,6 +1531,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once the update is installed or called off",
             ),
+            Self::WithUsage => (
+                Some(Icon::Pending),
+                "Sent once this conversation's account has usage, or it moves to one that has",
+            ),
             Self::Held => (
                 Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
@@ -1550,6 +1556,7 @@ impl QueueTiming {
             Self::WithAgent => "Sent",
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
+            Self::WithUsage => "Waiting for usage",
             Self::Held => "Waiting for you",
             Self::Leaving => "Sending…",
             Self::Returning => "Taking back…",
@@ -1568,7 +1575,7 @@ impl QueueTiming {
     fn turn(self) -> Option<u8> {
         match self {
             Self::NextStep | Self::AfterCompaction => Some(0),
-            Self::NextTurn | Self::AfterUpdate | Self::Held => Some(1),
+            Self::NextTurn | Self::AfterUpdate | Self::WithUsage | Self::Held => Some(1),
             Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
         }
     }

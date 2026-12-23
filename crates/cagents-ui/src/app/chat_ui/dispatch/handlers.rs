@@ -495,6 +495,8 @@ impl Cagents {
                         Task::none()
                     },
                     self.ask_limit_wait(target),
+                    // What waited for usage goes once there is some.
+                    self.dispatch_queued(target),
                 ])
             }
             // A hidden conversation's row learns this way that it

@@ -1938,6 +1938,24 @@ impl Cagents {
         };
         // Stopped somewhere else, the turn leaves them to the reader.
         runtime.observe_stopped_followups(&latest);
+        // The daemon says when the limit is gone. The look back covers a
+        // turn it never judges, and a reset that passes without word of it.
+        if runtime.followups_wait_for_usage(&latest) {
+            const LOOK_AGAIN: Duration = Duration::from_secs(6);
+            const RESET_LOOK_AGAIN: Duration = Duration::from_secs(60);
+            if std::mem::replace(&mut runtime.usage_rechecking, true) {
+                return Task::none();
+            }
+            let wait = if runtime.usage_limit.is_some() {
+                RESET_LOOK_AGAIN
+            } else {
+                LOOK_AGAIN
+            };
+            return cosmic::task::future(async move {
+                tokio::time::sleep(wait).await;
+                Message::ChatUi(Action::DispatchQueued(target))
+            });
+        }
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
