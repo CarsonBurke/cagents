@@ -250,9 +250,8 @@ impl ActivityState {
             // One word for every wait, as listings have always read it; what
             // a wait is for is the request's to say (`cagents agent requests`).
             Self::Waiting | Self::Approval | Self::Question | Self::Plan => "waiting",
-            // Whether it waits for that or only left it running, its
-            // background's words say.
-            Self::Background | Self::LeftRunning => "background",
+            Self::Background => "background",
+            Self::LeftRunning => "left running",
             Self::Scheduled => "scheduled",
         }
     }

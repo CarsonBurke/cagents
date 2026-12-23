@@ -18,7 +18,7 @@ use std::{
 pub enum Action {
     Snapshot(Snapshot),
     /// What stopped chats left unfinished changed.
-    Unfinished(Vec<crate::chat::unfinished::Chat>),
+    Unfinished(crate::chat::unfinished::Reply),
     Activated(Target),
     /// The pending automation requests of this project changed, or of any
     /// project while the window was not watching.
@@ -446,7 +446,7 @@ fn observe(
     sender: &async_channel::Sender<Action>,
     presence: &Mutex<Presence>,
     bound: &mut bool,
-    unfinished: &mut Vec<crate::chat::unfinished::Chat>,
+    unfinished: &mut crate::chat::unfinished::Reply,
 ) -> Result<(), String> {
     let mut client = connect()?;
     let proof = client.proof().clone();
@@ -670,7 +670,7 @@ impl Cagents {
             .name("cagents-attention".into())
             .spawn(move || {
                 // Outlives a lost connection, as what the window shows does.
-                let mut unfinished = Vec::new();
+                let mut unfinished = crate::chat::unfinished::Reply::default();
                 while !observer.is_closed() {
                     let mut bound = false;
                     if let Err(error) = observe(&observer, &presence, &mut bound, &mut unfinished) {
@@ -1254,8 +1254,8 @@ impl Cagents {
             }
             Action::CommandsChanged => self.update_commands(super::command_ui::Action::Changed),
             Action::CommandRequestsChanged => self.command_requests_changed(),
-            Action::Unfinished(chats) => {
-                self.unfinished_changed(chats);
+            Action::Unfinished(reply) => {
+                self.unfinished_changed(reply);
                 Task::none()
             }
             Action::Snapshot(snapshot) => {

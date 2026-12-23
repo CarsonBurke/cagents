@@ -320,6 +320,51 @@ fn the_person_settles_what_was_left_but_not_what_is_at_work() {
     assert!(!chat.0.settle(&[chat.1.id]));
 }
 
+/// A session listing still says the chat failed, so that the person settled
+/// it is remembered until it does something else.
+#[test]
+fn a_settled_chat_stays_settled_until_its_next_turn() {
+    let settled = |chat: &Daemon| chat.0.entries.get(&chat.1.id).is_some_and(|e| e.settled);
+    let failed = || {
+        let mut chat = Daemon::new();
+        chat.works();
+        chat.fails();
+        chat.rests();
+        assert!(!settled(&chat));
+        assert!(chat.0.settle(&[chat.1.id]));
+        chat
+    };
+    let mut chat = failed();
+    // Read, closed and opened by the next daemon.
+    chat.rests();
+    chat.0.removed(chat.1.id);
+    let mut chat = chat.restarts(&[]);
+    assert!(settled(&chat));
+    assert_eq!(chat.shown(), None);
+    // The windows are told that its next turn takes it up.
+    assert!(chat.starts(2));
+    assert!(!settled(&chat));
+
+    // What it left running can still be lost.
+    let mut chat = failed();
+    chat.runs(&["Run host tests"]);
+    assert!(settled(&chat));
+    let chat = chat.restarts(&[]);
+    assert!(!settled(&chat));
+    assert_eq!(chat.shown().unwrap().0, "cut off");
+
+    let mut chat = failed();
+    assert!(chat.fails());
+    assert!(!settled(&chat));
+    assert_eq!(chat.shown(), Some(("failed", None)));
+
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.ends(false);
+    assert!(chat.0.settle(&[chat.1.id]));
+    assert!(settled(&chat));
+}
+
 #[test]
 fn a_failed_turn_shows_until_the_next_one_or_the_person_settles_it() {
     let failed = Some(("failed", None));
@@ -464,7 +509,7 @@ fn the_record_outlives_the_daemon() {
         let _ = handle.observe(&failed, Some(false), None);
         drop(writer);
     }
-    let (handle, _writer) = Handle::at(&path).unwrap();
+    let (handle, writer) = Handle::at(&path).unwrap();
     handle.restored(|_| false);
     let host = crate::host::service::test_host();
     let chats = handle.chats(&host);
@@ -489,6 +534,10 @@ fn the_record_outlives_the_daemon() {
 
     let reply = handle.serve(&host, Request::Settle(vec![lost.id]));
     assert_eq!(reply.chats.len(), 2);
+    assert_eq!(reply.settled, [lost.id]);
+    assert_eq!(handle.serve(&host, Request::Read), reply);
+    drop(writer);
+    let (handle, _writer) = Handle::at(&path).unwrap();
     assert_eq!(handle.serve(&host, Request::Read), reply);
 }
 
@@ -527,10 +576,16 @@ fn the_latest_exchange_outlives_the_daemon() {
         handle.latest_since(Default::default())
     };
     assert_eq!(first.chats.len(), 1);
-    let (handle, _writer) = Handle::at(&path).unwrap();
+    let (handle, writer) = Handle::at(&path).unwrap();
     let restarted = handle.latest_since(crate::chat::latest::Request {
         since: Some(first.mark),
     });
     assert!(restarted.all, "another daemon's count means nothing here");
     assert_eq!(restarted.chats, first.chats);
+
+    // It goes with the chat.
+    handle.closed(chat);
+    drop(writer);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    assert!(handle.latest_since(Default::default()).chats.is_empty());
 }

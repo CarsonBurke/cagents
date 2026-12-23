@@ -1165,7 +1165,9 @@ pub(super) fn process_inner(
                 CloseTarget::capture(&state, attached(&state, client, chat_id)?)?
             };
             let closed = close_captured(host, target)?;
-            // What the reader closes for good takes its schedule with it.
+            // What the reader closes for good takes its schedule with it. An
+            // update closes chats this way too and opens them again, so what
+            // they were asked and said stays.
             super::super::schedules::closed(host, chat_id);
             Ok(closed)
         }

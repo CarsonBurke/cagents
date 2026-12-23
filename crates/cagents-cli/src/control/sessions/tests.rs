@@ -584,20 +584,22 @@ fn a_session_says_which_command_goes_on() {
         ..Default::default()
     });
     let mut says = "";
-    for (state, sentence) in [
+    for (state, label, sentence) in [
         (
             ActivityState::Background,
+            "background",
             "Waiting for a background command: cargo build",
         ),
         (
             ActivityState::LeftRunning,
+            "left running",
             "A background command is still running: cargo build",
         ),
     ] {
         says = sentence;
         member.session.state = state;
         let row = session_row(&member, None, Detail::Sparse, 0);
-        assert_eq!(row["state"], "background");
+        assert_eq!(row["state"], label);
         assert_eq!(row["background"], says);
         assert!(context(&Row::from(&member), 8, false, None, 0).contains(says));
         assert!(format_member_line(&member).contains(says));

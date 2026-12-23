@@ -26,6 +26,8 @@ fn stored(value: u64) -> i64 {
 }
 
 const UNDERWAY: &str = "underway";
+/// At rest but for commands it left running, which are listed.
+const SETTLED: &str = "settled";
 
 impl Left {
     fn name(self) -> &'static str {
@@ -134,6 +136,7 @@ impl Store {
         for row in rows {
             let (session, provider, conversation, state, commands, at) = row.map_err(failed)?;
             let failed = state == crate::chat::unfinished::FAILED;
+            let settled = state == SETTLED;
             let state = match state.as_str() {
                 // Whichever it was doing, it was not finished.
                 UNDERWAY => State::Underway {
@@ -141,7 +144,7 @@ impl Store {
                     stopping: false,
                 },
                 // Its turn was over. Commands it left running are listed.
-                crate::chat::unfinished::FAILED => State::Underway {
+                crate::chat::unfinished::FAILED | SETTLED => State::Underway {
                     working: false,
                     stopping: false,
                 },
@@ -163,6 +166,7 @@ impl Store {
                     conversation,
                     state,
                     failed,
+                    settled,
                     commands,
                     changed_at: u64::try_from(at).unwrap_or_default(),
                 },
@@ -214,11 +218,17 @@ impl Store {
     pub(super) fn write(
         &mut self,
         changes: &[(TerminalId, Option<Entry>)],
-        latest: &[(TerminalId, Latest)],
+        latest: &[(TerminalId, Option<Latest>)],
         now: u64,
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
         for (session, latest) in latest {
+            let Some(latest) = latest else {
+                tx.prepare_cached("DELETE FROM latest WHERE session = ?1")
+                    .and_then(|mut delete| delete.execute(params![session.to_string()]))
+                    .map_err(failed)?;
+                continue;
+            };
             tx.prepare_cached(
                 "INSERT OR REPLACE INTO latest
                      (session, asked, said, started_at_unix_ms, finished_at_unix_ms,
@@ -246,6 +256,7 @@ impl Store {
             };
             let state = match entry.state {
                 State::Underway { .. } if entry.failed => crate::chat::unfinished::FAILED,
+                State::Underway { working: false, .. } if entry.settled => SETTLED,
                 State::Underway { .. } => UNDERWAY,
                 State::Left(left) => left.name(),
             };

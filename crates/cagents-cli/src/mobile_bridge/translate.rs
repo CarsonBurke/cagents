@@ -186,10 +186,10 @@ pub fn activity(state: ActivityState) -> api::Activity {
     }
 }
 
-/// What an agent that does nothing itself left running, as the desktop says
-/// it.
+/// What goes on for an agent that does nothing itself, as the desktop says it:
+/// what it left running, or when it runs again.
 fn background(state: ActivityState, left: Option<&Background>) -> Option<String> {
-    left.filter(|_| state.runs_in_background())
+    left.filter(|_| state.runs_in_background() || state == ActivityState::Scheduled)
         .map(|left| left.sentence(state, chat::now_ms().unwrap_or_default()))
 }
 
