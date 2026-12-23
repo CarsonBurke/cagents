@@ -622,9 +622,15 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 
 Enter a branch name, a Linear issue ID such as
 `APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. URLs use
-the issue ID and title slug without fetching Linear metadata. New worktrees go
-under `.worktrees/` in the repository by default; Settings accepts an absolute
-or repository-relative parent, and the creation dialog accepts an explicit
+the issue ID and title slug without fetching Linear metadata.
+
+The dialog says what it will create: a new branch and what that starts from, or
+a branch that exists already, here or on a remote. A base such as `main` means
+your local branch. If it is behind its remote copy, as last fetched, the dialog
+says by how many commits and offers the remote one.
+
+New worktrees go under `.worktrees/` in the repository by default; Settings
+accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
 destination. Creation adds a clone-local Git exclude rule when needed, leaving
 tracked `.gitignore` unchanged. Existing worktrees under `worktrees/` stay in
 place and are excluded on the next creation. An explicitly configured parent

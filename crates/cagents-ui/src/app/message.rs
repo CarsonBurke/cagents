@@ -619,6 +619,17 @@ pub enum Message {
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,
+    /// Start the new worktree from this base instead.
+    UseWorktreeBase(String),
+    WorktreeRefsLoaded {
+        project_id: ProjectId,
+        repository: PathBuf,
+        result: Result<Box<crate::repository::WorktreeRefs>, String>,
+    },
+    WorktreeBaseCompared {
+        copy: Box<crate::repository::LocalCopy>,
+        counts: Option<(u64, u64)>,
+    },
     WorktreeSetupLoaded {
         project_id: ProjectId,
         repository: PathBuf,

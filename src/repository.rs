@@ -67,6 +67,8 @@ mod stale_worktree_lock;
 pub use stale_worktree_lock::WorktreeLockStatus;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
+mod worktree_preview;
+pub use worktree_preview::{LocalCopy, WorktreeOutcome, WorktreeRefs, WorktreeStart};
 
 use std::{
     borrow::Cow,

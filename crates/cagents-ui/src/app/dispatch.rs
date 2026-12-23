@@ -2459,11 +2459,28 @@ impl Cagents {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Branch, value);
                 }
-                Task::none()
+                self.compare_worktree_base()
             }
             Message::WorktreeBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);
+                }
+                self.compare_worktree_base()
+            }
+            Message::UseWorktreeBase(base) => {
+                if let Some(dialog) = &mut self.dialogs.worktree {
+                    dialog.use_base(base);
+                }
+                self.compare_worktree_base()
+            }
+            Message::WorktreeRefsLoaded {
+                project_id,
+                repository,
+                result,
+            } => self.finish_worktree_refs_load(project_id, &repository, result),
+            Message::WorktreeBaseCompared { copy, counts } => {
+                if let Some(dialog) = &mut self.dialogs.worktree {
+                    dialog.compared.insert(*copy, counts);
                 }
                 Task::none()
             }
