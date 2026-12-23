@@ -668,7 +668,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].title.as_deref(), Some("cyan-wezen"));
+        // Nothing says the person chose that name.
+        assert_eq!(listed[0].title, None);
 
         let refusing = muse(&[("FAKE_ACP_SHAPE", "muse"), ("FAKE_ACP_AUTH", "list")]);
         let error = list(&account, Some(refusing.path().as_os_str()))
@@ -688,6 +689,67 @@ mod tests {
             )
             .await,
             Ok(None)
+        );
+    }
+
+    /// Muse gives every conversation two random words, which its log tells
+    /// from a name the person chose.
+    #[test]
+    fn muse_conversations_are_called_what_was_asked_or_what_the_person_said() {
+        let data = tempfile::tempdir().unwrap();
+        let entry = |id: &str, title: &str| Listed {
+            id: id.into(),
+            directory: "/work".into(),
+            title: Some(title.into()),
+            updated_at_unix_ms: None,
+        };
+        let asked = "01a1f13f-6107-4eeb-9f69-bd7ce741ea0d";
+        let renamed = "01a1f13f-6107-4eeb-9f69-bd7ce741ea0e";
+        let missing = "01a1f13f-6107-4eeb-9f69-bd7ce741ea0f";
+        for (id, day) in [(asked, "19"), (renamed, "20")] {
+            let folder = data.path().join("sessions/2026/11").join(day).join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            let record = |payload_type: &str, payload: serde_json::Value| {
+                json!({
+                    "record_type": "event",
+                    "stream": {"kind": "session", "id": id},
+                    "payload_type": payload_type,
+                    "payload": payload,
+                })
+            };
+            let log = [
+                record(
+                    "session.name.changed",
+                    json!({"source": "automatic", "new_name": "cyan-wezen"}),
+                ),
+                record(
+                    "runtime.session",
+                    json!({"kind": "run", "event": {
+                        "kind": "started", "prompt": "Please fix history paging",
+                    }}),
+                ),
+                record(
+                    "session.name.changed",
+                    json!({"source": "user", "new_name": "Paging"}),
+                ),
+            ]
+            .map(|record| format!("{record}\n"))
+            .concat();
+            std::fs::write(folder.join("session.jsonl"), log).unwrap();
+        }
+        let mut listed = [
+            entry(asked, "cyan-wezen"),
+            entry(renamed, "Paging"),
+            entry(missing, "quiet-heron"),
+        ];
+        title_muse(Some(data.path()), &mut listed);
+        assert_eq!(
+            listed.map(|entry| entry.title),
+            [
+                Some("Fix history paging".to_owned()),
+                Some("Paging".into()),
+                None
+            ]
         );
     }
 

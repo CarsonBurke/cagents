@@ -911,11 +911,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chat_is_called_what_the_person_called_it_before_anything_else() {
+        let every = ChatNames {
+            person: Some("Mine"),
+            agent: Some("An agent's"),
+            channel: Some("The channel's"),
+            started_as: Some("scout · check the lane"),
+            conversation: Some("Fix history paging"),
+        };
+        let mut names = every;
+        assert_eq!(names.title(), Some("Mine"));
+        names.person = None;
+        assert_eq!(names.title(), Some("An agent's"));
+        names.agent = Some(" ");
+        assert_eq!(names.title(), Some("The channel's"));
+        names.channel = None;
+        assert_eq!(names.title(), Some("scout · check the lane"));
+        names.started_as = None;
+        assert_eq!(names.title(), Some("Fix history paging"));
+        names.conversation = None;
+        assert_eq!(names.title(), None);
+    }
+
+    #[test]
+    fn what_a_new_chat_was_saved_as_is_not_its_title() {
+        use crate::agent::Provider;
+        for title in ["", " ", "New chat", "Claude chat", "Conversation"] {
+            assert!(is_unnamed_chat(title, Provider::Claude), "{title:?}");
+        }
+        assert!(!is_unnamed_chat("Claude chat", Provider::Codex));
+        assert!(!is_unnamed_chat("Fix history paging", Provider::Claude));
+    }
+
+    #[test]
+    fn a_request_too_short_to_name_a_task_still_names_its_chat() {
+        for (prompt, title) in [
+            ("Refactor", Some("Refactor")),
+            ("Hello!", Some("Hello")),
+            ("please continue", Some("Continue")),
+            ("# Notes", Some("Notes")),
+            ("**Notes:**", Some("Notes")),
+            // A file's name keeps its spelling.
+            ("please main.rs", Some("main.rs")),
+            // A request that names a task is called by it, wherever it is.
+            ("Hello!\nFix history paging", Some("Fix history paging")),
+            ("[Image 236]", None),
+            ("...", None),
+        ] {
+            assert_eq!(request_title(prompt).as_deref(), title, "{prompt:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_request_is_cut_at_a_word() {
+        let title = request_title(
+            "Work out why the first paint of a long conversation takes so long and then make it quicker",
+        )
+        .unwrap();
+        assert_eq!(
+            title,
+            "Work out why the first paint of a long conversation takes so long and then make…"
+        );
+    }
+
+    /// Only a chat that opened with something that names no task is renamed
+    /// by a later message, and once.
+    #[test]
+    fn the_first_message_that_names_a_task_settles_the_title() {
+        let mut title = None;
+        for (prompt, expected) in [
+            ("[Image 1]", None),
+            ("Hello", Some("Hello")),
+            ("Thanks", Some("Hello")),
+            ("Fix history paging", Some("Fix history paging")),
+            ("Review the release notes", Some("Fix history paging")),
+        ] {
+            title_from_next_request(&mut title, prompt, false);
+            assert_eq!(title.as_deref(), expected, "{prompt:?}");
+        }
+    }
+
+    #[test]
     fn task_beats_quotation_scaffolding_commands_and_links() {
         let prompt = "\"\n> You are an expert reviewer of this repository\n> Lots of supplied background about unrelated implementation details\n\"\nhttps://example.com/bundle\ncargo bench --release\n```sh\nopenssl enc -aes-256-cbc\n```\nPlease review bundle encryption and performance";
         assert_eq!(
             channel_title_from_prompt(prompt).as_deref(),
-            Some("review bundle encryption and performance")
+            Some("Review bundle encryption and performance")
         );
     }
 
@@ -1157,7 +1238,7 @@ Review irrelevant expanded context";
         }
         assert_eq!(
             channel_title_from_prompt("[Image 206] Please fix the spacing [Image 207]").as_deref(),
-            Some("fix the spacing")
+            Some("Fix the spacing")
         );
         assert_eq!(
             channel_title_from_prompt("Compare [Image 206] with the reference").as_deref(),

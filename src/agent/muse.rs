@@ -226,7 +226,7 @@ fn date_entries(
 /// How a conversation's log opens.
 ///
 /// Muse 1.4.24 gives every session two random words for a name, such as
-/// "cedar-cluster", and never writes a title about the conversation. ACP
+/// "quiet-heron", and never writes a title about the conversation. ACP
 /// reports that name as the session's `title` with nothing to tell it from
 /// one the person chose with `/rename`. The log does tell: a
 /// `session.name.changed` record's `source` is `automatic` or `user`.

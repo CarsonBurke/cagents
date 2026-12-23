@@ -39,7 +39,7 @@ pub static PROFILE: Profile = Profile {
     cancel_stops_background: false,
     backgrounds_commands: false,
     subagents: false,
-    // "cedar-cluster", for one; see `agent::muse::Opening`.
+    // "quiet-heron", for one; see `agent::muse::Opening`.
     picks_names: true,
     // Muse's models offer reasoning effort, and what its thoughts carry has
     // not been recorded, so they stay reasoning.
