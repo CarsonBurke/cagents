@@ -1,4 +1,5 @@
 use super::*;
+use crate::interaction::{RowKind, RowMark};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -1011,17 +1012,20 @@ fn source_control_panel<'a>(
             // they fade into the pane there rather than being cut at either
             // edge.
             Some(crate::interaction::keyboard_list(
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::container(body)
-                            .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
-                            .width(Length::Fill),
-                    )
-                    .direction(sidebar_scroll_direction())
-                    .class(cosmic::style::iced::Scrollable::Minimal)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                    design::base,
+                crate::interaction::retain_row_focus(
+                    crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::container(body)
+                                .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
+                                .width(Length::Fill),
+                        )
+                        .direction(sidebar_scroll_direction())
+                        .class(cosmic::style::iced::Scrollable::Minimal)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                        design::base,
+                    ),
+                    !modal_open,
                 ),
                 !modal_open,
             )),
@@ -1539,7 +1543,11 @@ fn panel_section<'a>(
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
-    let header = crate::interaction::tooltip(row, parts.action_name);
+    let header = RowInteraction::listed(
+        crate::interaction::keyboard_list_row(crate::interaction::tooltip(row, parts.action_name)),
+        change_row_mark(key, section, RowKind::Heading, ()),
+        None,
+    );
     let header: Element<'a, SidebarAction> = if let Some(actions) = actions {
         RowInteraction::actions(
             header,
@@ -2597,28 +2605,37 @@ fn change_group_view<'a>(
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
-                element: panel_row(
-                    format!(
-                        "{} folder {}",
-                        if folded { "Expand" } else { "Collapse" },
-                        file.path.display()
+                element: RowInteraction::listed(
+                    panel_row(
+                        format!(
+                            "{} folder {}",
+                            if folded { "Expand" } else { "Collapse" },
+                            file.path.display()
+                        ),
+                        file.depth,
+                        widget::row::with_children(vec![
+                            crate::file_icon::folder(!folded).into(),
+                            crate::ui_controls::file_label(&*file.chrome.label)
+                                .width(Length::Fill)
+                                .into(),
+                        ])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center),
+                        Some(SidebarAction::ToggleChangeDirectory {
+                            key: source.key.clone(),
+                            scope,
+                            path: file.path.clone(),
+                        }),
+                        false,
+                        modal_open,
                     ),
-                    file.depth,
-                    widget::row::with_children(vec![
-                        crate::file_icon::folder(!folded).into(),
-                        crate::ui_controls::file_label(&*file.chrome.label)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-                    Some(SidebarAction::ToggleChangeDirectory {
-                        key: source.key.clone(),
-                        scope,
-                        path: file.path.clone(),
-                    }),
-                    false,
-                    modal_open,
+                    change_row_mark(
+                        &source.key,
+                        PanelSection::for_area(group.area),
+                        RowKind::Folder,
+                        &file.path,
+                    ),
+                    None,
                 ),
             });
         } else if let Some(row) = group.visible_path(&file.path) {
@@ -2752,29 +2769,73 @@ fn change_row_view<'a>(
         modal_open,
     );
     let commands = row_commands_scoped(source, area, row, modal_open, scope);
+    let on_key = |key| {
+        commands
+            .iter()
+            .find(|command| command.key == Some(key))
+            .and_then(|command| command.action.clone())
+    };
+    let (toggle, discard) = (on_key(TOGGLE_STAGED_KEY), on_key(DISCARD_KEY));
+    let mark = change_row_mark(
+        &source.key,
+        PanelSection::for_area(area),
+        RowKind::Item,
+        &row.entry.path,
+    );
+    let identity = RowInteraction::listed(
+        identity,
+        mark,
+        Some(RowKeys {
+            space: toggle.clone(),
+            delete: discard.clone(),
+            described: match (area, &toggle, &discard) {
+                (_, None, _) => None,
+                (ChangeArea::Staged, ..) => Some("Space unstages it"),
+                (ChangeArea::Conflict, ..) => Some("Space marks it resolved"),
+                (_, _, None) => Some("Space stages it"),
+                (_, _, Some(_)) => Some("Space stages it, Delete discards its changes"),
+            },
+        }),
+    );
     if commands.is_empty() {
         return identity;
     }
-    let actions = widget::container(
-        widget::row::with_children(commands.into_iter().map(IconCommand::into_element))
-            .align_y(Alignment::Center),
-    )
-    .align_right(CHANGE_STATUS_WIDTH + space::XS)
-    .height(PANEL_ROW_HEIGHT)
-    .align_y(Alignment::Center)
-    .class(theme::Container::Custom(Box::new(move |theme| {
-        let base: cosmic::iced::Color = theme.current_container().base.into();
-        let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected);
-        let radius = theme.cosmic().corner_radii.radius_s;
-        cosmic::iced::widget::container::Style {
-            background: Some(cosmic::iced::Background::Color(fill)),
-            border: cosmic::iced::Border {
-                radius: [0.0, radius[1], radius[2], 0.0].into(),
+    // Each key does the same on the row's commands, whose tips name it. On a
+    // command Space could mean only that command, so on Discard it discards.
+    let commands = commands.into_iter().zip(1..).map(|(command, control)| {
+        let space = if command.key == Some(DISCARD_KEY) {
+            discard.clone()
+        } else {
+            toggle.clone()
+        };
+        RowInteraction::listed(
+            command.into_element(),
+            mark.control(control),
+            Some(RowKeys {
+                space,
+                delete: discard.clone(),
+                described: None,
+            }),
+        )
+    });
+    let commands = widget::row::with_children(commands).align_y(Alignment::Center);
+    let actions = widget::container(commands)
+        .align_right(CHANGE_STATUS_WIDTH + space::XS)
+        .height(PANEL_ROW_HEIGHT)
+        .align_y(Alignment::Center)
+        .class(theme::Container::Custom(Box::new(move |theme| {
+            let base: cosmic::iced::Color = theme.current_container().base.into();
+            let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected);
+            let radius = theme.cosmic().corner_radii.radius_s;
+            cosmic::iced::widget::container::Style {
+                background: Some(cosmic::iced::Background::Color(fill)),
+                border: cosmic::iced::Border {
+                    radius: [0.0, radius[1], radius[2], 0.0].into(),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        }
-    })));
+            }
+        })));
     RowInteraction::actions(
         identity,
         widget::container(actions).align_right(Length::Fill).into(),
@@ -2783,6 +2844,34 @@ fn change_row_view<'a>(
 }
 
 const CHANGE_STATUS_WIDTH: f32 = 100.0;
+
+/// Names a row of a section, so the keyboard stays on it as files are
+/// staged around it; see [`crate::interaction::retain_row_focus`].
+pub(super) fn change_row_mark(
+    key: &ActiveWorktreeKey,
+    section: PanelSection,
+    kind: RowKind,
+    path: impl std::hash::Hash,
+) -> RowMark {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    RowMark {
+        scope: hasher.hash_one(key),
+        list: section as u8,
+        // Space stages from either of these.
+        group: match section {
+            PanelSection::Untracked => PanelSection::Unstaged,
+            section => section,
+        } as u8,
+        kind,
+        key: hasher.hash_one(path),
+        control: 0,
+    }
+}
+
+/// The keys a changed file's row answers, as its commands' tips name them.
+const TOGGLE_STAGED_KEY: &str = "Space";
+const DISCARD_KEY: &str = "Delete";
 
 fn semantic_caption<'a>(
     label: impl Into<Cow<'a, str>> + 'a,
@@ -2818,12 +2907,15 @@ pub(super) struct IconCommand<'a> {
     pub(super) name: &'a str,
     /// `None` while a dialog is on screen; see [`gated`].
     pub(super) action: Option<SidebarAction>,
+    /// The key that does the same while the row has the keyboard.
+    pub(super) key: Option<&'static str>,
     pub(super) id: Id,
 }
 
 impl<'a> IconCommand<'a> {
     fn into_element(self) -> Element<'a, SidebarAction> {
-        panel_icon_action(self.icon, self.name, self.action, self.id)
+        let tip = crate::interaction::TipBody::from(self.name).shortcut(self.key);
+        panel_icon_action(self.icon, tip, self.action, self.id)
     }
 }
 
@@ -2867,6 +2959,7 @@ fn group_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: None,
             id: scope.id(&chrome.unstage_all_id, "panel.group.unstage", &suffix),
         });
     } else {
@@ -2881,6 +2974,7 @@ fn group_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: None,
             id: scope.id(&chrome.stage_all_id, "panel.group.stage", &suffix),
         });
     }
@@ -2896,6 +2990,7 @@ fn group_commands_scoped<'a>(
                 },
                 modal_open || source.busy(),
             ),
+            key: None,
             id: scope.id(&chrome.discard_all_id, "panel.group.discard", &suffix),
         });
     }
@@ -3001,6 +3096,7 @@ fn row_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: Some(TOGGLE_STAGED_KEY),
             id: scope.id(&chrome.unstage_id, "panel.change.unstage", &suffix),
         });
     } else {
@@ -3014,6 +3110,7 @@ fn row_commands_scoped<'a>(
                 },
                 modal_open || !source.accepts_index_changes(),
             ),
+            key: Some(TOGGLE_STAGED_KEY),
             id: scope.id(&chrome.stage_id, "panel.change.stage", &suffix),
         });
     }
@@ -3028,6 +3125,7 @@ fn row_commands_scoped<'a>(
                 },
                 modal_open || source.busy(),
             ),
+            key: Some(DISCARD_KEY),
             id: scope.id(&chrome.discard_id, "panel.change.discard", &suffix),
         });
     }
@@ -4113,13 +4211,25 @@ pub fn discard_confirmation_dialog(
     let tracked = pending.tracked_count();
     let untracked = pending.untracked_count();
     let mut detail = Vec::with_capacity(2);
-    if tracked > 0 {
+    // One file is named: from the keyboard, the row that was focused may be
+    // hard to tell behind the dialog.
+    if let ([file], []) = (&*pending.request.tracked, &*pending.request.untracked) {
+        detail.push(format!(
+            "{} will be restored from the index",
+            file.path.as_path().display()
+        ));
+    } else if tracked > 0 {
         detail.push(format!(
             "{tracked} tracked {} will be restored from the index",
             if tracked == 1 { "path" } else { "paths" }
         ));
     }
-    if untracked > 0 {
+    if let ([], [file]) = (&*pending.request.tracked, &*pending.request.untracked) {
+        detail.push(format!(
+            "{} will be deleted from the worktree",
+            file.as_path().display()
+        ));
+    } else if untracked > 0 {
         detail.push(format!(
             "{untracked} untracked {} will be deleted from the worktree",
             if untracked == 1 { "file" } else { "files" }
