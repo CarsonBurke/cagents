@@ -244,6 +244,148 @@ impl Operation for ScrollTo {
     }
 }
 
+/// Moves the keyboard to the first of `wanted` that is drawn in the
+/// scrollable named `within`, and scrolls it into view. With none of them
+/// there the keyboard stays where it is.
+pub(crate) fn focus_row<T: Send + 'static>(
+    within: Id,
+    wanted: Vec<RowMark>,
+) -> cosmic::iced::Task<T> {
+    cosmic::iced::advanced::widget::operate(FindRow {
+        found: wanted.len(),
+        within: Within::new(within),
+        wanted,
+    })
+}
+
+/// Whether a walk is inside the scrollable of one name.
+struct Within {
+    id: Id,
+    entering: bool,
+    inside: bool,
+}
+
+impl Within {
+    fn new(id: Id) -> Self {
+        Self {
+            id,
+            entering: false,
+            inside: false,
+        }
+    }
+
+    fn scrollable(&mut self, id: Option<&Id>) {
+        self.entering = id == Some(&self.id);
+    }
+
+    /// Enters what was just visited; returns what to leave it as.
+    fn enter(&mut self) -> bool {
+        let outer = self.inside;
+        self.inside |= std::mem::take(&mut self.entering);
+        outer
+    }
+}
+
+/// Finds which of the wanted rows is drawn.
+struct FindRow {
+    within: Within,
+    wanted: Vec<RowMark>,
+    /// The first of `wanted` the walk has passed; their number before that.
+    found: usize,
+}
+
+impl<T: 'static> Operation<T> for FindRow {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        let outer = self.within.enter();
+        operate(self);
+        self.within.inside = outer;
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        _content: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        self.within.scrollable(id);
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if self.within.inside
+            && let Some(mark) = state.downcast_ref::<RowMark>()
+            && let Some(at) = self.wanted[..self.found]
+                .iter()
+                .position(|wanted| wanted == mark)
+        {
+            self.found = at;
+        }
+    }
+
+    fn finish(&self) -> operation::Outcome<T> {
+        self.wanted
+            .get(self.found)
+            .map_or(operation::Outcome::None, |target| {
+                operation::Outcome::Chain(Box::new(FocusRow {
+                    within: Within::new(self.within.id.clone()),
+                    target: *target,
+                    next: false,
+                }))
+            })
+    }
+}
+
+/// Moves the keyboard to one row.
+struct FocusRow {
+    within: Within,
+    target: RowMark,
+    /// The next control is the row's.
+    next: bool,
+}
+
+impl<T: 'static> Operation<T> for FocusRow {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        let outer = self.within.enter();
+        operate(self);
+        self.within.inside = outer;
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        _content: Rectangle,
+        _translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        self.within.scrollable(id);
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(mark) = state.downcast_ref::<RowMark>() {
+            self.next = self.within.inside && *mark == self.target;
+        }
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if std::mem::take(&mut self.next) {
+            state.focus();
+        } else if state.is_focused() {
+            state.unfocus();
+        }
+    }
+
+    fn finish(&self) -> operation::Outcome<T> {
+        operation::Outcome::Chain(Box::new(super::revealing_focused::<T>()))
+    }
+}
+
 /// Which of the rows in `now` takes the keyboard from `held`, a row of
 /// `before`: the row itself, the next item of its list, the one before it, or
 /// failing those a folder, an item of a list in its group, or a heading. Never

@@ -440,6 +440,59 @@ impl Cagents {
         Some((source.key.clone(), scope, position))
     }
 
+    /// Notes that a row of the panel in `opener` has just opened a comparison,
+    /// now in the focused pane. One opened with the pointer leaves nothing to
+    /// go back to: the keyboard was not on the row.
+    pub(super) fn note_review_opener(&mut self, opener: Option<CardId>) {
+        self.input_focus.reviewed = self
+            .workspace
+            .focused()
+            .zip(opener)
+            .filter(|_| !crate::interaction::pointer_pressed_last())
+            .map(|(card, opener)| keyboard_focus::Reviewed { card, opener });
+    }
+
+    /// Gives the keyboard back to the row the focused comparison was opened
+    /// from: the row of the file it shows now, which stepping through the
+    /// list may have changed, or of the one that took its place once it has
+    /// left the list, as staging it does. `None` where there is no such row.
+    pub(super) fn return_to_review_row(&mut self) -> Option<Task<Message>> {
+        let card = self.workspace.focused()?;
+        let opener = self
+            .input_focus
+            .reviewed
+            .filter(|reviewed| reviewed.card == card)?
+            .opener;
+        // The list may have stepped aside for the comparison; see
+        // `reveal_repository_pane`. One the person closed stays closed.
+        let aside =
+            self.pane_inspectors.is_deferred(opener) && !self.pane_inspectors.is_open(opener);
+        if self.pane_content_inputs_blocked(card)
+            || !(aside || self.pane_inspectors.is_open(opener))
+        {
+            return None;
+        }
+        let (key, scope, position) = self.review_position(card)?;
+        let file = position.current()?;
+        let update = self.workspace.focus(opener).ok()?;
+        // The row takes the keyboard rather than the pane's own control.
+        self.workspace.discard_widget_focus_request(opener);
+        self.input_focus.reviewed = None;
+        let focus = self.apply_viewport(update, true, DurableChange::None);
+        let uncover = aside
+            .then(|| self.uncover_inspector(opener))
+            .flatten()
+            .unwrap_or_else(Task::none);
+        let row = sidebar::focus_review_row(
+            pane_inspector::card_sections_id(opener),
+            &key,
+            &scope,
+            &file.path,
+        )
+        .map(cosmic::Action::App);
+        Some(Task::batch([focus, uncover, row]))
+    }
+
     /// Opens the file before or after `card`'s in its review list, in the
     /// same pane, and marks it in the panel as a click on its row would.
     pub(super) fn step_review_file(&mut self, card: CardId, forward: bool) -> Task<Message> {

@@ -45,7 +45,7 @@ pub(crate) use reveal_focus::revealing_focused;
 pub use reveal_focus::{focus_group, reveal_focus, reveal_focused};
 mod row_focus;
 pub use row_focus::retain_row_focus;
-pub(crate) use row_focus::{RowKind, RowMark};
+pub(crate) use row_focus::{RowKind, RowMark, focus_row};
 mod focus_fallback;
 pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
 mod reveal_start;

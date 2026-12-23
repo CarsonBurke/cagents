@@ -296,7 +296,9 @@ The Source control and Files views:
   whether to discard its changes. The focus stays on that file while others come
   and go, and moves to the next one when it leaves the list, from **Unstaged** on
   to **Untracked**. At the end it moves to the one before, and once no file is
-  left to a heading.
+  left to a heading. `Enter` opens the file's comparison and moves the focus
+  into it; `Escape` there returns to the file's row, or, after stepping to
+  another file or staging this one, to the row of the file now up.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for

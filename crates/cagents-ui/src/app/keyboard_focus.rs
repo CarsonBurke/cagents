@@ -23,9 +23,19 @@ pub(super) struct State {
     /// The pane focus-follows-mouse gave focus to, and the pane the person
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     pub(super) hover_focus: Option<HoverFocus>,
+    /// The comparison last opened from the source control panel with the
+    /// keyboard; see [`Cagents::return_to_review_row`].
+    pub(super) reviewed: Option<Reviewed>,
     /// The main window's latest input, whichever widget or overlay took it;
     /// hover activation reads it. See [`crate::input_trace`].
     pub(super) input_trace: crate::input_trace::InputTrace,
+}
+
+/// A comparison and the pane whose inspector it was opened from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Reviewed {
+    pub(super) card: CardId,
+    pub(super) opener: CardId,
 }
 
 impl State {
@@ -715,6 +725,9 @@ impl Cagents {
             // Last, behind everything drawn in front of the pane.
             if let Some(dismiss) = self.pane_escape() {
                 return (self.dispatch(dismiss), Projection::Full);
+            }
+            if let Some(task) = self.return_to_review_row() {
+                return (task, Projection::Full);
             }
         }
         if let Some(backwards) = is_tab_press(&event)
