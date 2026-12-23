@@ -82,6 +82,12 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
                 "isolated child lost its inherited authority scope"
             );
         }
+        // A failure shows what the daemon logged on its way there.
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init();
         return None;
     }
     use crate::{host::fixture_test, process::CommandSpec};
