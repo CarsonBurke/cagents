@@ -1004,6 +1004,33 @@ impl State {
             .any(|incident| incident.kind == Some(FailureKind::AccountLimit) && incident.current())
     }
 
+    /// Makes one incident of the sign-in failures the card above the composer
+    /// speaks for. A provider can word one refused sign-in differently in its
+    /// reply and in its report, and signing in answers them all, so the
+    /// card's Details hold every one.
+    fn join_active_sign_ins(&mut self) {
+        let signs_in = |incident: &Incident| {
+            incident.active_recovery && incident.kind == Some(FailureKind::Authentication)
+        };
+        let Some(first) = self.incidents.iter().position(signs_in) else {
+            return;
+        };
+        let (others, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.incidents)
+            .into_iter()
+            .enumerate()
+            .partition(|(index, incident)| *index != first && signs_in(incident));
+        self.incidents = kept.into_iter().map(|(_, incident)| incident).collect();
+        // Nothing before the first one was taken out.
+        let card = &mut self.incidents[first];
+        for (_, other) in others {
+            for source in other.sources {
+                if !card.sources.contains(&source) {
+                    card.sources.push(source);
+                }
+            }
+        }
+    }
+
     fn limit_carrier(&self, provider: Provider, source: &Source) -> Option<String> {
         let (item, _, _) = self.item_metadata.get(source)?;
         let carrier = chat::failure::provider_error_carrier(provider, item).unwrap_or(&item.id);
@@ -1436,6 +1463,9 @@ impl State {
                 .unwrap_or_else(|| (runtime.turns.last().map(|turn| turn.key.clone()), None));
             incident.anchor = anchor;
             incident.at = at;
+        }
+        if recovering {
+            state.join_active_sign_ins();
         }
         state.limit_markers = state
             .incidents
